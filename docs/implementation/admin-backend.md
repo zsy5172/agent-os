@@ -1,12 +1,12 @@
 ---
-doc_status: proposal
+doc_status: implemented
 doc_owner: agent-os
 status_reviewed: 2026-12-15
 ---
 
 # 管理端后端实现
 
-本篇记录 [16](../proposals/16-admin-console.md) 管理端后端的实现方式：代码位置、数据表、接口细节、与提案的差别，以及因 Runtime 尚未实现而暂用的替身。测试结果和限制在实现完成后补在文末。前端不在本篇范围内。
+本篇记录 [16](../proposals/16-admin-console.md) 管理端后端的实现方式：代码位置、数据表、接口细节、与提案的差别，以及因 Runtime 尚未实现而暂用的替身。提交、测试环境、结果和限制记在文末。前端不在本篇范围内。
 
 ## 范围
 
@@ -29,14 +29,16 @@ crates/agent-os/
   src/main.rs                 命令行：serve（默认）、admin hash-password、admin tls-fingerprint
   src/config.rs               配置文件与重新加载
   src/db.rs                   SQLite 打开、WAL、迁移
-  src/store/                  实例、事件、会话记录、出站、作业、操作的读写
+  src/store.rs                实例、事件、会话记录、出站、作业、操作的读写
   src/render.rs               终端渲染与控制字符转义
   src/memory.rs               工作区记忆文件与记忆快照
+  src/prompt.rs               默认系统提示词与记忆说明
   src/supervisor/             实例驱动接口、模拟驱动、未实现的 runsc 驱动
   src/lifecycle.rs            生命周期操作的执行与状态
+  src/service.rs              serve：数据目录锁、监听、信号、重新加载、证书更换
   src/admin/                  axum 路由、认证、请求校验、各组接口、静态资源
   src/tls.rs                  自签名证书、证书文件、指纹
-  tests/                      接口级测试
+  tests/                      按 A38 到 A43 分文件的接口级测试，cli.rs 测命令行与 serve
 configs/agent-os.example.toml 合成示例配置
 .github/workflows/ci.yml      格式、静态检查、测试
 ```
@@ -65,10 +67,10 @@ models = ["example-model"]
 ## 监听与 TLS
 
 - **监听**。每个 `listen` 地址单独绑定。IPv6 套接字设置 `IPV6_V6ONLY`，使 `0.0.0.0:7700` 与 `[::]:7700` 可以同时绑定。主机没有 IPv6 时记录警告，其余地址照常监听。
-- **自签名证书**。私钥和证书在 `<data_dir>/admin-tls/`，私钥 `0600`。证书主体备用名包含主机名、`localhost` 和启动时各网卡地址，有效期 365 天。每天检查一次，剩余不足 30 天时生成新证书并热替换，日志输出新指纹。`agent-os admin tls-fingerprint` 读取当前证书，输出 `SHA256:` 加冒号分隔的十六进制指纹。
+- **自签名证书**。私钥和证书在 `<data_dir>/admin-tls/`，私钥 `0600`，到期时间另存在同目录的 `not-after` 文件中。证书主体备用名包含主机名、`localhost` 和启动时各网卡地址，有效期 365 天。每天检查一次，剩余不足 30 天时生成新证书并热替换，日志输出新指纹。`agent-os admin tls-fingerprint` 读取当前证书，输出 `SHA256:` 加冒号分隔的十六进制指纹。
 - **证书文件**。`tls = "files"` 时读取 `tls_cert` 与 `tls_key`，`SIGHUP` 时重新读取，失败则保留旧证书并记录错误。只有这种模式发送 HSTS。
 - **明文 HTTP**。`tls = "off"` 时，`listen` 全部为回环地址，或设置了 `trusted_proxies`，管理端才启动。否则记录错误，不监听，实例照常运行。
-- **协议判断**。TLS 监听上的请求一律为 HTTPS。明文监听上，只有对端属于 `trusted_proxies` 时才采信 `X-Forwarded-Proto` 和 `X-Forwarded-For`。明文请求只有对端是回环地址时才允许登录，其余明文请求返回 400 `insecure_transport`。
+- **协议判断**。TLS 监听上的请求一律为 HTTPS。明文监听上，只有对端属于 `trusted_proxies` 时才采信 `X-Forwarded-Proto` 和 `X-Forwarded-For`。明文请求只接受回环地址（含 IPv4 映射的回环地址）或可信代理转交的 HTTPS，其余明文请求一律返回 400 `insecure_transport`。经可信代理时不比较 `Host` 端口与监听端口，因为代理对外端口通常不同。
 
 ## 数据表
 
@@ -115,14 +117,16 @@ C0 控制字符（换行和制表符除外）显示为 `^X`，DEL 显示为 `^?`
 - **Cookie**。HTTPS（含可信代理转交的 HTTPS）用 `__Host-aos_session` 加 `Secure`，回环地址的明文访问用 `aos_session`。两者都带 `HttpOnly`、`SameSite=Strict`、`Path=/`。
 - **限速**。来源地址和用户名分别计数，都在数据库中，服务重启不清零。同一来源 15 分钟内失败 10 次后，该来源 15 分钟内的登录直接返回 429。同一用户名 15 分钟内第 5 次及以后的失败，记录下次允许时间，间隔从 1 秒起翻倍，上限 30 秒，成功登录清零，不锁定账号。用户名的间隔未到时返回 429 和剩余秒数，不校验密码。
 - **修改配置**。`PATCH` 缺少 `If-Match` 返回 428，修订号不一致返回 409 和当前配置。提示词与模型修改立即产生新的 `config_rev`。基础系统版本、资源和网络存为待应用设置，详情中列出差异，管理员执行“重建系统”时生效。
-- **操作**。`POST .../operations` 需要 `Idempotency-Key`，返回 202 和操作。重复的键返回原操作。同一实例已有操作在途时返回 409 和在途操作。停止超时后操作以 `stop_timed_out` 结束，页面可提交带 `"force": true` 的停止。
+- **操作**。`POST .../operations` 需要 `Idempotency-Key`，返回 202 和操作。重复的键返回原操作。同一实例已有操作在途时返回 409 和在途操作。停止超时后操作以 `stop_timed_out` 结束，页面可提交带 `"force": true` 的停止。`force` 只用于停止、重启、重建和归档。服务端也校验页面上的确认：重建系统要求 `"confirm": true`，归档要求 `confirm_name` 等于实例显示名，否则返回 400 `confirmation_required`。归档保留工作区和会话记录，列表默认不显示，`?archived=true` 可查。
 - **新增的只读接口**。`GET /api/meta` 返回默认提示词、可选模型连接和基础系统，供新建表单使用。`GET /api/instances/{id}/prompt-preview` 返回下一次请求的系统提示词与记忆快照。`GET /api/instances/{id}/memory/snapshot` 返回当前窗口的快照与按磁盘现状生成的快照，供“对照快照”使用。
 - **会话分页**。`timeline` 支持 `before`、`after` 和 `limit`（默认 200，上限 500）。单块输出超过 64 KB 时，条目只带首尾各 8 KB 与总长度，全文用作业输出接口按块读取。`terminal` 字段始终是完整渲染结果。
 - **SSE**。`item` 事件带 `id: <seq>`。出站回执变化发 `update` 事件，实例状态变化发 `state` 事件，这两类不带 ID，不影响续传位置。没有 `Last-Event-ID` 时从当前最新序号之后开始。每个连接从进程内广播读取通知，落后时关闭连接，客户端重连后按序号补读。每 15 秒发送注释行保活。
-- **记忆写入**。读取返回 `sha256` 作为版本。改写用 `If-Match`，新建条目用 `If-None-Match: *`。新建条目时按 frontmatter 的 `description` 在索引末尾追加一行。删除条目同时删去索引中链接到该文件的行。
+- **记忆写入**。读取最多 1 MB，超过时只显示原因。写入上限 256 KB，超过返回 413。读取返回 `sha256` 作为版本。改写用 `If-Match`，新建条目用 `If-None-Match: *`。新建条目时按 frontmatter 的 `description` 在索引末尾追加一行。删除条目同时删去索引中链接到该文件的行。
 - **安全响应头**。所有响应带 16 的内容安全策略、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer` 和 `X-Frame-Options: DENY`。接口响应带 `Cache-Control: no-store`。
 
 ## 记忆文件访问
+
+实例工作区在 `<data_dir>/workspaces/<workspace_id>`，新建实例时创建，模式 `0700`。
 
 宿主以 `O_DIRECTORY | O_NOFOLLOW` 打开实例工作区，之后每次访问用 `openat2`，加 `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV`。读取时加 `O_NOFOLLOW | O_NONBLOCK`，用 `fstat` 确认是普通文件，FIFO 不会阻塞。写入时在同一目录以 `O_CREAT | O_EXCL` 创建临时文件，写入、`fsync`、`renameat` 覆盖，再对目录 `fsync`。`.agent/memory` 不存在时逐级 `mkdirat` 创建。
 
@@ -143,18 +147,34 @@ Runtime 的 runsc 调用、bridge 和 init 属于 [12](../proposals/12-implement
 
 带 `embed-web` 特性构建时，用 rust-embed 嵌入 `web/dist`，非 `/api` 路径回退到 `index.html`。默认构建不嵌入前端，访问页面时显示“前端未构建”的说明页，接口照常可用。
 
-## 测试计划
+## 实现记录
 
-| 用例 | 测试 |
-| --- | --- |
-| A38 | 未配置、错误用户名与密码、两种限速与重启后保留、重新加载后会话失效、Cookie 属性、CSRF 与 Origin、无 `public_origin` 时拒绝域名、`tls = "off"` 的启动条件、自签名证书经 TLS 访问且指纹一致 |
-| A39 | 各操作的状态与启动原因、幂等键、并发操作、配置冲突、取消作业的系统事件 |
-| A40 | 终端渲染、控制字符与 HTML 按文本、SSE 续传、超大输出 |
-| A41 | console 来信渲染、出站已送达、重复 `client_msg_id`、停用实例收信 |
-| A42 | 停用和运行中的记忆读写、删除同步索引、链接与目录与 FIFO 与超限写入被拒、快照截断提示 |
-| A43 | 未知字段与记忆文件名被拒、安全响应头、审计不含密码和正文 |
+代码在提交 `f1ef27a`，crate 版本 `agent-os 0.1.0`。
 
-A39 中“生成中发送会取消生成”、A41 中“与启动通知一起交付”属于模型循环，本实现只保证消息入库与唤醒调用。
+### 测试环境
+
+x86_64 Linux 容器，Rust 1.97.0（`rust-toolchain.toml` 固定），`driver = "sim"`。测试在临时数据目录中启动真实的管理端，经回环地址的 HTTP 和自签名 HTTPS 访问。其他来源地址、可信代理和另一台机器的访问，通过把请求直接交给路由并注入对端地址来模拟。CI 在 GitHub Actions 的 `ubuntu-24.04` 上运行 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 和 `cargo test --locked`。
+
+### 结果
+
+| 用例 | 测试文件 | 覆盖 |
+| --- | --- | --- |
+| A38 | `a38_auth.rs`，`cli.rs` | 未配置与无法解析的哈希、明文密码字段、错误用户名与密码返回相同、账号延迟与重启后保留、来源地址封禁与其他地址仍可登录、重新加载后会话失效、两种 Cookie 属性、CSRF 与 Origin、`Host` 与 `public_origin`、`tls = "off"` 的启动条件、可信代理、自签名证书经 TLS 访问且指纹与 `agent-os admin tls-fingerprint` 一致、`serve` 启动与 `SIGTERM` 退出、数据目录锁 |
+| A39 | `a39_instances.rs` | 新建默认值与字段校验、工作区权限、配置冲突与待应用设置、启动停止重启的启动原因、宿主重启后的 `host_reboot`、幂等键、在途冲突、停止超时与强制停止、重建与归档的确认、取消作业写入 `wake=0` 的系统事件 |
+| A40 | `a40_timeline.rs` | ANSI 与控制字符转义、超大输出的首尾与总长度、双向分页、SSE 推送顺序、`Last-Event-ID` 续传不丢不重、作业输出的缺失区间 |
+| A41 | `a41_messages.rs` | console 来信的终端格式、回声驱动的 `agent reply` 与已送达、重复 `client_msg_id`、停用实例收信、字段校验 |
+| A42 | `a42_memory.rs` | 新建与改写的版本校验、条目新建与删除同步索引、符号链接、记忆目录被换成链接、目录与 FIFO、256 KB 上限、快照截断提示、整理请求 |
+| A43 | `a43_hardening.rs` | 宿主路径、OCI 配置与 runsc 参数被拒、未列出的记忆文件名、内容安全策略、审计和数据库不含密码、令牌、正文和文件内容、空闲与最长会话 |
+
+另有 11 个单元测试覆盖配置解析、终端渲染和记忆文件辅助函数。全部测试通过。
+
+### 限制
+
+- **runsc 驱动未实现**。默认的 `driver = "runsc"` 下启动类操作失败，实例进入 `error` 并显示原因，不执行任何脚本。开发和前端联调用 `driver = "sim"`。原因：[12](../proposals/12-implementation-plan.md) 的 P0、P2（runsc 调用、bridge、init）尚未实现。
+- **模型循环未实现**。A39 中“生成中发送会取消生成”、A41 中“与启动通知一起交付”属于模型循环，本实现只保证消息入库与唤醒调用。生成记录和记忆窗口快照的写入函数已在 `store` 中，没有调用方，所以提示词预览在第一次推理前按磁盘现状生成。
+- **作业输出由 Runtime 写入**。作业启动、输出块和缺失区间的写入函数已就绪，目前只有测试调用。
+- **前端未包含**。默认构建显示说明页。`embed-web` 特性需要先构建 `web/dist`。
+- **HTTP/2 的 `:authority`**。校验逻辑已实现，测试只覆盖了 HTTP/1.1。
 
 ---
 
