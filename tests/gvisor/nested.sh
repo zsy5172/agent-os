@@ -11,6 +11,7 @@ docker info --format "cgroup={{.CgroupDriver}} storage={{.Driver}}"
 mkdir /tmp/build
 cd /tmp/build
 cp /bin/busybox .
+chmod 755 busybox
 printf 'FROM scratch\nCOPY busybox /busybox\nENTRYPOINT ["/busybox"]\n' > Dockerfile
 if ! DOCKER_BUILDKIT=0 docker build --network=none -t local-probe .; then
   echo "Build failed, testing import separately"

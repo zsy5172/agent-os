@@ -1,4 +1,5 @@
 FROM docker:29.9.3-dind AS engine
+RUN mkdir /export && for cmd in runc dockerd docker containerd containerd-shim-runc-v2; do cp -L "$(command -v "$cmd")" /export/; done
 FROM debian:13-slim
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     systemd systemd-sysv dbus docker.io docker-cli busybox-static iptables && \
@@ -8,7 +9,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
 ENV container=docker
 STOPSIGNAL SIGRTMIN+3
 CMD ["/sbin/init"]
-COPY --from=engine /usr/local/bin/runc /usr/sbin/runc
-COPY --from=engine /usr/local/bin/dockerd /usr/sbin/dockerd
-COPY --from=engine /usr/local/bin/docker /usr/bin/docker
-COPY --from=engine /usr/local/bin/containerd /usr/local/bin/containerd-shim-runc-v2 /usr/bin/
+COPY --from=engine /export/runc /usr/sbin/runc
+COPY --from=engine /export/dockerd /usr/sbin/dockerd
+COPY --from=engine /export/docker /usr/bin/docker
+COPY --from=engine /export/containerd /export/containerd-shim-runc-v2 /usr/bin/
