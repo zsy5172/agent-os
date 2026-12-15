@@ -15,8 +15,12 @@ use crate::admin::{self, AppState};
 use crate::config::{Config, Driver, TlsMode};
 use crate::db;
 use crate::lifecycle::Lifecycle;
+use crate::runtime::host_api::Api;
+use crate::runtime::{Manager, Settings};
 use crate::store::Store;
-use crate::supervisor::{SimSupervisor, Supervisor, UnavailableSupervisor};
+use crate::supervisor::launcher::Launcher;
+use crate::supervisor::runsc::RunscLauncher;
+use crate::supervisor::{SandboxSupervisor, SimSupervisor, Supervisor};
 use crate::tls::{self, SelfSigned};
 
 /// 单独绑定一个地址。IPv6 套接字设置 `IPV6_V6ONLY`，使 `0.0.0.0` 与 `[::]` 可以同时监听。
@@ -47,10 +51,23 @@ pub struct Runtime {
     pub store: Arc<Store>,
     pub life: Arc<Lifecycle>,
     pub sim: Option<Arc<SimSupervisor>>,
+    pub sup: Arc<dyn Supervisor>,
+    /// 模型循环与提醒计时器，由调用方在核对实例之后 `spawn`。
+    pub manager: Arc<Manager>,
 }
 
-/// 打开数据库并建立驱动与生命周期。
+/// 打开数据库并建立驱动与生命周期。须在 Tokio 运行时内调用。
 pub fn open_runtime(cfg: &Config) -> Result<Runtime> {
+    let launcher: Option<Arc<dyn Launcher>> = match cfg.runtime.driver {
+        Driver::Runsc => Some(Arc::new(RunscLauncher::new(&cfg.runtime))),
+        Driver::Sim => None,
+    };
+    open_runtime_with(cfg, launcher)
+}
+
+/// 同 [`open_runtime`]，沙箱驱动使用给定的启动器（测试用进程启动器）。
+/// `None` 表示模拟驱动。
+pub fn open_runtime_with(cfg: &Config, launcher: Option<Arc<dyn Launcher>>) -> Result<Runtime> {
     let data = &cfg.runtime.data_dir;
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -59,19 +76,50 @@ pub fn open_runtime(cfg: &Config) -> Result<Runtime> {
         .with_context(|| format!("无法创建数据目录 {}", data.display()))?;
     let conn = db::open(&data.join("agent-os.db"))?;
     let store = Arc::new(Store::new(conn, data));
-    let (sup, sim): (Arc<dyn Supervisor>, _) = match cfg.runtime.driver {
-        Driver::Runsc => (Arc::new(UnavailableSupervisor), None),
-        Driver::Sim => {
+    let api = Api::new(store.clone());
+    let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (sup, sim): (Arc<dyn Supervisor>, _) = match launcher {
+        Some(l) => {
+            if let Some(p) = l.problem() {
+                tracing::error!("沙箱驱动不可用：{p}。实例无法启动");
+            }
+            let s = SandboxSupervisor::new(
+                store.clone(),
+                l,
+                api.clone(),
+                events_tx,
+                Duration::from_secs(cfg.runtime.foreground_timeout_secs),
+            );
+            (s as Arc<dyn Supervisor>, None)
+        }
+        None => {
             let s = Arc::new(SimSupervisor::new(&store, cfg.runtime.sim_echo));
-            (s.clone(), Some(s))
+            (s.clone() as Arc<dyn Supervisor>, Some(s))
         }
     };
     let life = Lifecycle::new(
         store.clone(),
-        sup,
+        sup.clone(),
         Duration::from_secs(cfg.runtime.stop_timeout_secs),
     );
-    Ok(Runtime { store, life, sim })
+    api.set_lifecycle(&life);
+    life.listen(events_rx);
+    let manager = Manager::new(
+        store.clone(),
+        sup.clone(),
+        Settings {
+            models: std::sync::RwLock::new(cfg.model_connections.clone()),
+            foreground_timeout: Duration::from_secs(cfg.runtime.foreground_timeout_secs),
+            message_grace: Duration::from_secs(cfg.runtime.message_grace_secs),
+        },
+    )?;
+    Ok(Runtime {
+        store,
+        life,
+        sim,
+        sup,
+        manager,
+    })
 }
 
 /// 按配置准备 TLS。`Ok(None)` 表示明文。
@@ -102,11 +150,10 @@ pub async fn run(config_path: &Path) -> Result<()> {
             .create(&cfg.runtime.data_dir)?;
         lock_data_dir(&cfg.runtime.data_dir)?
     };
+    let _ = rustls::crypto::CryptoProvider::install_default((*tls::provider()).clone());
     let rt = open_runtime(&cfg)?;
-    if cfg.runtime.driver == Driver::Runsc {
-        tracing::warn!("{}", crate::supervisor::UNAVAILABLE_MESSAGE);
-    }
     rt.life.reconcile().await?;
+    rt.manager.spawn();
     let state = AppState::new(rt.store.clone(), rt.life.clone(), cfg.clone());
 
     let mut handles = Vec::new();
@@ -165,7 +212,7 @@ pub async fn run(config_path: &Path) -> Result<()> {
     renew.tick().await;
     loop {
         tokio::select! {
-            _ = hup.recv() => reload(config_path, &state, rustls_cfg.as_ref()),
+            _ = hup.recv() => reload(config_path, &state, rustls_cfg.as_ref(), &rt.manager),
             _ = renew.tick() => renew_self_signed(&state, rustls_cfg.as_ref()),
             _ = term.recv() => break,
             _ = int.recv() => break,
@@ -178,8 +225,13 @@ pub async fn run(config_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `SIGHUP`：重新读取配置。`listen`、`tls` 与 `[runtime]` 的变化需要重启服务。
-fn reload(path: &Path, state: &Arc<AppState>, rustls_cfg: Option<&RustlsConfig>) {
+/// `SIGHUP`：重新读取配置，模型连接立即生效。`listen`、`tls` 与 `[runtime]` 的变化需要重启服务。
+fn reload(
+    path: &Path,
+    state: &Arc<AppState>,
+    rustls_cfg: Option<&RustlsConfig>,
+    manager: &Manager,
+) {
     let new = match Config::load(path) {
         Ok(c) => c,
         Err(e) => {
@@ -211,6 +263,7 @@ fn reload(path: &Path, state: &Arc<AppState>, rustls_cfg: Option<&RustlsConfig>)
             Err(e) => tracing::error!("读取证书文件失败，保留旧证书：{e:#}"),
         }
     }
+    manager.set_models(merged.model_connections.clone());
     state.replace_config(merged);
     tracing::info!("配置已重新加载");
 }

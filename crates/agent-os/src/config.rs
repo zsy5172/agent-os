@@ -1,5 +1,5 @@
-//! 配置文件。管理端只读取 `[admin]`，见 16。`[runtime]` 与
-//! `[[model_connections]]` 是 Runtime 实现前的最小形式。
+//! 配置文件。`[admin]` 见 16 与管理端后端实现，`[runtime]` 与
+//! `[[model_connections]]` 见 `docs/implementation/runtime.md` 的“配置”。
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -35,6 +35,68 @@ pub struct RuntimeConfig {
     /// 仅 `driver = "sim"`：收到 console 消息后自动回复。
     #[serde(default)]
     pub sim_echo: bool,
+    #[serde(default = "default_runsc")]
+    pub runsc: PathBuf,
+    /// 工具目录：`bin/agent` 与 `bin/bash`，只读挂到实例的 `/opt/agent-os`。
+    #[serde(default = "default_tools_dir")]
+    pub tools_dir: PathBuf,
+    /// 基础系统归档目录：`<名称>.tar.zst` 或 `<名称>.tar`。
+    #[serde(default = "default_images_dir")]
+    pub images_dir: PathBuf,
+    /// 前台脚本的软超时，超过后转为后台作业。
+    #[serde(default = "default_foreground_timeout")]
+    pub foreground_timeout_secs: u64,
+    /// 新来信到达时，脚本已运行满这段时间就转为后台作业。
+    #[serde(default = "default_message_grace")]
+    pub message_grace_secs: u64,
+    #[serde(default)]
+    pub network: NetworkConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkConfig {
+    #[serde(default = "default_bridge")]
+    pub bridge: String,
+    #[serde(default = "default_subnet")]
+    pub subnet: IpNet,
+    #[serde(default = "default_cni_bin_dir")]
+    pub cni_bin_dir: PathBuf,
+}
+
+impl Default for NetworkConfig {
+    fn default() -> Self {
+        Self {
+            bridge: default_bridge(),
+            subnet: default_subnet(),
+            cni_bin_dir: default_cni_bin_dir(),
+        }
+    }
+}
+
+fn default_runsc() -> PathBuf {
+    PathBuf::from("/usr/local/bin/runsc")
+}
+fn default_tools_dir() -> PathBuf {
+    PathBuf::from("/opt/agent-os")
+}
+fn default_images_dir() -> PathBuf {
+    PathBuf::from("/var/lib/agent-os/images")
+}
+fn default_foreground_timeout() -> u64 {
+    120
+}
+fn default_message_grace() -> u64 {
+    10
+}
+fn default_bridge() -> String {
+    "aos0".into()
+}
+fn default_subnet() -> IpNet {
+    "10.88.0.0/16".parse().expect("valid subnet")
+}
+fn default_cni_bin_dir() -> PathBuf {
+    PathBuf::from("/usr/lib/cni")
 }
 
 impl Default for RuntimeConfig {
@@ -45,6 +107,12 @@ impl Default for RuntimeConfig {
             base_systems: default_base_systems(),
             stop_timeout_secs: default_stop_timeout(),
             sim_echo: false,
+            runsc: default_runsc(),
+            tools_dir: default_tools_dir(),
+            images_dir: default_images_dir(),
+            foreground_timeout_secs: default_foreground_timeout(),
+            message_grace_secs: default_message_grace(),
+            network: NetworkConfig::default(),
         }
     }
 }
@@ -73,6 +141,35 @@ pub struct ModelConnection {
     pub name: String,
     #[serde(default)]
     pub models: Vec<String>,
+    /// 接口类型：`openai` 或 `anthropic`。
+    #[serde(default)]
+    pub kind: ProviderKind,
+    #[serde(default, skip_serializing)]
+    pub base_url: Option<String>,
+    /// 密钥来源。密钥本身不写入配置，也不出现在接口响应里。
+    #[serde(default, skip_serializing)]
+    pub api_key_env: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub api_key_file: Option<PathBuf>,
+    #[serde(default = "default_context_tokens")]
+    pub context_tokens: u64,
+    #[serde(default = "default_max_output")]
+    pub max_output_tokens: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderKind {
+    #[default]
+    Openai,
+    Anthropic,
+}
+
+fn default_context_tokens() -> u64 {
+    128_000
+}
+fn default_max_output() -> u64 {
+    8192
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

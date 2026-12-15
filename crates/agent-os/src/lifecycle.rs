@@ -5,8 +5,14 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use tokio::sync::mpsc;
+
 use crate::store::{Instance, Notice, OpConflict, Operation, Store, StoreError};
-use crate::supervisor::{DriverError, StartRequest, Supervisor};
+use crate::supervisor::{DriverError, StartRequest, SupEvent, Supervisor};
+
+/// 30 分钟内 init 意外退出超过这么多次后不再自动恢复。
+const CRASH_LIMIT: usize = 5;
+const CRASH_WINDOW_SECS: i64 = 30 * 60;
 
 pub const KINDS: &[&str] = &["start", "stop", "restart", "reset", "archive"];
 
@@ -104,9 +110,35 @@ impl Lifecycle {
                 self.store.apply_pending_runtime(&inst.id)?;
                 self.store.set_operation_phase(op, "starting")?;
                 let inst = self.store.get_instance(&inst.id)?;
-                self.boot(&inst, "admin_reset", true, flag("skip_boot_script"))
+                // 实例内 `agent reset` 记为 agent_reset，管理端重置记为 admin_reset（14）。
+                let reason = match op.params.get("reason").and_then(Value::as_str) {
+                    Some("agent_reset") => "agent_reset",
+                    _ => "admin_reset",
+                };
+                self.boot(&inst, reason, true, flag("skip_boot_script"))
                     .await?;
                 Ok("reset".into())
+            }
+            "recover" => {
+                // init 意外退出（14）：只在实例仍启用、代次未变且驱动报告不存活时恢复。
+                let epoch = op.params.get("epoch").and_then(Value::as_i64);
+                if !inst.enabled || Some(inst.epoch) != epoch || self.sup.is_alive(&inst.id) {
+                    return Ok("skipped".into());
+                }
+                self.store.set_operation_phase(op, "stopping")?;
+                let _ = self.sup.stop(&inst.id, true, self.stop_timeout).await;
+                self.store.bump_decision(&inst.id)?;
+                self.store.settle_jobs(&inst.id)?;
+                let n = self.store.record_crash(&inst.id, CRASH_WINDOW_SECS)?;
+                if n > CRASH_LIMIT {
+                    let msg = format!("init 在 30 分钟内意外退出 {n} 次，已停止自动恢复");
+                    self.store.set_state(&inst.id, "error", Some(&msg))?;
+                    return Err(OpError::Failed(msg));
+                }
+                self.store.set_operation_phase(op, "starting")?;
+                let inst = self.store.get_instance(&inst.id)?;
+                self.boot(&inst, "init_crash", false, false).await?;
+                Ok("recovered".into())
             }
             "archive" => {
                 self.store.set_operation_phase(op, "stopping")?;
@@ -187,6 +219,7 @@ impl Lifecycle {
                     "lan_address": info.lan_address,
                 });
                 self.store.finish_boot(&inst.id, epoch, payload)?;
+                self.store.interrupt_old_scripts(&inst.id, epoch)?;
                 Ok(())
             }
             Err(e) => {
@@ -208,20 +241,35 @@ impl Lifecycle {
             .collect())
     }
 
-    /// 服务启动时核对：中断的操作标为失败，仍启用但驱动报告不存活的实例以
-    /// `host_reboot` 重新启动，停用实例的中间状态复位。
+    /// 服务启动时核对：中断的操作标为失败；仍启用的实例先尝试接回运行中的沙箱，
+    /// 接不回时重新启动。驱动记录宿主 boot id 时，boot id 未变说明宿主没有重启，
+    /// 记为 `init_crash`，否则记为 `host_reboot`。停用实例的中间状态复位。
     pub async fn reconcile(self: &Arc<Self>) -> anyhow::Result<()> {
         let n = self.store.fail_interrupted_operations()?;
         if n > 0 {
             tracing::warn!("{n} 个操作因服务重启中断");
         }
+        let current_boot = crate::supervisor::host_boot_id();
         for inst in self.store.list_instances(false)? {
             if self.sup.is_alive(&inst.id) {
                 continue;
             }
             if inst.enabled {
+                if let Some(rid) = inst.runsc_id.as_deref()
+                    && inst.epoch > 0
+                    && self.sup.adopt(&inst.id, inst.epoch, rid).await
+                {
+                    if !inst.is_running() {
+                        self.store.set_state(&inst.id, "waiting", None)?;
+                    }
+                    continue;
+                }
                 self.store.settle_jobs(&inst.id)?;
-                if let Err(e) = self.boot(&inst, "host_reboot", false, false).await {
+                let reason = match (self.sup.tracks_boot_id(), self.store.boot_id(&inst.id)?) {
+                    (true, Some(old)) if Some(&old) == current_boot.as_ref() => "init_crash",
+                    _ => "host_reboot",
+                };
+                if let Err(e) = self.boot(&inst, reason, false, false).await {
                     tracing::warn!(instance = %inst.id, "恢复启动失败：{e}");
                 }
             } else if inst.state != "stopped" {
@@ -229,6 +277,32 @@ impl Lifecycle {
             }
         }
         Ok(())
+    }
+
+    /// 处理驱动事件：init 意外退出时提交一次恢复操作。
+    pub fn listen(self: &Arc<Self>, mut rx: mpsc::UnboundedReceiver<SupEvent>) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    SupEvent::Exited { instance, epoch } => {
+                        let key = format!("recover-{epoch}");
+                        match this.submit(&instance, "recover", &key, json!({"epoch": epoch})) {
+                            Ok(_) => tracing::warn!(instance, epoch, "init 意外退出，正在恢复"),
+                            Err(OpConflict::InFlight(op)) => tracing::info!(
+                                instance,
+                                epoch,
+                                "init 退出，已有操作 {} 在途，不自动恢复",
+                                op.kind
+                            ),
+                            Err(OpConflict::Store(e)) => {
+                                tracing::warn!(instance, epoch, "提交恢复操作失败：{e}")
+                            }
+                        }
+                    }
+                }
+            }
+        });
     }
 
     /// 管理员取消作业（16）：经驱动取消，然后写一条不单独唤醒模型的系统事件。

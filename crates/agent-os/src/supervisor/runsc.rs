@@ -1,0 +1,331 @@
+//! runsc 启动器（05、06）。所有调用都用参数数组，不经 Shell。全局参数固定为
+//! `--root <data_dir>/runsc --platform=systrap --overlay2=none`，`run` 另加
+//! `--network=none|sandbox --net-raw=false`。
+
+use std::collections::HashMap;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Mutex;
+use std::time::Instant;
+
+use async_trait::async_trait;
+use serde_json::Value;
+use tokio::process::Command;
+
+use super::launcher::{BridgeIo, Launched, Launcher, SandboxState};
+use super::network::Network;
+use super::oci::{self, OciParams, TOOLS_MOUNT};
+use super::rootfs;
+use super::{DriverError, StartRequest, Stats};
+use crate::config::RuntimeConfig;
+use crate::store::Network as NetMode;
+
+pub struct RunscLauncher {
+    runsc: PathBuf,
+    tools_dir: PathBuf,
+    images_dir: PathBuf,
+    data_dir: PathBuf,
+    network: Network,
+    problem: Option<String>,
+    /// 上一次的 CPU 用量样本，用来计算百分比。
+    cpu: Mutex<HashMap<String, (u64, Instant)>>,
+}
+
+fn fail(e: impl std::fmt::Display) -> DriverError {
+    DriverError::Failed(e.to_string())
+}
+
+fn mkdir_private(p: &Path) -> std::io::Result<()> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(p)
+}
+
+fn executable(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+impl RunscLauncher {
+    pub fn new(cfg: &RuntimeConfig) -> Self {
+        let mut me = Self {
+            runsc: cfg.runsc.clone(),
+            tools_dir: cfg.tools_dir.clone(),
+            images_dir: cfg.images_dir.clone(),
+            data_dir: cfg.data_dir.clone(),
+            network: Network::new(&cfg.network, &cfg.data_dir),
+            problem: None,
+            cpu: Mutex::new(HashMap::new()),
+        };
+        me.problem = me.check();
+        me
+    }
+
+    /// 宿主检查：runsc 能执行并报告版本，工具目录完整，数据目录可建私有子目录。
+    fn check(&self) -> Option<String> {
+        match std::process::Command::new(&self.runsc)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .output()
+        {
+            Ok(o) if o.status.success() => {
+                let v = String::from_utf8_lossy(&o.stdout);
+                tracing::info!("runsc：{}", v.lines().next().unwrap_or("").trim());
+            }
+            Ok(o) => {
+                return Some(format!(
+                    "runsc 无法读取版本：{}",
+                    String::from_utf8_lossy(&o.stderr).trim()
+                ));
+            }
+            Err(e) => return Some(format!("无法执行 runsc（{}）：{e}", self.runsc.display())),
+        }
+        for tool in ["bin/agent", "bin/bash"] {
+            let p = self.tools_dir.join(tool);
+            if !executable(&p) {
+                return Some(format!("工具目录缺少可执行的 {}", p.display()));
+            }
+        }
+        if let Err(e) = mkdir_private(&self.data_dir.join("runsc")) {
+            return Some(format!("无法创建 runsc 状态目录：{e}"));
+        }
+        None
+    }
+
+    fn instance_dir(&self, instance: &str) -> PathBuf {
+        self.data_dir.join("instances").join(instance)
+    }
+
+    fn bundle_dir(&self, instance: &str, runsc_id: &str) -> PathBuf {
+        self.instance_dir(instance).join("bundles").join(runsc_id)
+    }
+
+    fn base(&self) -> Command {
+        let mut c = Command::new(&self.runsc);
+        c.arg("--root")
+            .arg(self.data_dir.join("runsc"))
+            .args(["--platform=systrap", "--overlay2=none"])
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        c
+    }
+
+    async fn output(&self, args: &[&str]) -> std::io::Result<std::process::Output> {
+        self.base()
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .await
+    }
+
+    async fn state_json(&self, runsc_id: &str) -> Option<Value> {
+        let o = self.output(&["state", runsc_id]).await.ok()?;
+        if !o.status.success() {
+            return None;
+        }
+        serde_json::from_slice(&o.stdout).ok()
+    }
+
+    fn net_state_path(&self, instance: &str, runsc_id: &str) -> PathBuf {
+        self.bundle_dir(instance, runsc_id).join("net.json")
+    }
+}
+
+#[async_trait]
+impl Launcher for RunscLauncher {
+    fn name(&self) -> &'static str {
+        "runsc"
+    }
+
+    fn problem(&self) -> Option<String> {
+        self.problem.clone()
+    }
+
+    async fn launch(&self, req: &StartRequest) -> Result<Launched, DriverError> {
+        let inst_dir = self.instance_dir(&req.instance);
+        let system = inst_dir.join("system");
+        let bundle = self.bundle_dir(&req.instance, &req.runsc_id);
+        let logs = inst_dir.join("logs");
+        for d in [&inst_dir, &logs, &bundle] {
+            mkdir_private(d).map_err(fail)?;
+        }
+        // 系统目录：首次启动、重建或缺失时从归档建立。
+        if req.reset_system || rootfs::missing(&system) {
+            let (images, name, sys) = (
+                self.images_dir.clone(),
+                req.runtime.base_system.clone(),
+                system.clone(),
+            );
+            tokio::task::spawn_blocking(move || rootfs::install(&images, &name, &sys))
+                .await
+                .map_err(fail)?
+                .map_err(|e| DriverError::Failed(format!("{e:#}")))?;
+        }
+        if !req.workspace.exists() {
+            mkdir_private(&req.workspace).map_err(fail)?;
+        }
+        rootfs::check_dir(&system, "系统目录").map_err(|e| fail(format!("{e:#}")))?;
+        rootfs::check_dir(&req.workspace, "工作区").map_err(|e| fail(format!("{e:#}")))?;
+        rootfs::prepare_etc(&system).map_err(|e| fail(format!("{e:#}")))?;
+
+        let net = match req.runtime.network {
+            NetMode::Lan => Some(
+                self.network
+                    .setup(&req.runsc_id)
+                    .await
+                    .map_err(|e| fail(format!("实例网络初始化失败：{e:#}")))?,
+            ),
+            NetMode::Offline => None,
+        };
+        let cfg = oci::config(&OciParams {
+            instance: &req.instance,
+            epoch: req.epoch,
+            runsc_id: &req.runsc_id,
+            system: &system,
+            workspace: &req.workspace,
+            tools_dir: &self.tools_dir,
+            skip_boot_script: req.skip_boot_script,
+            cpu: req.runtime.cpu,
+            memory_mb: req.runtime.memory_mb,
+            pids: req.runtime.pids,
+            netns: net.as_ref().map(|n| n.netns.as_path()),
+        });
+        std::fs::write(
+            bundle.join("config.json"),
+            serde_json::to_vec_pretty(&cfg).map_err(fail)?,
+        )
+        .map_err(fail)?;
+        if let Some(n) = &net {
+            let _ = std::fs::write(
+                self.net_state_path(&req.instance, &req.runsc_id),
+                serde_json::json!({"address": n.address}).to_string(),
+            );
+        }
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(logs.join("runsc.log"))
+            .map_err(fail)?;
+        let out = self
+            .base()
+            .arg(if net.is_some() {
+                "--network=sandbox"
+            } else {
+                "--network=none"
+            })
+            .arg("--net-raw=false")
+            .arg("run")
+            .arg("--detach")
+            .arg("--bundle")
+            .arg(&bundle)
+            .arg(&req.runsc_id)
+            .stdout(log.try_clone().map_err(fail)?)
+            .stderr(Stdio::piped())
+            .output()
+            .await
+            .map_err(fail)?;
+        if !out.status.success() {
+            if net.is_some() {
+                self.network.teardown(&req.runsc_id).await;
+            }
+            let msg = String::from_utf8_lossy(&out.stderr);
+            return Err(fail(format!(
+                "runsc run 失败：{}",
+                msg.lines().last().unwrap_or("").trim()
+            )));
+        }
+        Ok(Launched {
+            lan_address: net.and_then(|n| n.address),
+        })
+    }
+
+    async fn bridge(&self, _instance: &str, runsc_id: &str) -> Result<BridgeIo, DriverError> {
+        let mut c = Command::new(&self.runsc);
+        c.arg("--root")
+            .arg(self.data_dir.join("runsc"))
+            .args(["--platform=systrap", "--overlay2=none"])
+            .arg("exec")
+            .arg(runsc_id)
+            .arg(format!("{TOOLS_MOUNT}/bin/agent"))
+            .arg("bridge");
+        BridgeIo::spawn(c)
+    }
+
+    async fn state(&self, runsc_id: &str) -> SandboxState {
+        match self.state_json(runsc_id).await {
+            None => SandboxState::Missing,
+            Some(v) => match v["status"].as_str() {
+                Some("running" | "created" | "paused") => SandboxState::Running,
+                _ => SandboxState::Stopped,
+            },
+        }
+    }
+
+    async fn kill(&self, runsc_id: &str, force: bool) -> Result<(), DriverError> {
+        let sig = if force { "KILL" } else { "TERM" };
+        let o = self.output(&["kill", runsc_id, sig]).await.map_err(fail)?;
+        if !o.status.success() && self.state(runsc_id).await == SandboxState::Running {
+            return Err(fail(format!(
+                "runsc kill 失败：{}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn destroy(&self, instance: &str, runsc_id: &str) {
+        let _ = self.output(&["delete", "--force", runsc_id]).await;
+        self.network.teardown(runsc_id).await;
+        self.cpu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(runsc_id);
+        let _ = std::fs::remove_dir_all(self.bundle_dir(instance, runsc_id));
+    }
+
+    async fn stats(&self, runsc_id: &str) -> Option<Stats> {
+        let o = self.output(&["events", "--stats", runsc_id]).await.ok()?;
+        if !o.status.success() {
+            return None;
+        }
+        let v: Value = serde_json::from_slice(&o.stdout).ok()?;
+        let d = &v["data"];
+        let total = d["cpu"]["usage"]["total"].as_u64();
+        let now = Instant::now();
+        let cpu_percent = total.and_then(|t| {
+            let mut g = self.cpu.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = g.insert(runsc_id.to_string(), (t, now));
+            prev.map(|(pt, pi)| {
+                let dt = now.duration_since(pi).as_nanos().max(1) as f64;
+                (t.saturating_sub(pt) as f64 / dt * 100.0 * 10.0).round() / 10.0
+            })
+        });
+        Some(Stats {
+            cpu_percent,
+            memory_bytes: d["memory"]["usage"]["usage"].as_u64(),
+            pids: d["pids"]["current"].as_u64(),
+            lan_address: None,
+        })
+    }
+
+    async fn adopt(&self, instance: &str, runsc_id: &str) -> Option<Launched> {
+        let v = self.state_json(runsc_id).await?;
+        if !matches!(v["status"].as_str(), Some("running")) || v["id"] != runsc_id {
+            return None;
+        }
+        let bundle = self.bundle_dir(instance, runsc_id);
+        if v["bundle"].as_str().map(Path::new) != Some(bundle.as_path()) {
+            return None;
+        }
+        let address = std::fs::read_to_string(self.net_state_path(instance, runsc_id))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v["address"].as_str().map(str::to_string));
+        Some(Launched {
+            lan_address: address,
+        })
+    }
+}

@@ -1,0 +1,278 @@
+//! 实例内 CLI 经 bridge 发来的请求（02、14）。`job list`、`job start`、
+//! `job cancel` 与本机暂存部分由 init 自己处理；这里处理需要宿主数据的命令。
+
+use std::sync::{Arc, OnceLock, Weak};
+
+use async_trait::async_trait;
+use serde_json::json;
+
+use crate::lifecycle::Lifecycle;
+use crate::render::render;
+use crate::store::{Store, StoreError};
+use crate::supervisor::{CallReply, HostApi};
+use crate::util::{fmt_time, random_id};
+
+use super::schedule;
+
+/// `agent inbox` 的条数与 `agent history` 每次的上限。
+pub const INBOX_LIMIT: i64 = 20;
+pub const HISTORY_LIMIT: i64 = 200;
+/// `agent job read` 每次从宿主取回的块数上限。
+const READ_BLOCKS: i64 = 1024;
+
+pub struct Api {
+    store: Arc<Store>,
+    life: OnceLock<Weak<Lifecycle>>,
+}
+
+impl Api {
+    pub fn new(store: Arc<Store>) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            life: OnceLock::new(),
+        })
+    }
+
+    pub fn set_lifecycle(&self, life: &Arc<Lifecycle>) {
+        let _ = self.life.set(Arc::downgrade(life));
+    }
+
+    fn outbound(&self, instance: &str, kind: &str, to: &str, body: &[u8]) -> CallReply {
+        let body = String::from_utf8_lossy(body);
+        if body.trim().is_empty() {
+            return CallReply::err(2, "agent: 正文为空（从 stdin 读取）\n");
+        }
+        match self.store.record_outbound(instance, kind, to, &body) {
+            Ok((out_id, _)) => {
+                let status = self
+                    .store
+                    .outbound_status(instance, &out_id)
+                    .unwrap_or_else(|_| "unknown".into());
+                CallReply::ok(format!("{status} {out_id}\n"))
+            }
+            Err(StoreError::NotFound) | Err(StoreError::Invalid(_)) => {
+                CallReply::err(1, format!("agent: 没有来信 {to}\n"))
+            }
+            Err(e) => CallReply::err(1, format!("agent: {e}\n")),
+        }
+    }
+
+    fn inbox(&self, instance: &str) -> CallReply {
+        match self.store.recent_messages(instance, INBOX_LIMIT) {
+            Ok(rows) if rows.is_empty() => CallReply::ok("没有来信\n"),
+            Ok(rows) => {
+                let mut out = String::new();
+                for r in rows {
+                    out.push_str(&format!("[seq {}]\n", r.seq));
+                    out.push_str(&render(&r));
+                }
+                CallReply::ok(out)
+            }
+            Err(e) => CallReply::err(1, format!("agent: {e}\n")),
+        }
+    }
+
+    fn history(&self, instance: &str, after: i64) -> CallReply {
+        let rows = match self
+            .store
+            .timeline_page(instance, None, Some(after), HISTORY_LIMIT)
+        {
+            Ok(r) => r,
+            Err(e) => return CallReply::err(1, format!("agent: {e}\n")),
+        };
+        let mut out = String::new();
+        let mut last = after;
+        for r in &rows {
+            last = r.seq;
+            let text = render(r);
+            if text.is_empty() {
+                continue;
+            }
+            out.push_str(&format!("[seq {}]\n", r.seq));
+            out.push_str(&text);
+        }
+        if rows.len() as i64 >= HISTORY_LIMIT {
+            out.push_str(&format!(
+                "[已显示 {HISTORY_LIMIT} 条，继续: agent history --after {last}]\n"
+            ));
+        }
+        CallReply::ok(out)
+    }
+
+    fn schedule(&self, instance: &str, args: &[&str]) -> CallReply {
+        match args {
+            ["list"] => match self.store.list_schedules(Some(instance)) {
+                Ok(rows) if rows.is_empty() => CallReply::ok("没有提醒\n"),
+                Ok(rows) => {
+                    let mut out = String::new();
+                    for s in rows {
+                        let when = match s.kind.as_str() {
+                            "at" => format!("at {}", s.spec),
+                            _ => {
+                                format!("cron \"{}\" {}", s.spec, s.tz.as_deref().unwrap_or("UTC"))
+                            }
+                        };
+                        out.push_str(&format!(
+                            "{}\t{when}\tnext {}\t{}\n",
+                            s.id, s.next_at, s.message
+                        ));
+                    }
+                    CallReply::ok(out)
+                }
+                Err(e) => CallReply::err(1, format!("agent: {e}\n")),
+            },
+            ["remove", id] => match self.store.remove_schedule(instance, id) {
+                Ok(true) => CallReply::ok(format!("已删除 {id}\n")),
+                Ok(false) => CallReply::err(1, format!("agent: 没有提醒 {id}\n")),
+                Err(e) => CallReply::err(1, format!("agent: {e}\n")),
+            },
+            ["add", rest @ ..] => {
+                let mut at = None;
+                let mut cron = None;
+                let mut tz = None;
+                let mut message = None;
+                let mut it = rest.iter();
+                while let Some(k) = it.next() {
+                    let v = it.next().copied();
+                    match (*k, v) {
+                        ("--at", Some(v)) => at = Some(v),
+                        ("--cron", Some(v)) => cron = Some(v),
+                        ("--tz", Some(v)) => tz = Some(v),
+                        ("--message", Some(v)) => message = Some(v),
+                        _ => return CallReply::err(2, "agent: 用法见 agent help\n"),
+                    }
+                }
+                let Some(message) = message.filter(|m| !m.trim().is_empty()) else {
+                    return CallReply::err(2, "agent: 需要 --message\n");
+                };
+                let res = match (at, cron) {
+                    (Some(at), None) => {
+                        schedule::parse_at(at).map(|t| ("at", at.to_string(), None, t))
+                    }
+                    (None, Some(c)) => {
+                        let tz = tz.unwrap_or("UTC");
+                        schedule::parse_cron(c)
+                            .and_then(|_| schedule::parse_tz(tz))
+                            .and_then(|_| {
+                                schedule::next_cron(c, tz, chrono::Utc::now())
+                                    .ok_or_else(|| "cron 表达式没有下一次时刻".to_string())
+                            })
+                            .map(|t| ("cron", c.to_string(), Some(tz.to_string()), t))
+                    }
+                    _ => Err("需要 --at 或 --cron 其中之一".into()),
+                };
+                match res {
+                    Err(e) => CallReply::err(2, format!("agent: {e}\n")),
+                    Ok((kind, spec, tz, next)) => match self.store.add_schedule(
+                        instance,
+                        kind,
+                        &spec,
+                        tz.as_deref(),
+                        message,
+                        &fmt_time(next),
+                    ) {
+                        Ok(id) => CallReply::ok(format!("{id} next {}\n", fmt_time(next))),
+                        Err(e) => CallReply::err(1, format!("agent: {e}\n")),
+                    },
+                }
+            }
+            _ => CallReply::err(2, "agent: 用法见 agent help\n"),
+        }
+    }
+
+    fn job_read(&self, instance: &str, id: &str, after: i64) -> CallReply {
+        let job = match self.store.get_job(instance, id) {
+            Ok(j) => j,
+            Err(StoreError::NotFound) => {
+                return CallReply::err(1, format!("agent: 没有作业 {id}\n"));
+            }
+            Err(e) => return CallReply::err(1, format!("agent: {e}\n")),
+        };
+        match self.store.job_output(instance, id, after, READ_BLOCKS) {
+            Ok((blocks, gaps)) => {
+                let state = match (job.state.as_str(), job.exit_code, &job.signal) {
+                    ("running", ..) => "running".to_string(),
+                    (_, Some(c), _) => format!("done, exit {c}"),
+                    (_, None, Some(s)) => format!("done, killed by {s}"),
+                    (s, ..) => s.to_string(),
+                };
+                let blocks: Vec<_> = blocks
+                    .into_iter()
+                    .map(|b| json!([b.block, b.stream, b.data]))
+                    .collect();
+                let gaps: Vec<_> = gaps
+                    .into_iter()
+                    .filter(|g| g.1 > after)
+                    .map(|g| json!([g.0, g.1]))
+                    .collect();
+                CallReply {
+                    code: 0,
+                    meta: Some(json!({"blocks": blocks, "gaps": gaps, "state": state})),
+                    ..Default::default()
+                }
+            }
+            Err(e) => CallReply::err(1, format!("agent: {e}\n")),
+        }
+    }
+
+    fn reset(&self, instance: &str) -> CallReply {
+        let Some(life) = self.life.get().and_then(Weak::upgrade) else {
+            return CallReply::err(75, "agent: 宿主暂时不可用\n");
+        };
+        match life.submit(
+            instance,
+            "reset",
+            &random_id("agent-reset"),
+            json!({"reason": "agent_reset"}),
+        ) {
+            Ok(_) => CallReply::ok("已请求重置，本机程序即将结束\n"),
+            Err(_) => CallReply::err(1, "agent: 实例正在执行另一个操作，稍后再试\n"),
+        }
+    }
+}
+
+#[async_trait]
+impl HostApi for Api {
+    async fn call(
+        &self,
+        instance: &str,
+        _epoch: i64,
+        job: Option<String>,
+        args: Vec<String>,
+        stdin: Vec<u8>,
+    ) -> CallReply {
+        let a: Vec<&str> = args.iter().map(String::as_str).collect();
+        match a.as_slice() {
+            [kind @ ("reply" | "progress" | "ask"), "--to", to] => {
+                self.outbound(instance, kind, to, &stdin)
+            }
+            ["wait"] => match job {
+                Some(j) => match self.store.set_wait(instance, &j) {
+                    Ok(true) => CallReply::ok(""),
+                    Ok(false) => CallReply::err(
+                        1,
+                        "agent: agent wait 只对模型派发的脚本有效（后台作业里调用没有作用）\n",
+                    ),
+                    Err(e) => CallReply::err(1, format!("agent: {e}\n")),
+                },
+                None => CallReply::err(1, "agent: agent wait 只能在模型派发的脚本里使用\n"),
+            },
+            ["inbox"] => self.inbox(instance),
+            ["history"] => self.history(instance, 0),
+            ["history", "--after", n] => match n.parse() {
+                Ok(n) => self.history(instance, n),
+                Err(_) => CallReply::err(2, "agent: --after 需要序号\n"),
+            },
+            ["schedule", rest @ ..] => self.schedule(instance, rest),
+            ["job", "read", id, "--after", n] => match n.parse() {
+                Ok(n) => self.job_read(instance, id, n),
+                Err(_) => CallReply::err(2, "agent: --after 需要块序号\n"),
+            },
+            ["reset"] => self.reset(instance),
+            _ => CallReply::err(
+                2,
+                format!("agent: 未知命令 {}；见 agent help\n", args.join(" ")),
+            ),
+        }
+    }
+}

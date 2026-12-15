@@ -1,0 +1,205 @@
+//! 沙箱启动器：创建、核对、停止沙箱，并为宿主打开一条到 init 的 bridge。
+//! 生产只用 runsc（`runsc.rs`）。[`ProcessLauncher`] 把 `agent init` 直接作为宿主
+//! 子进程运行，没有隔离，只供测试使用，配置文件不能选择它（A01）。
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+
+use super::{DriverError, StartRequest, Stats};
+
+/// 沙箱当前状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxState {
+    Running,
+    Stopped,
+    Missing,
+}
+
+/// 一条 bridge：宿主写入 `stdin`，从 `stdout` 读取。
+pub struct BridgeIo {
+    pub child: Child,
+    pub stdin: ChildStdin,
+    pub stdout: ChildStdout,
+}
+
+impl BridgeIo {
+    pub fn spawn(mut cmd: Command) -> Result<Self, DriverError> {
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| DriverError::Failed(format!("无法启动 bridge：{e}")))?;
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
+        Ok(Self {
+            child,
+            stdin,
+            stdout,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Launched {
+    pub lan_address: Option<String>,
+}
+
+#[async_trait]
+pub trait Launcher: Send + Sync {
+    fn name(&self) -> &'static str;
+    /// 宿主检查失败的说明。`Some` 时驱动不可用。
+    fn problem(&self) -> Option<String>;
+    /// 准备目录、网络与 bundle 并启动沙箱，返回后 init 已在运行。
+    async fn launch(&self, req: &StartRequest) -> Result<Launched, DriverError>;
+    /// 打开一条到 init 的 bridge。
+    async fn bridge(&self, instance: &str, runsc_id: &str) -> Result<BridgeIo, DriverError>;
+    async fn state(&self, runsc_id: &str) -> SandboxState;
+    /// 向 init 发信号：`force` 为假时 `TERM`，为真时 `KILL`。
+    async fn kill(&self, runsc_id: &str, force: bool) -> Result<(), DriverError>;
+    /// 删除已停止的沙箱并清理本代网络。
+    async fn destroy(&self, instance: &str, runsc_id: &str);
+    async fn stats(&self, runsc_id: &str) -> Option<Stats>;
+    /// 服务重启后接回仍在运行的沙箱时，取回它的网络地址等信息。
+    async fn adopt(&self, instance: &str, runsc_id: &str) -> Option<Launched> {
+        let _ = instance;
+        (self.state(runsc_id).await == SandboxState::Running).then(Launched::default)
+    }
+}
+
+/// 只供测试：在宿主上直接运行 `agent init`。工作区与运行目录在数据目录里，
+/// Bash 用宿主的 `/bin/bash`。
+pub struct ProcessLauncher {
+    agent: PathBuf,
+    bash: PathBuf,
+    data_dir: PathBuf,
+    children: Mutex<HashMap<String, Child>>,
+}
+
+impl ProcessLauncher {
+    pub fn new(agent: &Path, bash: &Path, data_dir: &Path) -> Self {
+        Self {
+            agent: agent.to_path_buf(),
+            bash: bash.to_path_buf(),
+            data_dir: data_dir.to_path_buf(),
+            children: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn run_dir(&self, instance: &str) -> PathBuf {
+        self.data_dir.join("instances").join(instance).join("run")
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Child>> {
+        self.children.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn pid(&self, runsc_id: &str) -> Option<i32> {
+        let mut g = self.lock();
+        let child = g.get_mut(runsc_id)?;
+        match child.try_wait() {
+            Ok(None) => child.id().map(|p| p as i32),
+            _ => None,
+        }
+    }
+}
+
+#[async_trait]
+impl Launcher for ProcessLauncher {
+    fn name(&self) -> &'static str {
+        "process"
+    }
+
+    fn problem(&self) -> Option<String> {
+        None
+    }
+
+    async fn launch(&self, req: &StartRequest) -> Result<Launched, DriverError> {
+        let run = self.run_dir(&req.instance);
+        // 每代一个新的运行目录，相当于沙箱的 tmpfs /run。
+        let gen_dir = run.join(format!("e{}", req.epoch));
+        std::fs::create_dir_all(&gen_dir).map_err(|e| DriverError::Failed(e.to_string()))?;
+        std::fs::create_dir_all(&req.workspace).map_err(|e| DriverError::Failed(e.to_string()))?;
+        let mut cmd = Command::new(&self.agent);
+        cmd.arg("init")
+            .args(["--instance", &req.instance])
+            .args(["--epoch", &req.epoch.to_string()])
+            .arg("--run-dir")
+            .arg(&gen_dir)
+            .arg("--workspace")
+            .arg(&req.workspace)
+            .arg("--bash")
+            .arg(&self.bash)
+            .args(["--path", "/usr/local/bin:/usr/bin:/bin"]);
+        if req.skip_boot_script {
+            cmd.arg("--skip-boot-script");
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let child = cmd
+            .spawn()
+            .map_err(|e| DriverError::Failed(format!("无法启动 init：{e}")))?;
+        self.lock().insert(req.runsc_id.clone(), child);
+        Ok(Launched::default())
+    }
+
+    async fn bridge(&self, instance: &str, runsc_id: &str) -> Result<BridgeIo, DriverError> {
+        let epoch = runsc_id.rsplit("-e").next().unwrap_or("0");
+        let mut cmd = Command::new(&self.agent);
+        cmd.arg("bridge").env(
+            crate::guest::RUN_DIR_ENV,
+            self.run_dir(instance).join(format!("e{epoch}")),
+        );
+        BridgeIo::spawn(cmd)
+    }
+
+    async fn state(&self, runsc_id: &str) -> SandboxState {
+        let mut g = self.lock();
+        match g.get_mut(runsc_id) {
+            None => SandboxState::Missing,
+            Some(c) => match c.try_wait() {
+                Ok(None) => SandboxState::Running,
+                _ => SandboxState::Stopped,
+            },
+        }
+    }
+
+    async fn kill(&self, runsc_id: &str, force: bool) -> Result<(), DriverError> {
+        if let Some(pid) = self.pid(runsc_id) {
+            let sig = if force {
+                rustix::process::Signal::KILL
+            } else {
+                rustix::process::Signal::TERM
+            };
+            if let Some(pid) = rustix::process::Pid::from_raw(pid) {
+                let _ = rustix::process::kill_process(pid, sig);
+            }
+        }
+        Ok(())
+    }
+
+    async fn destroy(&self, _instance: &str, runsc_id: &str) {
+        let child = self.lock().remove(runsc_id);
+        if let Some(mut c) = child {
+            let _ = c.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(5), c.wait()).await;
+        }
+    }
+
+    async fn stats(&self, _runsc_id: &str) -> Option<Stats> {
+        None
+    }
+
+    async fn adopt(&self, _instance: &str, _runsc_id: &str) -> Option<Launched> {
+        None
+    }
+}

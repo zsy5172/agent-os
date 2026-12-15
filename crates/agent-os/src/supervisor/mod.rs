@@ -1,5 +1,6 @@
-//! 实例驱动接口。Runtime 的 runsc、bridge 与 init 尚未实现（12 的 P0、P2），
-//! 管理端通过这个接口操作实例。
+//! 实例驱动接口。管理端和模型循环通过它操作实例：`sandbox` 是真实驱动
+//! （runsc 启动器，见 `docs/implementation/runtime.md`），`sim` 是进程内模拟，
+//! 供开发和前端联调。
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -9,11 +10,62 @@ use serde::Serialize;
 
 use crate::store::{Inbound, RuntimeSettings};
 
+pub mod conn;
+pub mod launcher;
+pub mod network;
+pub mod oci;
+pub mod rootfs;
+pub mod runsc;
+mod sandbox;
 mod sim;
-mod unavailable;
 
+pub use sandbox::{SandboxSupervisor, host_boot_id};
 pub use sim::SimSupervisor;
-pub use unavailable::{MESSAGE as UNAVAILABLE_MESSAGE, UnavailableSupervisor};
+
+/// 驱动向生命周期报告的事件。
+#[derive(Debug, Clone)]
+pub enum SupEvent {
+    /// 沙箱不是因宿主要求而停止（init 退出）。
+    Exited { instance: String, epoch: i64 },
+}
+
+/// 实例内 CLI 经 bridge 发来的请求的处理结果。
+#[derive(Debug, Clone, Default)]
+pub struct CallReply {
+    pub code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: String,
+    pub meta: Option<serde_json::Value>,
+}
+
+impl CallReply {
+    pub fn ok(stdout: impl Into<Vec<u8>>) -> Self {
+        Self {
+            code: 0,
+            stdout: stdout.into(),
+            ..Default::default()
+        }
+    }
+    pub fn err(code: i32, stderr: impl Into<String>) -> Self {
+        Self {
+            code,
+            stderr: stderr.into(),
+            ..Default::default()
+        }
+    }
+}
+
+#[async_trait]
+pub trait HostApi: Send + Sync {
+    async fn call(
+        &self,
+        instance: &str,
+        epoch: i64,
+        job: Option<String>,
+        args: Vec<String>,
+        stdin: Vec<u8>,
+    ) -> CallReply;
+}
 
 #[derive(Debug, Clone)]
 pub struct StartRequest {
@@ -63,4 +115,38 @@ pub trait Supervisor: Send + Sync {
     fn wake(&self, instance: &str, inbound: &Inbound, source: &str, body: &str);
     fn is_alive(&self, instance: &str) -> bool;
     fn stats(&self, instance: &str) -> Option<Stats>;
+    /// 是否能派发脚本（模型循环只在支持派发的驱动上运行）。
+    fn supports_dispatch(&self) -> bool {
+        false
+    }
+    /// 派发一段脚本到本代实例，见 04。
+    async fn dispatch(
+        &self,
+        instance: &str,
+        epoch: i64,
+        job: &str,
+        decision: i64,
+        script: &[u8],
+    ) -> Result<(), DriverError> {
+        let _ = (instance, epoch, job, decision, script);
+        Err(DriverError::Unavailable("驱动不支持派发".into()))
+    }
+    /// 查询 init 记录的作业状态。`Ok(None)` 表示 init 不知道这个作业。
+    async fn query_job(
+        &self,
+        instance: &str,
+        job: &str,
+    ) -> Result<Option<crate::protocol::JobInfo>, DriverError> {
+        let _ = (instance, job);
+        Err(DriverError::Unavailable("驱动不支持查询".into()))
+    }
+    /// 服务重启后接回仍在运行的本代沙箱。返回是否接回。
+    async fn adopt(&self, instance: &str, epoch: i64, runsc_id: &str) -> bool {
+        let _ = (instance, epoch, runsc_id);
+        false
+    }
+    /// 是否记录宿主 boot id，用来区分 `host_reboot` 与 `init_crash`（14）。
+    fn tracks_boot_id(&self) -> bool {
+        false
+    }
 }
