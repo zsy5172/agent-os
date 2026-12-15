@@ -1,0 +1,9 @@
+FROM ubuntu:26.04
+ENV container=docker
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y \
+    systemd systemd-sysv dbus dbus-user-session libpam-systemd docker.io busybox-static && \
+    mkdir -p /etc/docker && \
+    echo '{"iptables":false,"ip6tables":false,"bridge":"none"}' > /etc/docker/daemon.json && \
+    systemctl disable docker.service docker.socket containerd.service
+STOPSIGNAL SIGRTMIN+3
+CMD ["/sbin/init"]

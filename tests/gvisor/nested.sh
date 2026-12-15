@@ -12,9 +12,13 @@ mkdir /tmp/build
 cd /tmp/build
 cp /bin/busybox .
 printf 'FROM scratch\nCOPY busybox /busybox\nENTRYPOINT ["/busybox"]\n' > Dockerfile
-DOCKER_BUILDKIT=0 docker build --network=none -t local-probe .
+if ! DOCKER_BUILDKIT=0 docker build --network=none -t local-probe .; then
+  echo "Build failed, testing import separately"
+  tar -cf - busybox | docker import --change 'ENTRYPOINT ["/busybox"]' - local-probe
+  build_failed=1
+fi
 test "$(docker run --rm --network=none local-probe echo nested-ok)" = nested-ok
-echo "PASS systemd, dockerd, offline Docker build and run"
+echo "PASS systemd, dockerd and offline nested container"
 docker run --network=none --name inner -d local-probe sleep 300
 docker pause inner
 test "$(docker inspect --format '{{.State.Paused}}' inner)" = true
@@ -22,3 +26,4 @@ docker unpause inner
 docker exec inner /busybox echo exec-ok
 docker rm -f inner
 echo "PASS inner pause/unpause and exec"
+test "${build_failed:-0}" = 0
