@@ -23,6 +23,8 @@ flowchart TD
   K --> R[Recovery UKI]
   K --> S[Debian 根镜像]
   D --> A[Rust 程序包]
+  D --> B[Debian 沙箱与 runsc 套件]
+  B --> M
   R --> M[检查组件兼容性]
   S --> M
   A --> M
@@ -45,8 +47,9 @@ flowchart TD
 | `release.yml` | `push.branches: [master]`，`concurrency` 组串行，固定触发 SHA | 版本序号、构建计划、组件依赖 |
 | `build-agent.yml` | `cargo xtask build-agent` | 目标架构程序包、协议范围 |
 | `build-kernel.yml` | `cargo xtask build-kernel` | 同一构建的内核、签名模块集、最终配置和输入摘要 |
-| `build-recovery.yml` | `cargo xtask build-recovery` | UKI、内核标识、Vault 协议范围、启动环境测试 |
-| `build-system.yml` | `cargo xtask build-system` | SquashFS、内核模块与软件包清单 |
+| `build-recovery.yml` | `cargo xtask build-recovery` | UKI、内核标识、启动环境测试 |
+| `build-system.yml` | `cargo xtask build-system` | SquashFS、内核模块、可选 Vault 的协议范围与软件包清单 |
+| `build-sandbox.yml` | 按架构构建用户空间、CLI 与桥接程序，核对 runsc 及配套程序 | 独立环境镜像、运行套件和协议范围 |
 | `build-disk.yml` | `cargo xtask build-disk` | 首发或布局变化时生成出厂盘，复用组件时明确返回结果 |
 | `test-upgrade.yml` | `cargo xtask test-boot` 和 `cargo xtask test-upgrade` | 实际制品的试启动、掉电与回退报告 |
 | `publish.yml` | 核对来源和已测清单，上传草稿、校验并发布 | 已发布版本及资产标识 |
@@ -67,9 +70,7 @@ mmdebstrap --variant=minbase --architectures=amd64 \
   trixie "$WORK/rootfs" "$SOURCES"
 ```
 
-包表每行一个包名。首版使用 Debian 13 用户空间，内核基于锁定版本的 Debian 源码及补丁集构建。项目维护最小配置差异，`xtask` 核对最终配置中的模块强制签名、Lockdown、SELinux、EFI 和目标存储驱动，并确认 `CONFIG_LSM` 包含 `lockdown` 和 `selinux`。内核与模块在同一任务构建并按[内核模块签名机制](https://docs.kernel.org/admin-guide/module-signing.html)配对，构建用私钥不进入镜像、缓存或发布资产。引导签名是机型选项，模块签名不替代 UKI 签名。
-
-`KERNEL` 指向该任务产出的内核。制镜时安装匹配的模块、服务及网络配置，设置文件权限与 SELinux 标签，清理构建身份。Recovery 的 `/init`、`agent-vault`、固定策略和救援工具按独立清单打入 initramfs，核对静态程序无动态加载器依赖。UKI 命令行选择锁定级别，编译选项在前一步验证。
+宿主和沙箱分别使用独立软件包清单和构建目录。示例创建宿主根。沙箱根同样使用 mmdebstrap 构建，移除机器身份、临时凭据、缓存与运行记录。按架构固定 Debian 快照和内核，核对启动驱动、命名空间、seccomp、cgroup v2 与机型所需策略。Recovery 和同批内核的早期驱动进入 initramfs。Vault 安装在宿主系统。
 
 ```bash
 set -eu
@@ -79,27 +80,29 @@ ukify build --linux="$KERNEL" --initrd="$WORK/recovery.cpio.gz" \
   --output="$OUT/recovery-amd64.efi"
 ```
 
-打包程序时只收录 Runtime、CLI 和版本化资源，产物根目录固定为 `bin/` 和 `share/`。Supervisor、Executor 与 Updater 跟随正式根镜像。发布前校验压缩包内路径和展开后的文件列表，禁止把整个构建目录打包。
+程序包只收录 Runtime 和版本资源。CLI 与桥接程序进入沙箱根。变更两端协议时联合验证旧环境、新环境和回退组合。gVisor 采用固定版本的[官方归档](https://gvisor.dev/docs/user_guide/install/)，核对每架构摘要，保留 runsc 与配套文件的相对位置，不能只复制 runsc。
 
 ## 重建条件
 
-1. Rust 工具链、锁文件、目标架构、构建开关、默认提示词和依赖源码参与程序包缓存键。依赖图不完整则重建。
-2. 内核缓存键包含 Debian 源码、补丁、配置差异、架构和工具链。内核或模块集变化时一起重建 Recovery 和 System。Vault、内置 CA、固定策略、Recovery 或启动参数变化时重建 UKI，即使内核不变。策略影响系统文件标签时同步重建 System。System 还跟踪 Debian 快照、固件、服务配置、Supervisor、Executor 和 Updater。内核及模块集按已验证的构建摘要成对复用。
-3. 不变组件可引用旧的不可变资产，引用需包含原版本和摘要。发布前确认仍可下载，保留所有受支持组合引用的资产。只改文档时只跑文档检查，不发布设备版本。
-4. 工作目录与制品按体积预算拆在独立 Job。压缩出厂盘，每个 Release 资产小于 2 GiB。过大时按有序分片发布，记录每片长度与摘要及重组后的整体摘要。
+1. 工具链、锁文件、源代码和依赖进入对应构建键。内核或模块变化重建 Recovery 和宿主，Vault、Supervisor、Updater 或 Executor 变化重建宿主。平台绑定的引导签名按机型处理。
+2. 沙箱包表、CLI 或桥接程序变化重建沙箱根，runsc 升级重建运行套件。CI 在目标架构做多实例、独立重建和旧版接管测试。发布 Docker 配置前单独测内层 Docker。实验结果见[验证记录](../implementation/gvisor-systrap.md)。
+3. 无变化的组件引用同仓库旧资产和摘要，发布前确认可取。文档改动不发布，构建计划覆盖上次发布至本次提交的全部差异。单个资产小于 2 GiB，较大镜像按有序分片记录长度、分片和整体验证摘要。
 
-## 发布清单 v1
+## 发布清单 v2
 
-每个正式 Release 都附带一份 `manifest.json`。以下为字段结构示例，缩写的摘要不可用于安装。
+每个正式 Release 都附带目标架构的清单。以下为字段结构示例，缩写的摘要不可用于安装。
 
 ```json
 {
-  "schema": 1, "arch": "x86_64",
+  "schema": 2, "arch": "x86_64",
   "sequence": 18, "version": "0.1.18",
   "commit": "<merge-sha>", "previous_commit": "<prev-release-sha>",
-  "min_updater": 1, "layout": 1, "ipc": [1, 1], "vault_ipc": [1, 1], "db": [4, 5],
+  "min_updater": 2, "layout": 1, "ipc": [1, 1], "vault_ipc": [1, 1], "db": [4, 5],
   "min_from_sequence": 12,
+  "sandbox_ipc": [1, 1],
   "components": {
+    "sandbox": {"tag":"v0.1.18","asset":"sandbox-amd64.tar.zst","size":220000000,"sha256":"<u2>"},
+    "gvisor": {"tag":"v0.1.18","asset":"gvisor-amd64.tar.zst","size":80000000,"sha256":"<g2>"},
     "recovery": {"tag":"v0.1.17","asset":"recovery-amd64.efi","size":90000000,"sha256":"<r1>","kernel":"k1"},
     "system": {"tag":"v0.1.18","asset":"system-amd64.squashfs","size":480000000,"sha256":"<s2>","kernel":"k1"},
     "agent": {"tag":"v0.1.18","asset":"agent-amd64.tar.zst","size":16000000,"sha256":"<a8>"}
@@ -107,7 +110,9 @@ ukify build --linux="$KERNEL" --initrd="$WORK/recovery.cpio.gz" \
 }
 ```
 
-`size` 为传输字节数，`ipc`、`vault_ipc` 与 `db` 是闭区间。`vault_ipc` 为组合内 Vault 与客户端共同支持的协议范围，构建时由组件声明取交集，无交集禁止发布。`kernel` 绑定内核和模块集，`recovery.sha256` 标识完整 UKI。`min_from_sequence` 给出可直接升级的最低已确认序号。所有组件引用均为同一仓库的正式标签和资产名。运行中的设备按摘要复用已有组件。
+每个架构发布一份清单，资产名为 `manifest-<arch>.json`，架构字段用 `x86_64` 或 `aarch64`。示例的 Debian 文件名使用对应的 amd64。旧解析器遇到未知 schema 保持现状。
+
+`sandbox_ipc` 表示宿主与沙箱桥接协议的共同范围。`size` 为传输字节数，`ipc`、`vault_ipc` 与 `db` 是闭区间。`vault_ipc` 为组合内 Vault 与客户端共同支持的协议范围，构建时由组件声明取交集，无交集禁止发布。`kernel` 绑定内核和模块集，`recovery.sha256` 标识完整 UKI。`min_from_sequence` 给出可直接升级的最低已确认序号。所有组件引用均为同一仓库的正式标签和资产名。运行中的设备按摘要复用已有组件。
 
 ## 发布与信任范围
 

@@ -6,7 +6,7 @@ status_reviewed: 2026-12-15
 
 # Agent OS 提案索引
 
-从 00 开始按编号阅读。消息交付看 02，落盘顺序看 04，更新切换看 11。开发顺序和验收矩阵见 12。接入第三方 Agent 时先看 13。
+从 00 开始按编号阅读。消息交付看 02，落盘顺序看 04，更新切换看 11。开发顺序和验收矩阵见 12。接入第三方 Agent 看 13。一个 Runtime 管理多个环境看 14。
 
 ## 行为与交互
 
@@ -18,7 +18,7 @@ status_reviewed: 2026-12-15
 
 - [03 · Rust 运行时与进程边界](03-rust-runtime.md) — Cargo 工作区、进程所有权和 IPC
 - [04 · SQLite、上下文与崩溃恢复](04-state-and-replay.md) — 写入顺序、等待恢复与不可重放的操作
-- [05 · Root 权限、底层锁定与网关边界](05-root-and-gateway.md) — 内核策略、维护权限、凭据隔离与外部授权
+- [05 · 沙箱 root、宿主与外部授权](05-root-and-gateway.md) — 沙箱边界、维护权限、凭据隔离与外部授权
 - [06 · 系统镜像、分区与工作区](06-system-images.md) — 组件制品、启动配对、分区与持久化
 - [07 · 启动必经 Recovery 与分层恢复](07-recovery-and-boot.md) — 每次开机的决策与恢复失败的终点
 
@@ -33,6 +33,9 @@ status_reviewed: 2026-12-15
 
 - [12 · 执行计划与验收用例](12-implementation-plan.md) — 逐步提交范围、测试输入与通过条件
 - [13 · 第三方 Agent 的三层接入](13-agent-backends.md) — 从调用 CLI、管理独立会话到接替主 Agent
+- [14 · 一个 Runtime 管理多个 gVisor 环境](14-sandboxes.md) — 环境代次、CLI、工作区、接管和嵌套 Docker
+
+独立测试及适用范围见 [gVisor 验证记录](../implementation/gvisor-systrap.md)。
 
 ## 如何讨论一项改动
 

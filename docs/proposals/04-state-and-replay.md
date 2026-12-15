@@ -10,7 +10,7 @@ status_reviewed: 2026-12-15
 
 只有一台设备需要独立恢复时，无需额外部署数据库服务。Runtime 使用 `/state/runtime/history.sqlite` 保存事件和调度状态。Executor 保存自己的作业登记，Supervisor 独占升级记录，Recovery 读取单独的启动记录。启动决策不解析会话正文。
 
-模型通过 `agent history` 查询。需要离线分析时使用 SQLite Online Backup 产生一致性副本，交给工作区后允许丢弃。禁止只复制活动数据库主文件而漏掉 WAL。宿主机 root 下，只读打开是一项使用约定。
+模型通过 `agent history` 查询。需要离线分析时使用 SQLite Online Backup 产生一致性副本，交给工作区后允许丢弃。禁止只复制活动数据库主文件而漏掉 WAL。沙箱不挂载宿主数据库、WAL 或 STATE。CLI 只提供受会话范围约束的查询。
 
 ## 第一批表及约束
 
@@ -26,7 +26,15 @@ CREATE TABLE events (
   kind TEXT NOT NULL, payload TEXT NOT NULL, at_ms INTEGER NOT NULL,
   UNIQUE(source, external_id)
 );
+CREATE TABLE sandboxes (
+  sandbox_id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+  epoch INTEGER NOT NULL, desired TEXT NOT NULL, observed TEXT NOT NULL,
+  workspace_id TEXT NOT NULL UNIQUE, image_digest TEXT NOT NULL,
+  runsc_id TEXT UNIQUE, host_boot_id TEXT NOT NULL
+);
 CREATE TABLE scripts (
+  sandbox_id TEXT NOT NULL REFERENCES sandboxes(sandbox_id),
+  sandbox_epoch INTEGER NOT NULL,
   script_id TEXT PRIMARY KEY, decision INTEGER NOT NULL,
   request_id TEXT NOT NULL UNIQUE, digest TEXT NOT NULL,
   body BLOB NOT NULL, phase TEXT NOT NULL,
@@ -51,7 +59,11 @@ CREATE TABLE scheduler (
 
 每个连接设置外键，写入连接确认同步模式。`external_id` 对同一来源稳定，定时唤醒可由计划 ID 与到期时刻组成。相同 ID、不同正文视为冲突，不能静默覆盖。出站回执、事件和任务推进在同库内尽量合并为一次事务。
 
-### 三种序号
+### 环境代次与调度代号
+
+`sandboxes.epoch` 标识一次环境启动。重建 A 不改变 B 的代次。Runtime 重启只变更调度代号，不改变现有沙箱代次。环境表记录期望状态及最近观察，实际存活需与独立 Executor 核对。实例删除后保留历史身份，名字释放时将旧记录改为归档名。工作区另行保留。
+
+事件来源包含环境 ID 与代次，作业 ID 在宿主全局唯一。脚本行固定目标，按 [14](14-sandboxes.md) 防止同名环境接收旧作业。调度器仍只有一行，调度代号用于拒绝过期写入，不参与脚本去重键。
 
 - **调度代号**（`scheduler.generation`）决定哪个 Runtime 实例有权推进调度。新实例接管时在一个事务里递增它，[03](03-rust-runtime.md) 的握手和 [10](10-background-update.md) 的交接都用它。
 - **决策代号**（`scheduler.decision`、`scripts.decision`）标识一次前台决策。取消生成时递增，旧代号的脚本只能进入 `cancelled`。
@@ -93,6 +105,10 @@ BEGIN IMMEDIATE;
 UPDATE scripts
 SET phase = 'dispatching'
 WHERE script_id = :script_id AND phase = 'prepared'
+  AND EXISTS (SELECT 1 FROM sandboxes b
+              WHERE b.sandbox_id = scripts.sandbox_id
+                AND b.epoch = scripts.sandbox_epoch
+                AND b.desired = 'running' AND b.observed = 'running')
   AND decision = (SELECT decision FROM scheduler WHERE id = 1)
   AND :generation = (SELECT generation FROM scheduler WHERE id = 1)
 RETURNING script_id, digest;
@@ -105,7 +121,7 @@ COMMIT;
 | --- | --- |
 | 入站事件已持久化，网关未收到确认 | 允许同 ID 重投，只交付一次 |
 | 模型只返回半段文本 | 记录中断，不执行片段。从已提交输入重新生成 |
-| `prepared`，尚未记录派发意图 | 已有完整脚本，可首次派发 |
+| `prepared`，尚未记录派发意图 | 核对当前决策、调度权与目标代次后首次派发。目标已重建时取消旧脚本，向主会话报告中断 |
 | `dispatching`，Executor 回执未到 | 按原 ID 查登记。只有能证明从未启动时才允许继续首次执行 |
 | `running`，Executor 仍在 | 按输出游标重新接管，去重键为作业 ID 和块序号 |
 | 启动意图已登记，但无法确定进程是否已经产生副作用 | 置 `unknown`，作为观察交给模型核对外部结果，禁止无条件重跑 |
