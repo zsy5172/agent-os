@@ -1,10 +1,10 @@
-# 06 · 系统镜像、分区与工作区
-
 ---
 doc_status: proposal
 doc_owner: agent-os
 status_reviewed: 2026-12-15
 ---
+
+# 06 · 系统镜像、分区与工作区
 
 ## 首版目标机与制品
 

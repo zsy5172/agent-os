@@ -1,10 +1,10 @@
-# 10 · 后台下载与重启时机
-
 ---
 doc_status: proposal
 doc_owner: agent-os
 status_reviewed: 2026-12-15
 ---
+
+# 10 · 后台下载与重启时机
 
 ## 后台检查始终运行
 

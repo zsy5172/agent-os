@@ -1,10 +1,10 @@
-# 01 · 纯 Bash 协议与模型适配
-
 ---
 doc_status: proposal
 doc_owner: agent-os
 status_reviewed: 2026-12-15
 ---
+
+# 01 · 纯 Bash 协议与模型适配
 
 ## 决定
 

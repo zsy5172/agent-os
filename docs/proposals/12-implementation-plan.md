@@ -1,10 +1,10 @@
-# 12 · 执行计划与验收用例
-
 ---
 doc_status: proposal
 doc_owner: agent-os
 status_reviewed: 2026-12-15
 ---
+
+# 12 · 执行计划与验收用例
 
 ## 实施顺序
 

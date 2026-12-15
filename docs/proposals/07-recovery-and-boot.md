@@ -1,10 +1,10 @@
-# 07 · 启动必经 Recovery 与分层恢复
-
 ---
 doc_status: proposal
 doc_owner: agent-os
 status_reviewed: 2026-12-15
 ---
+
+# 07 · 启动必经 Recovery 与分层恢复
 
 ## 固定启动路径
 

@@ -1,10 +1,10 @@
-# 04 · SQLite、上下文与崩溃恢复
-
 ---
 doc_status: proposal
 doc_owner: agent-os
 status_reviewed: 2026-12-15
 ---
+
+# 04 · SQLite、上下文与崩溃恢复
 
 ## 选择本机 SQLite
 

@@ -1,10 +1,10 @@
-# 08 · 从失败记录到自我改进 PR
-
 ---
 doc_status: proposal
 doc_owner: agent-os
 status_reviewed: 2026-12-15
 ---
+
+# 08 · 从失败记录到自我改进 PR
 
 ## 改进的对象
 

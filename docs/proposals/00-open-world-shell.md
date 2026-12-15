@@ -1,10 +1,10 @@
-# 00 · 完全自由的 Agent Shell 开放世界
-
 ---
 doc_status: proposal
 doc_owner: agent-os
 status_reviewed: 2026-12-15
 ---
+
+# 00 · 完全自由的 Agent Shell 开放世界
 
 ## 一个从零开始的例子
 

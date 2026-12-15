@@ -1,10 +1,10 @@
-# 09 · 单仓库构建与签名发布
-
 ---
 doc_status: proposal
 doc_owner: agent-os
 status_reviewed: 2026-12-15
 ---
+
+# 09 · 单仓库构建与签名发布
 
 ## 一个仓库，两种权限
 

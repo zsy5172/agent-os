@@ -1,10 +1,10 @@
-# 05 · Root 权限、上游网关与数据边界
-
 ---
 doc_status: proposal
 doc_owner: agent-os
 status_reviewed: 2026-12-15
 ---
+
+# 05 · Root 权限、上游网关与数据边界
 
 ## 权限模型
 
