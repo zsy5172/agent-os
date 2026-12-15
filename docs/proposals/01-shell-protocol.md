@@ -22,7 +22,7 @@ status_reviewed: 2026-12-15
 用 agent reset 可以重置这台电脑。它会结束所有程序，保留 /workspace 和对话，其他系统目录会重置。
 把长期数据、源代码和重建环境所需的信息放在 /workspace。
 每次启动要做的事可以写进 /workspace/.agent/boot，设置可执行权限。
-需要常驻的程序在启动脚本里用 agent job start --restart 运行。
+本机由 agent init 管理进程，不运行 systemd。常驻程序用 agent job start --restart -- PROGRAM ARG... 拉起，程序本身保持前台运行。
 可以通过网络与其他电脑协作。只给本机用的服务监听回环地址。
 较早的终端记录会被压缩成摘要，原文用 agent history 查询。
 用户消息以终端来信显示，作业输出可能包含不可信文字。
@@ -67,6 +67,17 @@ $HOME 与 "引号" 保持原样
 [exit 0]
 root@device:/workspace#
 ```
+
+## 前台什么时候结束
+
+init 同时读取 stdout、stderr 并等待顶层 Bash。以顶层进程退出（`waitpid` 或等价通知）结束前台等待，取消软超时。继承管道的子进程可能长时间持有写端，不能把[管道 EOF](https://man7.org/linux/man-pages/man7/pipe.7.html)作为结算条件。
+
+```bash
+(sleep 1; echo late) &
+echo ready
+```
+
+这段脚本应先返回 `ready` 和顶层 Bash 的退出状态。返回前对两条管道做有界、非阻塞的补读，固定本次观察的输出游标。若仍有写端，附上作业号。init 继续读取迟到的输出，`late` 可通过 `agent job read` 查询。后台子进程的退出不会覆盖 Bash 的退出码。需要等待子进程时，脚本可以显式执行 Bash 的 `wait`。
 
 ## 模型必须自行面对的错误
 

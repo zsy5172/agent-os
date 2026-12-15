@@ -10,6 +10,10 @@ status_reviewed: 2026-12-15
 
 一个源码仓库，两个 Rust 二进制，每种架构一份基础系统归档。宿主发行包内含 `agent-os`、实例工具目录（`agent` 与静态 Bash）、静态管理页、示例配置和可选的 systemd unit。CI 用固定的软件包清单构建 Debian 根目录，把 `/usr/bin/agent` 设为指向 `/opt/agent-os/bin/agent` 的链接，保留文件权限和属主，打包为 `rootfs-<arch>.tar.zst`。归档不含 `agent` 本身。打包前移除构建凭据、缓存和机器身份。
 
+实例的 PID 1 是 `agent init`，不提供 systemd 系统服务管理。制作归档时配置 Debian 的 `/usr/sbin/policy-rc.d`，保留在实例内，对包维护脚本请求的常规自动启动或重启动作返回策略拒绝（101）。服务由 Agent 显式启动，安装成功不表示服务已运行。
+
+该策略只覆盖遵循 [invoke-rc.d](https://manpages.debian.org/trixie/init-system-helpers/invoke-rc.d.8.en.html) 或 [deb-systemd-invoke](https://manpages.debian.org/trixie/init-system-helpers/deb-systemd-invoke.1p.en.html) 等约定的安装脚本。依赖运行中 systemd 的软件包仍可能失败，应保留实际诊断。宿主的 systemd unit 仅管理宿主服务。
+
 ## GitHub Actions
 
 | 触发 | 工作内容 |
