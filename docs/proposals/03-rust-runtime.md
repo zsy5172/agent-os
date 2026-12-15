@@ -15,10 +15,10 @@ status_reviewed: 2026-12-15
 | `protocol` | 事件、IPC 信封、版本清单与兼容版本。无网络、无数据库依赖 |
 | `providers` | 各家模型的请求映射、流式收集与终止原因。只产出观察或正文 |
 | `database` | SQLite 事务、迁移、检查点及恢复查询 |
-| `runtime` | `agent-runtime`。接收事件，组装上下文，提交脚本，启动更新任务 |
+| `runtime` | `agent-runtime`。接收事件，组装上下文，提交脚本，向 Supervisor 报告推理结果类别 |
 | `shell` | `agent-executor`。独立进程持有作业、PTY、输出缓冲和终态 |
 | `cli` | `agent`。参数、标准输入输出及 IPC 客户端 |
-| `updater` | 可复用的清单校验、组件规划、下载及状态转换。由 Runtime 启动下载 |
+| `updater` | `agent-updater`。检查通道、规划组件和下载，清单校验代码也供 Supervisor 复核。随系统镜像发布，不依赖 Runtime 或模型服务 |
 | `supervisor` | `agent-supervisor`。启动、切换、独立健康检查、回退。与 Runtime 分开发布 |
 | `recovery` | 早期启动和系统槽位选择。静态构建，不依赖 Runtime 数据库可用 |
 | `xtask` | 在开发机与 CI 共用的构建、制镜与验证命令 |
@@ -27,7 +27,7 @@ status_reviewed: 2026-12-15
 
 ## 运行方式
 
-systemd 管理 Supervisor 与 Executor 的独立服务单元。Supervisor 按当前版本启动 Runtime，持有其进程句柄和试运行计时器。只设一个 Runtime 重启决策者，避免 systemd 和 Supervisor 同时拉起两个版本。
+systemd 管理 Supervisor、Executor 与 Updater 的独立服务单元。Supervisor 按当前版本启动 Runtime，持有其进程句柄和试运行计时器。只设一个 Runtime 重启决策者，避免 systemd 和 Supervisor 同时拉起两个版本。
 
 ```mermaid
 sequenceDiagram
@@ -62,7 +62,7 @@ Runtime 自身重启不停止独立 Executor 或其作业。版本组合要求�
 
 - `/run/agent-os/cli.sock` 由 Runtime 接收普通 CLI 请求。接管期对写入请求明确返回暂时不可用或由持久队列接收。不能对未落盘的请求报成功。
 - `/run/agent-os/jobs.sock` 由 Executor 接收 `submit / inspect / read / input / cancel`。同一 `script_id` 与同一摘要重投返回已知状态，摘要不同返回冲突。
-- `/run/agent-os/control.sock` 由 Supervisor 接收更新准备、状态查询和健康信号。普通 CLI 没有批准、指定任意安装地址或标记健康的接口。
+- `/run/agent-os/control.sock` 由 Supervisor 接收更新准备、Updater 的候选就绪通知、状态查询和 Runtime 的健康信号。普通 CLI 没有批准、指定任意安装地址或标记健康的接口。
 - 握手交换协议范围、启动 ID 和实例代号。旧实例的变更请求失效。协议不兼容时保持稳定版本并记录原因。进程权限检查用于防误用，完整 root 的限制见 [05](05-root-and-gateway.md)。
 
 ## 生命周期与限额

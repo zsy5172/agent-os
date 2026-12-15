@@ -56,7 +56,7 @@ flowchart TD
 ```bash
 set -eu
 cargo build --release --locked --target x86_64-unknown-linux-musl -p recovery
-cargo build --release --locked -p runtime -p cli -p supervisor -p shell
+cargo build --release --locked -p runtime -p cli -p supervisor -p shell -p updater
 
 mmdebstrap --variant=minbase --architectures=amd64 \
   --include="$(paste -sd, images/system/packages.list)" \
@@ -72,12 +72,12 @@ ukify build --linux="$KERNEL" --initrd="$WORK/recovery.cpio.gz" \
   --output="$OUT/recovery-amd64.efi"
 ```
 
-打包程序时只收录 Runtime、CLI 和版本化资源，产物根目录固定为 `bin/` 和 `share/`。Supervisor 与 Executor 跟随正式根镜像。发布前校验压缩包内路径和展开后的文件列表，禁止把整个构建目录打包。
+打包程序时只收录 Runtime、CLI 和版本化资源，产物根目录固定为 `bin/` 和 `share/`。Supervisor、Executor 与 Updater 跟随正式根镜像。发布前校验压缩包内路径和展开后的文件列表，禁止把整个构建目录打包。
 
 ## 重建条件
 
 1. Rust 工具链、锁文件、目标架构、构建开关、默认提示词和依赖源码参与程序包缓存键。依赖图不完整则重建。
-2. 固定 Debian 快照及包版本、固件、内核、服务配置、Supervisor 与 Executor。内核变化同时重建 Recovery 和 System。制镜时使用空目录白名单，清除设备标识、机器密钥、缓存和运行记录。
+2. 固定 Debian 快照及包版本、固件、内核、服务配置、Supervisor、Executor 与 Updater。内核变化同时重建 Recovery 和 System。制镜时使用空目录白名单，清除设备标识、机器密钥、缓存和运行记录。
 3. 不变组件可引用旧的不可变资产，引用需包含原版本和摘要。发布前确认仍可下载，保留所有受支持组合引用的资产。只改文档时只跑文档检查，不发布设备版本。
 4. 工作目录与制品按体积预算拆在独立 Job。压缩出厂盘，每个 Release 资产小于 2 GiB。过大时按有序分片发布，记录每片长度与摘要及重组后的整体摘要。
 

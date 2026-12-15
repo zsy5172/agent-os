@@ -13,7 +13,7 @@ status_reviewed: 2026-12-15
 | 制品 | 构建输入 | 设备上如何使用 |
 | --- | --- | --- |
 | `recovery-amd64.efi` | Debian 13 内核、启动所需模块及固件、BusyBox、静态 Rust Recovery、initramfs、EFI stub | `ukify` 组合成 UKI。每次启动首先进入其 `/init` |
-| `system-amd64.squashfs` | `mmdebstrap` 构建 Debian 13 trixie 最小根目录，加入 systemd、Bash、基础工具、Supervisor、Executor、匹配内核的模块和服务配置 | 两个系统槽使用同一格式，启动时作为 OverlayFS 下层 |
+| `system-amd64.squashfs` | `mmdebstrap` 构建 Debian 13 trixie 最小根目录，加入 systemd、Bash、基础工具、Supervisor、Executor、Updater、匹配内核的模块和服务配置 | 两个系统槽使用同一格式，启动时作为 OverlayFS 下层 |
 | `agent-amd64.tar.zst` | Rust Runtime、CLI、默认提示词及必要的版本化资源 | 独立版本目录，原子切换。Rust 动态依赖在目标根系统中验证 |
 | `agent-os-amd64.img.zst` | GPT 布局、引导、初始可启动组合、空数据文件系统 | 仅首次安装或灾难重装使用，不能作为日常 OTA 覆盖整盘 |
 
@@ -46,6 +46,17 @@ EFI 固件从 ESP 装载。Recovery 的最小逻辑已装入内存，单独的 R
 4. `switch_root` 到 systemd。普通根目录写入进入临时层，程序版本和数据按各自路径管理。工作区快照与系统回退互不绑定。
 
 首版正式系统预装网络与证书、包管理、Git、常用文本处理、Python、tmux、SQLite CLI 及必要文件系统工具。浏览器和重型开发环境由 Agent 决定是否安装。持久化的软件依赖可放在工作区或从锁文件重建。
+
+## 开机重建环境
+
+系统目录每次开机都会重置，模型需要的软件和服务通过工作区里的约定恢复。项目只规定入口，不规定内容格式。
+
+- `/workspace/.agent/boot.d/` 中的可执行文件按文件名顺序逐个运行，每个作为一个 Executor 作业，输出可用 `agent job read` 查看。适合放安装软件包、写配置、链接 unit 等每次开机都要做的事。单个脚本超过时限（首版建议 10 分钟）时转为普通后台作业，后续脚本照常执行。
+- 用 `agent job start --service` 登记的服务由 Executor 持久记录，开机脚本执行完后按原 argv 和工作目录重启。
+- 两者都在基础服务、Executor、CLI 和回放任务确认之后才开始。失败只报告给模型，不计入系统健康和启动失败次数，以免模型自己的脚本让一个正常的系统版本被回退。系统级试运行期间暂缓执行，提交或回退后再开始。救援服务不执行它们。
+- 全部完成或转入后台后，Runtime 投递一次 `system.booted` 事件，包含本次与上次启动 ID、上次是否正常关机及已知的复位原因、当前组合、各开机脚本的作业 ID 与退出状态，以及重启失败的服务。
+
+需要缩短开机耗时或在断网时也能重建，模型可以把安装包缓存或依赖锁文件放在工作区。
 
 ## 首次安装与验收
 

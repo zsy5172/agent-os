@@ -42,6 +42,7 @@ root@device:/workspace# agent wait
 - **执行中**。保留作业，切下当前输出游标，报告仍在运行的作业 ID 和消息。在单一前台决策序列中继续。新脚本拥有自己的 Bash，用户来信不会成为原作业的 stdin。
 - **完成与来信同时发生**。以事件入库序号排序，一次取出同一批次。无论先后，每个事件都能按序号查到。长作业的每一行输出不单独触发推理。
 - **更新中**。停止发起新模型请求后仍接收并持久化消息。接管完成后按序消费。整机不在线时由网关保存尚未确认的消息。
+- **开机后**。Executor 先执行开机脚本、重启登记的服务，Runtime 再投递一次 `system.booted` 事件，内容见 [06](06-system-images.md)。模型由此得知系统目录已重置，以及哪些脚本或服务失败。
 
 ## CLI v1 草案
 
@@ -53,10 +54,13 @@ root@device:/workspace# agent wait
 | `agent ask --to ID` | 提交问题并返回关联 ID。需要暂停时再调用等待 |
 | `agent wait` | 请求本次脚本结束后暂停，若有待处理事件立即返回调度 |
 | `agent job start -- PROGRAM ARG...` | 创建后台作业，直接传 argv，返回 job ID |
+| `agent job start --service NAME -- PROGRAM ARG...` | 登记长期服务：开机后由 Executor 按原 argv 和工作目录重启，不阻塞需要重启的更新。同名重复登记返回冲突，`agent job cancel` 同时注销 |
 | `agent job list`、`agent job read ID --after N` | 查状态和增量输出，游标为该作业的输出块序号 |
 | `agent job start --pty -- PROGRAM`、`agent job input ID` | 申请交互终端，从 stdin 显式写入目标。PTY 输出为合并流 |
 | `agent job cancel ID` | 向目标作业请求停止并等待终态回执 |
 | `agent schedule add --at TIME --message TEXT` | 按带时区的时间创建一次唤醒，将文本作为事件交付 |
+| `agent schedule add --cron EXPR --tz ZONE --message TEXT` | 创建周期唤醒。停机期间错过的时刻，开机后只补发最近一次，事件注明原定时刻和跳过次数 |
+| `agent schedule list`、`agent schedule remove ID` | 查看和删除计划 |
 | `agent update status`、`agent update log`、`agent update ready` | 查询更新、查看试运行记录、建议当前可以切换 |
 
 `agent wait` 通过 IPC 提交等待意向，CLI 随即退出。Runtime 必须先收齐当前脚本退出状态，再决定是否休眠。等待检查和消费游标写入使用同一事务，提交后再读一次高水位，避免丢失检查与休眠之间到达的消息。脚本自身的成功退出无需唤醒它自己。若有失败或未展示的有效输出，先交付观察。
