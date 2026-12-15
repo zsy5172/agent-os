@@ -1,15 +1,21 @@
 // Standalone smoke test. Run only on a disposable test host with prepared OCI bundles.
 use std::{env, process::Command, thread};
 fn call(args: &[&str]) -> String {
-    let o = Command::new("runsc")
+    let mut cmd = Command::new("runsc");
+    cmd
         .args(["--platform=systrap", "--network=none", "--ignore-cgroups"])
         .arg(format!("--root={}/state", env::current_dir().unwrap().display()))
-        .args(args).output().unwrap();
+        .args(args);
+    if args[0] == "run" {
+        assert!(cmd.status().unwrap().success(), "{args:?}");
+        return String::new();
+    }
+    let o = cmd.output().unwrap();
     assert!(o.status.success(), "{args:?}: {} {}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
     String::from_utf8(o.stdout).unwrap().trim().to_owned()
 }
 fn start(id: &str) {
-    call(&["run", "--detach", "--bundle", id, id]);
+    call(&["run", "--detach", "--bundle", env::current_dir().unwrap().join(id).to_str().unwrap(), id]);
 }
 fn exec(id: &str, s: &str) -> String {
     call(&["exec", id, "/bin/sh", "-ec", s])

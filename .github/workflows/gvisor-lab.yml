@@ -36,3 +36,17 @@ jobs:
           python3 "$GITHUB_WORKSPACE/tests/gvisor/prepare.py" "$(command -v busybox)"
           sudo touch /host-only
           sudo env "PATH=$PWD:$PATH" timeout 120 ./probe
+      - name: Test Debian systemd and nested Docker offline
+        if: always() && !cancelled()
+        run: |
+          set -eu
+          sudo "$RUNNER_TEMP/gv/runsc" install --runtime=runsc-lab -- --platform=systrap --in-sandbox-cgroup=v2 --net-raw --allow-packet-socket-write
+          sudo systemctl restart docker
+          docker build -t lab-systemd tests/gvisor
+          docker run -d --runtime=runsc-lab --name lab-dind --network=none --cgroupns=private \
+            --security-opt writable-cgroups=true --security-opt seccomp=unconfined \
+            --cap-add SYS_ADMIN --cap-add NET_ADMIN --cap-add SYS_PTRACE \
+            --tmpfs /run --tmpfs /tmp --tmpfs /var/lib/docker --tmpfs /var/lib/containerd lab-systemd
+          trap 'docker logs --tail 30 lab-dind; docker exec lab-dind journalctl --no-pager -n 30 -u docker || true; docker rm -f lab-dind' EXIT
+          sleep 5
+          timeout 150 docker exec -i lab-dind bash < tests/gvisor/nested.sh

@@ -6,6 +6,8 @@ for name in ("lab-a", "lab-b"):
     bundle = Path(name)
     root = bundle / "rootfs"
     (root / "bin").mkdir(parents=True)
+    for path in ("workspace", "dev", "tmp", "proc", "sys"):
+        (root / path).mkdir()
     shutil.copyfile(sys.argv[1], root / "bin/busybox")
     (root / "bin/busybox").chmod(0o755)
     for app in ["sh", "cat", "id", "sleep", "hostname"]:
