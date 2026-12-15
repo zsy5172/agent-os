@@ -3,6 +3,8 @@
 
 #![allow(dead_code)]
 
+pub mod fake;
+
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -25,6 +27,12 @@ pub fn password_hash() -> &'static str {
 }
 
 pub fn install_provider() {
+    if std::env::var_os("RUST_LOG").is_some() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_test_writer()
+            .try_init();
+    }
     let _ = rustls::crypto::CryptoProvider::install_default((*agent_os::tls::provider()).clone());
 }
 
@@ -37,6 +45,11 @@ pub struct Opts {
     pub process: bool,
     /// 追加到配置末尾的内容，例如模型连接。
     pub extra: String,
+    /// 驱动名；`runsc` 时用 `runtime_extra` 给出 runsc、工具目录和镜像目录。
+    pub driver: &'static str,
+    /// 追加到 `[runtime]` 的内容。
+    pub runtime_extra: String,
+    pub base_systems: &'static str,
 }
 
 impl Default for Opts {
@@ -48,6 +61,9 @@ impl Default for Opts {
             extra_admin: String::new(),
             process: false,
             extra: String::new(),
+            driver: "sim",
+            runtime_extra: String::new(),
+            base_systems: r#"["debian-13", "alpine-3"]"#,
         }
     }
 }
@@ -64,11 +80,12 @@ pub fn config_text(data_dir: &std::path::Path, o: &Opts) -> String {
     format!(
         r#"[runtime]
 data_dir = "{dir}"
-driver = "sim"
+driver = "{driver}"
 sim_echo = {echo}
 stop_timeout_secs = 1
 message_grace_secs = 1
-base_systems = ["debian-13", "alpine-3"]
+base_systems = {bases}
+{rt_extra}
 
 [[model_connections]]
 name = "demo"
@@ -89,6 +106,9 @@ tls = "{tls}"
         tls = o.tls,
         extra = o.extra_admin,
         more = o.extra,
+        driver = o.driver,
+        bases = o.base_systems,
+        rt_extra = o.runtime_extra,
     )
 }
 
@@ -146,7 +166,11 @@ impl Harness {
             rt.manager.spawn();
             rt
         } else {
-            service::open_runtime(&cfg).expect("runtime")
+            let rt = service::open_runtime(&cfg).expect("runtime");
+            if rt.sim.is_none() {
+                rt.manager.spawn();
+            }
+            rt
         };
         let tls = service::tls_config(&cfg).expect("tls");
         let cert_pem = tls.as_ref().map(|_| {
@@ -349,7 +373,8 @@ impl Client {
 
     /// 等待操作结束，返回最终状态。
     pub async fn wait_op(&self, op: &str) -> Value {
-        for _ in 0..200 {
+        // 真实沙箱启动可能要几秒，时限放宽到 60 秒。
+        for _ in 0..2400 {
             let r = self.get(&format!("/api/operations/{op}")).await;
             let phase = r.body["phase"].as_str().unwrap_or("").to_string();
             if phase == "succeeded" || phase == "failed" {

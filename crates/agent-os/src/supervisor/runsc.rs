@@ -204,12 +204,16 @@ impl Launcher for RunscLauncher {
                 serde_json::json!({"address": n.address}).to_string(),
             );
         }
+        let log_path = logs.join("runsc.log");
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(logs.join("runsc.log"))
+            .open(&log_path)
             .map_err(fail)?;
-        let out = self
+        let start = log.metadata().map(|m| m.len()).unwrap_or(0);
+        // 沙箱和 gofer 会继承标准输出和错误输出：两者都写日志文件，不用管道，
+        // 否则 `run --detach` 返回后管道永远等不到结束。
+        let status = self
             .base()
             .arg(if net.is_some() {
                 "--network=sandbox"
@@ -223,18 +227,22 @@ impl Launcher for RunscLauncher {
             .arg(&bundle)
             .arg(&req.runsc_id)
             .stdout(log.try_clone().map_err(fail)?)
-            .stderr(Stdio::piped())
-            .output()
+            .stderr(log)
+            .status()
             .await
             .map_err(fail)?;
-        if !out.status.success() {
+        if !status.success() {
             if net.is_some() {
                 self.network.teardown(&req.runsc_id).await;
             }
-            let msg = String::from_utf8_lossy(&out.stderr);
+            let text = std::fs::read(&log_path).unwrap_or_default();
+            let tail = String::from_utf8_lossy(text.get(start as usize..).unwrap_or(&[]));
             return Err(fail(format!(
                 "runsc run 失败：{}",
-                msg.lines().last().unwrap_or("").trim()
+                tail.lines()
+                    .rfind(|l| !l.trim().is_empty())
+                    .unwrap_or("")
+                    .trim()
             )));
         }
         Ok(Launched {

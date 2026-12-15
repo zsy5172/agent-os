@@ -74,7 +74,7 @@ impl SandboxSupervisor {
             .cloned()
     }
 
-    fn attach(&self, instance: &str, epoch: i64, runsc_id: &str) -> Arc<Link> {
+    fn attach(&self, instance: &str, epoch: i64, runsc_id: &str, lan: Option<String>) -> Arc<Link> {
         let link = Link::new(instance, epoch, runsc_id);
         let old = self
             .links
@@ -95,7 +95,8 @@ impl SandboxSupervisor {
         let (launcher, stats, l2) = (self.launcher.clone(), self.stats.clone(), link.clone());
         tokio::spawn(async move {
             while l2.is_alive() {
-                if let Some(s) = launcher.stats(&l2.runsc_id).await {
+                if let Some(mut s) = launcher.stats(&l2.runsc_id).await {
+                    s.lan_address = lan.clone();
                     stats
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -171,7 +172,12 @@ impl Supervisor for SandboxSupervisor {
             self.detach(&req.instance, &old);
         }
         let launched = self.launcher.launch(&req).await?;
-        let link = self.attach(&req.instance, req.epoch, &req.runsc_id);
+        let link = self.attach(
+            &req.instance,
+            req.epoch,
+            &req.runsc_id,
+            launched.lan_address.clone(),
+        );
         let Some(boot) = link.connected(READY_TIMEOUT).await else {
             link.begin_stop();
             let _ = self.launcher.kill(&req.runsc_id, true).await;
@@ -289,8 +295,8 @@ impl Supervisor for SandboxSupervisor {
                 self.launcher.destroy(instance, runsc_id).await;
                 false
             }
-            Some(_) => {
-                let link = self.attach(instance, epoch, runsc_id);
+            Some(launched) => {
+                let link = self.attach(instance, epoch, runsc_id, launched.lan_address);
                 if link.connected(READY_TIMEOUT).await.is_some() {
                     tracing::info!(instance, epoch, "已接回运行中的沙箱");
                     true
