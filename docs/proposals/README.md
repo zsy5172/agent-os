@@ -13,6 +13,7 @@ Agent OS 是安装在现有 Linux 上的 Rust 应用。管理员在同一服务�
 - [00 · 完全自由的 Agent Shell 开放世界](00-open-world-shell.md)
 - [01 · 纯 Bash 协议与模型适配](01-shell-protocol.md)
 - [02 · 终端消息、等待与并发作业](02-terminal-events.md)
+- [15 · 工作约定与长期记忆](15-memory.md)
 
 ## 应用与隔离
 
