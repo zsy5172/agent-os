@@ -4,76 +4,41 @@ doc_owner: agent-os
 status_reviewed: 2026-12-15
 ---
 
-# 03 · Rust 运行时与进程边界
+# 03 · 一个 Rust 服务管理多个独立实例
 
-## 进程与所有权
+## 单机结构
 
-所有项目自研系统程序使用 Rust。首版按 Cargo workspace 组织，提交 `Cargo.lock`、固定工具链和发行构建参数。Linux、gVisor（runsc）、Bash、systemd 和镜像制作工具使用上游实现。
-
-| crate | 产物与边界 |
-| --- | --- |
-| `protocol` | 事件、IPC 信封、版本清单与兼容版本。无网络、无数据库依赖 |
-| `providers` | 各家模型的请求映射、流式收集与终止原因。只产出观察或正文 |
-| `database` | SQLite 事务、迁移、检查点及恢复查询 |
-| `runtime` | `agent-runtime`。在宿主接收事件，组装上下文，管理主会话和多个环境，原生模式下提交脚本 |
-| `shell` | `agent-executor`。宿主独立服务管理 runsc、作业、PTY、输出缓冲和终态。绝不在宿主 Bash 执行模型正文 |
-| `cli` | `agent`。沙箱内的参数、标准输入输出及 IPC 客户端 |
-| `updater` | `agent-updater`。检查指定仓库的正式 Release、规划组件和下载，清单校验代码也供 Supervisor 复核。随系统镜像发布，不依赖 Runtime 或模型服务 |
-| `supervisor` | `agent-supervisor`。启动、写入备用槽和候选启动项、切换、独立健康检查、回退。与 Runtime 分开发布 |
-| `vault` | `agent-vault`。可选的静态凭据服务，由宿主 systemd 启动。负责源站绑定、额度检查、认证和 TLS 代发 |
-| `recovery` | 早期启动时校验并选择系统组合，核验宿主启动策略。常规更新不写系统槽，只在救援时从救援副本恢复。静态构建，不依赖 Runtime 数据库可用 |
-| `xtask` | 在开发机与 CI 共用的构建、制镜与验证命令 |
-
-首版使用 Tokio 调度异步任务，HTTP 客户端可选 reqwest + rustls（`vault` 和 Supervisor 的发布核验客户端编译内置 `webpki-roots` 或固定根锚点，不读系统证书目录），结构化数据使用 serde，SQLite 使用 rusqlite 独立写入线程。禁止在异步任务里持有事务等待模型响应。
-
-## 模型与完整 Agent 的边界
-
-`ModelProvider` 负责一次生成，原生 Agent 自己决定下一步。`AgentBackend` 负责一次完整的会话交互，允许后端自己执行多轮工具操作。L1 直接复用 Shell 和作业接口。L2、L3 共享 [13](13-agent-backends.md) 的进程适配器，按能力逐步实现。Runtime 始终持有设备收件箱、前台调度权和出站队列。
-
-## 一个 Runtime，多份执行环境
-
-Runtime 在宿主决定把作业发往哪个环境，独立的 Executor 持有进程和终端。二者通过宿主私有 IPC 交接，Runtime 更新不重建沙箱。每个环境是单独创建的 runsc 根容器，有独立的 Sentry、挂载和网络。内层 Docker 的子容器属于同一个环境。
+宿主启动一个 `agent-os` 进程。管理页面编译成静态资源，由同一进程提供。每个启用的实例有一个 Tokio 任务管理它的事件队列、当前决策和容器句柄。不同实例可以同时生成。单个实例等待模型时不持有数据库事务或全局锁。
 
 ```mermaid
 flowchart TD
-  S[宿主 Supervisor] --> R[Rust Runtime]
-  R --> D[SQLite 与收发队列]
-  R --> X[宿主 Executor]
-  X --> A[runsc 实例 main]
-  X --> B[runsc 实例 lab]
-  A --> W1[工作区 main]
-  B --> W2[工作区 lab]
-  R --> V[可选 Vault 或上游网关]
+  M[管理员浏览器] --> R[Rust Runtime]
+  R --> DB[本地 SQLite]
+  R --> P[模型接口]
+  R --> D[Docker Engine]
+  D --> A[runsc 实例 A]
+  D --> B[runsc 实例 B]
+  A --> WA[工作区 A]
+  B --> WB[工作区 B]
 ```
 
-1. Supervisor 启动唯一 Runtime，systemd 独立管理 Executor、Updater 和可选 Vault。Runtime 恢复调度代号，向 Executor 对账。环境名只用于展示，派发携带稳定 ID 与本次启动代次。
-2. Executor 据 [14](14-sandboxes.md) 分配目录、资源和独立的 runsc ID。使用绝对 bundle 路径和参数数组调用固定版本的 runsc。后台启动使用独立日志句柄，避免长寿命进程继承等待 EOF 的管道。
-3. 原生正文按 [01](01-shell-protocol.md) 在目标环境内检查和执行。宿主只保存原文和摘要，透过同一代次的沙箱进程交付原始字节。检查后目标被重建时，旧派发失效。没有宿主执行的降级路径。
-4. 每个沙箱内的 CLI 连接本环境专属的转发进程。Executor 通过该沙箱独占的长连接（以 runsc exec 启动桥接进程，使用双向标准流）关联身份。连接中断时重新握手并按回执对账。沙箱内 root 可控制本环境的进程与输出，不能据其自报身份切换环境或确认更新。
+自研代码从两个 Rust 二进制开始。宿主 `agent-os` 内部分为管理页、实例循环、模型适配、存储和 Docker 客户端。镜像内 `agent` 同时提供用户 CLI、脚本执行入口和本机消息转发。沿用 Docker 的镜像、网络、卷、资源限制和容器生命周期接口，服务进程交给操作系统的服务管理器。
 
-## IPC v1
+## 容器与命令
 
-宿主进程之间使用 Unix domain stream socket，跨沙箱的专属桥接流复用同一帧协议。每帧为 4 字节大端长度加 UTF-8 JSON，首版单帧上限 1 MiB。大输出拆块，二进制块按显式编码转交。这个协议只在本地进程间使用，模型看不到 JSON 包装。
+1. 通过 [bollard](https://docs.rs/bollard/latest/bollard/) 连接本机 Docker Engine。按管理员批准的镜像摘要与固定模板创建容器，明确指定已配置为 Systrap 的 `runsc`。工作区挂载独占卷。记录 Docker 返回的完整容器 ID，启动后核对实际 runtime、卷和归属。禁止退回默认 runtime。
+2. [Docker Exec](https://docs.docker.com/reference/api/engine/version/v1.56/) 分为创建、启动和查询。每条脚本以固定 argv 启动镜像里的执行入口，工作目录为 `/workspace`，关闭 TTY。通过 stdin 发送脚本长度和原始字节，执行入口按长度读取，避免等待连接关闭。执行入口在实例内保存这份脚本并按 [01](01-shell-protocol.md) 检查和执行。宿主不解释脚本，不把正文拼进命令行。
+3. 并发读取两条输出流，按作业保存有界记录。流结束后检查 Exec 终态。转后台时继续读取同一次执行。取消需要实例内进程组配合，可由执行入口登记本机作业号并处理停止请求。断开输出流不证明进程已终止。
+4. 每个实例另用一个双向、无 TTY 的 Exec 连接启动 CLI 转发。转发程序只在实例内监听本地 Unix socket。`agent reply`、`agent wait`、`agent reset` 等操作经此连接提交。每帧为带长度的请求或回执，限制大小并按请求 ID 去重。普通脚本的 stdout 永远只作输出。
+5. 宿主根据连接绑定的实例、容器 ID 和代次处理请求。实例内 root 有权代表本机发出请求。禁止从消息参数推导宿主路径、目标容器、Docker 参数或管理员身份。重连时废弃旧连接。请求中的作业 ID、消息 ID 和会话 ID 只能在绑定实例内查找。
 
-```json
-{"v":1,"id":"req-42","op":"job.read","args":{"job_id":"j4","after":7}}
-```
+## 重启与失联
 
-```json
-{"v":1,"id":"req-42","ok":true,"result":{"state":"running","cursor":8,"chunks":[{"seq":8,"stream":"stdout","text":"12\n"}]}}
-```
+同一数据目录只允许一个 Runtime 持有进程锁。重启后按数据库中的容器 ID 核对归属，保留正常容器，重开 CLI 通道。对仍有效的 Exec ID 查询状态，不承诺重新接回已断开的字节流。已退出但缺失输出时标出缺口。无法证实执行结果时记为 `unknown`，不重发脚本。Docker 暂时离线时等待重连，不能按“容器丢失”处理。
 
-- 沙箱内 `/run/agent-os/cli.sock` 只连接本地转发进程。宿主根据连接附加身份并限制可用操作。默认只允许主环境回复、等待和管理其子环境。子环境可以报告作业结果，不能操纵其他会话。
-- 宿主 `jobs.sock` 由 Executor 接收 `submit / inspect / read / input / cancel` 及环境生命周期请求。以调度代号、环境 ID、环境代次和脚本 ID 校验请求，旧代号不能修改状态。同一脚本重投复用原回执，目标或摘要改变时报冲突。
-- 宿主 `control.sock` 由 Supervisor 接收升级提示和健康证据。`vault.sock` 只接收提供方与请求负载。两者和 runsc 控制目录均不挂入沙箱。授权的模型请求经独立通道转发，见 [05](05-root-and-gateway.md)。
-- 每次握手交换协议范围、宿主启动 ID 和调度代号。脚本与日志按帧传输，大对象分片后验证总长度和摘要。协议不兼容时保持稳定版本。
+## 何时引入更多组件
 
-## 生命周期与限额
-
-1. 恢复状态，递增调度代号以取得唯一前台调度权，先向 Executor 核对未完成作业，再接收新决策。
-2. 每个 Bash 有自己的进程组和记录。非交互模式并发读取两条输出流，避免子进程因管道写满挂起。后台作业必须在 Executor 中登记才承诺重连。
-3. 每作业设置输出空间预算，超额保留首尾和删除区间。PTY 按终端语义返回，不能声称能分辨两条原始流。
-4. Runtime 收到全局排空请求时停发新的生成与脚本，保存游标和未确认动作，输出接管清单。启用新实例后只允许当前调度代号认领未派发任务。
+[OpenSandbox execd](https://github.com/opensandbox-group/OpenSandbox/blob/main/docs/architecture/data-plane/execd.md) 提供沙箱内命令、文件和会话接口。首版使用 Docker Exec 验证普通命令与后台作业。若需要持续交互的终端、复杂会话或可靠补读，先实测候选组件的恢复语义，再决定是否替换执行入口。管理层和脚本协议保持独立。
 
 ---
 

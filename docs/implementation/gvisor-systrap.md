@@ -38,7 +38,7 @@ status_reviewed: 2026-12-15
 2. 记录 `beta` 的子容器 ID，销毁并重建 `alpha`。新 `alpha` 的 `/tmp` 标记消失，Docker 容器清单为空，工作区仍读到 `alpha`。
 3. `beta` 的子容器 ID 保持不变，再次执行 `docker exec` 仍读到 `beta`。未测量重建期间的请求延迟或连续可用性。
 
-组合测试通过外层 Docker 调用 runsc，并为系统容器配置了额外的 capabilities、可写的私有 cgroup 和 `seccomp=unconfined`。这是一次性测试环境的兼容性配置。产品设计由 Executor 直接调用 runsc，仍需单独验证这一启动路径下的 systemd、内层 Docker 和最小权限配置。
+组合测试通过外层 Docker 调用 runsc，并为系统容器配置了额外的 capabilities、可写的私有 cgroup 和 `seccomp=unconfined`。这是一次性测试环境的兼容性配置。选配镜像仍需独立验证最小权限、实际启动路径与存储限制。
 
 ## 重现与失败样本
 
@@ -51,6 +51,8 @@ status_reviewed: 2026-12-15
 | [Docker 26](https://github.com/zsy5172/agent-os/actions/runs/49557239937) 和 [Docker 28](https://github.com/zsy5172/agent-os/actions/runs/49557571646) 在所测组合中遇到 cgroup 程序查询错误 | 仅启动 daemon 或成功构建镜像不算验收通过。版本、驱动和挂载有多处差异，不能单独归因于 Docker 主版本 |
 | [子容器入口执行被拒](https://github.com/zsy5172/agent-os/actions/runs/49557941002/job/152589474414) | 核对构建上下文中的文件模式、沙箱内 Docker 与 containerd 临时层的执行权限 |
 
-## 仍需验证
+## 与当前设计的关系
 
-未测试外部网络、Compose、端口发布、跨重建恢复 Docker 镜像与卷、真实模型调用、长期负载或物理设备断电。尚未实现产品级 Runtime、CLI 桥接与升级回退。测试结果只对应 [12](../proposals/12-implementation-plan.md) 的部分验收行为。[14](../proposals/14-sandboxes.md) 描述下一步接口。
+首版选用 Docker Engine 调用 runsc，沿用组合实验的外层容器管理路径。直接运行 runsc 的实验仍保留作对照。探针中的 Rust 进程模拟管理员创建与重建实例。实验程序通过 Docker CLI 驱动，尚未验证产品中的 bollard 调用、脚本原样传输、CLI 反向通道和 `agent reset` 链路。
+
+实验未覆盖外网、Compose、端口发布、跨重建保留内层 Docker 镜像与卷、长期负载或真实模型调用。普通工作镜像和选配 Docker 镜像仍需独立验收。详见 [12](../proposals/12-implementation-plan.md) 和 [14](../proposals/14-sandboxes.md)。
