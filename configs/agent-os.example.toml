@@ -1,0 +1,29 @@
+# agent-os 配置示例。只含合成数据，复制到 /etc/agent-os/agent-os.toml 后按需修改。
+# 文件应属于 root，权限 0640 或更严。
+
+[runtime]
+data_dir = "/var/lib/agent-os"
+# runsc：生产用 gVisor 驱动（当前版本尚未实现，见 docs/implementation/admin-backend.md）。
+# sim：进程内模拟，用于开发和前端联调。
+driver = "sim"
+# 仅 sim：收到管理端消息后自动回复，便于看到完整的会话。
+sim_echo = true
+base_systems = ["debian-13"]
+stop_timeout_secs = 30
+
+[[model_connections]]
+name = "example"
+models = ["example-model"]
+
+[admin]
+# 默认监听所有地址的 7700 端口，并启用自签名 TLS。
+# listen = ["0.0.0.0:7700", "[::]:7700"]
+# tls = "self-signed"            # 或 "files"（配 tls_cert、tls_key），或 "off"（只能监听回环或经可信代理）
+# public_origin = "https://agent-os.example.test"
+# trusted_proxies = ["192.0.2.1"]
+username = "admin"
+# 用 `agent-os admin hash-password` 生成，只写哈希，不写明文密码。
+# 下面是无法解析的占位值，不对应任何密码；不替换时管理端拒绝登录，实例照常运行。
+password_hash = "$argon2id$v=19$m=19456,t=2,p=1$ZXhhbXBsZXNhbHQwMDAw$REPLACE+ME+WITH+YOUR+OWN+HASH+0000000000"
+session_idle_minutes = 720
+session_max_hours = 168

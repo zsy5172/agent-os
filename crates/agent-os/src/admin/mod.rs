@@ -1,0 +1,270 @@
+//! 管理端 HTTP 服务（16）。
+
+use std::net::SocketAddr;
+use std::sync::{Arc, RwLock};
+
+use axum::extract::{FromRequest, Request};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use crate::config::Config;
+use crate::lifecycle::Lifecycle;
+use crate::memory;
+use crate::store::{Store, StoreError};
+
+mod assets;
+mod audit;
+mod auth;
+mod guard;
+mod instances;
+mod memory_api;
+mod timeline;
+mod validate;
+
+pub use auth::hash_password;
+pub use guard::{ListenerInfo, ReqCtx};
+
+pub struct AppState {
+    pub store: Arc<Store>,
+    pub life: Arc<Lifecycle>,
+    config: RwLock<Arc<Config>>,
+    pub mem_locks: memory::Locks,
+    /// 用户名错误时用来校验的哈希，使两种失败耗时相同。
+    dummy_hash: String,
+}
+
+impl AppState {
+    pub fn new(store: Arc<Store>, life: Arc<Lifecycle>, config: Config) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            life,
+            config: RwLock::new(Arc::new(config)),
+            mem_locks: memory::Locks::default(),
+            dummy_hash: auth::dummy_hash(),
+        })
+    }
+
+    pub fn config(&self) -> Arc<Config> {
+        self.config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 重新加载后替换配置。密码哈希变化时删除旧会话。
+    pub fn replace_config(&self, cfg: Config) {
+        let fp = cfg
+            .admin
+            .credentials
+            .as_ref()
+            .map(|c| c.fingerprint.clone());
+        *self.config.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(cfg);
+        let conn = self.store.conn();
+        let res = match fp {
+            Some(fp) => conn.execute("DELETE FROM admin_sessions WHERE password_fp != ?1", [fp]),
+            None => conn.execute("DELETE FROM admin_sessions", []),
+        };
+        if let Err(e) = res {
+            tracing::warn!("清理会话失败：{e}");
+        }
+    }
+}
+
+/// 管理端路由。每个监听器另外通过 `Extension<ListenerInfo>` 注明是否 TLS。
+pub fn router(state: Arc<AppState>) -> Router {
+    let api = Router::new()
+        .route(
+            "/session",
+            get(auth::get_session)
+                .post(auth::login)
+                .delete(auth::logout),
+        )
+        .route("/meta", get(instances::meta))
+        .route("/instances", get(instances::list).post(instances::create))
+        .route(
+            "/instances/{id}",
+            get(instances::detail).patch(instances::patch),
+        )
+        .route("/instances/{id}/operations", post(instances::operate))
+        .route("/operations/{op}", get(instances::operation))
+        .route(
+            "/instances/{id}/prompt-preview",
+            get(instances::prompt_preview),
+        )
+        .route("/instances/{id}/timeline", get(timeline::timeline))
+        .route("/instances/{id}/stream", get(timeline::stream))
+        .route("/instances/{id}/messages", post(timeline::send_message))
+        .route("/instances/{id}/jobs", get(timeline::jobs))
+        .route(
+            "/instances/{id}/jobs/{job}/output",
+            get(timeline::job_output),
+        )
+        .route(
+            "/instances/{id}/jobs/{job}/cancel",
+            post(timeline::cancel_job),
+        )
+        .route("/instances/{id}/memory", get(memory_api::listing))
+        .route("/instances/{id}/memory/snapshot", get(memory_api::snapshot))
+        .route("/instances/{id}/memory/tidy", post(memory_api::tidy))
+        .route(
+            "/instances/{id}/memory/agents",
+            get(memory_api::read_agents).put(memory_api::write_agents),
+        )
+        .route(
+            "/instances/{id}/memory/index",
+            get(memory_api::read_index).put(memory_api::write_index),
+        )
+        .route(
+            "/instances/{id}/memory/entries/{name}",
+            get(memory_api::read_entry)
+                .put(memory_api::write_entry)
+                .delete(memory_api::delete_entry),
+        )
+        .route("/audit", get(audit::list))
+        .fallback(|| async { ApiError::not_found() });
+    Router::new()
+        .nest("/api", api)
+        .fallback(assets::serve)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            guard::guard,
+        ))
+        .with_state(state)
+}
+
+/// 统一的错误响应：`{"error": code, "message": ..., ...}`。
+#[derive(Debug)]
+pub struct ApiError {
+    pub status: StatusCode,
+    pub code: &'static str,
+    pub message: String,
+    pub extra: Option<Value>,
+    pub headers: Vec<(axum::http::HeaderName, String)>,
+}
+
+impl ApiError {
+    pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+            extra: None,
+            headers: Vec::new(),
+        }
+    }
+
+    pub fn with(mut self, extra: Value) -> Self {
+        self.extra = Some(extra);
+        self
+    }
+
+    pub fn bad_request(code: &'static str, message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, code, message)
+    }
+
+    pub fn not_found() -> Self {
+        Self::new(StatusCode::NOT_FOUND, "not_found", "不存在")
+    }
+
+    pub fn conflict(code: &'static str, message: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, code, message)
+    }
+
+    pub fn internal(e: impl std::fmt::Display) -> Self {
+        tracing::error!("内部错误：{e}");
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "服务内部错误",
+        )
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let mut body = json!({"error": self.code, "message": self.message});
+        if let Some(Value::Object(extra)) = self.extra
+            && let Value::Object(b) = &mut body
+        {
+            b.extend(extra);
+        }
+        let mut resp = (self.status, Json(body)).into_response();
+        for (k, v) in self.headers {
+            if let Ok(v) = v.parse() {
+                resp.headers_mut().insert(k, v);
+            }
+        }
+        resp
+    }
+}
+
+impl From<StoreError> for ApiError {
+    fn from(e: StoreError) -> Self {
+        match e {
+            StoreError::NotFound => ApiError::not_found(),
+            StoreError::Conflict(m) => ApiError::conflict("conflict", m),
+            StoreError::Invalid(m) => ApiError::bad_request("invalid", m),
+            other => ApiError::internal(other),
+        }
+    }
+}
+
+impl From<rusqlite::Error> for ApiError {
+    fn from(e: rusqlite::Error) -> Self {
+        ApiError::internal(e)
+    }
+}
+
+pub type ApiResult<T> = Result<T, ApiError>;
+
+/// JSON 请求体。拒绝未知字段和格式错误，统一返回 400。
+pub struct Body<T>(pub T);
+
+impl<S, T> FromRequest<S> for Body<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Json::<T>::from_request(req, state).await {
+            Ok(Json(v)) => Ok(Body(v)),
+            Err(e) => Err(ApiError::bad_request("invalid_body", e.body_text())),
+        }
+    }
+}
+
+/// 在 `listener` 上提供管理端服务。`tls` 为 `None` 时为明文。
+pub async fn serve(
+    listener: std::net::TcpListener,
+    tls: Option<axum_server::tls_rustls::RustlsConfig>,
+    app: Router,
+    handle: axum_server::Handle<SocketAddr>,
+) -> std::io::Result<()> {
+    let local = listener.local_addr()?;
+    listener.set_nonblocking(true)?;
+    let app = app.layer(axum::Extension(ListenerInfo {
+        tls: tls.is_some(),
+        local,
+    }));
+    let svc = app.into_make_service_with_connect_info::<SocketAddr>();
+    match tls {
+        Some(cfg) => {
+            axum_server::from_tcp_rustls(listener, cfg)?
+                .handle(handle)
+                .serve(svc)
+                .await
+        }
+        None => {
+            axum_server::from_tcp(listener)?
+                .handle(handle)
+                .serve(svc)
+                .await
+        }
+    }
+}

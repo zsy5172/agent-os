@@ -2,7 +2,7 @@
 
 [项目首页](../README.md) · [技术文档索引](proposals/README.md) · [文档贡献指南](CONTRIBUTING.md)
 
-下面的交互说明目标体验。已有原型的范围见[实验记录](implementation/gvisor-systrap.md)。
+下面的交互说明目标体验。已有原型的范围见[实验记录](implementation/gvisor-systrap.md)和[管理端后端实现记录](implementation/admin-backend.md)。
 
 ## 管理员看到什么？
 

@@ -1,0 +1,424 @@
+//! 集成测试的公共部分：用模拟驱动和临时数据目录启动一个真实的管理端。
+//! 测试只用合成数据。
+
+#![allow(dead_code)]
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use agent_os::admin::{self, AppState};
+use agent_os::config::Config;
+use agent_os::service;
+use agent_os::supervisor::SimSupervisor;
+use reqwest::header::{HeaderMap, HeaderValue};
+use reqwest::{Method, RequestBuilder, StatusCode};
+use serde_json::{Value, json};
+
+pub const USER: &str = "admin";
+pub const PASSWORD: &str = "synthetic-test-password";
+
+/// 测试共用的密码哈希，只算一次。
+pub fn password_hash() -> &'static str {
+    static H: OnceLock<String> = OnceLock::new();
+    H.get_or_init(|| admin::hash_password(PASSWORD).expect("hash"))
+}
+
+pub fn install_provider() {
+    let _ = rustls::crypto::CryptoProvider::install_default((*agent_os::tls::provider()).clone());
+}
+
+pub struct Opts {
+    pub tls: &'static str,
+    pub credentials: bool,
+    pub sim_echo: bool,
+    pub extra_admin: String,
+}
+
+impl Default for Opts {
+    fn default() -> Self {
+        Self {
+            tls: "off",
+            credentials: true,
+            sim_echo: true,
+            extra_admin: String::new(),
+        }
+    }
+}
+
+pub fn config_text(data_dir: &std::path::Path, o: &Opts) -> String {
+    let creds = if o.credentials {
+        format!(
+            "username = \"{USER}\"\npassword_hash = \"{}\"\n",
+            password_hash()
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        r#"[runtime]
+data_dir = "{dir}"
+driver = "sim"
+sim_echo = {echo}
+stop_timeout_secs = 1
+base_systems = ["debian-13", "alpine-3"]
+
+[[model_connections]]
+name = "demo"
+models = ["demo-model", "demo-model-large"]
+
+[[model_connections]]
+name = "other"
+models = []
+
+[admin]
+listen = "127.0.0.1:0"
+tls = "{tls}"
+{creds}{extra}
+"#,
+        dir = data_dir.display(),
+        echo = o.sim_echo,
+        tls = o.tls,
+        extra = o.extra_admin,
+    )
+}
+
+pub struct Harness {
+    pub dir: Arc<tempfile::TempDir>,
+    pub opts_text: String,
+    pub state: Arc<AppState>,
+    pub sim: Arc<SimSupervisor>,
+    pub addr: SocketAddr,
+    pub base: String,
+    pub origin: String,
+    pub handle: axum_server::Handle<SocketAddr>,
+    pub cert_pem: Option<String>,
+}
+
+impl Harness {
+    pub async fn start() -> Self {
+        Self::with(Opts::default()).await
+    }
+
+    pub async fn with(o: Opts) -> Self {
+        let dir = Arc::new(tempfile::tempdir().expect("tempdir"));
+        let text = config_text(dir.path(), &o);
+        Self::boot(dir, text).await
+    }
+
+    /// 模拟服务重启：停掉当前监听，用同一个数据目录和配置重新启动。
+    pub async fn restart(self) -> Self {
+        self.handle.shutdown();
+        let Harness { dir, opts_text, .. } = self;
+        Self::boot(dir, opts_text).await
+    }
+
+    async fn boot(dir: Arc<tempfile::TempDir>, text: String) -> Self {
+        install_provider();
+        let cfg = Config::parse(&text).expect("config");
+        assert!(
+            cfg.admin.startup_problem.is_none(),
+            "{:?}",
+            cfg.admin.startup_problem
+        );
+        let rt = service::open_runtime(&cfg).expect("runtime");
+        let tls = service::tls_config(&cfg).expect("tls");
+        let cert_pem = tls.as_ref().map(|_| {
+            std::fs::read_to_string(agent_os::tls::SelfSigned::new(dir.path()).cert_path())
+                .expect("cert")
+        });
+        let state = AppState::new(rt.store.clone(), rt.life.clone(), cfg);
+        let listener = service::bind("127.0.0.1:0".parse().unwrap()).expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let handle = axum_server::Handle::new();
+        let app = admin::router(state.clone());
+        let rustls = tls.map(axum_server::tls_rustls::RustlsConfig::from_config);
+        tokio::spawn(admin::serve(listener, rustls, app, handle.clone()));
+        let scheme = if cert_pem.is_some() { "https" } else { "http" };
+        let origin = format!("{scheme}://{addr}");
+        Self {
+            dir,
+            opts_text: text,
+            state,
+            sim: rt.sim.expect("sim"),
+            addr,
+            base: origin.clone(),
+            origin,
+            handle,
+            cert_pem,
+        }
+    }
+
+    pub fn client(&self) -> Client {
+        let b = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .tls_danger_accept_invalid_certs(true)
+            .tls_info(true);
+        Client {
+            http: b.build().expect("client"),
+            base: self.base.clone(),
+            origin: self.origin.clone(),
+            cookie: Mutex::new(None),
+            csrf: Mutex::new(None),
+        }
+    }
+
+    /// 已登录的客户端。
+    pub async fn admin(&self) -> Client {
+        let c = self.client();
+        let r = c.login(USER, PASSWORD).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        c
+    }
+
+    pub fn sim_alive(&self, id: &str) -> bool {
+        use agent_os::supervisor::Supervisor;
+        self.sim.is_alive(id)
+    }
+
+    pub fn workspace(&self, instance: &str) -> std::path::PathBuf {
+        let inst = self.state.store.get_instance(instance).expect("instance");
+        self.dir.path().join("workspaces").join(inst.workspace_id)
+    }
+}
+
+pub struct Resp {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: Value,
+    pub text: String,
+    pub peer_cert: Option<Vec<u8>>,
+}
+
+impl Resp {
+    pub fn code(&self) -> &str {
+        self.body["error"].as_str().unwrap_or("")
+    }
+
+    pub fn header(&self, name: &str) -> Option<String> {
+        self.headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    }
+}
+
+pub struct Client {
+    pub http: reqwest::Client,
+    pub base: String,
+    pub origin: String,
+    pub cookie: Mutex<Option<String>>,
+    pub csrf: Mutex<Option<String>>,
+}
+
+impl Client {
+    /// 带上 Cookie、Origin 与 CSRF 头的请求。
+    pub fn req(&self, method: Method, path: &str) -> RequestBuilder {
+        let mut rb = self
+            .http
+            .request(method.clone(), format!("{}{path}", self.base));
+        if let Some(c) = self.cookie.lock().unwrap().clone() {
+            rb = rb.header("cookie", c);
+        }
+        if !matches!(method, Method::GET | Method::HEAD) {
+            rb = rb.header("origin", self.origin.clone());
+            if let Some(t) = self.csrf.lock().unwrap().clone() {
+                rb = rb.header("x-csrf-token", t);
+            }
+        }
+        rb
+    }
+
+    /// 不带任何自动附加头的请求。
+    pub fn bare(&self, method: Method, path: &str) -> RequestBuilder {
+        self.http.request(method, format!("{}{path}", self.base))
+    }
+
+    pub async fn send(&self, rb: RequestBuilder) -> Resp {
+        let r = rb.send().await.expect("request");
+        let status = r.status();
+        let headers = r.headers().clone();
+        let peer_cert = r
+            .extensions()
+            .get::<reqwest::tls::TlsInfo>()
+            .and_then(|t| t.peer_certificate().map(<[u8]>::to_vec));
+        if let Some(sc) = headers.get("set-cookie").and_then(|v| v.to_str().ok()) {
+            let pair = sc.split(';').next().unwrap_or("").to_string();
+            let mut c = self.cookie.lock().unwrap();
+            if pair.ends_with('=') {
+                *c = None;
+            } else {
+                *c = Some(pair);
+            }
+        }
+        let text = r.text().await.unwrap_or_default();
+        let body = serde_json::from_str(&text).unwrap_or(Value::Null);
+        Resp {
+            status,
+            headers,
+            body,
+            text,
+            peer_cert,
+        }
+    }
+
+    pub async fn get(&self, path: &str) -> Resp {
+        self.send(self.req(Method::GET, path)).await
+    }
+
+    pub async fn post(&self, path: &str, body: Value) -> Resp {
+        self.send(self.req(Method::POST, path).json(&body)).await
+    }
+
+    pub async fn put(&self, path: &str, body: Value, pre: (&str, &str)) -> Resp {
+        self.send(self.req(Method::PUT, path).header(pre.0, pre.1).json(&body))
+            .await
+    }
+
+    pub async fn delete(&self, path: &str, pre: Option<(&str, &str)>) -> Resp {
+        let mut rb = self.req(Method::DELETE, path);
+        if let Some((k, v)) = pre {
+            rb = rb.header(k, v);
+        }
+        self.send(rb).await
+    }
+
+    pub async fn login(&self, user: &str, password: &str) -> Resp {
+        let r = self
+            .send(
+                self.req(Method::POST, "/api/session")
+                    .json(&json!({"username": user, "password": password})),
+            )
+            .await;
+        if let Some(t) = r.body["csrf_token"].as_str() {
+            *self.csrf.lock().unwrap() = Some(t.to_string());
+        }
+        r
+    }
+
+    pub async fn create(&self, name: &str, extra: Value) -> Value {
+        let mut body = json!({"name": name});
+        if let (Value::Object(b), Value::Object(e)) = (&mut body, extra) {
+            b.extend(e);
+        }
+        let r = self.post("/api/instances", body).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+        r.body
+    }
+
+    pub async fn operate(&self, id: &str, key: &str, body: Value) -> Resp {
+        self.send(
+            self.req(Method::POST, &format!("/api/instances/{id}/operations"))
+                .header("idempotency-key", key)
+                .json(&body),
+        )
+        .await
+    }
+
+    /// 等待操作结束，返回最终状态。
+    pub async fn wait_op(&self, op: &str) -> Value {
+        for _ in 0..200 {
+            let r = self.get(&format!("/api/operations/{op}")).await;
+            let phase = r.body["phase"].as_str().unwrap_or("").to_string();
+            if phase == "succeeded" || phase == "failed" {
+                return r.body;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("操作 {op} 没有结束");
+    }
+
+    /// 创建并启动一个实例，返回实例 id。
+    pub async fn running(&self, name: &str) -> String {
+        let v = self.create(name, json!({"start": true})).await;
+        let id = v["id"].as_str().unwrap().to_string();
+        let op = v["operation"]["id"].as_str().unwrap().to_string();
+        let done = self.wait_op(&op).await;
+        assert_eq!(done["phase"], "succeeded", "{done}");
+        id
+    }
+}
+
+pub fn hv(s: &str) -> HeaderValue {
+    HeaderValue::from_str(s).unwrap()
+}
+
+/// 轮询直到条件成立。
+pub async fn eventually<F, Fut>(mut f: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    for _ in 0..200 {
+        if f().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("条件没有在时限内成立");
+}
+
+#[derive(Debug, Clone)]
+pub struct SseEvent {
+    pub event: String,
+    pub id: Option<String>,
+    pub data: Value,
+}
+
+/// 打开事件流，读取直到 `stop` 返回真或超时。
+pub async fn read_sse(
+    rb: RequestBuilder,
+    mut stop: impl FnMut(&[SseEvent]) -> bool,
+) -> (StatusCode, Vec<SseEvent>) {
+    use futures::StreamExt;
+    let resp = rb.send().await.expect("stream");
+    let status = resp.status();
+    let mut events = Vec::new();
+    if !status.is_success() {
+        return (status, events);
+    }
+    let mut stream = resp.bytes_stream();
+    let mut buf = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !stop(&events) {
+        let chunk = match tokio::time::timeout_at(deadline, stream.next()).await {
+            Ok(Some(Ok(c))) => c,
+            _ => break,
+        };
+        buf.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(pos) = buf.find("\n\n") {
+            let block: String = buf.drain(..pos + 2).collect();
+            let mut ev = SseEvent {
+                event: "message".into(),
+                id: None,
+                data: Value::Null,
+            };
+            let mut data = String::new();
+            for line in block.lines() {
+                if let Some(v) = line.strip_prefix("event:") {
+                    ev.event = v.trim().into();
+                } else if let Some(v) = line.strip_prefix("id:") {
+                    ev.id = Some(v.trim().into());
+                } else if let Some(v) = line.strip_prefix("data:") {
+                    data.push_str(v.trim_start());
+                }
+            }
+            if data.is_empty() {
+                continue;
+            }
+            ev.data = serde_json::from_str(&data).unwrap_or(Value::String(data));
+            events.push(ev);
+        }
+    }
+    (status, events)
+}
+
+pub fn terminal(tl: &Value) -> String {
+    tl["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["terminal"].as_str().unwrap_or(""))
+        .collect()
+}

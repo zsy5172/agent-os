@@ -1,0 +1,210 @@
+//! 终端渲染。把一条会话记录转成 02 的终端文字。Runtime 构造模型输入与管理端
+//! “终端”视图使用同一个函数，两者逐字节一致（A40）。
+
+use serde_json::Value;
+
+use crate::store::TimelineRow;
+use crate::util::parse_time;
+
+pub const PROMPT: &str = "root@device:/workspace# ";
+
+/// 转义终端控制字符。换行和制表符保留，其余 C0 显示为 `^X`，DEL 显示为 `^?`，
+/// C1 显示为 `<U+0085>` 形式。ANSI 序列因此以 `^[` 开头原样显示。
+pub fn escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\n' | '\t' => out.push(c),
+            '\u{0}'..='\u{1f}' => {
+                out.push('^');
+                out.push((c as u8 + 0x40) as char);
+            }
+            '\u{7f}' => out.push_str("^?"),
+            '\u{80}'..='\u{9f}' => out.push_str(&format!("<U+{:04X}>", c as u32)),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn push_block(out: &mut String, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    out.push_str(&escape(text));
+    if !text.ends_with('\n') {
+        out.push('\n');
+    }
+}
+
+fn str_of<'a>(v: &'a Value, key: &str) -> &'a str {
+    v.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+fn hhmm(at: &str) -> String {
+    parse_time(at)
+        .map(|t| t.format("%H:%M").to_string())
+        .unwrap_or_else(|| "--:--".into())
+}
+
+/// 渲染一条记录。`message.out` 与 `generation` 不进入终端，返回空串。
+pub fn render(row: &TimelineRow) -> String {
+    let p = &row.payload;
+    let mut out = String::new();
+    match row.kind.as_str() {
+        "message.in" => {
+            let source = str_of(p, "source");
+            let from = str_of(p, "from");
+            let who = if from.contains('@') {
+                escape(from)
+            } else {
+                format!("{}@{}", escape(from), escape(source))
+            };
+            out.push_str(&format!(
+                "Message from {who} on {} at {} ...\n",
+                escape(source),
+                hhmm(&row.at)
+            ));
+            out.push_str(&format!("[id={}]\n", escape(str_of(p, "message_id"))));
+            push_block(&mut out, str_of(p, "body"));
+            out.push_str("EOF\n");
+        }
+        "script" => {
+            out.push_str(PROMPT);
+            let body = str_of(p, "body");
+            out.push_str(&escape(body));
+            if !body.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        "observation" => {
+            push_block(&mut out, str_of(p, "stdout"));
+            push_block(&mut out, str_of(p, "stderr"));
+            let job = p.get("job_id").and_then(Value::as_str);
+            if let Some(total) = p.get("truncated_total").and_then(Value::as_u64) {
+                match job {
+                    Some(j) => out.push_str(&format!(
+                        "[output truncated, {total} bytes total: agent job read {}]\n",
+                        escape(j)
+                    )),
+                    None => out.push_str(&format!("[output truncated, {total} bytes total]\n")),
+                }
+            }
+            if let Some(reason) = p.get("background").and_then(Value::as_str) {
+                out.push_str(&format!(
+                    "[moved to background as job {}: {}]\n",
+                    escape(job.unwrap_or("?")),
+                    escape(reason)
+                ));
+            } else if let Some(code) = p.get("exit").and_then(Value::as_i64) {
+                out.push_str(&format!("[exit {code}]\n"));
+            } else if let Some(sig) = p.get("signal").and_then(Value::as_str) {
+                out.push_str(&format!("[killed by {}]\n", escape(sig)));
+            }
+        }
+        "job" => {
+            let job = escape(str_of(p, "job_id"));
+            match str_of(p, "event") {
+                "started" => out.push_str(&format!("[job {job} started]\n")),
+                "cancelled" => out.push_str(&format!("[job {job} cancelled by admin]\n")),
+                "done" => {
+                    if let Some(code) = p.get("exit").and_then(Value::as_i64) {
+                        out.push_str(&format!("[job {job} done, exit {code}]\n"));
+                    } else if let Some(sig) = p.get("signal").and_then(Value::as_str) {
+                        out.push_str(&format!("[job {job} done, killed by {}]\n", escape(sig)));
+                    } else {
+                        out.push_str(&format!("[job {job} done]\n"));
+                    }
+                }
+                other => out.push_str(&format!("[job {job} {}]\n", escape(other))),
+            }
+        }
+        "system" => match str_of(p, "kind") {
+            "booted" => {
+                let epoch = p.get("epoch").and_then(Value::as_i64).unwrap_or(0);
+                out.push_str(&format!(
+                    "[system booted: epoch {epoch}, reason {}",
+                    escape(str_of(p, "reason"))
+                ));
+                if p.get("skip_boot_script").and_then(Value::as_bool) == Some(true) {
+                    out.push_str(", boot script skipped");
+                }
+                out.push_str("]\n");
+            }
+            "memory.changed" => {
+                out.push_str(&format!(
+                    "[memory changed by admin: {}]\n",
+                    escape(str_of(p, "path"))
+                ));
+            }
+            "compacted" => {
+                out.push_str(&format!("[{}]\n", escape(str_of(p, "text"))));
+            }
+            other => {
+                let text = str_of(p, "text");
+                if text.is_empty() {
+                    out.push_str(&format!("[system {}]\n", escape(other)));
+                } else {
+                    out.push_str(&format!("[system {}: {}]\n", escape(other), escape(text)));
+                }
+            }
+        },
+        _ => {}
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn row(kind: &str, payload: Value) -> TimelineRow {
+        TimelineRow {
+            seq: 1,
+            instance_id: "i".into(),
+            kind: kind.into(),
+            at: "2026-12-15T09:12:03.000Z".into(),
+            payload,
+        }
+    }
+
+    #[test]
+    fn console_message_matches_proposal() {
+        let r = row(
+            "message.in",
+            json!({"message_id":"m42","source":"console","from":"admin","body":"把 /workspace/data 里的 CSV 汇总成日报。"}),
+        );
+        assert_eq!(
+            render(&r),
+            "Message from admin@console on console at 09:12 ...\n[id=m42]\n把 /workspace/data 里的 CSV 汇总成日报。\nEOF\n"
+        );
+    }
+
+    #[test]
+    fn control_characters_escaped() {
+        assert_eq!(
+            escape("a\x1b[31mb\x7f\u{85}\tc\n"),
+            "a^[[31mb^?<U+0085>\tc\n"
+        );
+        assert_eq!(escape("\0"), "^@");
+    }
+
+    #[test]
+    fn observation_and_jobs() {
+        let r = row(
+            "observation",
+            json!({"script_id":"s1","stdout":"12\n","stderr":"","exit":0}),
+        );
+        assert_eq!(render(&r), "12\n[exit 0]\n");
+        let r = row("job", json!({"job_id":"j4","event":"done","exit":0}));
+        assert_eq!(render(&r), "[job j4 done, exit 0]\n");
+        let r = row(
+            "job",
+            json!({"job_id":"j4","event":"cancelled","by_admin":true}),
+        );
+        assert_eq!(render(&r), "[job j4 cancelled by admin]\n");
+        let r = row("message.out", json!({"body":"x"}));
+        assert_eq!(render(&r), "");
+    }
+}

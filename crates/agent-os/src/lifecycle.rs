@@ -1,0 +1,269 @@
+//! 生命周期操作的持久化部分（14、16）：启动原因、代次、启动通知、停止与重建。
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::store::{Instance, Notice, OpConflict, Operation, Store, StoreError};
+use crate::supervisor::{DriverError, StartRequest, Supervisor};
+
+pub const KINDS: &[&str] = &["start", "stop", "restart", "reset", "archive"];
+
+pub struct Lifecycle {
+    pub store: Arc<Store>,
+    pub sup: Arc<dyn Supervisor>,
+    stop_timeout: Duration,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum OpError {
+    #[error("stop_timed_out")]
+    StopTimedOut,
+    #[error("{0}")]
+    Failed(String),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+impl Lifecycle {
+    pub fn new(store: Arc<Store>, sup: Arc<dyn Supervisor>, stop_timeout: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            sup,
+            stop_timeout,
+        })
+    }
+
+    /// 提交操作并在后台执行。返回操作和是否新建。
+    pub fn submit(
+        self: &Arc<Self>,
+        instance: &str,
+        kind: &str,
+        key: &str,
+        params: Value,
+    ) -> Result<(Operation, bool), OpConflict> {
+        let (op, created) = self.store.create_operation(instance, kind, key, &params)?;
+        if created {
+            let this = self.clone();
+            let op2 = op.clone();
+            tokio::spawn(async move { this.run(op2).await });
+        }
+        Ok((op, created))
+    }
+
+    async fn run(&self, op: Operation) {
+        let res = self.execute(&op).await;
+        let _ = match res {
+            Ok(result) => self.store.finish_operation(&op, true, Some(&result), None),
+            Err(e) => {
+                tracing::warn!(op = %op.id, instance = %op.instance_id, "操作失败：{e}");
+                self.store
+                    .finish_operation(&op, false, None, Some(&e.to_string()))
+            }
+        };
+    }
+
+    async fn execute(&self, op: &Operation) -> Result<String, OpError> {
+        let inst = self.store.get_instance(&op.instance_id)?;
+        if inst.archived {
+            return Err(OpError::Failed("实例已归档".into()));
+        }
+        let flag = |k: &str| op.params.get(k).and_then(Value::as_bool).unwrap_or(false);
+        match op.kind.as_str() {
+            "start" => {
+                if self.alive_and_running(&inst) {
+                    return Ok("already_running".into());
+                }
+                self.store.set_operation_phase(op, "starting")?;
+                let reason = if inst.epoch == 0 {
+                    "first_start"
+                } else {
+                    "admin_restart"
+                };
+                self.boot(&inst, reason, inst.epoch == 0, false).await?;
+                Ok("started".into())
+            }
+            "stop" => {
+                self.store.set_operation_phase(op, "stopping")?;
+                self.stop(&inst, flag("force")).await?;
+                Ok("stopped".into())
+            }
+            "restart" => {
+                self.store.set_operation_phase(op, "stopping")?;
+                self.stop(&inst, flag("force")).await?;
+                self.store.set_operation_phase(op, "starting")?;
+                let inst = self.store.get_instance(&inst.id)?;
+                self.boot(&inst, "admin_restart", false, false).await?;
+                Ok("restarted".into())
+            }
+            "reset" => {
+                self.store.set_operation_phase(op, "stopping")?;
+                self.stop_inner(&inst, flag("force"), "resetting").await?;
+                self.store.bump_decision(&inst.id)?;
+                self.store.apply_pending_runtime(&inst.id)?;
+                self.store.set_operation_phase(op, "starting")?;
+                let inst = self.store.get_instance(&inst.id)?;
+                self.boot(&inst, "admin_reset", true, flag("skip_boot_script"))
+                    .await?;
+                Ok("reset".into())
+            }
+            "archive" => {
+                self.store.set_operation_phase(op, "stopping")?;
+                self.stop(&inst, flag("force")).await?;
+                self.store.archive_instance(&inst.id)?;
+                Ok("archived".into())
+            }
+            other => Err(OpError::Failed(format!("未知操作 {other}"))),
+        }
+    }
+
+    fn alive_and_running(&self, inst: &Instance) -> bool {
+        inst.is_running() && self.sup.is_alive(&inst.id)
+    }
+
+    async fn stop(&self, inst: &Instance, force: bool) -> Result<(), OpError> {
+        self.stop_inner(inst, force, "stopping").await?;
+        self.store.set_state(&inst.id, "stopped", None)?;
+        Ok(())
+    }
+
+    /// 保存停机意图、停止派发、停止沙箱并结算作业。
+    async fn stop_inner(&self, inst: &Instance, force: bool, state: &str) -> Result<(), OpError> {
+        self.store.set_enabled(&inst.id, false)?;
+        self.store.bump_decision(&inst.id)?;
+        if !self.sup.is_alive(&inst.id) && !matches!(inst.state.as_str(), "stopping" | "resetting")
+        {
+            if state == "resetting" {
+                self.store.set_state(&inst.id, state, None)?;
+            }
+            self.store.settle_jobs(&inst.id)?;
+            return Ok(());
+        }
+        self.store.set_state(&inst.id, state, None)?;
+        match self.sup.stop(&inst.id, force, self.stop_timeout).await {
+            Ok(()) => {
+                self.store.settle_jobs(&inst.id)?;
+                Ok(())
+            }
+            Err(DriverError::Timeout) => Err(OpError::StopTimedOut),
+            Err(e) => {
+                self.store
+                    .set_state(&inst.id, "error", Some(&e.to_string()))?;
+                Err(OpError::Failed(e.to_string()))
+            }
+        }
+    }
+
+    /// 启动新一代：递增代次，驱动就绪后写入 `system.booted`。
+    async fn boot(
+        &self,
+        inst: &Instance,
+        reason: &str,
+        reset_system: bool,
+        skip_boot_script: bool,
+    ) -> Result<(), OpError> {
+        self.store.set_enabled(&inst.id, true)?;
+        self.store.clear_error(&inst.id)?;
+        let interrupted = self.interrupted_jobs(&inst.id)?;
+        let (epoch, runsc_id) = self.store.begin_boot(&inst.id)?;
+        let req = StartRequest {
+            instance: inst.id.clone(),
+            epoch,
+            runsc_id,
+            workspace: self.store.workspace_path(&inst.workspace_id),
+            runtime: inst.runtime_applied.clone(),
+            reset_system,
+            skip_boot_script,
+        };
+        match self.sup.start(req).await {
+            Ok(info) => {
+                let payload = json!({
+                    "reason": reason,
+                    "system_kept": !reset_system,
+                    "skip_boot_script": skip_boot_script,
+                    "boot_script": info.boot_script,
+                    "interrupted_jobs": interrupted,
+                    "lan_address": info.lan_address,
+                });
+                self.store.finish_boot(&inst.id, epoch, payload)?;
+                Ok(())
+            }
+            Err(e) => {
+                self.store
+                    .set_state(&inst.id, "error", Some(&e.to_string()))?;
+                Err(OpError::Failed(e.to_string()))
+            }
+        }
+    }
+
+    fn interrupted_jobs(&self, id: &str) -> Result<Vec<String>, StoreError> {
+        let inst = self.store.get_instance(id)?;
+        Ok(self
+            .store
+            .list_jobs(id)?
+            .into_iter()
+            .filter(|j| j.epoch == inst.epoch && j.state == "interrupted")
+            .map(|j| j.job_id)
+            .collect())
+    }
+
+    /// 服务启动时核对：中断的操作标为失败，仍启用但驱动报告不存活的实例以
+    /// `host_reboot` 重新启动，停用实例的中间状态复位。
+    pub async fn reconcile(self: &Arc<Self>) -> anyhow::Result<()> {
+        let n = self.store.fail_interrupted_operations()?;
+        if n > 0 {
+            tracing::warn!("{n} 个操作因服务重启中断");
+        }
+        for inst in self.store.list_instances(false)? {
+            if self.sup.is_alive(&inst.id) {
+                continue;
+            }
+            if inst.enabled {
+                self.store.settle_jobs(&inst.id)?;
+                if let Err(e) = self.boot(&inst, "host_reboot", false, false).await {
+                    tracing::warn!(instance = %inst.id, "恢复启动失败：{e}");
+                }
+            } else if inst.state != "stopped" {
+                self.store.set_state(&inst.id, "stopped", None)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 管理员取消作业（16）：经驱动取消，然后写一条不单独唤醒模型的系统事件。
+    pub async fn cancel_job(&self, instance: &str, job_id: &str) -> Result<i64, CancelError> {
+        let job = self.store.get_job(instance, job_id)?;
+        if job.state != "running" {
+            return Err(CancelError::NotRunning);
+        }
+        if !self.sup.is_alive(instance) {
+            return Err(CancelError::InstanceStopped);
+        }
+        self.sup
+            .cancel_job(instance, job_id)
+            .await
+            .map_err(|e| CancelError::Driver(e.to_string()))?;
+        Ok(self.store.cancel_job_by_admin(instance, job_id)?)
+    }
+
+    pub fn wake(&self, instance: &str, inbound: &crate::store::Inbound, source: &str, body: &str) {
+        self.sup.wake(instance, inbound, source, body);
+    }
+
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Notice> {
+        self.store.subscribe()
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CancelError {
+    #[error("作业不在运行")]
+    NotRunning,
+    #[error("实例未运行")]
+    InstanceStopped,
+    #[error("{0}")]
+    Driver(String),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}

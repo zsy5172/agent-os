@@ -1,0 +1,251 @@
+//! `agent-os serve`：打开数据目录与数据库，核对实例，启动管理端并处理信号。
+
+use std::net::SocketAddr;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use axum_server::tls_rustls::RustlsConfig;
+use socket2::{Domain, Protocol, Socket, Type};
+use tokio::signal::unix::{SignalKind, signal};
+
+use crate::admin::{self, AppState};
+use crate::config::{Config, Driver, TlsMode};
+use crate::db;
+use crate::lifecycle::Lifecycle;
+use crate::store::Store;
+use crate::supervisor::{SimSupervisor, Supervisor, UnavailableSupervisor};
+use crate::tls::{self, SelfSigned};
+
+/// 单独绑定一个地址。IPv6 套接字设置 `IPV6_V6ONLY`，使 `0.0.0.0` 与 `[::]` 可以同时监听。
+pub fn bind(addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
+    let s = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    if addr.is_ipv6() {
+        s.set_only_v6(true)?;
+    }
+    s.set_reuse_address(true)?;
+    s.bind(&addr.into())?;
+    s.listen(1024)?;
+    Ok(s.into())
+}
+
+/// 数据目录的进程锁，防止两个服务同时操作同一批实例。
+fn lock_data_dir(dir: &Path) -> Result<std::fs::File> {
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("agent-os.lock"))?;
+    rustix::fs::flock(&f, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        .map_err(|_| anyhow::anyhow!("数据目录 {} 已被另一个 agent-os 进程使用", dir.display()))?;
+    Ok(f)
+}
+
+pub struct Runtime {
+    pub store: Arc<Store>,
+    pub life: Arc<Lifecycle>,
+    pub sim: Option<Arc<SimSupervisor>>,
+}
+
+/// 打开数据库并建立驱动与生命周期。
+pub fn open_runtime(cfg: &Config) -> Result<Runtime> {
+    let data = &cfg.runtime.data_dir;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(data)
+        .with_context(|| format!("无法创建数据目录 {}", data.display()))?;
+    let conn = db::open(&data.join("agent-os.db"))?;
+    let store = Arc::new(Store::new(conn, data));
+    let (sup, sim): (Arc<dyn Supervisor>, _) = match cfg.runtime.driver {
+        Driver::Runsc => (Arc::new(UnavailableSupervisor), None),
+        Driver::Sim => {
+            let s = Arc::new(SimSupervisor::new(&store, cfg.runtime.sim_echo));
+            (s.clone(), Some(s))
+        }
+    };
+    let life = Lifecycle::new(
+        store.clone(),
+        sup,
+        Duration::from_secs(cfg.runtime.stop_timeout_secs),
+    );
+    Ok(Runtime { store, life, sim })
+}
+
+/// 按配置准备 TLS。`Ok(None)` 表示明文。
+pub fn tls_config(cfg: &Config) -> Result<Option<Arc<rustls::ServerConfig>>> {
+    match &cfg.admin.tls {
+        TlsMode::Off => Ok(None),
+        TlsMode::Files { cert, key } => Ok(Some(tls::load_files(cert, key)?)),
+        TlsMode::SelfSigned => {
+            let ss = SelfSigned::new(&cfg.runtime.data_dir);
+            let (cert, key, fresh) = ss.ensure()?;
+            let fp = tls::fingerprint(&cert)?;
+            if fresh {
+                tracing::info!("已生成自签名证书，指纹 {fp}");
+            } else {
+                tracing::info!("管理端证书指纹 {fp}");
+            }
+            Ok(Some(tls::server_config(&cert, &key)?))
+        }
+    }
+}
+
+pub async fn run(config_path: &Path) -> Result<()> {
+    let cfg = Config::load(config_path)?;
+    let _lock = {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&cfg.runtime.data_dir)?;
+        lock_data_dir(&cfg.runtime.data_dir)?
+    };
+    let rt = open_runtime(&cfg)?;
+    if cfg.runtime.driver == Driver::Runsc {
+        tracing::warn!("{}", crate::supervisor::UNAVAILABLE_MESSAGE);
+    }
+    rt.life.reconcile().await?;
+    let state = AppState::new(rt.store.clone(), rt.life.clone(), cfg.clone());
+
+    let mut handles = Vec::new();
+    let mut rustls_cfg: Option<RustlsConfig> = None;
+    if let Some(p) = &cfg.admin.startup_problem {
+        tracing::error!("管理端未启动：{p}。实例照常运行");
+    } else {
+        if let Some(p) = &cfg.admin.credentials_problem {
+            tracing::warn!("管理员账号不可用：{p}");
+        }
+        rustls_cfg = match tls_config(&cfg) {
+            Ok(Some(c)) => Some(RustlsConfig::from_config(c)),
+            Ok(None) => None,
+            Err(e) => {
+                tracing::error!("管理端 TLS 无法使用：{e:#}。管理端未启动");
+                None
+            }
+        };
+        let tls_ok = rustls_cfg.is_some() || cfg.admin.tls == TlsMode::Off;
+        if tls_ok {
+            let app = admin::router(state.clone());
+            for addr in cfg.admin.listen.clone() {
+                match bind(addr) {
+                    Ok(l) => {
+                        tracing::info!(
+                            "管理端监听 {}://{addr}",
+                            if rustls_cfg.is_some() {
+                                "https"
+                            } else {
+                                "http"
+                            }
+                        );
+                        let handle = axum_server::Handle::new();
+                        handles.push(handle.clone());
+                        let app = app.clone();
+                        let t = rustls_cfg.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = admin::serve(l, t, app, handle).await {
+                                tracing::error!("管理端监听 {addr} 停止：{e}");
+                            }
+                        });
+                    }
+                    Err(e) => tracing::warn!("无法监听 {addr}：{e}"),
+                }
+            }
+            if handles.is_empty() {
+                tracing::error!("管理端没有可用的监听地址");
+            }
+        }
+    }
+
+    let mut hup = signal(SignalKind::hangup())?;
+    let mut term = signal(SignalKind::terminate())?;
+    let mut int = signal(SignalKind::interrupt())?;
+    let mut renew = tokio::time::interval(Duration::from_secs(24 * 3600));
+    renew.tick().await;
+    loop {
+        tokio::select! {
+            _ = hup.recv() => reload(config_path, &state, rustls_cfg.as_ref()),
+            _ = renew.tick() => renew_self_signed(&state, rustls_cfg.as_ref()),
+            _ = term.recv() => break,
+            _ = int.recv() => break,
+        }
+    }
+    tracing::info!("正在停止服务");
+    for h in handles {
+        h.graceful_shutdown(Some(Duration::from_secs(10)));
+    }
+    Ok(())
+}
+
+/// `SIGHUP`：重新读取配置。`listen`、`tls` 与 `[runtime]` 的变化需要重启服务。
+fn reload(path: &Path, state: &Arc<AppState>, rustls_cfg: Option<&RustlsConfig>) {
+    let new = match Config::load(path) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!("重新加载配置失败，保留原配置：{e:#}");
+            return;
+        }
+    };
+    let old = state.config();
+    if new.admin.listen != old.admin.listen
+        || new.admin.tls != old.admin.tls
+        || format!("{:?}", new.runtime) != format!("{:?}", old.runtime)
+    {
+        tracing::warn!("listen、tls 或 [runtime] 已修改，需要重启服务才能生效");
+    }
+    if let Some(p) = &new.admin.startup_problem {
+        tracing::error!("新配置的 [admin] 有错误，保留原配置：{p}");
+        return;
+    }
+    let mut merged = new;
+    merged.admin.listen = old.admin.listen.clone();
+    merged.admin.tls = old.admin.tls.clone();
+    merged.runtime = old.runtime.clone();
+    if let (TlsMode::Files { cert, key }, Some(rc)) = (&merged.admin.tls, rustls_cfg) {
+        match tls::load_files(cert, key) {
+            Ok(c) => {
+                rc.reload_from_config(c);
+                tracing::info!("已重新读取证书文件");
+            }
+            Err(e) => tracing::error!("读取证书文件失败，保留旧证书：{e:#}"),
+        }
+    }
+    state.replace_config(merged);
+    tracing::info!("配置已重新加载");
+}
+
+fn renew_self_signed(state: &Arc<AppState>, rustls_cfg: Option<&RustlsConfig>) {
+    let cfg = state.config();
+    let (TlsMode::SelfSigned, Some(rc)) = (&cfg.admin.tls, rustls_cfg) else {
+        return;
+    };
+    let ss = SelfSigned::new(&cfg.runtime.data_dir);
+    if !ss.needs_renewal() {
+        return;
+    }
+    match ss
+        .generate()
+        .and_then(|(c, k)| Ok((tls::fingerprint(&c)?, tls::server_config(&c, &k)?)))
+    {
+        Ok((fp, sc)) => {
+            rc.reload_from_config(sc);
+            tracing::info!("已更换自签名证书，新指纹 {fp}");
+        }
+        Err(e) => tracing::error!("更换自签名证书失败：{e:#}"),
+    }
+}
+
+/// `agent-os admin tls-fingerprint`。
+pub fn print_fingerprint(config_path: &Path) -> Result<()> {
+    let cfg = Config::load(config_path)?;
+    let cert = match &cfg.admin.tls {
+        TlsMode::Off => bail!("tls = \"off\"，管理端不使用证书"),
+        TlsMode::Files { cert, .. } => cert.clone(),
+        TlsMode::SelfSigned => SelfSigned::new(&cfg.runtime.data_dir).cert_path(),
+    };
+    let pem = std::fs::read_to_string(&cert)
+        .with_context(|| format!("无法读取证书 {}（服务首次启动时生成）", cert.display()))?;
+    println!("{}", tls::fingerprint(&pem)?);
+    Ok(())
+}

@@ -1,0 +1,1409 @@
+//! 宿主记录的读写。管理端和（将来的）Runtime 都经过这里写入会话记录，
+//! 写入成功后通过进程内广播通知订阅者。
+
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::broadcast;
+
+use crate::util::{now, random_id};
+
+/// `console` 是每个实例固定的消息入口，不进入可配置路由表。
+pub const CONSOLE: &str = "console";
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("not found")]
+    NotFound,
+    #[error("conflict: {0}")]
+    Conflict(String),
+    #[error("invalid: {0}")]
+    Invalid(String),
+    #[error(transparent)]
+    Db(#[from] rusqlite::Error),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+}
+
+pub type Result<T> = std::result::Result<T, StoreError>;
+
+#[derive(Debug, Clone)]
+pub enum Notice {
+    /// 新的会话记录。
+    Item { instance: String, seq: i64 },
+    /// 已有记录的状态变化，例如出站回执。
+    Update {
+        instance: String,
+        seq: i64,
+        status: String,
+    },
+    /// 实例状态或在途操作变化。
+    State { instance: String },
+}
+
+impl Notice {
+    pub fn instance(&self) -> &str {
+        match self {
+            Notice::Item { instance, .. }
+            | Notice::Update { instance, .. }
+            | Notice::State { instance } => instance,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeSettings {
+    pub base_system: String,
+    pub cpu: f64,
+    pub memory_mb: u64,
+    pub pids: u64,
+    pub network: Network,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Network {
+    Lan,
+    Offline,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Instance {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub archived: bool,
+    pub state: String,
+    pub epoch: i64,
+    pub decision: i64,
+    pub runsc_id: Option<String>,
+    pub workspace_id: String,
+    pub config_rev: i64,
+    pub prompt: String,
+    pub backend: String,
+    pub model_connection: String,
+    pub model: String,
+    pub model_proxy: bool,
+    pub auto_memory: bool,
+    pub routes: Vec<String>,
+    pub runtime_applied: RuntimeSettings,
+    pub runtime_pending: RuntimeSettings,
+    pub last_error: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub started_at: Option<String>,
+    pub last_activity_at: Option<String>,
+    pub archived_at: Option<String>,
+}
+
+impl Instance {
+    pub fn is_running(&self) -> bool {
+        matches!(self.state.as_str(), "waiting" | "thinking" | "executing")
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct NewInstance {
+    pub name: String,
+    pub backend: String,
+    pub model_connection: String,
+    pub model: String,
+    pub model_proxy: bool,
+    pub prompt: String,
+    pub auto_memory: bool,
+    pub routes: Vec<String>,
+    pub runtime: RuntimeSettings,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct InstancePatch {
+    pub name: Option<String>,
+    pub backend: Option<String>,
+    pub model_connection: Option<String>,
+    pub model: Option<String>,
+    pub model_proxy: Option<bool>,
+    pub prompt: Option<String>,
+    pub auto_memory: Option<bool>,
+    pub routes: Option<Vec<String>>,
+    pub runtime: Option<RuntimeSettings>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TimelineRow {
+    pub seq: i64,
+    pub instance_id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub at: String,
+    pub payload: Value,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Inbound {
+    pub message_id: String,
+    pub event_seq: i64,
+    pub timeline_seq: i64,
+    pub duplicate: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Observation {
+    pub script_id: String,
+    pub job_id: Option<String>,
+    pub stdout: String,
+    pub stderr: String,
+    pub exit: Option<i32>,
+    pub signal: Option<String>,
+    /// 输出被截断时的总字节数。
+    pub truncated_total: Option<u64>,
+    /// 前台脚本被转为后台作业时的原因。
+    pub background: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Job {
+    pub job_id: String,
+    pub epoch: i64,
+    pub command: String,
+    pub state: String,
+    pub started_at: String,
+    pub ended_at: Option<String>,
+    pub exit_code: Option<i32>,
+    pub signal: Option<String>,
+    pub restarts: i64,
+    pub cancelled_by_admin: bool,
+}
+
+/// 缺失的输出块区间，含两端。
+pub type Gap = (i64, i64);
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OutputBlock {
+    pub block: i64,
+    pub stream: String,
+    pub data: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Operation {
+    pub id: String,
+    pub instance_id: String,
+    pub kind: String,
+    pub params: Value,
+    pub phase: String,
+    pub result: Option<String>,
+    pub error: Option<String>,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+}
+
+impl Operation {
+    pub fn in_flight(&self) -> bool {
+        !matches!(self.phase.as_str(), "succeeded" | "failed")
+    }
+}
+
+pub struct Store {
+    conn: Mutex<Connection>,
+    hub: broadcast::Sender<Notice>,
+    data_dir: PathBuf,
+}
+
+impl Store {
+    pub fn new(conn: Connection, data_dir: &Path) -> Self {
+        let (hub, _) = broadcast::channel(1024);
+        Self {
+            conn: Mutex::new(conn),
+            hub,
+            data_dir: data_dir.to_path_buf(),
+        }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Notice> {
+        self.hub.subscribe()
+    }
+
+    fn notify(&self, n: Notice) {
+        let _ = self.hub.send(n);
+    }
+
+    pub fn conn(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// 实例工作区在宿主上的目录。
+    pub fn workspace_path(&self, workspace_id: &str) -> PathBuf {
+        self.data_dir.join("workspaces").join(workspace_id)
+    }
+
+    // ---- 实例 ----
+
+    pub fn create_instance(&self, new: NewInstance) -> Result<Instance> {
+        let id = random_id("inst-");
+        let workspace_id = random_id("ws-");
+        let ts = now();
+        let runtime = serde_json::to_string(&new.runtime)?;
+        {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            tx.execute(
+                "INSERT INTO instances (id, state, workspace_id, prompt, config_rev, name, backend,
+                   model_connection, model, model_proxy, auto_memory, runtime_applied, runtime_pending,
+                   created_at, updated_at)
+                 VALUES (?1, 'stopped', ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?11)",
+                params![
+                    id,
+                    workspace_id,
+                    new.prompt,
+                    new.name,
+                    new.backend,
+                    new.model_connection,
+                    new.model,
+                    new.model_proxy,
+                    new.auto_memory,
+                    runtime,
+                    ts
+                ],
+            )?;
+            insert_config_rev(&tx, &id, 1)?;
+            insert_routes(&tx, &id, &new.routes)?;
+            tx.commit()?;
+        }
+        create_private_dir(&self.workspace_path(&workspace_id))?;
+        self.get_instance(&id)
+    }
+
+    pub fn get_instance(&self, id: &str) -> Result<Instance> {
+        let conn = self.conn();
+        load_instance(&conn, id)?.ok_or(StoreError::NotFound)
+    }
+
+    pub fn list_instances(&self, include_archived: bool) -> Result<Vec<Instance>> {
+        let conn = self.conn();
+        let ids: Vec<String> = conn
+            .prepare("SELECT id FROM instances WHERE archived = 0 OR ?1 ORDER BY created_at, id")?
+            .query_map([include_archived], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(i) = load_instance(&conn, &id)? {
+                out.push(i);
+            }
+        }
+        Ok(out)
+    }
+
+    /// 按读取时的 `config_rev` 修改配置。修订号不一致时返回冲突，不覆盖。
+    pub fn update_instance(
+        &self,
+        id: &str,
+        expected_rev: i64,
+        patch: InstancePatch,
+    ) -> Result<Instance> {
+        {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            let cur = load_instance(&tx, id)?.ok_or(StoreError::NotFound)?;
+            if cur.archived {
+                return Err(StoreError::Conflict("instance archived".into()));
+            }
+            if cur.config_rev != expected_rev {
+                return Err(StoreError::Conflict("config_rev".into()));
+            }
+            let mut next = cur.clone();
+            if let Some(v) = patch.name {
+                next.name = v;
+            }
+            if let Some(v) = patch.backend {
+                next.backend = v;
+            }
+            if let Some(v) = patch.model_connection {
+                next.model_connection = v;
+            }
+            if let Some(v) = patch.model {
+                next.model = v;
+            }
+            if let Some(v) = patch.model_proxy {
+                next.model_proxy = v;
+            }
+            if let Some(v) = patch.prompt {
+                next.prompt = v;
+            }
+            if let Some(v) = patch.auto_memory {
+                next.auto_memory = v;
+            }
+            if let Some(v) = patch.runtime {
+                next.runtime_pending = v;
+            }
+            let routes_changed = match &patch.routes {
+                Some(r) => {
+                    let mut a = r.clone();
+                    a.sort();
+                    a != cur.routes
+                }
+                None => false,
+            };
+            let changed = routes_changed
+                || next.name != cur.name
+                || next.backend != cur.backend
+                || next.model_connection != cur.model_connection
+                || next.model != cur.model
+                || next.model_proxy != cur.model_proxy
+                || next.prompt != cur.prompt
+                || next.auto_memory != cur.auto_memory
+                || next.runtime_pending != cur.runtime_pending;
+            if !changed {
+                return Ok(cur);
+            }
+            let rev = cur.config_rev + 1;
+            tx.execute(
+                "UPDATE instances SET name=?2, backend=?3, model_connection=?4, model=?5,
+                   model_proxy=?6, prompt=?7, auto_memory=?8, runtime_pending=?9,
+                   config_rev=?10, updated_at=?11 WHERE id=?1",
+                params![
+                    id,
+                    next.name,
+                    next.backend,
+                    next.model_connection,
+                    next.model,
+                    next.model_proxy,
+                    next.prompt,
+                    next.auto_memory,
+                    serde_json::to_string(&next.runtime_pending)?,
+                    rev,
+                    now()
+                ],
+            )?;
+            insert_config_rev(&tx, id, rev)?;
+            if let Some(routes) = patch.routes {
+                tx.execute("DELETE FROM instance_routes WHERE instance_id=?1", [id])?;
+                insert_routes(&tx, id, &routes)?;
+            }
+            tx.commit()?;
+        }
+        self.notify(Notice::State {
+            instance: id.into(),
+        });
+        self.get_instance(id)
+    }
+
+    pub fn set_state(&self, id: &str, state: &str, last_error: Option<&str>) -> Result<()> {
+        self.conn().execute(
+            "UPDATE instances SET state=?2, last_error=COALESCE(?3, last_error), updated_at=?4 WHERE id=?1",
+            params![id, state, last_error, now()],
+        )?;
+        self.notify(Notice::State {
+            instance: id.into(),
+        });
+        Ok(())
+    }
+
+    pub fn clear_error(&self, id: &str) -> Result<()> {
+        self.conn()
+            .execute("UPDATE instances SET last_error=NULL WHERE id=?1", [id])?;
+        Ok(())
+    }
+
+    pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<()> {
+        self.conn().execute(
+            "UPDATE instances SET enabled=?2, updated_at=?3 WHERE id=?1",
+            params![id, enabled, now()],
+        )?;
+        self.notify(Notice::State {
+            instance: id.into(),
+        });
+        Ok(())
+    }
+
+    /// 分配新一代：递增代次，生成完整 runsc ID，状态置为 `starting`。
+    pub fn begin_boot(&self, id: &str) -> Result<(i64, String)> {
+        let out = {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            let epoch: i64 =
+                tx.query_row("SELECT epoch FROM instances WHERE id=?1", [id], |r| {
+                    r.get(0)
+                })?;
+            let epoch = epoch + 1;
+            let runsc_id = format!("aos-{id}-e{epoch}");
+            tx.execute(
+                "UPDATE instances SET epoch=?2, runsc_id=?3, state='starting', updated_at=?4 WHERE id=?1",
+                params![id, epoch, runsc_id, now()],
+            )?;
+            tx.commit()?;
+            (epoch, runsc_id)
+        };
+        self.notify(Notice::State {
+            instance: id.into(),
+        });
+        Ok(out)
+    }
+
+    /// 新一代就绪：同一事务写入就绪状态与 `system.booted` 事件，见 04 与 14。
+    pub fn finish_boot(&self, id: &str, epoch: i64, boot: Value) -> Result<i64> {
+        let ts = now();
+        let seq = {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            tx.execute(
+                "UPDATE instances SET state='waiting', enabled=1, started_at=?2, last_error=NULL,
+                   last_activity_at=?2, updated_at=?2 WHERE id=?1",
+                params![id, ts],
+            )?;
+            let mut payload = boot;
+            payload["kind"] = json!("booted");
+            payload["epoch"] = json!(epoch);
+            let body = serde_json::to_string(&payload)?;
+            let inserted = tx.execute(
+                "INSERT OR IGNORE INTO events (instance_id, source, external_id, body, sender, at, wake)
+                 VALUES (?1, 'system.booted', ?2, ?3, NULL, ?4, 1)",
+                params![id, epoch.to_string(), body, ts],
+            )?;
+            let seq = if inserted == 1 {
+                insert_timeline(&tx, id, "system", &ts, &payload)?
+            } else {
+                tx.query_row(
+                    "SELECT seq FROM timeline WHERE instance_id=?1 AND type='system'
+                       AND json_extract(payload,'$.kind')='booted' AND json_extract(payload,'$.epoch')=?2",
+                    params![id, epoch],
+                    |r| r.get(0),
+                )?
+            };
+            tx.commit()?;
+            seq
+        };
+        self.notify(Notice::Item {
+            instance: id.into(),
+            seq,
+        });
+        self.notify(Notice::State {
+            instance: id.into(),
+        });
+        Ok(seq)
+    }
+
+    /// 递增决策代号，使迟到的生成结果失效。
+    pub fn bump_decision(&self, id: &str) -> Result<i64> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE instances SET decision = decision + 1 WHERE id=?1",
+            [id],
+        )?;
+        Ok(
+            conn.query_row("SELECT decision FROM instances WHERE id=?1", [id], |r| {
+                r.get(0)
+            })?,
+        )
+    }
+
+    /// 重建系统时采用待应用的运行设置。
+    pub fn apply_pending_runtime(&self, id: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE instances SET runtime_applied = runtime_pending, updated_at=?2 WHERE id=?1",
+            params![id, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn archive_instance(&self, id: &str) -> Result<()> {
+        {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            tx.execute("DELETE FROM instance_routes WHERE instance_id=?1", [id])?;
+            tx.execute(
+                "UPDATE instances SET archived=1, enabled=0, state='stopped', archived_at=?2, updated_at=?2 WHERE id=?1",
+                params![id, now()],
+            )?;
+            tx.commit()?;
+        }
+        self.notify(Notice::State {
+            instance: id.into(),
+        });
+        Ok(())
+    }
+
+    pub fn touch_activity(&self, id: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE instances SET last_activity_at=?2 WHERE id=?1",
+            params![id, now()],
+        )?;
+        Ok(())
+    }
+
+    /// 最近一次启动通知。
+    pub fn last_boot(&self, id: &str) -> Result<Option<TimelineRow>> {
+        let conn = self.conn();
+        Ok(conn
+            .query_row(
+                "SELECT seq, instance_id, type, at, payload FROM timeline WHERE instance_id=?1
+                   AND type='system' AND json_extract(payload,'$.kind')='booted'
+                 ORDER BY seq DESC LIMIT 1",
+                [id],
+                row_to_timeline,
+            )
+            .optional()?)
+    }
+
+    // ---- 消息 ----
+
+    /// 入站来信。按实例、来源和外部 ID 去重，提交后才确认接收（04）。
+    pub fn insert_inbound(
+        &self,
+        instance: &str,
+        source: &str,
+        sender: &str,
+        external_id: &str,
+        body: &str,
+    ) -> Result<Inbound> {
+        let ts = now();
+        let res = {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            let inserted = tx.execute(
+                "INSERT OR IGNORE INTO events (instance_id, source, external_id, body, sender, at, wake)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)",
+                params![instance, source, external_id, body, sender, ts],
+            )?;
+            let event_seq: i64 = tx.query_row(
+                "SELECT seq FROM events WHERE instance_id=?1 AND source=?2 AND external_id=?3",
+                params![instance, source, external_id],
+                |r| r.get(0),
+            )?;
+            let message_id = format!("m{event_seq}");
+            let timeline_seq = if inserted == 1 {
+                let payload = json!({
+                    "message_id": message_id,
+                    "event_seq": event_seq,
+                    "source": source,
+                    "from": sender,
+                    "body": body,
+                });
+                insert_timeline(&tx, instance, "message.in", &ts, &payload)?
+            } else {
+                tx.query_row(
+                    "SELECT seq FROM timeline WHERE instance_id=?1 AND type='message.in'
+                       AND json_extract(payload,'$.event_seq')=?2",
+                    params![instance, event_seq],
+                    |r| r.get(0),
+                )?
+            };
+            tx.commit()?;
+            Inbound {
+                message_id,
+                event_seq,
+                timeline_seq,
+                duplicate: inserted == 0,
+            }
+        };
+        if !res.duplicate {
+            self.notify(Notice::Item {
+                instance: instance.into(),
+                seq: res.timeline_seq,
+            });
+        }
+        Ok(res)
+    }
+
+    /// 出站回复。按原消息的入口路由，`console` 在宿主本地，提交即送达（16）。
+    pub fn record_outbound(
+        &self,
+        instance: &str,
+        kind: &str,
+        reply_to: &str,
+        body: &str,
+    ) -> Result<(String, i64)> {
+        if !matches!(kind, "reply" | "progress" | "ask") {
+            return Err(StoreError::Invalid(format!("outbound kind {kind}")));
+        }
+        let event_seq: i64 = reply_to
+            .strip_prefix('m')
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| StoreError::Invalid(format!("message id {reply_to}")))?;
+        let ts = now();
+        let (out_id, seq) = {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            let route: String = tx
+                .query_row(
+                    "SELECT source FROM events WHERE seq=?1 AND instance_id=?2",
+                    params![event_seq, instance],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or(StoreError::NotFound)?;
+            let status = if route == CONSOLE {
+                "delivered"
+            } else {
+                "queued"
+            };
+            tx.execute(
+                "INSERT INTO outbox (instance_id, kind, reply_to, route, body, status, at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![instance, kind, event_seq, route, body, status, ts],
+            )?;
+            let id = tx.last_insert_rowid();
+            let out_id = format!("r{id}");
+            let payload = json!({
+                "out_id": out_id,
+                "kind": kind,
+                "reply_to": reply_to,
+                "route": route,
+                "body": body,
+            });
+            let seq = insert_timeline(&tx, instance, "message.out", &ts, &payload)?;
+            tx.execute(
+                "UPDATE outbox SET timeline_seq=?2 WHERE id=?1",
+                params![id, seq],
+            )?;
+            tx.commit()?;
+            (out_id, seq)
+        };
+        self.notify(Notice::Item {
+            instance: instance.into(),
+            seq,
+        });
+        Ok((out_id, seq))
+    }
+
+    pub fn set_outbound_status(&self, instance: &str, out_id: &str, status: &str) -> Result<()> {
+        if !matches!(status, "queued" | "delivered" | "unknown") {
+            return Err(StoreError::Invalid(format!("status {status}")));
+        }
+        let id: i64 = out_id
+            .strip_prefix('r')
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| StoreError::Invalid(out_id.into()))?;
+        let seq: Option<i64> = {
+            let conn = self.conn();
+            conn.execute(
+                "UPDATE outbox SET status=?3 WHERE id=?1 AND instance_id=?2",
+                params![id, instance, status],
+            )?;
+            conn.query_row(
+                "SELECT timeline_seq FROM outbox WHERE id=?1 AND instance_id=?2",
+                params![id, instance],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten()
+        };
+        let seq = seq.ok_or(StoreError::NotFound)?;
+        self.notify(Notice::Update {
+            instance: instance.into(),
+            seq,
+            status: status.into(),
+        });
+        Ok(())
+    }
+
+    // ---- 会话记录 ----
+
+    /// 系统事件。`to_model` 为真时同时写入 `events`，模型会在终端里看到；
+    /// `wake` 为假时不单独唤醒模型，随下一批事件交付。
+    pub fn record_system(
+        &self,
+        instance: &str,
+        payload: Value,
+        to_model: bool,
+        wake: bool,
+    ) -> Result<i64> {
+        let ts = now();
+        let seq = {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            if to_model {
+                let kind = payload["kind"].as_str().unwrap_or("event");
+                tx.execute(
+                    "INSERT INTO events (instance_id, source, external_id, body, sender, at, wake)
+                     VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6)",
+                    params![
+                        instance,
+                        format!("system.{kind}"),
+                        random_id("x"),
+                        serde_json::to_string(&payload)?,
+                        ts,
+                        wake
+                    ],
+                )?;
+            }
+            let seq = insert_timeline(&tx, instance, "system", &ts, &payload)?;
+            tx.commit()?;
+            seq
+        };
+        self.notify(Notice::Item {
+            instance: instance.into(),
+            seq,
+        });
+        Ok(seq)
+    }
+
+    pub fn record_generation(&self, instance: &str, payload: Value) -> Result<i64> {
+        self.record_plain(instance, "generation", payload)
+    }
+
+    pub fn record_script(
+        &self,
+        instance: &str,
+        script_id: &str,
+        body: &str,
+        job_id: Option<&str>,
+    ) -> Result<i64> {
+        let ts = now();
+        let seq =
+            {
+                let mut conn = self.conn();
+                let tx = conn.transaction()?;
+                let (epoch, decision): (i64, i64) = tx.query_row(
+                    "SELECT epoch, decision FROM instances WHERE id=?1",
+                    [instance],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                tx.execute(
+                "INSERT INTO scripts (instance_id, id, epoch, decision, body, phase, job_id, at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'dispatching', ?6, ?7)",
+                params![instance, script_id, epoch, decision, body.as_bytes(), job_id, ts],
+            )?;
+                let payload = json!({
+                    "script_id": script_id,
+                    "epoch": epoch,
+                    "decision": decision,
+                    "phase": "dispatching",
+                    "job_id": job_id,
+                    "body": body,
+                });
+                let seq = insert_timeline(&tx, instance, "script", &ts, &payload)?;
+                tx.commit()?;
+                seq
+            };
+        self.notify(Notice::Item {
+            instance: instance.into(),
+            seq,
+        });
+        Ok(seq)
+    }
+
+    pub fn record_observation(&self, instance: &str, obs: &Observation) -> Result<i64> {
+        self.record_plain(instance, "observation", serde_json::to_value(obs)?)
+    }
+
+    fn record_plain(&self, instance: &str, kind: &str, payload: Value) -> Result<i64> {
+        let ts = now();
+        let seq = {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            let seq = insert_timeline(&tx, instance, kind, &ts, &payload)?;
+            tx.commit()?;
+            seq
+        };
+        self.notify(Notice::Item {
+            instance: instance.into(),
+            seq,
+        });
+        Ok(seq)
+    }
+
+    pub fn timeline_page(
+        &self,
+        instance: &str,
+        before: Option<i64>,
+        after: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<TimelineRow>> {
+        let conn = self.conn();
+        let mut rows: Vec<TimelineRow> = if let Some(after) = after {
+            conn.prepare(
+                "SELECT seq, instance_id, type, at, payload FROM timeline
+                 WHERE instance_id=?1 AND seq>?2 ORDER BY seq ASC LIMIT ?3",
+            )?
+            .query_map(params![instance, after, limit], row_to_timeline)?
+            .collect::<rusqlite::Result<_>>()?
+        } else {
+            let mut v: Vec<TimelineRow> = conn
+                .prepare(
+                    "SELECT seq, instance_id, type, at, payload FROM timeline
+                     WHERE instance_id=?1 AND seq<?2 ORDER BY seq DESC LIMIT ?3",
+                )?
+                .query_map(
+                    params![instance, before.unwrap_or(i64::MAX), limit],
+                    row_to_timeline,
+                )?
+                .collect::<rusqlite::Result<_>>()?;
+            v.reverse();
+            v
+        };
+        for row in rows.iter_mut().filter(|r| r.kind == "message.out") {
+            let status: Option<String> = conn
+                .query_row(
+                    "SELECT status FROM outbox WHERE timeline_seq=?1",
+                    [row.seq],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            row.payload["status"] = json!(status);
+        }
+        Ok(rows)
+    }
+
+    pub fn latest_seq(&self, instance: &str) -> Result<i64> {
+        Ok(self.conn().query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM timeline WHERE instance_id=?1",
+            [instance],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// 尚未交付给模型的来信数，用于提示“实例已停止，启动后送达”。
+    pub fn has_message(&self, instance: &str, event_seq: i64) -> Result<bool> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT 1 FROM events WHERE instance_id=?1 AND seq=?2",
+                params![instance, event_seq],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    // ---- 作业 ----
+
+    pub fn start_job(&self, instance: &str, job_id: &str, command: &str) -> Result<i64> {
+        let ts = now();
+        let seq = {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            let epoch: i64 =
+                tx.query_row("SELECT epoch FROM instances WHERE id=?1", [instance], |r| {
+                    r.get(0)
+                })?;
+            tx.execute(
+                "INSERT INTO jobs (instance_id, job_id, epoch, command, state, started_at)
+                 VALUES (?1, ?2, ?3, ?4, 'running', ?5)",
+                params![instance, job_id, epoch, command, ts],
+            )?;
+            let payload = json!({"job_id": job_id, "event": "started", "command": command});
+            let seq = insert_timeline(&tx, instance, "job", &ts, &payload)?;
+            tx.commit()?;
+            seq
+        };
+        self.notify(Notice::Item {
+            instance: instance.into(),
+            seq,
+        });
+        Ok(seq)
+    }
+
+    pub fn finish_job(
+        &self,
+        instance: &str,
+        job_id: &str,
+        exit_code: Option<i32>,
+        signal: Option<&str>,
+    ) -> Result<i64> {
+        let ts = now();
+        let seq = {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            let n = tx.execute(
+                "UPDATE jobs SET state='done', ended_at=?3, exit_code=?4, signal=?5
+                 WHERE instance_id=?1 AND job_id=?2 AND state != 'done'",
+                params![instance, job_id, ts, exit_code, signal],
+            )?;
+            if n == 0 {
+                return Err(StoreError::Conflict("job not running".into()));
+            }
+            let payload =
+                json!({"job_id": job_id, "event": "done", "exit": exit_code, "signal": signal});
+            let seq = insert_timeline(&tx, instance, "job", &ts, &payload)?;
+            tx.commit()?;
+            seq
+        };
+        self.notify(Notice::Item {
+            instance: instance.into(),
+            seq,
+        });
+        Ok(seq)
+    }
+
+    /// 管理员取消作业：记录作业终态，写一条不单独唤醒模型的系统事件（16、A39）。
+    pub fn cancel_job_by_admin(&self, instance: &str, job_id: &str) -> Result<i64> {
+        let ts = now();
+        let seq = {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            let n = tx.execute(
+                "UPDATE jobs SET state='done', ended_at=?3, signal='cancelled', cancelled_by_admin=1
+                 WHERE instance_id=?1 AND job_id=?2 AND state != 'done'",
+                params![instance, job_id, ts],
+            )?;
+            if n == 0 {
+                return Err(StoreError::Conflict("job not running".into()));
+            }
+            let payload = json!({"job_id": job_id, "event": "cancelled", "by_admin": true});
+            tx.execute(
+                "INSERT INTO events (instance_id, source, external_id, body, sender, at, wake)
+                 VALUES (?1, 'system.job_cancelled', ?2, ?3, NULL, ?4, 0)",
+                params![instance, job_id, serde_json::to_string(&payload)?, ts],
+            )?;
+            let seq = insert_timeline(&tx, instance, "job", &ts, &payload)?;
+            tx.commit()?;
+            seq
+        };
+        self.notify(Notice::Item {
+            instance: instance.into(),
+            seq,
+        });
+        Ok(seq)
+    }
+
+    /// 停机后结算：本代仍标为运行中的作业记为中断，返回作业号（14）。
+    pub fn settle_jobs(&self, instance: &str) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let ids: Vec<String> = conn
+            .prepare(
+                "SELECT job_id FROM jobs WHERE instance_id=?1 AND state='running' ORDER BY job_id",
+            )?
+            .query_map([instance], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        conn.execute(
+            "UPDATE jobs SET state='interrupted', ended_at=?2 WHERE instance_id=?1 AND state='running'",
+            params![instance, now()],
+        )?;
+        Ok(ids)
+    }
+
+    pub fn list_jobs(&self, instance: &str) -> Result<Vec<Job>> {
+        let conn = self.conn();
+        let v = conn
+            .prepare(
+                "SELECT job_id, epoch, command, state, started_at, ended_at, exit_code, signal,
+                   restarts, cancelled_by_admin FROM jobs WHERE instance_id=?1
+                 ORDER BY started_at DESC, job_id DESC",
+            )?
+            .query_map([instance], row_to_job)?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(v)
+    }
+
+    pub fn get_job(&self, instance: &str, job_id: &str) -> Result<Job> {
+        self.conn()
+            .query_row(
+                "SELECT job_id, epoch, command, state, started_at, ended_at, exit_code, signal,
+                   restarts, cancelled_by_admin FROM jobs WHERE instance_id=?1 AND job_id=?2",
+                params![instance, job_id],
+                row_to_job,
+            )
+            .optional()?
+            .ok_or(StoreError::NotFound)
+    }
+
+    pub fn append_job_output(
+        &self,
+        instance: &str,
+        job_id: &str,
+        block: i64,
+        stream: &str,
+        data: &[u8],
+    ) -> Result<()> {
+        self.conn().execute(
+            "INSERT OR IGNORE INTO job_output (instance_id, job_id, block, stream, data)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![instance, job_id, block, stream, data],
+        )?;
+        Ok(())
+    }
+
+    pub fn add_job_output_gap(
+        &self,
+        instance: &str,
+        job_id: &str,
+        from: i64,
+        to: i64,
+    ) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO job_output_gaps (instance_id, job_id, from_block, to_block) VALUES (?1, ?2, ?3, ?4)",
+            params![instance, job_id, from, to],
+        )?;
+        Ok(())
+    }
+
+    pub fn job_output(
+        &self,
+        instance: &str,
+        job_id: &str,
+        after: i64,
+        limit: i64,
+    ) -> Result<(Vec<OutputBlock>, Vec<Gap>)> {
+        let conn = self.conn();
+        let blocks = conn
+            .prepare(
+                "SELECT block, stream, data FROM job_output WHERE instance_id=?1 AND job_id=?2
+                   AND block>?3 ORDER BY block LIMIT ?4",
+            )?
+            .query_map(params![instance, job_id, after, limit], |r| {
+                let data: Vec<u8> = r.get(2)?;
+                Ok(OutputBlock {
+                    block: r.get(0)?,
+                    stream: r.get(1)?,
+                    data: String::from_utf8_lossy(&data).into_owned(),
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let gaps = conn
+            .prepare(
+                "SELECT from_block, to_block FROM job_output_gaps WHERE instance_id=?1 AND job_id=?2
+                 ORDER BY from_block",
+            )?
+            .query_map(params![instance, job_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok((blocks, gaps))
+    }
+
+    // ---- 操作 ----
+
+    /// 新建生命周期操作。同一幂等键返回原操作；同一实例已有在途操作时返回
+    /// `Err(Conflict)` 与在途操作。
+    pub fn create_operation(
+        &self,
+        instance: &str,
+        kind: &str,
+        key: &str,
+        params_json: &Value,
+    ) -> std::result::Result<(Operation, bool), OpConflict> {
+        let mut conn = self.conn();
+        let tx = conn.transaction().map_err(OpConflict::db)?;
+        if let Some(op) = tx
+            .query_row(
+                "SELECT id, instance_id, kind, params, phase, result, error, started_at, finished_at
+                 FROM operations WHERE instance_id=?1 AND idempotency_key=?2",
+                params![instance, key],
+                row_to_op,
+            )
+            .optional()
+            .map_err(OpConflict::db)?
+        {
+            return Ok((op, false));
+        }
+        if let Some(op) = tx
+            .query_row(
+                "SELECT id, instance_id, kind, params, phase, result, error, started_at, finished_at
+                 FROM operations WHERE instance_id=?1 AND phase NOT IN ('succeeded','failed')
+                 ORDER BY started_at DESC LIMIT 1",
+                [instance],
+                row_to_op,
+            )
+            .optional()
+            .map_err(OpConflict::db)?
+        {
+            return Err(OpConflict::InFlight(Box::new(op)));
+        }
+        let id = random_id("op-");
+        let ts = now();
+        tx.execute(
+            "INSERT INTO operations (id, instance_id, kind, idempotency_key, params, phase, started_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6)",
+            params![id, instance, kind, key, params_json.to_string(), ts],
+        )
+        .map_err(OpConflict::db)?;
+        tx.commit().map_err(OpConflict::db)?;
+        drop(conn);
+        let op = self.get_operation(&id).map_err(OpConflict::Store)?;
+        self.notify(Notice::State {
+            instance: instance.into(),
+        });
+        Ok((op, true))
+    }
+
+    pub fn get_operation(&self, id: &str) -> Result<Operation> {
+        self.conn()
+            .query_row(
+                "SELECT id, instance_id, kind, params, phase, result, error, started_at, finished_at
+                 FROM operations WHERE id=?1",
+                [id],
+                row_to_op,
+            )
+            .optional()?
+            .ok_or(StoreError::NotFound)
+    }
+
+    pub fn current_operation(&self, instance: &str) -> Result<Option<Operation>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT id, instance_id, kind, params, phase, result, error, started_at, finished_at
+                 FROM operations WHERE instance_id=?1 AND phase NOT IN ('succeeded','failed')
+                 ORDER BY started_at DESC LIMIT 1",
+                [instance],
+                row_to_op,
+            )
+            .optional()?)
+    }
+
+    pub fn recent_operations(&self, instance: &str, limit: i64) -> Result<Vec<Operation>> {
+        let conn = self.conn();
+        let v = conn
+            .prepare(
+                "SELECT id, instance_id, kind, params, phase, result, error, started_at, finished_at
+                 FROM operations WHERE instance_id=?1 ORDER BY started_at DESC LIMIT ?2",
+            )?
+            .query_map(params![instance, limit], row_to_op)?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(v)
+    }
+
+    pub fn set_operation_phase(&self, op: &Operation, phase: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE operations SET phase=?2 WHERE id=?1",
+            params![op.id, phase],
+        )?;
+        self.notify(Notice::State {
+            instance: op.instance_id.clone(),
+        });
+        Ok(())
+    }
+
+    pub fn finish_operation(
+        &self,
+        op: &Operation,
+        ok: bool,
+        result: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<()> {
+        self.conn().execute(
+            "UPDATE operations SET phase=?2, result=?3, error=?4, finished_at=?5 WHERE id=?1",
+            params![
+                op.id,
+                if ok { "succeeded" } else { "failed" },
+                result,
+                error,
+                now()
+            ],
+        )?;
+        self.notify(Notice::State {
+            instance: op.instance_id.clone(),
+        });
+        Ok(())
+    }
+
+    /// 服务启动时，上一次进程留下的在途操作无法继续，标为失败。
+    pub fn fail_interrupted_operations(&self) -> Result<usize> {
+        Ok(self.conn().execute(
+            "UPDATE operations SET phase='failed', error='服务重启，操作中断', finished_at=?1
+             WHERE phase NOT IN ('succeeded','failed')",
+            [now()],
+        )?)
+    }
+
+    // ---- 记忆快照 ----
+
+    pub fn save_memory_snapshot(&self, instance: &str, digest: &str, content: &str) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO memory_snapshots (instance_id, digest, content, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![instance, digest, content, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn latest_memory_snapshot(
+        &self,
+        instance: &str,
+    ) -> Result<Option<(String, String, String)>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT digest, content, created_at FROM memory_snapshots WHERE instance_id=?1
+                 ORDER BY id DESC LIMIT 1",
+                [instance],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?)
+    }
+}
+
+#[derive(Debug)]
+pub enum OpConflict {
+    InFlight(Box<Operation>),
+    Store(StoreError),
+}
+
+impl OpConflict {
+    fn db(e: rusqlite::Error) -> Self {
+        OpConflict::Store(StoreError::Db(e))
+    }
+}
+
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+}
+
+fn insert_timeline(
+    tx: &rusqlite::Transaction<'_>,
+    instance: &str,
+    kind: &str,
+    at: &str,
+    payload: &Value,
+) -> rusqlite::Result<i64> {
+    tx.execute(
+        "INSERT INTO timeline (instance_id, type, at, payload) VALUES (?1, ?2, ?3, ?4)",
+        params![instance, kind, at, payload.to_string()],
+    )?;
+    tx.execute(
+        "UPDATE instances SET last_activity_at=?2 WHERE id=?1",
+        params![instance, at],
+    )?;
+    Ok(tx.last_insert_rowid())
+}
+
+fn insert_config_rev(tx: &rusqlite::Transaction<'_>, id: &str, rev: i64) -> Result<()> {
+    tx.execute(
+        "INSERT INTO instance_configs (instance_id, rev, prompt, backend, model_connection, model,
+           model_proxy, auto_memory, created_at)
+         SELECT id, ?2, prompt, backend, model_connection, model, model_proxy, auto_memory, ?3
+         FROM instances WHERE id=?1",
+        params![id, rev, now()],
+    )?;
+    Ok(())
+}
+
+fn insert_routes(tx: &rusqlite::Transaction<'_>, id: &str, routes: &[String]) -> Result<()> {
+    for r in routes {
+        if r == CONSOLE {
+            return Err(StoreError::Invalid("console 是保留入口".into()));
+        }
+        let res = tx.execute(
+            "INSERT INTO instance_routes (route, instance_id) VALUES (?1, ?2)",
+            params![r, id],
+        );
+        match res {
+            Ok(_) => {}
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                return Err(StoreError::Conflict(format!("route {r}")));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+fn load_instance(conn: &Connection, id: &str) -> Result<Option<Instance>> {
+    let row = conn
+        .query_row(
+            "SELECT id, name, enabled, archived, state, epoch, decision, runsc_id, workspace_id,
+               config_rev, prompt, backend, model_connection, model, model_proxy, auto_memory,
+               runtime_applied, runtime_pending, last_error, created_at, updated_at, started_at,
+               last_activity_at, archived_at
+             FROM instances WHERE id=?1",
+            [id],
+            |r| {
+                Ok((
+                    Instance {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        enabled: r.get(2)?,
+                        archived: r.get(3)?,
+                        state: r.get(4)?,
+                        epoch: r.get(5)?,
+                        decision: r.get(6)?,
+                        runsc_id: r.get(7)?,
+                        workspace_id: r.get(8)?,
+                        config_rev: r.get(9)?,
+                        prompt: r.get(10)?,
+                        backend: r.get(11)?,
+                        model_connection: r.get(12)?,
+                        model: r.get(13)?,
+                        model_proxy: r.get(14)?,
+                        auto_memory: r.get(15)?,
+                        routes: Vec::new(),
+                        runtime_applied: placeholder_runtime(),
+                        runtime_pending: placeholder_runtime(),
+                        last_error: r.get(18)?,
+                        created_at: r.get(19)?,
+                        updated_at: r.get(20)?,
+                        started_at: r.get(21)?,
+                        last_activity_at: r.get(22)?,
+                        archived_at: r.get(23)?,
+                    },
+                    r.get::<_, String>(16)?,
+                    r.get::<_, String>(17)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((mut inst, applied, pending)) = row else {
+        return Ok(None);
+    };
+    inst.runtime_applied = serde_json::from_str(&applied)?;
+    inst.runtime_pending = serde_json::from_str(&pending)?;
+    inst.routes = conn
+        .prepare("SELECT route FROM instance_routes WHERE instance_id=?1 ORDER BY route")?
+        .query_map([id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(Some(inst))
+}
+
+fn placeholder_runtime() -> RuntimeSettings {
+    RuntimeSettings {
+        base_system: String::new(),
+        cpu: 0.0,
+        memory_mb: 0,
+        pids: 0,
+        network: Network::Offline,
+    }
+}
+
+fn row_to_timeline(r: &rusqlite::Row<'_>) -> rusqlite::Result<TimelineRow> {
+    let payload: String = r.get(4)?;
+    Ok(TimelineRow {
+        seq: r.get(0)?,
+        instance_id: r.get(1)?,
+        kind: r.get(2)?,
+        at: r.get(3)?,
+        payload: serde_json::from_str(&payload).unwrap_or(Value::Null),
+    })
+}
+
+fn row_to_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
+    Ok(Job {
+        job_id: r.get(0)?,
+        epoch: r.get(1)?,
+        command: r.get(2)?,
+        state: r.get(3)?,
+        started_at: r.get(4)?,
+        ended_at: r.get(5)?,
+        exit_code: r.get(6)?,
+        signal: r.get(7)?,
+        restarts: r.get(8)?,
+        cancelled_by_admin: r.get(9)?,
+    })
+}
+
+fn row_to_op(r: &rusqlite::Row<'_>) -> rusqlite::Result<Operation> {
+    let params: String = r.get(3)?;
+    Ok(Operation {
+        id: r.get(0)?,
+        instance_id: r.get(1)?,
+        kind: r.get(2)?,
+        params: serde_json::from_str(&params).unwrap_or(Value::Null),
+        phase: r.get(4)?,
+        result: r.get(5)?,
+        error: r.get(6)?,
+        started_at: r.get(7)?,
+        finished_at: r.get(8)?,
+    })
+}

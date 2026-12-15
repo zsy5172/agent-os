@@ -1,0 +1,91 @@
+use std::io::BufRead;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+
+use agent_os::config::DEFAULT_CONFIG_PATH;
+
+#[derive(Parser)]
+#[command(name = "agent-os", version, about = "Agent OS 宿主服务")]
+struct Cli {
+    /// 配置文件路径
+    #[arg(long, global = true, default_value = DEFAULT_CONFIG_PATH)]
+    config: PathBuf,
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// 运行宿主服务（默认）
+    Serve,
+    /// 管理端工具
+    Admin {
+        #[command(subcommand)]
+        cmd: AdminCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum AdminCmd {
+    /// 生成管理员密码的 Argon2id 哈希，写入配置文件的 password_hash
+    HashPassword {
+        /// 从标准输入读取一行密码，不回显提示，用于脚本
+        #[arg(long)]
+        stdin: bool,
+    },
+    /// 显示管理端证书的 SHA-256 指纹
+    TlsFingerprint,
+}
+
+fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+    let cli = Cli::parse();
+    let res = match cli.cmd.unwrap_or(Cmd::Serve) {
+        Cmd::Serve => serve(cli.config),
+        Cmd::Admin {
+            cmd: AdminCmd::HashPassword { stdin },
+        } => hash_password(stdin),
+        Cmd::Admin {
+            cmd: AdminCmd::TlsFingerprint,
+        } => agent_os::service::print_fingerprint(&cli.config),
+    };
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("错误：{e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn serve(config: PathBuf) -> anyhow::Result<()> {
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(agent_os::service::run(&config))
+}
+
+fn hash_password(stdin: bool) -> anyhow::Result<()> {
+    let password = if stdin {
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        line.trim_end_matches(['\n', '\r']).to_string()
+    } else {
+        let a = rpassword::prompt_password("新密码：")?;
+        let b = rpassword::prompt_password("再输入一次：")?;
+        if a != b {
+            anyhow::bail!("两次输入不一致");
+        }
+        a
+    };
+    if password.is_empty() {
+        anyhow::bail!("密码不能为空");
+    }
+    println!("{}", agent_os::admin::hash_password(&password)?);
+    Ok(())
+}
