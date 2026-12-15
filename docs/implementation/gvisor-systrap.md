@@ -38,7 +38,7 @@ status_reviewed: 2026-12-15
 2. 记录 `beta` 的子容器 ID，销毁并重建 `alpha`。新 `alpha` 的 `/tmp` 标记消失，Docker 容器清单为空，工作区仍读到 `alpha`。
 3. `beta` 的子容器 ID 保持不变，再次执行 `docker exec` 仍读到 `beta`。未测量重建期间的请求延迟或连续可用性。
 
-组合测试通过外层 Docker 调用 runsc，并为系统容器配置了额外的 capabilities、可写的私有 cgroup 和 `seccomp=unconfined`。这些设置仅用于一次性兼容性实验。普通环境不会自动得到这些权限，单独安装 Docker 软件包未必能够复现实验结果。
+组合测试通过外层 Docker 调用 runsc，并为系统容器配置了额外的 capabilities、可写的私有 cgroup 和 `seccomp=unconfined`。这些设置仅用于一次性兼容性实验。产品模板的默认能力集见 [05](../proposals/05-root-and-gateway.md)，单独安装 Docker 软件包未必能够复现实验结果。
 
 ## 重现与失败样本
 
@@ -55,4 +55,4 @@ status_reviewed: 2026-12-15
 
 主线由宿主 Rust 服务直接调用 runsc。Docker 不作为宿主依赖，也不随系统归档交付。嵌套 Docker 的测试结果不构成产品支持承诺或发布条件。
 
-主线探针使用 BusyBox sh 和只读根。可写根目录跨停启保留、完整 Bash 传输、CLI 双向流、`agent reset`、资源限额和联网仍需单独验证。详见 [12](../proposals/12-implementation-plan.md) 和 [14](../proposals/14-sandboxes.md)。
+主线探针使用 BusyBox sh 和只读根。可写根目录跨停启保留、完整 Bash 传输、经宿主 socket（`--host-uds=open`）的双向通信、`agent reset`、资源限额和联网仍需单独验证。详见 [12](../proposals/12-implementation-plan.md) 和 [14](../proposals/14-sandboxes.md)。
