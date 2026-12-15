@@ -3,9 +3,11 @@
 set -eu
 test "$(cat /proc/1/comm)" = systemd
 systemctl --version | head -1
+runc --version | head -1
 systemctl start docker
 systemctl is-active docker
 docker version --format 'inner docker {{.Server.Version}}'
+docker info --format "cgroup={{.CgroupDriver}} storage={{.Driver}}"
 mkdir /tmp/build
 cd /tmp/build
 cp /bin/busybox .

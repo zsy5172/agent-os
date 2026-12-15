@@ -35,6 +35,7 @@ jobs:
           cd "$RUNNER_TEMP/gv"
           python3 "$GITHUB_WORKSPACE/tests/gvisor/prepare.py" "$(command -v busybox)"
           sudo touch /host-only
+          sudo chown root:root lab-a/data lab-b/data
           sudo env "PATH=$PWD:$PATH" timeout 120 ./probe
       - name: Test Debian systemd and nested Docker offline
         if: always() && !cancelled()
