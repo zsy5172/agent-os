@@ -65,7 +65,10 @@ pub fn item_json(row: &TimelineRow) -> Value {
                 v["display_truncated"] = json!(true);
             }
         }
-        let t = row.payload.get("truncated_total").is_some();
+        let t = row
+            .payload
+            .get("truncated_total")
+            .is_some_and(|v| !v.is_null());
         v["truncated"] = json!(t);
     }
     v["terminal"] = json!(terminal);

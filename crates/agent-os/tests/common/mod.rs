@@ -33,6 +33,10 @@ pub struct Opts {
     pub credentials: bool,
     pub sim_echo: bool,
     pub extra_admin: String,
+    /// 用进程启动器（真实的 init、bridge 和 bash，不隔离）代替模拟驱动，并启动模型循环。
+    pub process: bool,
+    /// 追加到配置末尾的内容，例如模型连接。
+    pub extra: String,
 }
 
 impl Default for Opts {
@@ -42,6 +46,8 @@ impl Default for Opts {
             credentials: true,
             sim_echo: true,
             extra_admin: String::new(),
+            process: false,
+            extra: String::new(),
         }
     }
 }
@@ -61,6 +67,7 @@ data_dir = "{dir}"
 driver = "sim"
 sim_echo = {echo}
 stop_timeout_secs = 1
+message_grace_secs = 1
 base_systems = ["debian-13", "alpine-3"]
 
 [[model_connections]]
@@ -71,6 +78,7 @@ models = ["demo-model", "demo-model-large"]
 name = "other"
 models = []
 
+{more}
 [admin]
 listen = "127.0.0.1:0"
 tls = "{tls}"
@@ -80,6 +88,7 @@ tls = "{tls}"
         echo = o.sim_echo,
         tls = o.tls,
         extra = o.extra_admin,
+        more = o.extra,
     )
 }
 
@@ -87,7 +96,8 @@ pub struct Harness {
     pub dir: Arc<tempfile::TempDir>,
     pub opts_text: String,
     pub state: Arc<AppState>,
-    pub sim: Arc<SimSupervisor>,
+    pub sim: Option<Arc<SimSupervisor>>,
+    pub process: bool,
     pub addr: SocketAddr,
     pub base: String,
     pub origin: String,
@@ -103,17 +113,22 @@ impl Harness {
     pub async fn with(o: Opts) -> Self {
         let dir = Arc::new(tempfile::tempdir().expect("tempdir"));
         let text = config_text(dir.path(), &o);
-        Self::boot(dir, text).await
+        Self::boot(dir, text, o.process).await
     }
 
     /// 模拟服务重启：停掉当前监听，用同一个数据目录和配置重新启动。
     pub async fn restart(self) -> Self {
         self.handle.shutdown();
-        let Harness { dir, opts_text, .. } = self;
-        Self::boot(dir, opts_text).await
+        let Harness {
+            dir,
+            opts_text,
+            process,
+            ..
+        } = self;
+        Self::boot(dir, opts_text, process).await
     }
 
-    async fn boot(dir: Arc<tempfile::TempDir>, text: String) -> Self {
+    async fn boot(dir: Arc<tempfile::TempDir>, text: String, process: bool) -> Self {
         install_provider();
         let cfg = Config::parse(&text).expect("config");
         assert!(
@@ -121,7 +136,18 @@ impl Harness {
             "{:?}",
             cfg.admin.startup_problem
         );
-        let rt = service::open_runtime(&cfg).expect("runtime");
+        let rt = if process {
+            let l = agent_os::supervisor::launcher::ProcessLauncher::new(
+                std::path::Path::new(env!("CARGO_BIN_EXE_agent")),
+                std::path::Path::new("/bin/bash"),
+                dir.path(),
+            );
+            let rt = service::open_runtime_with(&cfg, Some(Arc::new(l))).expect("runtime");
+            rt.manager.spawn();
+            rt
+        } else {
+            service::open_runtime(&cfg).expect("runtime")
+        };
         let tls = service::tls_config(&cfg).expect("tls");
         let cert_pem = tls.as_ref().map(|_| {
             std::fs::read_to_string(agent_os::tls::SelfSigned::new(dir.path()).cert_path())
@@ -140,7 +166,8 @@ impl Harness {
             dir,
             opts_text: text,
             state,
-            sim: rt.sim.expect("sim"),
+            sim: rt.sim.clone(),
+            process,
             addr,
             base: origin.clone(),
             origin,
@@ -174,7 +201,11 @@ impl Harness {
 
     pub fn sim_alive(&self, id: &str) -> bool {
         use agent_os::supervisor::Supervisor;
-        self.sim.is_alive(id)
+        self.sim().is_alive(id)
+    }
+
+    pub fn sim(&self) -> &Arc<SimSupervisor> {
+        self.sim.as_ref().expect("sim")
     }
 
     pub fn workspace(&self, instance: &str) -> std::path::PathBuf {
@@ -345,12 +376,21 @@ pub fn hv(s: &str) -> HeaderValue {
 }
 
 /// 轮询直到条件成立。
-pub async fn eventually<F, Fut>(mut f: F)
+pub async fn eventually<F, Fut>(f: F)
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
-    for _ in 0..200 {
+    eventually_for(Duration::from_secs(5), f).await
+}
+
+/// 同 [`eventually`]，时限自定。
+pub async fn eventually_for<F, Fut>(limit: Duration, mut f: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    for _ in 0..(limit.as_millis() / 25).max(1) {
         if f().await {
             return;
         }

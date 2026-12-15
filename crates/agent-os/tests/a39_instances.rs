@@ -192,7 +192,7 @@ async fn operations_are_idempotent_and_conflict_while_in_flight() {
         .await;
     assert_eq!(r.code(), "idempotency_key_required");
 
-    h.sim.hang_on_stop(&id, true);
+    h.sim().hang_on_stop(&id, true);
     let a = c.operate(&id, "k-1", json!({"kind": "stop"})).await;
     assert_eq!(a.status, StatusCode::ACCEPTED);
     let again = c.operate(&id, "k-1", json!({"kind": "stop"})).await;
@@ -372,7 +372,7 @@ async fn restart_after_host_reboot_uses_host_reboot_reason() {
     let c = h.admin().await;
     let id = c.running("reboot").await;
     // 模拟宿主机重启：驱动里的实例消失，数据库仍记着启用。
-    h.sim.forget(&id);
+    h.sim().forget(&id);
     h.state.life.reconcile().await.unwrap();
     let d = c.get(&format!("/api/instances/{id}")).await.body;
     assert_eq!(d["last_boot"]["boot"]["reason"], "host_reboot");

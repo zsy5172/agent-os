@@ -127,6 +127,13 @@ impl Launcher for ProcessLauncher {
         let gen_dir = run.join(format!("e{}", req.epoch));
         std::fs::create_dir_all(&gen_dir).map_err(|e| DriverError::Failed(e.to_string()))?;
         std::fs::create_dir_all(&req.workspace).map_err(|e| DriverError::Failed(e.to_string()))?;
+        // 脚本里的 `agent` 指向本启动器使用的同一个二进制。
+        let bin_dir = self
+            .agent
+            .parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let path = format!("{bin_dir}:/usr/local/bin:/usr/bin:/bin");
         let mut cmd = Command::new(&self.agent);
         cmd.arg("init")
             .args(["--instance", &req.instance])
@@ -137,7 +144,7 @@ impl Launcher for ProcessLauncher {
             .arg(&req.workspace)
             .arg("--bash")
             .arg(&self.bash)
-            .args(["--path", "/usr/local/bin:/usr/bin:/bin"]);
+            .args(["--path", &path]);
         if req.skip_boot_script {
             cmd.arg("--skip-boot-script");
         }
