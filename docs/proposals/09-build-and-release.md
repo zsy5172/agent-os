@@ -57,7 +57,7 @@ flowchart TD
 
 ```bash
 set -eu
-cargo build --release --locked --target x86_64-unknown-linux-musl -p recovery
+cargo build --release --locked --target x86_64-unknown-linux-musl -p recovery -p vault
 cargo build --release --locked -p runtime -p cli -p supervisor -p shell -p updater
 
 mmdebstrap --variant=minbase --architectures=amd64 \
@@ -65,12 +65,13 @@ mmdebstrap --variant=minbase --architectures=amd64 \
   trixie "$WORK/rootfs" "$SOURCES"
 ```
 
-包表每行一个包名。Rust 构建命令中的包名对应 workspace 成员。`xtask` 在两段调用之间检查启动驱动，安装匹配的模块、服务与网络配置，设置二进制属主和模式、创建挂载点，清理构建身份。Recovery 的 `/init` 和救援工具按独立清单打入 `newc` 格式的 initramfs。`KERNEL` 是同一批内核包解出的内核文件。
+包表每行一个包名。Rust 构建命令中的包名对应 workspace 成员。`xtask` 在两段调用之间检查启动驱动与内核安全开关（`lockdown=confidentiality`、强制模块签名、不可动态关闭的 SELinux），安装匹配的模块、服务与网络配置，设置二进制属主和模式、创建挂载点，清理构建身份。Recovery 的 `/init`、`agent-vault`、固定 SELinux 策略和救援工具按独立清单打入 `newc` 格式的 initramfs，并核对静态二进制无动态库依赖。`KERNEL` 是同一批内核包解出的内核文件。
 
 ```bash
 set -eu
 mksquashfs "$WORK/rootfs" "$OUT/system-amd64.squashfs" -comp zstd -noappend
 ukify build --linux="$KERNEL" --initrd="$WORK/recovery.cpio.gz" \
+  --cmdline="lockdown=confidentiality efi=noruntime" \
   --output="$OUT/recovery-amd64.efi"
 ```
 
