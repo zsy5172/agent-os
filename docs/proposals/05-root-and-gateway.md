@@ -23,7 +23,7 @@ status_reviewed: 2026-12-15
 - 每个实例只挂入自己的系统目录、工作区和只读工具目录。runsc 状态目录、数据库与其他实例目录均不可见。宿主可按实例限制 CPU、内存和进程数。输出缓冲和日志有独立的留存上限。
 - 实例内 root 可以管理自己的系统。可用能力由 OCI 配置、runsc 开关和 Sentry 实现共同决定。普通 TCP、UDP 协作不要求原始发包权限。默认保持 `--net-raw=false` 和 `--allow-packet-socket-write=false`。单独核对 init 子进程与 `runsc exec` 启动的 bridge 的实际能力，bridge 不额外申请网络权限。见[测试版本的参数定义](https://github.com/gvisor/gvisor/blob/release-20261207.4/runsc/config/flags.go#L181-L182)。
 - 实例内 root 写入的文件在宿主上可能属于 uid 0，带 setuid 位或包含符号链接。实例目录的宿主挂载使用 `nosuid,nodev`，上层目录只允许宿主服务访问。清理、核对和备份从已验证的目录句柄出发，逐层使用 [openat2](https://man7.org/linux/man-pages/man2/openat2.2.html) 的 `RESOLVE_BENEATH`、`RESOLVE_NO_SYMLINKS` 和 `RESOLVE_NO_XDEV`，不跟随链接、不跨挂载点。分别打开系统目录与工作区作为遍历起点。
-- 联网实例默认加入同一 CNI 网桥，允许双向访问彼此开放的服务。实例可使用 HTTP、SSH 或其他协议协作，由服务提供者决定认证和共享范围。只供本机使用的服务监听回环地址。管理页仅监听宿主回环地址。宿主网络规则默认阻止实例访问宿主管理服务和云元数据，保留网关转发、必要的网络基础服务与实例互访。其他外部访问由部署网络和上游网关管理。
+- 联网实例默认加入同一 CNI 网桥，允许双向访问彼此开放的服务。实例可使用 HTTP、SSH 或其他协议协作，由服务提供者决定认证和共享范围。只供本机使用的服务监听回环地址。管理页默认对外监听并启用 TLS，见 [16](16-admin-console.md)。无论监听哪个地址，宿主网络规则默认阻止实例访问宿主管理服务和云元数据，保留网关转发、必要的网络基础服务与实例互访。其他外部访问由部署网络和上游网关管理。
 - 宿主只接受 [03](03-rust-runtime.md) 中与目标实例绑定的 bridge 请求。局域网服务和本机控制协议分开。`agent reset` 只作用于发出请求的实例。
 - gVisor、Linux 和管理服务属于可信基础。隔离实验不能证明不存在逃逸漏洞。重置也不能保护已被本机 root 删除的工作数据。
 

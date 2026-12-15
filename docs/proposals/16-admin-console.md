@@ -6,7 +6,7 @@ status_reviewed: 2026-12-15
 
 # 16 · 管理端：登录、实例、会话与记忆
 
-管理员在服务器上编辑配置文件，写入管理员账号和密码哈希，启动服务。通过 SSH 隧道打开管理页，用密码登录，新建一个名为“日报”的实例，选好模型后启用。
+管理员在服务器上编辑配置文件，写入管理员账号和密码哈希，启动服务。在自己的电脑上用浏览器打开 `https://<服务器地址>:7700`，核对证书指纹后用密码登录，新建一个名为“日报”的实例，选好模型后启用。
 
 实例启动后，页面的会话视图出现一条启动通知。管理员在底部输入框写下“把 /workspace/data 里的 CSV 汇总成日报”。Agent 在终端里看到一封来信，写了几段脚本，最后用 `agent reply` 回复。管理员在同一个视图里看到来信、每段脚本和它的输出，以及最终回复。随后打开记忆页，把 Agent 记下的时区条目改成 UTC+8，保存后 Agent 在下一批事件中收到变更通知。
 
@@ -32,8 +32,14 @@ status_reviewed: 2026-12-15
 
 ```toml
 [admin]
-listen = "127.0.0.1:7700"
-public_origin = "http://127.0.0.1:7700"
+listen = ["0.0.0.0:7700", "[::]:7700"]
+# 浏览器访问用的地址，可写多个。留空时只接受以 IP 地址访问
+# public_origin = ["https://admin.example.test:7700"]
+# self-signed（默认）、files 或 off
+tls = "self-signed"
+# tls = "files" 时使用
+# tls_cert = "/etc/agent-os/admin.crt"
+# tls_key = "/etc/agent-os/admin.key"
 username = "admin"
 # 用 agent-os admin hash-password 生成，从标准输入读取密码
 password_hash = "$argon2id$v=19$m=19456,t=2,p=1$<salt>$<hash>"
@@ -46,18 +52,21 @@ session_max_hours = 168
 - **只存哈希**。配置不接受明文密码字段。`agent-os admin hash-password` 关闭回显读入两次密码，输出 PHC 格式的 Argon2id 字符串，参数取 [OWASP 建议](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html)的 m=19 MiB、t=2、p=1。密码不出现在命令行参数、环境变量、日志和数据库中。
 - **文件权限**。配置文件属于 root，模式不宽于 `0640`。权限过宽时服务记录警告，照常启动。
 - **没有默认密码**。`username` 或 `password_hash` 缺失、哈希无法解析时，服务照常运行实例，管理端只监听并返回“未配置管理员”页面，不接受登录。
-- **监听地址**。默认只监听回环地址，符合 [05](05-root-and-gateway.md)。远程使用推荐 SSH 端口转发。经反向代理时由代理终止 TLS，`public_origin` 写外部地址，`trusted_proxies` 列出代理地址。Host 与 Origin 按 `public_origin` 校验。
+- **默认远程可访问**。管理端默认监听所有地址的 7700 端口，装好后可以直接从其他电脑访问。只想本机使用时把 `listen` 改为 `127.0.0.1:7700`。实例网络始终不能访问管理端，见 [05](05-root-and-gateway.md)。
+- **默认启用 TLS**。`tls = "self-signed"` 时，服务首次启动在 `/var/lib/agent-os/admin-tls/` 生成私钥（`0600`）和自签名证书，证书包含本机主机名和各网卡地址，有效期一年，到期前 30 天自动更换。日志和 `agent-os admin tls-fingerprint` 输出证书的 SHA-256 指纹，管理员首次访问时在浏览器中核对。有域名和正式证书时用 `tls = "files"` 指定证书与私钥路径，重新加载配置时一并重新读取。
+- **明文 HTTP 只在两种情况下允许**。`tls = "off"` 时，`listen` 必须全部是回环地址，或者设置了 `trusted_proxies`，由反向代理终止 TLS 并转交 `X-Forwarded-Proto: https`。其他组合下服务记录错误，不启动管理端，实例照常运行。
+- **Host 与 Origin**。请求的 `Host` 和修改请求的 `Origin` 必须与 `public_origin` 中的某一项一致。`public_origin` 留空时，只接受以 IP 地址访问，`Origin` 必须等于本次请求的协议、IP 和端口。这样以域名发起的 DNS 重绑定请求会被拒绝。只有来自 `trusted_proxies` 的连接才采信转发头。
 - **生效时机**。修改配置后执行 `systemctl reload agent-os` 或发送 `SIGHUP`，服务重新读取 `[admin]`。`listen` 的变化需要重启服务。密码哈希变化后，所有已有会话立即失效。
 
 ### 登录与会话
 
 1. 登录页提交用户名和密码。服务按固定时长比对用户名，再校验哈希。用户名错误时也计算一次哈希，失败信息统一为“用户名或密码错误”。
 2. 成功后生成 32 字节随机令牌。数据库只存令牌的 SHA-256、创建时间、最近活动时间、密码哈希指纹和一个随机的 CSRF 令牌。
-3. Cookie 名为 `aos_session`，设置 `HttpOnly`、`SameSite=Strict`、`Path=/`。`public_origin` 为 HTTPS 时加 `Secure` 并改名为 `__Host-aos_session`。
-4. 每个修改请求必须带 `X-CSRF-Token` 头，值与会话中的 CSRF 令牌一致，`Origin` 等于 `public_origin`。只读请求不改变状态。
+3. 经 HTTPS 访问时（包括反向代理转交的 HTTPS），Cookie 名为 `__Host-aos_session`，设置 `Secure`、`HttpOnly`、`SameSite=Strict`、`Path=/`。只有本机回环地址的明文访问使用不带 `Secure` 的 `aos_session`。
+4. 每个修改请求必须带 `X-CSRF-Token` 头，值与会话中的 CSRF 令牌一致，`Origin` 按上文校验。只读请求不改变状态。
 5. 会话空闲超过 `session_idle_minutes` 或总时长超过 `session_max_hours` 后失效。退出登录删除服务端记录。会话记录中的密码哈希指纹与当前配置不同时，该会话无效。
 
-连续失败时限速。同一账号 15 分钟内失败 5 次后，每次失败的响应延迟翻倍，上限 30 秒，成功登录后清零。服务重启不重置计数。每次登录成功、失败和退出都写入审计记录，内容包括时间、来源地址和结果，不含密码。
+连续失败时限速，按来源地址和账号分别计数。同一来源地址 15 分钟内失败 10 次后，该地址 15 分钟内的登录请求直接拒绝。同一账号 15 分钟内失败 5 次后，每次失败的响应延迟翻倍，上限 30 秒，成功登录后清零，不锁定账号，避免别人靠猜密码把管理员挡在外面。服务重启不重置计数。来源地址取 TCP 对端地址，只有来自 `trusted_proxies` 的连接才采信 `X-Forwarded-For`。每次登录成功、失败和退出都写入审计记录，内容包括时间、来源地址和结果，不含密码。
 
 ## 实例管理
 
@@ -221,6 +230,7 @@ L3 主后端按 [13](13-agent-backends.md) 运行时，会话视图显示来信�
 | HTTP 服务 | Rust [axum](https://github.com/tokio-rs/axum) | 与 Runtime 共用 Tokio。原生支持 SSE、中间件和类型化提取 |
 | 静态资源 | 构建产物用 [rust-embed](https://github.com/pyrossh/rust-embed) 嵌入 `agent-os` 二进制 | 发行包不另带网页目录，离线可用，版本与服务一致 |
 | 密码哈希 | [argon2](https://github.com/RustCrypto/password-hashes) crate | 纯 Rust，输出 PHC 字符串 |
+| TLS | rustls，自签名证书用 rcgen 生成 | 纯 Rust，不依赖系统 OpenSSL，便于静态构建 |
 | 前端框架 | Vue 3 + TypeScript，组合式 API | 组件化够用，运行时体积小，单文件组件便于维护会话视图这类状态较多的页面 |
 | 构建 | Vite，pnpm 锁文件 | 构建快，产物是纯静态文件。Node 只在构建时需要，运行时不需要 |
 | 路由与状态 | vue-router（history 模式）、Pinia | 官方配套，概念少 |
@@ -238,7 +248,7 @@ L3 主后端按 [13](13-agent-backends.md) 运行时，会话视图显示来信�
 
 仓库新增 `web/` 目录。`cargo xtask build-web` 执行 `pnpm install --frozen-lockfile` 和 `pnpm build`，输出 `web/dist`。发布构建要求该目录存在。开发时 Vite 开发服务器把 `/api` 代理到本机的 `agent-os`。CI 在 [09](09-build-and-release.md) 的检查中加入前端类型检查、单元测试和构建。
 
-页面的内容安全策略为 `default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'`，不使用内联脚本，不加载外部字体或 CDN 资源。
+使用正式证书（`tls = "files"`）时响应带 `Strict-Transport-Security: max-age=31536000`。自签名证书不发送该头，以免更换证书后浏览器无法访问。页面的内容安全策略为 `default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'`，不使用内联脚本，不加载外部字体或 CDN 资源。
 
 ## 界面设计
 
@@ -342,13 +352,12 @@ L3 主后端按 [13](13-agent-backends.md) 运行时，会话视图显示来信�
 
 ## 待确认
 
-以下做法已按默认写入本篇，需要维护者确认。
+以下做法已按默认写入本篇，需要维护者确认。管理端默认远程可访问已于 2026-12-15 确认，写入上文。
 
 1. 配置文件只接受密码哈希，不接受明文密码。
 2. 首版只有一个管理员账号，不分角色。
-3. 管理端默认只监听回环地址，远程使用依靠 SSH 隧道或反向代理。
-4. 管理页作为每个实例固定的 `console` 消息入口，不占用可配置的消息路由。
-5. 前端使用 Vue 3、TypeScript 和 Vite，构建产物嵌入二进制。
+3. 管理页作为每个实例固定的 `console` 消息入口，不占用可配置的消息路由。
+4. 前端使用 Vue 3、TypeScript 和 Vite，构建产物嵌入二进制。
 
 ## 验收
 
