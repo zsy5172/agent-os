@@ -6,7 +6,7 @@ status_reviewed: 2026-12-15
 
 # 管理端后端实现
 
-本篇记录 [16](../proposals/16-admin-console.md) 管理端后端的实现方式：代码位置、数据表、接口细节、与提案的差别，以及因 Runtime 尚未实现而暂用的替身。提交、测试环境、结果和限制记在文末。前端不在本篇范围内。
+本篇记录 [16](../proposals/16-admin-console.md) 管理端后端的实现方式：代码位置、数据表、接口细节、与提案的差别，以及 Runtime 实现前暂用的替身。提交、测试环境、结果和限制记在文末。两个替身（未实现的 runsc 驱动和缺失的模型循环）已由 [Runtime 实现](runtime.md) 替换，下文对应处已注明。前端不在本篇范围内。
 
 ## 范围
 
@@ -33,7 +33,7 @@ crates/agent-os/
   src/render.rs               终端渲染与控制字符转义
   src/memory.rs               工作区记忆文件与记忆快照
   src/prompt.rs               默认系统提示词与记忆说明
-  src/supervisor/             实例驱动接口、模拟驱动、未实现的 runsc 驱动
+  src/supervisor/             实例驱动接口、模拟驱动、runsc 驱动（见 runtime.md）
   src/lifecycle.rs            生命周期操作的执行与状态
   src/service.rs              serve：数据目录锁、监听、信号、重新加载、证书更换
   src/admin/                  axum 路由、认证、请求校验、各组接口、静态资源
@@ -134,12 +134,12 @@ C0 控制字符（换行和制表符除外）显示为 `^X`，DEL 显示为 `^?`
 
 ## 实例驱动
 
-Runtime 的 runsc 调用、bridge 和 init 属于 [12](../proposals/12-implementation-plan.md) 的 P0 与 P2，尚未实现。管理端通过 `Supervisor` 接口操作实例。
+Runtime 的 runsc 调用、bridge 和 init 属于 [12](../proposals/12-implementation-plan.md) 的 P0 与 P2，记录在 [Runtime 实现](runtime.md)。管理端通过 `Supervisor` 接口操作实例。
 
 | 驱动 | 行为 |
 | --- | --- |
-| `runsc` | 默认值。尚未实现，启动类操作以“runsc 驱动尚未实现”失败，实例进入 `error`，诊断显示在管理页。不执行任何脚本 |
-| `sim` | 进程内模拟，用于开发和测试。启动即就绪，记录启动通知。可选回声模式：收到 `console` 消息后写一段 `agent reply` 脚本、观察和已送达的回复，便于前端开发 |
+| `runsc` | 默认值。gVisor 沙箱、init、bridge 与原生模型循环，见 [Runtime 实现](runtime.md)。宿主检查失败时启动类操作失败，实例进入 `error`，诊断显示在管理页，不执行任何脚本 |
+| `sim` | 进程内模拟，用于开发和测试，不运行模型循环。启动即就绪，记录启动通知。可选回声模式：收到 `console` 消息后写一段 `agent reply` 脚本、观察和已送达的回复，便于前端开发 |
 
 生命周期的持久化部分在管理端实现：启动原因按 [14](../proposals/14-sandboxes.md) 判定，每次新一代递增 `epoch` 并写一条 `system.booted`，重建时递增决策代号并应用待应用设置。服务启动时，对仍启用但驱动报告不存活的实例以 `host_reboot` 重新启动。
 
@@ -170,9 +170,7 @@ x86_64 Linux 容器，Rust 1.97.0（`rust-toolchain.toml` 固定），`driver = 
 
 ### 限制
 
-- **runsc 驱动未实现**。默认的 `driver = "runsc"` 下启动类操作失败，实例进入 `error` 并显示原因，不执行任何脚本。开发和前端联调用 `driver = "sim"`。原因：[12](../proposals/12-implementation-plan.md) 的 P0、P2（runsc 调用、bridge、init）尚未实现。
-- **模型循环未实现**。A39 中“生成中发送会取消生成”、A41 中“与启动通知一起交付”属于模型循环，本实现只保证消息入库与唤醒调用。生成记录和记忆窗口快照的写入函数已在 `store` 中，没有调用方，所以提示词预览在第一次推理前按磁盘现状生成。
-- **作业输出由 Runtime 写入**。作业启动、输出块和缺失区间的写入函数已就绪，目前只有测试调用。
+- **runsc 驱动与模型循环**。本篇完成时两者尚未实现，后已在 [Runtime 实现](runtime.md) 中完成：runsc 驱动、init、bridge、作业输出写入、生成记录与记忆窗口快照都有了调用方。`driver = "sim"` 仍保留给开发和前端联调。
 - **前端未包含**。默认构建显示说明页。`embed-web` 特性需要先构建 `web/dist`。
 - **HTTP/2 的 `:authority`**。校验逻辑已实现，测试只覆盖了 HTTP/1.1。
 

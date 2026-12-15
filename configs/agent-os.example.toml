@@ -3,17 +3,35 @@
 
 [runtime]
 data_dir = "/var/lib/agent-os"
-# runsc：生产用 gVisor 驱动（当前版本尚未实现，见 docs/implementation/admin-backend.md）。
-# sim：进程内模拟，用于开发和前端联调。
+# runsc：生产用 gVisor 驱动，见 docs/implementation/runtime.md。
+# sim：进程内模拟，用于开发和前端联调，不运行模型循环。
 driver = "sim"
 # 仅 sim：收到管理端消息后自动回复，便于看到完整的会话。
 sim_echo = true
 base_systems = ["debian-13"]
 stop_timeout_secs = 30
+# 以下仅 runsc 使用，取值为默认值。
+# runsc = "/usr/local/bin/runsc"
+# tools_dir = "/opt/agent-os"            # scripts/build-tools.sh 的输出
+# images_dir = "/var/lib/agent-os/images" # scripts/build-rootfs.sh 的输出
+# foreground_timeout_secs = 120
+# message_grace_secs = 10
+
+# [runtime.network]
+# bridge = "aos0"
+# subnet = "10.88.0.0/16"
+# cni_bin_dir = "/usr/lib/cni"
 
 [[model_connections]]
 name = "example"
 models = ["example-model"]
+# kind = "openai"                          # 或 "anthropic"
+# base_url = "https://api.example.test/v1"
+# 密钥不写进配置：用环境变量名或 0600 的文件路径。
+# api_key_env = "AGENT_OS_EXAMPLE_KEY"
+# api_key_file = "/etc/agent-os/keys/example"
+# context_tokens = 128000
+# max_output_tokens = 8192
 
 [admin]
 # 默认监听所有地址的 7700 端口，并启用自签名 TLS。

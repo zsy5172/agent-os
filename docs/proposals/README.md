@@ -31,7 +31,7 @@ Agent OS 是安装在现有 Linux 上的 Rust 应用。管理员在同一服务�
 - [12 · 执行计划与验收用例](12-implementation-plan.md)
 - [13 · 第三方 Agent 的三层接入](13-agent-backends.md)
 
-管理端后端的实现记录见 [admin-backend](../implementation/admin-backend.md)。
+管理端后端的实现记录见 [admin-backend](../implementation/admin-backend.md)，Runtime 的实现记录见 [runtime](../implementation/runtime.md)。
 
 编号保留历史空位。设计与已实现行为分开记录。独立探针的源码、环境和限制见 [gVisor 验证记录](../implementation/gvisor-systrap.md)。
 

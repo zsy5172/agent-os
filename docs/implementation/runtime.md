@@ -1,5 +1,5 @@
 ---
-doc_status: proposal
+doc_status: implemented
 doc_owner: agent-os
 status_reviewed: 2026-12-15
 ---
@@ -32,9 +32,9 @@ crates/agent-os/
   src/bin/agent.rs            实例内程序 agent：init、bridge 与 CLI 的入口
   src/protocol.rs             宿主与 init 之间的帧和消息
   src/guest/                  实例内的实现
-    init.rs                   PID 1：socket、连接、派发、收尸、信号、启动脚本
-    jobs.rs                   作业：进程组、输出块、暂存、常驻作业的退避重启
-    exec.rs                   脚本检查与执行
+    init.rs                   PID 1：socket、连接、派发、信号、启动脚本
+    jobs.rs                   作业：脚本检查与执行、进程组、输出块、暂存、常驻作业的退避重启
+    reaper.rs                 收尸：SIGCHLD 后 waitpid，待领表
     bridge.rs                 agent bridge：标准流与 bridge socket 之间转发字节
     cli.rs                    agent 的用户命令
   src/supervisor/
@@ -45,6 +45,7 @@ crates/agent-os/
     rootfs.rs                 基础系统归档与系统目录
     network.rs                网络命名空间、CNI 与宿主访问边界
     launcher.rs               沙箱启动器：runsc，以及只供测试的宿主进程启动器
+    sandbox.rs                真实驱动：启动、接回、停止、用量、init 退出事件
     sim.rs                    进程内模拟驱动（开发和前端联调）
   src/runtime/
     mod.rs                    每实例一个循环任务的管理
@@ -53,9 +54,11 @@ crates/agent-os/
     provider.rs               模型接口适配：openai、anthropic
     host_api.rs               处理实例内 CLI 经 bridge 发来的请求
     schedule.rs               提醒
+    store_ext.rs              循环、作业与提醒用到的数据库操作
 scripts/
   build-tools.sh              构建工具目录（静态 agent 与静态 Bash）
   build-rootfs.sh             用 mmdebstrap 构建 Debian 13 基础系统归档
+  build-test-rootfs.sh        用 busybox 构建测试用的最小基础系统归档
 ```
 
 `agent` 与宿主服务在同一个包里，是第二个二进制（自定）。两者共用协议代码，集成测试可以直接取得 `agent` 的路径。发布时 `agent` 以 musl 静态链接构建，见[工具目录](#工具目录与基础系统)。
@@ -244,16 +247,16 @@ CLI 连接 `/run/agent-os/cli.sock`，发送一帧请求，读取一帧结果，
 
 一次请求由四段组成，顺序固定：
 
-1. **系统提示词**：生成开始时的配置修订中的提示词，按自动记忆开关处理（[15](../proposals/15-memory.md)）。
+1. **系统提示词**：生成开始时的配置修订中的提示词，按自动记忆开关处理（[15](../proposals/15-memory.md)）。作为接口的 system 消息发送（自定）。
 2. **记忆快照**：本窗口第一次请求前按磁盘生成并保存，窗口内不变。
-3. **压缩摘要**：若本窗口由一次压缩开始，放上次压缩的摘要。
+3. **压缩摘要**：若本窗口由一次压缩开始，放上次压缩的摘要，前加一行 `[压缩摘要]`。
 4. **终端记录**：窗口起点之后的会话记录，用管理端“终端”视图的同一个渲染函数逐条渲染。
 
-前三段与第一段终端记录合成第一条 user 消息。之后每条脚本是一条 assistant 消息，内容是脚本原文；两条脚本之间的其余记录渲染后拼接成一条 user 消息，末尾加提示符 `root@device:/workspace# `。因此把各段终端记录依次拼接，与管理端“终端”视图在同一范围内的文字逐字节相同（A40）。
+记忆快照、压缩摘要与第一段终端记录合成第一条 user 消息。之后每条脚本是一条 assistant 消息，内容是脚本原文；两条脚本之间的其余记录渲染后拼接成一条 user 消息，末尾加提示符 `root@device:/workspace# `。因此把各段终端记录依次拼接，与管理端“终端”视图在同一范围内的文字逐字节相同（A40）。
 
 ### 压缩
 
-估计的输入长度（字节数除以 3，自定的估计方法）超过模型窗口的 70% 时，在本次观察末尾追加一次“上下文即将压缩，以后仍需要的事实请写入记忆”，每窗口最多一次。超过 80% 时，在下一次请求前压缩：
+估计的输入长度（字节数除以 3，自定的估计方法）超过模型窗口的 70% 时，在下一条观察的附注里追加一次“上下文即将压缩，以后仍需要的事实请写入记忆”，每窗口最多一次。超过 80% 时，在下一次请求前压缩：
 
 - 发起一次单独的摘要请求，系统提示词要求保留当前用户目标、未处理来信、进行中的作业、未决外部动作和最近一段脚本与结果，输出纯文本。摘要不执行。
 - 摘要请求失败时退回确定性截断：列出窗口内最近 10 条来信原文、本代未结束的作业和最后一段脚本与观察，较早部分只给序号范围。
@@ -333,9 +336,11 @@ cni_bin_dir = "/usr/lib/cni"
 | --- | --- |
 | `timeline.wake` | 该记录是否唤醒模型 |
 | `instances.delivered_seq` | 已交付给模型的会话序号上界 |
-| `instances.window_start`、`instances.window_snapshot` | 当前窗口的起点和记忆快照 |
-| `instances.next_job`、`instances.boot_id`、`instances.compact_warned` | 作业号计数、上一代启动时的宿主 boot id、本窗口是否已提醒 |
+| `instances.window_start`、`instances.window_snapshot`、`instances.window_summary` | 当前窗口的起点、记忆快照和压缩摘要 |
+| `instances.next_job`、`instances.boot_id`、`instances.compact_warn` | 作业号计数、上一代启动时的宿主 boot id、本窗口是否已提醒 |
+| `instances.rounds`、`instances.crashes` | 连续未等待的轮数；最近 init 意外退出的时间（JSON 数组） |
 | `jobs.kind`、`jobs.foreground`、`jobs.final_block`、`jobs.cursor` | 作业来源、是否仍在前台、最终块序号与观察游标 |
+| `scripts.wait` | 该脚本调用过 `agent wait` |
 | `schedules` | 提醒 |
 
 ## 自定的默认值
@@ -358,14 +363,64 @@ cni_bin_dir = "/usr/lib/cni"
 | 上下文估计 | 字节数除以 3，默认窗口 128000 token |
 | 能力集 | Docker 默认的 14 项 |
 | 实例 DNS 与主机名 | 宿主非回环名称服务器，主机名 `device` |
+| 系统提示词位置 | 接口的 system 消息 |
+| 轮数提示与上限 | 50 轮提示，200 轮停止 |
+| 请求重试退避 | 5 秒起翻倍，上限 10 分钟 |
 
 ## 实现记录
 
-（实现完成后补充提交、测试环境、结果和限制。）
+### 提交
+
+| 提交 | 内容 |
+| --- | --- |
+| 672a088 | 帧协议、`agent init`、`agent bridge`、CLI、宿主侧连接与记录 |
+| a50d283 | runsc 驱动、OCI 模板、系统目录、CNI 联网、生命周期恢复、宿主接口、模型循环、提醒 |
+| 8c9dd87 | 模型循环端到端测试；修复 init 退出后 bridge 因阻塞读取 stdin 不退出 |
+| 568408b | 真实 runsc 测试；修复 `runsc run --detach` 继承管道导致启动卡住；用量带回实例地址 |
+| 本提交 | 本篇文档、Debian 基础系统脚本、测试用 busybox 基础系统脚本 |
+
+### 测试环境
+
+- x86_64 Linux 容器，以 root 运行。
+- gVisor runsc release-20261207.4，`--platform=systrap`。
+- CNI 插件 1.1.1（`bridge`、`host-local`），iptables。
+- 工具目录由 `scripts/build-tools.sh` 构建：musl 静态 `agent`（release）与静态 Bash。
+- 基础系统用 `scripts/build-test-rootfs.sh` 构建的 busybox 最小归档。
+- 模型为测试内的假 OpenAI 接口，密钥是合成值。没有使用真实模型和真实密钥。
+
+### 结果
+
+`cargo fmt --check`、`cargo clippy --all-targets --locked -- -D warnings`、`cargo test --locked` 全部通过。
+
+| 测试 | 驱动 | 内容 | 结果 |
+| --- | --- | --- | --- |
+| 单元测试 | 无 | 帧编解码、渲染一致性、OCI 模板、归档解包安全、配置 | 通过 |
+| `a44_model_loop` | 宿主进程启动器（真实 init 与 bridge） | 管理端来信得到模型回复；新来信把长脚本转后台；init 被杀后以 `init_crash` 恢复；`agent reset` 以新代次重建 | 4 项通过 |
+| `a45_runsc` | 真实 runsc | 首次启动并取得局域网地址；来信得到回复；实例内是 gVisor 内核、UID 0；用量含内存和地址；停止后启动为 `admin_restart` 且工作区保留；归档后网络命名空间和沙箱都已清理 | 通过（需设置 `AGENT_OS_TEST_RUNSC` 与 `AGENT_OS_TEST_RUNSC_BIN`，否则跳过） |
+
+另外用 `agent-os serve` 加真实 runsc 和假模型做了手工检查：
+
+| 场景 | 结果 |
+| --- | --- |
+| 管理端来信 | 模型回复，`delivered` |
+| 服务被 `kill -9` 后重启 | 接回运行中的沙箱，代次不变，新来信照常回复 |
+| `runsc kill KILL` 杀掉沙箱 | 自动以 `init_crash` 启动第 2 代 |
+| 模拟宿主重启（删除沙箱、改变 boot id） | 以 `host_reboot` 启动，旧网络命名空间被清理 |
+| 正常停止 | 状态 `stopped`，命名空间与 CNI 地址释放 |
+| 管理端重置 | `admin_reset`，系统目录重建 |
+| `/workspace/.agent/boot` | 启动时运行一次，结果 `ok` |
+| `offline` 实例 | 只有 `lo`，外连报网络不可达 |
+| 局域网实例访问宿主端口 | 被 `AOS-INPUT` 丢弃，连接超时 |
 
 ## 限制
 
-（实现完成后补充。）
+- 模型代理（[13](../proposals/13-agent-backends.md) 的本机模型代理）、L2 和 L3 后端、交互终端作业（`--pty`、`agent job input`）没有实现。
+- `scripts/build-rootfs.sh`（Debian 13）没有在本环境跑通：测试环境无法访问 Debian 镜像源。真实测试用的是 busybox 归档。
+- 只在 x86_64 上测过，没有测 ARM64。
+- CI 没有 runsc 任务，`a45_runsc` 在 CI 中跳过；真实沙箱需要 root、runsc 和 CNI 插件。
+- 只用假的 OpenAI 接口测过；`anthropic` 适配器没有对真实接口测试。
+- 宿主进程启动器（`ProcessLauncher`）只供测试，脚本直接在宿主上以当前用户运行，没有隔离，不能用于部署；配置无法选到它。
+- init 意外退出时提交的恢复操作在实例已有在途操作时会被跳过，由该操作结束后的核对处理。
 
 ---
 
