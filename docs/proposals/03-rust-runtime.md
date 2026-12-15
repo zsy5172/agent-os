@@ -20,11 +20,11 @@ status_reviewed: 2026-12-15
 | `cli` | `agent`。参数、标准输入输出及 IPC 客户端 |
 | `updater` | `agent-updater`。检查指定仓库的正式 Release、规划组件和下载，清单校验代码也供 Supervisor 复核。随系统镜像发布，不依赖 Runtime 或模型服务 |
 | `supervisor` | `agent-supervisor`。启动、写入备用槽和候选启动项、切换、独立健康检查、回退。与 Runtime 分开发布 |
-| `vault` | `agent-vault`。早期启动驻留的凭据隔离与代发服务，持密钥完成上游模型或网关 TLS 请求，不向 Runtime 和 Shell 暴露密钥明文。静态构建 |
+| `vault` | `agent-vault`。可选的静态凭据服务，由 Recovery 启动。负责源站绑定、额度检查、认证和 TLS 代发 |
 | `recovery` | 早期启动时校验并选择系统组合，装载 `agent-vault` 与内核安全策略。常规更新不写系统槽，只在救援时从救援副本恢复。静态构建，不依赖 Runtime 数据库可用 |
 | `xtask` | 在开发机与 CI 共用的构建、制镜与验证命令 |
 
-首版使用 Tokio 调度异步任务，HTTP 客户端可选 reqwest + rustls（`vault` 编译内置 `webpki-roots` 或固定根锚点，不读系统证书目录），结构化数据使用 serde，SQLite 使用 rusqlite 独立写入线程。禁止在异步任务里持有事务等待模型响应。
+首版使用 Tokio 调度异步任务，HTTP 客户端可选 reqwest + rustls（`vault` 和 Supervisor 的发布核验客户端编译内置 `webpki-roots` 或固定根锚点，不读系统证书目录），结构化数据使用 serde，SQLite 使用 rusqlite 独立写入线程。禁止在异步任务里持有事务等待模型响应。
 
 ## 模型与完整 Agent 的边界
 
@@ -32,7 +32,7 @@ status_reviewed: 2026-12-15
 
 ## 运行方式
 
-`agent-vault` 由 Recovery 在 `switch_root` 之前拉起并脱离正式系统 `systemd` 自守护，详见 [05](05-root-and-gateway.md)。正式系统进入后，systemd 管理 Supervisor、Executor 与 Updater 的独立服务单元。Supervisor 按当前版本启动 Runtime，持有其进程句柄和试运行计时器。只设一个 Runtime 重启决策者，避免 systemd 和 Supervisor 同时拉起两个版本。
+Recovery 在策略生效后按配置启动 `agent-vault`，把 `/run` 连同套接字移交给正式系统。Vault 的生命周期与 Runtime 分离，失联时按 [07](07-recovery-and-boot.md) 降级。正式系统由 systemd 管理 Supervisor、Executor 与 Updater 的独立服务单元。Supervisor 从受保护的入口进入维护域，按当前版本在开放域启动 Runtime，持有其进程句柄和试运行计时器。只有 Supervisor 决定何时重启 Runtime。
 
 ```mermaid
 sequenceDiagram
@@ -68,8 +68,8 @@ Runtime 自身重启不停止独立 Executor 或其作业。版本组合要求�
 - `/run/agent-os/cli.sock` 由 Runtime 接收普通 CLI 请求。接管期对写入请求明确返回暂时不可用或由持久队列接收。不能对未落盘的请求报成功。
 - `/run/agent-os/jobs.sock` 由 Executor 接收 `submit / inspect / read / input / cancel`。同一 `script_id` 与同一摘要重投返回已知状态，摘要不同返回冲突。
 - `/run/agent-os/control.sock` 由 Supervisor 接收更新准备、Updater 的候选就绪通知、状态查询和 Runtime 的健康信号。普通 CLI 没有批准、指定任意安装地址或标记健康的接口。
-- `/run/agent-os/vault.sock` 由 `agent-vault` 接收提供方标识与已序列化请求负载，按固定源站注入认证头并流式返回响应，不提供读取密钥明文或覆盖目标域名的接口。
-- 握手交换协议范围、启动 ID 和调度代号（见 [04](04-state-and-replay.md)）。旧代号的变更请求失效。协议不兼容时保持稳定版本并记录原因。进程权限检查配合内核锁定与强制访问控制生效，边界见 [05](05-root-and-gateway.md)。
+- `/run/agent-os/vault.sock` 接收本机程序提交的提供方标识和请求负载。Vault 按固定源站注入认证头并流式返回响应，不提供读密钥、改配额或覆盖目标的接口。可选 HTTP 兼容入口复用同一处理逻辑。
+- 调度相关连接握手交换协议范围、启动 ID 和调度代号（见 [04](04-state-and-replay.md)）。旧代号的变更请求失效。Vault 的调用权独立于调度代号，按提供方配置授予本机程序。协议不兼容时保持稳定版本并记录原因。权限边界见 [05](05-root-and-gateway.md)。
 
 ## 生命周期与限额
 

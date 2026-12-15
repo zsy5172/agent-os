@@ -18,7 +18,7 @@ status_reviewed: 2026-12-15
 
 - [03 · Rust 运行时与进程边界](03-rust-runtime.md) — Cargo 工作区、进程所有权和 IPC
 - [04 · SQLite、上下文与崩溃恢复](04-state-and-replay.md) — 写入顺序、等待恢复与不可重放的操作
-- [05 · Root 权限、底层锁定与网关边界](05-root-and-gateway.md) — Ring 0 与固件保护、同机凭据隔离及上游网关职责
+- [05 · Root 权限、底层锁定与网关边界](05-root-and-gateway.md) — 内核策略、维护权限、凭据隔离与外部授权
 - [06 · 系统镜像、分区与工作区](06-system-images.md) — 组件制品、启动配对、分区与持久化
 - [07 · 启动必经 Recovery 与分层恢复](07-recovery-and-boot.md) — 每次开机的决策与恢复失败的终点
 

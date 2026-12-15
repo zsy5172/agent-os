@@ -19,8 +19,9 @@ status_reviewed: 2026-12-15
 ```mermaid
 flowchart TD
   P[合并后的提交] --> D[按锁文件和输入摘要规划]
-  D --> R[Recovery UKI]
-  D --> S[Debian 根镜像]
+  D --> K[按需构建或复用内核与模块集]
+  K --> R[Recovery UKI]
+  K --> S[Debian 根镜像]
   D --> A[Rust 程序包]
   R --> M[检查组件兼容性]
   S --> M
@@ -43,7 +44,8 @@ flowchart TD
 | `ci.yml` | PR，运行 fmt、clippy、测试、公开内容检查 | 受保护分支所需检查 |
 | `release.yml` | `push.branches: [master]`，`concurrency` 组串行，固定触发 SHA | 版本序号、构建计划、组件依赖 |
 | `build-agent.yml` | `cargo xtask build-agent` | 目标架构程序包、协议范围 |
-| `build-recovery.yml` | `cargo xtask build-recovery` | UKI、内核标识、启动环境测试 |
+| `build-kernel.yml` | `cargo xtask build-kernel` | 同一构建的内核、签名模块集、最终配置和输入摘要 |
+| `build-recovery.yml` | `cargo xtask build-recovery` | UKI、内核标识、Vault 协议范围、启动环境测试 |
 | `build-system.yml` | `cargo xtask build-system` | SquashFS、内核模块与软件包清单 |
 | `build-disk.yml` | `cargo xtask build-disk` | 首发或布局变化时生成出厂盘，复用组件时明确返回结果 |
 | `test-upgrade.yml` | `cargo xtask test-boot` 和 `cargo xtask test-upgrade` | 实际制品的试启动、掉电与回退报告 |
@@ -65,13 +67,15 @@ mmdebstrap --variant=minbase --architectures=amd64 \
   trixie "$WORK/rootfs" "$SOURCES"
 ```
 
-包表每行一个包名。Rust 构建命令中的包名对应 workspace 成员。`xtask` 在两段调用之间检查启动驱动与内核安全开关（`lockdown=confidentiality`、强制模块签名、不可动态关闭的 SELinux），安装匹配的模块、服务与网络配置，设置二进制属主和模式、创建挂载点，清理构建身份。Recovery 的 `/init`、`agent-vault`、固定 SELinux 策略和救援工具按独立清单打入 `newc` 格式的 initramfs，并核对静态二进制无动态库依赖。`KERNEL` 是同一批内核包解出的内核文件。
+包表每行一个包名。首版使用 Debian 13 用户空间，内核基于锁定版本的 Debian 源码及补丁集构建。项目维护最小配置差异，`xtask` 核对最终配置中的模块强制签名、Lockdown、SELinux、EFI 和目标存储驱动，并确认 `CONFIG_LSM` 包含 `lockdown` 和 `selinux`。内核与模块在同一任务构建并按[内核模块签名机制](https://docs.kernel.org/admin-guide/module-signing.html)配对，构建用私钥不进入镜像、缓存或发布资产。引导签名是机型选项，模块签名不替代 UKI 签名。
+
+`KERNEL` 指向该任务产出的内核。制镜时安装匹配的模块、服务及网络配置，设置文件权限与 SELinux 标签，清理构建身份。Recovery 的 `/init`、`agent-vault`、固定策略和救援工具按独立清单打入 initramfs，核对静态程序无动态加载器依赖。UKI 命令行选择锁定级别，编译选项在前一步验证。
 
 ```bash
 set -eu
 mksquashfs "$WORK/rootfs" "$OUT/system-amd64.squashfs" -comp zstd -noappend
 ukify build --linux="$KERNEL" --initrd="$WORK/recovery.cpio.gz" \
-  --cmdline="lockdown=confidentiality efi=noruntime" \
+  --cmdline="lockdown=confidentiality" \
   --output="$OUT/recovery-amd64.efi"
 ```
 
@@ -80,7 +84,7 @@ ukify build --linux="$KERNEL" --initrd="$WORK/recovery.cpio.gz" \
 ## 重建条件
 
 1. Rust 工具链、锁文件、目标架构、构建开关、默认提示词和依赖源码参与程序包缓存键。依赖图不完整则重建。
-2. 固定 Debian 快照及包版本、固件、内核、服务配置、Supervisor、Executor 与 Updater。内核变化同时重建 Recovery 和 System。制镜时使用空目录白名单，清除设备标识、机器密钥、缓存和运行记录。
+2. 内核缓存键包含 Debian 源码、补丁、配置差异、架构和工具链。内核或模块集变化时一起重建 Recovery 和 System。Vault、内置 CA、固定策略、Recovery 或启动参数变化时重建 UKI，即使内核不变。策略影响系统文件标签时同步重建 System。System 还跟踪 Debian 快照、固件、服务配置、Supervisor、Executor 和 Updater。内核及模块集按已验证的构建摘要成对复用。
 3. 不变组件可引用旧的不可变资产，引用需包含原版本和摘要。发布前确认仍可下载，保留所有受支持组合引用的资产。只改文档时只跑文档检查，不发布设备版本。
 4. 工作目录与制品按体积预算拆在独立 Job。压缩出厂盘，每个 Release 资产小于 2 GiB。过大时按有序分片发布，记录每片长度与摘要及重组后的整体摘要。
 
@@ -93,7 +97,7 @@ ukify build --linux="$KERNEL" --initrd="$WORK/recovery.cpio.gz" \
   "schema": 1, "arch": "x86_64",
   "sequence": 18, "version": "0.1.18",
   "commit": "<merge-sha>", "previous_commit": "<prev-release-sha>",
-  "min_updater": 1, "layout": 1, "ipc": [1, 1], "db": [4, 5],
+  "min_updater": 1, "layout": 1, "ipc": [1, 1], "vault_ipc": [1, 1], "db": [4, 5],
   "min_from_sequence": 12,
   "components": {
     "recovery": {"tag":"v0.1.17","asset":"recovery-amd64.efi","size":90000000,"sha256":"<r1>","kernel":"k1"},
@@ -103,7 +107,7 @@ ukify build --linux="$KERNEL" --initrd="$WORK/recovery.cpio.gz" \
 }
 ```
 
-`size` 为传输字节数，`ipc` 与 `db` 是闭区间，`kernel` 绑定内核和模块集。`min_from_sequence` 给出可直接升级的最低已确认序号。所有组件引用均为同一仓库的正式标签和资产名。运行中的设备按摘要复用已有组件。
+`size` 为传输字节数，`ipc`、`vault_ipc` 与 `db` 是闭区间。`vault_ipc` 为组合内 Vault 与客户端共同支持的协议范围，构建时由组件声明取交集，无交集禁止发布。`kernel` 绑定内核和模块集，`recovery.sha256` 标识完整 UKI。`min_from_sequence` 给出可直接升级的最低已确认序号。所有组件引用均为同一仓库的正式标签和资产名。运行中的设备按摘要复用已有组件。
 
 ## 发布与信任范围
 
