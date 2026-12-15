@@ -19,8 +19,8 @@ status_reviewed: 2026-12-15
 | `shell` | `agent-executor`。独立进程持有作业、PTY、输出缓冲和终态 |
 | `cli` | `agent`。参数、标准输入输出及 IPC 客户端 |
 | `updater` | `agent-updater`。检查通道、规划组件和下载，清单校验代码也供 Supervisor 复核。随系统镜像发布，不依赖 Runtime 或模型服务 |
-| `supervisor` | `agent-supervisor`。启动、切换、独立健康检查、回退。与 Runtime 分开发布 |
-| `recovery` | 早期启动和系统槽位选择。静态构建，不依赖 Runtime 数据库可用 |
+| `supervisor` | `agent-supervisor`。启动、写入备用槽和候选启动项、切换、独立健康检查、回退。与 Runtime 分开发布 |
+| `recovery` | 早期启动时校验并选择系统组合。常规更新不写系统槽，只在救援时从救援副本恢复。静态构建，不依赖 Runtime 数据库可用 |
 | `xtask` | 在开发机与 CI 共用的构建、制镜与验证命令 |
 
 首版使用 Tokio 调度异步任务，HTTP 客户端可选 reqwest + rustls，结构化数据使用 serde，SQLite 使用 rusqlite 独立写入线程。禁止在异步任务里持有事务等待模型响应。
@@ -63,14 +63,14 @@ Runtime 自身重启不停止独立 Executor 或其作业。版本组合要求�
 - `/run/agent-os/cli.sock` 由 Runtime 接收普通 CLI 请求。接管期对写入请求明确返回暂时不可用或由持久队列接收。不能对未落盘的请求报成功。
 - `/run/agent-os/jobs.sock` 由 Executor 接收 `submit / inspect / read / input / cancel`。同一 `script_id` 与同一摘要重投返回已知状态，摘要不同返回冲突。
 - `/run/agent-os/control.sock` 由 Supervisor 接收更新准备、Updater 的候选就绪通知、状态查询和 Runtime 的健康信号。普通 CLI 没有批准、指定任意安装地址或标记健康的接口。
-- 握手交换协议范围、启动 ID 和实例代号。旧实例的变更请求失效。协议不兼容时保持稳定版本并记录原因。进程权限检查用于防误用，完整 root 的限制见 [05](05-root-and-gateway.md)。
+- 握手交换协议范围、启动 ID 和调度代号（见 [04](04-state-and-replay.md)）。旧代号的变更请求失效。协议不兼容时保持稳定版本并记录原因。进程权限检查用于防误用，完整 root 的限制见 [05](05-root-and-gateway.md)。
 
 ## 生命周期与限额
 
-1. 恢复状态，取得唯一前台调度权，先向 Executor 核对未完成作业，再接收新决策。
+1. 恢复状态，递增调度代号以取得唯一前台调度权，先向 Executor 核对未完成作业，再接收新决策。
 2. 每个 Bash 有自己的进程组和记录。非交互模式并发读取两条输出流，避免子进程因管道写满挂起。后台作业必须在 Executor 中登记才承诺重连。
 3. 每作业设置输出空间预算，超额保留首尾和删除区间。PTY 按终端语义返回，不能声称能分辨两条原始流。
-4. Runtime 收到排空请求时停发新的生成与脚本，保存游标和未确认动作，输出接管清单。启用新实例后只允许当前代号认领未派发任务。
+4. Runtime 收到排空请求时停发新的生成与脚本，保存游标和未确认动作，输出接管清单。启用新实例后只允许当前调度代号认领未派发任务。
 
 ---
 

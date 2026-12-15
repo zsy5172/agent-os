@@ -27,7 +27,7 @@ CREATE TABLE events (
   UNIQUE(source, external_id)
 );
 CREATE TABLE scripts (
-  script_id TEXT PRIMARY KEY,
+  script_id TEXT PRIMARY KEY, decision INTEGER NOT NULL,
   request_id TEXT NOT NULL UNIQUE, digest TEXT NOT NULL,
   body BLOB NOT NULL, phase TEXT NOT NULL,
   job_id TEXT UNIQUE, boot_id TEXT, output_cursor INTEGER NOT NULL DEFAULT 0,
@@ -42,9 +42,20 @@ CREATE TABLE checkpoints (
   mode TEXT NOT NULL, context_ref TEXT NOT NULL,
   pending TEXT NOT NULL, created_ms INTEGER NOT NULL
 );
+CREATE TABLE scheduler (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  generation INTEGER NOT NULL, decision INTEGER NOT NULL,
+  instance_id TEXT NOT NULL, boot_id TEXT NOT NULL
+);
 ```
 
 每个连接设置外键，写入连接确认同步模式。`external_id` 对同一来源稳定，定时唤醒可由计划 ID 与到期时刻组成。相同 ID、不同正文视为冲突，不能静默覆盖。出站回执、事件和任务推进在同库内尽量合并为一次事务。
+
+### 三种序号
+
+- **调度代号**（`scheduler.generation`）决定哪个 Runtime 实例有权推进调度。新实例接管时在一个事务里递增它，[03](03-rust-runtime.md) 的握手和 [10](10-background-update.md) 的交接都用它。
+- **决策代号**（`scheduler.decision`、`scripts.decision`）标识一次前台决策。取消生成时递增，旧代号的脚本只能进入 `cancelled`。
+- **检查点序号**（`checkpoints.epoch`）只表示上下文进度，不用来阻止旧实例派发。
 
 ### 脚本阶段
 
@@ -56,7 +67,7 @@ CREATE TABLE checkpoints (
 | `cancelled` | 决策代号已失效，脚本从未派发 | — |
 | `dispatching` | 已取得派发权，等待 Executor 回执 | `running`、`unknown` |
 | `running` | Executor 已登记作业，前台序列等待它结束 | `done`、`detached`、`unknown` |
-| `detached` | 有事件到达，脚本转为后台作业继续运行，前台序列已继续，见 [02](02-terminal-events.md) | `done`、`unknown` |
+| `detached` | 被用户来信或前台软超时打断，脚本转为后台作业继续运行，前台序列已继续，见 [02](02-terminal-events.md) | `done`、`unknown` |
 | `done` | 终态与观察已提交，包括语法检查失败 | — |
 | `unknown` | 无法确定是否产生了副作用，例如进程随整机重启消失 | — |
 
@@ -64,14 +75,26 @@ CREATE TABLE checkpoints (
 
 先持久化入站消息，再向网关确认接收。发起模型请求时取固定的事件高水位 `H`。完整正文落入 `scripts` 的 `prepared` 状态时，同时提交覆盖到 `H` 的新检查点。执行结果与调度阶段变更再次同事务写入。恢复时先处理检查点引用的未决脚本，不能只按 `consumed_seq` 推测任务已完成。
 
-同一事务中用带旧状态条件的更新取得派发权。下面的 SQL 由持有当前调度代号的写入线程执行。只有返回一行且事务已成功提交时才发送 IPC，不能让两个调度循环分别先读后写。
+新实例接管时先取得调度代号：
+
+```sql
+BEGIN IMMEDIATE;
+UPDATE scheduler
+SET generation = generation + 1, instance_id = :instance_id, boot_id = :boot_id
+WHERE id = 1
+RETURNING generation;
+COMMIT;
+```
+
+之后用带旧状态条件的更新取得派发权。只有返回一行且事务已成功提交时才发送 IPC，不能让两个调度循环分别先读后写。接管发生后，旧实例执行同一语句只会得到零行。推进消费游标、写检查点等其他调度写入也带同样的 `generation` 条件。
 
 ```sql
 BEGIN IMMEDIATE;
 UPDATE scripts
 SET phase = 'dispatching'
 WHERE script_id = :script_id AND phase = 'prepared'
-  AND :epoch = (SELECT max(epoch) FROM checkpoints)
+  AND decision = (SELECT decision FROM scheduler WHERE id = 1)
+  AND :generation = (SELECT generation FROM scheduler WHERE id = 1)
 RETURNING script_id, digest;
 COMMIT;
 ```
@@ -94,7 +117,20 @@ SQLite 事务无法涵盖外部系统的提交。脚本提交前先记录 `dispa
 
 一次请求保存提供方、模型标识、提示词版本、输入事件范围、实际使用的消息项及输出摘要。服务端响应 ID 仅用于加速续接。失效或更换模型时，使用本地可见记录重新构造请求，避免把某家专用的内部字段发送给其他提供方。
 
-超出预算时保留当前用户目标、未处理来信、进行中的作业及其游标、未决外部动作和最近的脚本与结果。较早历史以带来源序号的摘要替换，原始片段可经 CLI 查询。摘要不能把未知动作升级为成功，也不能抹掉后到的用户纠正。
+上下文达到预算的一定比例（首版建议 80%）时触发压缩。压缩时保留当前用户目标、未处理来信、进行中的作业及其游标、未决外部动作和最近的脚本与结果。较早历史以带来源序号的摘要替换，原始片段可经 CLI 查询。摘要不能把未知动作升级为成功，也不能抹掉后到的用户纠正。
+
+摘要由一次单独的模型请求生成，输出是纯文本，不作为脚本执行。摘要请求失败时退回确定性截断：保留上述必保项，较早部分只留序号范围。压缩后在终端记录插入一行 `[seq 1–N 已压缩，原文: agent history --after M]`，让模型知道去哪里找原文。
+
+## 模型请求失败
+
+| 情况 | 处理 |
+| --- | --- |
+| 连接失败、超时、5xx、429 | 按服务提示或指数退避重试（首版建议 5 秒起、上限 10 分钟）。重试期间到达的来信并入下一次请求 |
+| 上下文超长 | 不原样重试：先压缩，再用新上下文重试一次。仍超长时只保留必保项 |
+| 其他 4xx、响应无法映射 | 记为确定错误，不重试同一请求，向 Supervisor 报告（见 [11](11-activation-and-rollback.md)），等待新事件或新版本 |
+| 上游明确拒绝服务，例如额度用尽 | 进入等待，直到新来信或服务提示的恢复时间 |
+
+模型可以连续工作，不必每轮都等待。连续若干轮（首版建议 50 轮）既没有调用 `agent wait`、也没有新的外部事件时，Runtime 在观察末尾追加一行提示。达到上限（首版建议 200 轮）后不再发起新请求，进入等待并在观察中注明原因，新事件到来时照常唤醒。
 
 ## 两种回放
 

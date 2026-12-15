@@ -90,6 +90,8 @@ ukify build --linux="$KERNEL" --initrd="$WORK/recovery.cpio.gz" \
   "schema": 1, "channel": "stable", "arch": "x86_64",
   "sequence": 18, "version": "0.1.18", "commit": "<merge-sha>",
   "min_updater": 1, "layout": 1, "ipc": [1, 1], "db": [4, 5],
+  "min_from_sequence": 12,
+  "transitions": [{"sequence": 12, "tag": "v0.1.12", "min_from_sequence": 1}],
   "components": {
     "recovery": {"tag":"v0.1.17","asset":"recovery-amd64.efi","size":90000000,"sha256":"<r1>","kernel":"k1"},
     "system": {"tag":"v0.1.18","asset":"system-amd64.squashfs","size":480000000,"sha256":"<s2>","kernel":"k1"},
@@ -98,7 +100,7 @@ ukify build --linux="$KERNEL" --initrd="$WORK/recovery.cpio.gz" \
 }
 ```
 
-`size` 为传输字节数，范围为闭区间。`kernel` 的实际值绑定内核版本和模块集。使用 Ed25519 对清单文件原始字节签名，验证方不得重排 JSON 后验签。验证公钥来自预置的信任集合，不接受同一下载目录自行提供的公钥。正式密钥轮换需先以旧信任发布兼容过渡版本。
+`size` 为传输字节数，范围为闭区间。`min_from_sequence` 是能直接升级到本版的最低已确认序号。`transitions` 列出仍受支持的过渡版本及各自的 `min_from_sequence`，发布时从上一版清单继承并追加。`kernel` 的实际值绑定内核版本和模块集。使用 Ed25519 对清单文件原始字节签名，验证方不得重排 JSON 后验签。验证公钥来自预置的信任集合，不接受同一下载目录自行提供的公钥。正式密钥轮换需先以旧信任发布兼容过渡版本。
 
 ## 发布顺序与重跑
 
