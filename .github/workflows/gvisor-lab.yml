@@ -10,7 +10,6 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
-        dockerfile: [Dockerfile, Dockerfile.ubuntu]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 12
     steps:
@@ -44,14 +43,8 @@ jobs:
           set -eu
           sudo "$RUNNER_TEMP/gv/runsc" install --runtime=runsc-lab -- --platform=systrap --in-sandbox-cgroup=v2 --net-raw --allow-packet-socket-write
           sudo systemctl restart docker
-          docker build -t lab-systemd -f "tests/gvisor/${{ matrix.dockerfile }}" tests/gvisor
-          docker run -d --runtime=runsc-lab --name lab-dind --network=none --cgroupns=private \
-            --security-opt writable-cgroups=true --security-opt seccomp=unconfined \
-            --cap-add SYS_ADMIN --cap-add NET_ADMIN --cap-add SYS_PTRACE \
-            --tmpfs /run --tmpfs /tmp --tmpfs /var/lib/docker:rw,exec --tmpfs /var/lib/containerd:rw,exec lab-systemd
-          trap 'docker logs --tail 30 lab-dind; docker exec lab-dind journalctl --no-pager -n 30 -u docker || true; docker rm -f lab-dind' EXIT
-          for i in {1..30}; do
-            docker exec lab-dind systemctl is-active dbus.service && break
-            sleep 1
-          done
-          timeout 150 docker exec -i lab-dind bash < tests/gvisor/nested.sh
+          docker build -t lab-systemd tests/gvisor
+          rustc --edition=2021 tests/gvisor/pair.rs -o "$RUNNER_TEMP/gv/pair"
+          cd "$RUNNER_TEMP/gv"
+          trap 'docker rm -f alpha beta >/dev/null 2>&1 || true' EXIT
+          sudo timeout 240 ./pair
