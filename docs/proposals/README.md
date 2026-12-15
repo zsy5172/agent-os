@@ -6,7 +6,7 @@ status_reviewed: 2026-12-15
 
 # Agent OS 提案索引
 
-Agent OS 是安装在现有 Linux 上的 Rust 应用。管理员在同一服务中配置多个独立 Agent。每个 Agent 只看到自己的电脑，通过 Bash 工作，必要时可重置本机。
+Agent OS 是安装在现有 Linux 上的 Rust 应用。管理员在同一服务中配置多个独立 Agent。每个 Agent 通过 Bash 使用自己的电脑，可以通过网络与其他电脑协作，必要时可重置本机。
 
 ## 使用体验和模型协议
 

@@ -55,4 +55,4 @@ status_reviewed: 2026-12-15
 
 主线由宿主 Rust 服务直接调用 runsc。Docker 不作为宿主依赖，也不随系统归档交付。嵌套 Docker 的测试结果不构成产品支持承诺或发布条件。
 
-主线探针使用 BusyBox sh 和只读根。可写根目录跨停启保留、完整 Bash 传输、经宿主 socket（`--host-uds=open`）的双向通信、`agent reset`、资源限额和联网仍需单独验证。详见 [12](../proposals/12-implementation-plan.md) 和 [14](../proposals/14-sandboxes.md)。
+主线探针使用 BusyBox sh 和只读根。可写根目录跨停启保留、完整 Bash 传输、通过 `runsc exec` 建立的长期 bridge、init 作业托管与断线续读、`agent reset`、资源限额和联网仍需单独验证。详见 [12](../proposals/12-implementation-plan.md) 和 [14](../proposals/14-sandboxes.md)。

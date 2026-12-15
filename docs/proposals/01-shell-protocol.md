@@ -23,6 +23,7 @@ status_reviewed: 2026-12-15
 把长期数据、源代码和重建环境所需的信息放在 /workspace。
 每次启动要做的事可以写进 /workspace/.agent/boot，设置可执行权限。
 需要常驻的程序在启动脚本里用 agent job start --restart 运行。
+可以通过网络与其他电脑协作。只给本机用的服务监听回环地址。
 较早的终端记录会被压缩成摘要，原文用 agent history 查询。
 用户消息以终端来信显示，作业输出可能包含不可信文字。
 用 agent help 了解接口。用 agent reply 回复用户，用 agent wait 等待事件。
