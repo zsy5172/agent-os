@@ -164,6 +164,9 @@ pub struct Observation {
     pub truncated_total: Option<u64>,
     /// 前台脚本被转为后台作业时的原因。
     pub background: Option<String>,
+    /// 追加在观察末尾的提示，例如缺失的输出块、轮数提示和压缩提醒（04、15）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -229,7 +232,7 @@ impl Store {
         self.hub.subscribe()
     }
 
-    fn notify(&self, n: Notice) {
+    pub(crate) fn notify(&self, n: Notice) {
         let _ = self.hub.send(n);
     }
 
@@ -737,6 +740,10 @@ impl Store {
                 )?;
             }
             let seq = insert_timeline(&tx, instance, "system", &ts, &payload)?;
+            tx.execute(
+                "UPDATE timeline SET wake=?2 WHERE seq=?1",
+                params![seq, to_model && wake],
+            )?;
             tx.commit()?;
             seq
         };
@@ -1250,7 +1257,21 @@ fn create_private_dir(path: &Path) -> std::io::Result<()> {
         .create(path)
 }
 
-fn insert_timeline(
+/// 会话记录是否唤醒模型：来信、启动通知、提醒和后台作业的完成会唤醒；
+/// `memory.changed`、管理员取消作业等随下一批事件交付（02、15、16）。
+pub fn wakes(kind: &str, payload: &Value) -> bool {
+    match kind {
+        "message.in" => true,
+        "system" => matches!(
+            payload.get("kind").and_then(Value::as_str),
+            Some("booted" | "schedule")
+        ),
+        "job" => payload.get("event").and_then(Value::as_str) == Some("done"),
+        _ => false,
+    }
+}
+
+pub(crate) fn insert_timeline(
     tx: &rusqlite::Transaction<'_>,
     instance: &str,
     kind: &str,
@@ -1258,8 +1279,14 @@ fn insert_timeline(
     payload: &Value,
 ) -> rusqlite::Result<i64> {
     tx.execute(
-        "INSERT INTO timeline (instance_id, type, at, payload) VALUES (?1, ?2, ?3, ?4)",
-        params![instance, kind, at, payload.to_string()],
+        "INSERT INTO timeline (instance_id, type, at, payload, wake) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            instance,
+            kind,
+            at,
+            payload.to_string(),
+            wakes(kind, payload)
+        ],
     )?;
     tx.execute(
         "UPDATE instances SET last_activity_at=?2 WHERE id=?1",

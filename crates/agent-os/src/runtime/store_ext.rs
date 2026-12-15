@@ -1,0 +1,837 @@
+//! Runtime 对宿主记录的读写：派发条件、作业事件、观察、转后台、窗口与提醒。
+//! 每个写入在一个短事务里完成，提交后广播通知。
+
+use rusqlite::{OptionalExtension, params};
+use serde_json::{Value, json};
+
+use crate::store::{Notice, Observation, Result, Store, StoreError, insert_timeline};
+use crate::util::{now, random_id};
+
+/// 观察里每条流保留的字节数：超过 16 KiB 时保留首尾各 8 KiB。
+pub const OBS_KEEP: usize = 8 * 1024;
+/// 连续若干轮没有等待、也没有新事件时追加提示（04）。
+pub const ROUND_HINT: i64 = 50;
+/// 达到上限后不再发起请求，进入等待（04）。
+pub const ROUND_LIMIT: i64 = 200;
+
+#[derive(Debug, Clone)]
+pub struct LoopState {
+    pub epoch: i64,
+    pub decision: i64,
+    pub state: String,
+    pub enabled: bool,
+    pub runsc_id: Option<String>,
+    pub delivered_seq: i64,
+    pub window_start: i64,
+    pub window_snapshot: Option<i64>,
+    pub window_summary: Option<String>,
+    pub rounds: i64,
+    pub compact_warn: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct Foreground {
+    pub script_id: String,
+    pub job_id: String,
+    pub at: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScriptResult {
+    pub phase: String,
+    pub wait: bool,
+    pub exit: Option<i32>,
+    pub signal: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScheduleRow {
+    pub id: String,
+    pub instance_id: String,
+    pub kind: String,
+    pub spec: String,
+    pub tz: Option<String>,
+    pub message: String,
+    pub next_at: String,
+}
+
+fn truncate_stream(s: &str) -> (String, bool) {
+    if s.len() <= 2 * OBS_KEEP {
+        return (s.to_string(), false);
+    }
+    let mut head = OBS_KEEP;
+    while !s.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = s.len() - OBS_KEEP;
+    while !s.is_char_boundary(tail) {
+        tail += 1;
+    }
+    (format!("{}\n…\n{}", &s[..head], &s[tail..]), true)
+}
+
+impl Store {
+    fn item(&self, instance: &str, seq: i64) {
+        self.notify(Notice::Item {
+            instance: instance.into(),
+            seq,
+        });
+    }
+
+    pub fn loop_state(&self, id: &str) -> Result<LoopState> {
+        self.conn()
+            .query_row(
+                "SELECT epoch, decision, state, enabled, runsc_id, delivered_seq, window_start,
+                   window_snapshot, window_summary, rounds, compact_warn
+                 FROM instances WHERE id=?1",
+                [id],
+                |r| {
+                    Ok(LoopState {
+                        epoch: r.get(0)?,
+                        decision: r.get(1)?,
+                        state: r.get(2)?,
+                        enabled: r.get(3)?,
+                        runsc_id: r.get(4)?,
+                        delivered_seq: r.get(5)?,
+                        window_start: r.get(6)?,
+                        window_snapshot: r.get(7)?,
+                        window_summary: r.get(8)?,
+                        rounds: r.get(9)?,
+                        compact_warn: r.get(10)?,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or(StoreError::NotFound)
+    }
+
+    /// 是否有序号大于 `after` 的唤醒记录。
+    pub fn has_wake_after(&self, id: &str, after: i64) -> Result<bool> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT 1 FROM timeline WHERE instance_id=?1 AND wake=1 AND seq>?2 LIMIT 1",
+                params![id, after],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// 是否有序号大于 `after` 的来信。
+    pub fn has_message_after(&self, id: &str, after: i64) -> Result<bool> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT 1 FROM timeline WHERE instance_id=?1 AND type='message.in' AND seq>?2 LIMIT 1",
+                params![id, after],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// 窗口起点之后、序号不大于 `upto` 的会话记录。
+    pub fn window_rows(
+        &self,
+        id: &str,
+        after: i64,
+        upto: i64,
+    ) -> Result<Vec<crate::store::TimelineRow>> {
+        let conn = self.conn();
+        let rows = conn
+            .prepare(
+                "SELECT seq, instance_id, type, at, payload FROM timeline
+                 WHERE instance_id=?1 AND seq>?2 AND seq<=?3 ORDER BY seq",
+            )?
+            .query_map(params![id, after, upto], |r| {
+                let payload: String = r.get(4)?;
+                Ok(crate::store::TimelineRow {
+                    seq: r.get(0)?,
+                    instance_id: r.get(1)?,
+                    kind: r.get(2)?,
+                    at: r.get(3)?,
+                    payload: serde_json::from_str(&payload).unwrap_or(Value::Null),
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// 本次请求已交付到 `upto`。请求里含新的唤醒记录时，连续轮数复位。
+    pub fn mark_delivered(&self, id: &str, upto: i64, had_wake: bool) -> Result<()> {
+        self.conn().execute(
+            "UPDATE instances SET delivered_seq=MAX(delivered_seq, ?2),
+               rounds=CASE WHEN ?3 THEN 0 ELSE rounds END WHERE id=?1",
+            params![id, upto, had_wake],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_compact_warn(&self, id: &str, v: i64) -> Result<()> {
+        self.conn().execute(
+            "UPDATE instances SET compact_warn=?2 WHERE id=?1",
+            params![id, v],
+        )?;
+        Ok(())
+    }
+
+    /// 开始新窗口：记录起点、记忆快照与压缩摘要，压缩提醒复位。
+    pub fn start_window(
+        &self,
+        id: &str,
+        start: i64,
+        snapshot: Option<i64>,
+        summary: Option<&str>,
+    ) -> Result<()> {
+        self.conn().execute(
+            "UPDATE instances SET window_start=?2, window_snapshot=?3, window_summary=?4,
+               compact_warn=0 WHERE id=?1",
+            params![id, start, snapshot, summary],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_window_snapshot(&self, id: &str, snapshot: i64) -> Result<()> {
+        self.conn().execute(
+            "UPDATE instances SET window_snapshot=?2 WHERE id=?1",
+            params![id, snapshot],
+        )?;
+        Ok(())
+    }
+
+    /// 保存记忆快照，相同内容只存一份，返回快照 ID。
+    pub fn put_memory_snapshot(&self, id: &str, digest: &str, content: &str) -> Result<i64> {
+        let conn = self.conn();
+        if let Some(sid) = conn
+            .query_row(
+                "SELECT id FROM memory_snapshots WHERE instance_id=?1 AND digest=?2
+                 ORDER BY id DESC LIMIT 1",
+                params![id, digest],
+                |r| r.get(0),
+            )
+            .optional()?
+        {
+            return Ok(sid);
+        }
+        conn.execute(
+            "INSERT INTO memory_snapshots (instance_id, digest, content, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![id, digest, content, now()],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn memory_snapshot_by_id(&self, sid: i64) -> Result<Option<(String, String)>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT digest, content FROM memory_snapshots WHERE id=?1",
+                [sid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// 派发条件（04）：代次、决策代号、运行状态与完整 runsc ID 都未变时，在同一
+    /// 事务里写入脚本、分配作业号并建立作业记录。条件不成立返回 `None`。
+    pub fn prepare_dispatch(
+        &self,
+        id: &str,
+        epoch: i64,
+        decision: i64,
+        runsc_id: &str,
+        body: &str,
+        command: &str,
+    ) -> Result<Option<(String, String, i64)>> {
+        let ts = now();
+        let out = {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            let n = tx.execute(
+                "UPDATE instances SET next_job=next_job+1, rounds=rounds+1
+                 WHERE id=?1 AND epoch=?2 AND decision=?3 AND runsc_id=?4
+                   AND enabled=1 AND state IN ('waiting','thinking','executing')",
+                params![id, epoch, decision, runsc_id],
+            )?;
+            if n == 0 {
+                return Ok(None);
+            }
+            let next: i64 =
+                tx.query_row("SELECT next_job FROM instances WHERE id=?1", [id], |r| {
+                    r.get(0)
+                })?;
+            let job_id = format!("j{next}");
+            let script_id = random_id("s");
+            tx.execute(
+                "INSERT INTO scripts (instance_id, id, epoch, decision, body, phase, job_id, at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'dispatching', ?6, ?7)",
+                params![id, script_id, epoch, decision, body.as_bytes(), job_id, ts],
+            )?;
+            tx.execute(
+                "INSERT INTO jobs (instance_id, job_id, epoch, command, state, started_at, kind, foreground)
+                 VALUES (?1, ?2, ?3, ?4, 'running', ?5, 'script', 1)",
+                params![id, job_id, epoch, command, ts],
+            )?;
+            let payload = json!({
+                "script_id": script_id,
+                "epoch": epoch,
+                "decision": decision,
+                "phase": "dispatching",
+                "job_id": job_id,
+                "body": body,
+            });
+            let seq = insert_timeline(&tx, id, "script", &ts, &payload)?;
+            tx.execute(
+                "UPDATE instances SET state='executing', updated_at=?2 WHERE id=?1",
+                params![id, ts],
+            )?;
+            tx.commit()?;
+            (script_id, job_id, seq)
+        };
+        self.item(id, out.2);
+        self.notify(Notice::State {
+            instance: id.into(),
+        });
+        Ok(Some(out))
+    }
+
+    /// 本代仍在前台的脚本。
+    pub fn foreground_script(&self, id: &str, epoch: i64) -> Result<Option<Foreground>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT id, job_id, at, body FROM scripts WHERE instance_id=?1 AND epoch=?2
+                   AND phase='dispatching' AND job_id IS NOT NULL ORDER BY at DESC LIMIT 1",
+                params![id, epoch],
+                |r| {
+                    let body: Vec<u8> = r.get(3)?;
+                    Ok(Foreground {
+                        script_id: r.get(0)?,
+                        job_id: r.get(1)?,
+                        at: r.get(2)?,
+                        body: String::from_utf8_lossy(&body).into_owned(),
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// 旧代未结束的前台脚本记为中断（新一代就绪后）。
+    pub fn interrupt_old_scripts(&self, id: &str, epoch: i64) -> Result<()> {
+        self.conn().execute(
+            "UPDATE scripts SET phase='interrupted' WHERE instance_id=?1 AND epoch<?2
+               AND phase='dispatching'",
+            params![id, epoch],
+        )?;
+        Ok(())
+    }
+
+    pub fn script_result(&self, id: &str, job: &str) -> Result<Option<ScriptResult>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT s.phase, s.wait, j.exit_code, j.signal FROM scripts s
+                 LEFT JOIN jobs j ON j.instance_id=s.instance_id AND j.job_id=s.job_id
+                 WHERE s.instance_id=?1 AND s.job_id=?2",
+                params![id, job],
+                |r| {
+                    Ok(ScriptResult {
+                        phase: r.get(0)?,
+                        wait: r.get(1)?,
+                        exit: r.get(2)?,
+                        signal: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// `agent wait`：登记本脚本的等待意向。
+    pub fn set_wait(&self, id: &str, job: &str) -> Result<bool> {
+        Ok(self.conn().execute(
+            "UPDATE scripts SET wait=1 WHERE instance_id=?1 AND job_id=?2",
+            params![id, job],
+        )? > 0)
+    }
+
+    /// 派发失败（实例内拒绝或连接中断后确认未收到）：脚本记为取消，作业结算。
+    pub fn cancel_dispatch(&self, id: &str, job: &str, reason: &str) -> Result<()> {
+        let ts = now();
+        let seq = {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            tx.execute(
+                "UPDATE scripts SET phase='cancelled' WHERE instance_id=?1 AND job_id=?2",
+                params![id, job],
+            )?;
+            tx.execute(
+                "UPDATE jobs SET state='done', ended_at=?3, signal='not_dispatched'
+                 WHERE instance_id=?1 AND job_id=?2 AND state='running'",
+                params![id, job, ts],
+            )?;
+            let script_id: String = tx.query_row(
+                "SELECT id FROM scripts WHERE instance_id=?1 AND job_id=?2",
+                params![id, job],
+                |r| r.get(0),
+            )?;
+            let obs = Observation {
+                script_id,
+                job_id: Some(job.into()),
+                stderr: format!("脚本没有执行：{reason}\n"),
+                ..Default::default()
+            };
+            let seq = insert_timeline(&tx, id, "observation", &ts, &serde_json::to_value(obs)?)?;
+            tx.commit()?;
+            seq
+        };
+        self.item(id, seq);
+        Ok(())
+    }
+
+    // ---- 作业事件 ----
+
+    /// 本机 CLI 或启动脚本创建的作业。
+    pub fn job_started(&self, id: &str, job: &str, kind: &str, command: &str) -> Result<()> {
+        let foreground = kind == "boot";
+        self.conn().execute(
+            "INSERT OR IGNORE INTO jobs (instance_id, job_id, epoch, command, state, started_at, kind, foreground)
+             SELECT id, ?2, epoch, ?3, 'running', ?4, ?5, ?6 FROM instances WHERE id=?1",
+            params![id, job, command, now(), kind, foreground],
+        )?;
+        Ok(())
+    }
+
+    pub fn job_gap(&self, id: &str, job: &str, from: i64, to: i64) -> Result<()> {
+        let conn = self.conn();
+        let have: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM job_output WHERE instance_id=?1 AND job_id=?2 AND block BETWEEN ?3 AND ?4",
+            params![id, job, from, to],
+            |r| r.get(0),
+        )?;
+        let dup: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM job_output_gaps WHERE instance_id=?1 AND job_id=?2 AND from_block=?3 AND to_block=?4",
+            params![id, job, from, to],
+            |r| r.get(0),
+        )?;
+        if have == 0 && dup == 0 {
+            conn.execute(
+                "INSERT INTO job_output_gaps (instance_id, job_id, from_block, to_block) VALUES (?1, ?2, ?3, ?4)",
+                params![id, job, from, to],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn job_run_exit(&self, id: &str, job: &str, run: u32) -> Result<()> {
+        self.conn().execute(
+            "UPDATE jobs SET restarts=MAX(restarts, ?3) WHERE instance_id=?1 AND job_id=?2",
+            params![id, job, run],
+        )?;
+        Ok(())
+    }
+
+    pub fn job_end(&self, id: &str, job: &str, final_block: i64) -> Result<()> {
+        self.conn().execute(
+            "UPDATE jobs SET final_block=?3 WHERE instance_id=?1 AND job_id=?2",
+            params![id, job, final_block],
+        )?;
+        Ok(())
+    }
+
+    /// 顶层退出。仍在前台的脚本写观察；后台作业写 `[job jN done]`（唤醒模型）；
+    /// 前台的启动脚本只记录结果。重复的退出事件不产生第二次完成。
+    pub fn job_top_exit(
+        &self,
+        id: &str,
+        job: &str,
+        exit: Option<i32>,
+        signal: Option<&str>,
+        cursor: i64,
+    ) -> Result<()> {
+        let ts = now();
+        let seq = {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            let row: Option<(String, bool, String)> = tx
+                .query_row(
+                    "SELECT state, foreground, kind FROM jobs WHERE instance_id=?1 AND job_id=?2",
+                    params![id, job],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((state, foreground, _kind)) = row else {
+                return Ok(());
+            };
+            let script: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM scripts WHERE instance_id=?1 AND job_id=?2 AND phase='dispatching'",
+                    params![id, job],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            tx.execute(
+                "UPDATE jobs SET state=CASE WHEN state='running' THEN 'done' ELSE state END,
+                   ended_at=COALESCE(ended_at, ?3), exit_code=COALESCE(exit_code, ?4),
+                   signal=COALESCE(signal, ?5), cursor=?6, foreground=0
+                 WHERE instance_id=?1 AND job_id=?2",
+                params![id, job, ts, exit, signal, cursor],
+            )?;
+            let seq = if let Some(script_id) = script {
+                let obs = observation(&tx, id, job, &script_id, cursor, exit, signal, None)?;
+                tx.execute(
+                    "UPDATE scripts SET phase='done' WHERE instance_id=?1 AND id=?2",
+                    params![id, script_id],
+                )?;
+                Some(insert_timeline(
+                    &tx,
+                    id,
+                    "observation",
+                    &ts,
+                    &serde_json::to_value(obs)?,
+                )?)
+            } else if state == "running" && !foreground {
+                let payload =
+                    json!({"job_id": job, "event": "done", "exit": exit, "signal": signal});
+                Some(insert_timeline(&tx, id, "job", &ts, &payload)?)
+            } else {
+                None
+            };
+            tx.commit()?;
+            seq
+        };
+        if let Some(seq) = seq {
+            self.item(id, seq);
+        }
+        Ok(())
+    }
+
+    /// 前台脚本转后台：以当时已提交的输出写观察，注明作业号和原因。
+    /// 脚本已经结束时返回 `false`。
+    pub fn move_to_background(&self, id: &str, job: &str, reason: &str) -> Result<bool> {
+        let ts = now();
+        let seq = {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            let script: Option<String> = tx
+                .query_row(
+                    "SELECT s.id FROM scripts s JOIN jobs j ON j.instance_id=s.instance_id AND j.job_id=s.job_id
+                     WHERE s.instance_id=?1 AND s.job_id=?2 AND s.phase='dispatching' AND j.state='running'",
+                    params![id, job],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(script_id) = script else {
+                return Ok(false);
+            };
+            let cursor: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(block), 0) FROM job_output WHERE instance_id=?1 AND job_id=?2",
+                params![id, job],
+                |r| r.get(0),
+            )?;
+            let obs = observation(&tx, id, job, &script_id, cursor, None, None, Some(reason))?;
+            tx.execute(
+                "UPDATE scripts SET phase='background' WHERE instance_id=?1 AND id=?2",
+                params![id, script_id],
+            )?;
+            tx.execute(
+                "UPDATE jobs SET foreground=0, cursor=?3 WHERE instance_id=?1 AND job_id=?2",
+                params![id, job, cursor],
+            )?;
+            let seq = insert_timeline(&tx, id, "observation", &ts, &serde_json::to_value(obs)?)?;
+            tx.commit()?;
+            seq
+        };
+        self.item(id, seq);
+        Ok(true)
+    }
+
+    /// 启动脚本超出前台等待时间，转为后台作业。
+    pub fn boot_to_background(&self, id: &str, job: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE jobs SET foreground=0 WHERE instance_id=?1 AND job_id=?2",
+            params![id, job],
+        )?;
+        Ok(())
+    }
+
+    /// `agent inbox`：最近的来信。
+    pub fn recent_messages(&self, id: &str, limit: i64) -> Result<Vec<crate::store::TimelineRow>> {
+        let mut rows = self.timeline_filtered(id, "message.in", limit)?;
+        rows.reverse();
+        Ok(rows)
+    }
+
+    fn timeline_filtered(
+        &self,
+        id: &str,
+        kind: &str,
+        limit: i64,
+    ) -> Result<Vec<crate::store::TimelineRow>> {
+        let conn = self.conn();
+        let rows = conn
+            .prepare(
+                "SELECT seq, instance_id, type, at, payload FROM timeline
+                 WHERE instance_id=?1 AND type=?2 ORDER BY seq DESC LIMIT ?3",
+            )?
+            .query_map(params![id, kind, limit], |r| {
+                let payload: String = r.get(4)?;
+                Ok(crate::store::TimelineRow {
+                    seq: r.get(0)?,
+                    instance_id: r.get(1)?,
+                    kind: r.get(2)?,
+                    at: r.get(3)?,
+                    payload: serde_json::from_str(&payload).unwrap_or(Value::Null),
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    // ---- 启动与恢复 ----
+
+    pub fn set_boot_id(&self, id: &str, boot_id: Option<&str>) -> Result<()> {
+        self.conn().execute(
+            "UPDATE instances SET boot_id=?2 WHERE id=?1",
+            params![id, boot_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn boot_id(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT boot_id FROM instances WHERE id=?1", [id], |r| {
+                r.get(0)
+            })?)
+    }
+
+    /// 记录一次 init 退出，返回窗口内（`window_secs` 秒）的次数。
+    pub fn record_crash(&self, id: &str, window_secs: i64) -> Result<usize> {
+        let conn = self.conn();
+        let raw: String =
+            conn.query_row("SELECT crashes FROM instances WHERE id=?1", [id], |r| {
+                r.get(0)
+            })?;
+        let mut v: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+        let cutoff = chrono::Utc::now() - chrono::Duration::seconds(window_secs);
+        v.retain(|t| crate::util::parse_time(t).is_some_and(|t| t > cutoff));
+        v.push(now());
+        conn.execute(
+            "UPDATE instances SET crashes=?2 WHERE id=?1",
+            params![id, serde_json::to_string(&v)?],
+        )?;
+        Ok(v.len())
+    }
+
+    // ---- 提醒 ----
+
+    pub fn add_schedule(
+        &self,
+        id: &str,
+        kind: &str,
+        spec: &str,
+        tz: Option<&str>,
+        message: &str,
+        next_at: &str,
+    ) -> Result<String> {
+        let sid = random_id("t");
+        self.conn().execute(
+            "INSERT INTO schedules (id, instance_id, kind, spec, tz, message, next_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![sid, id, kind, spec, tz, message, next_at, now()],
+        )?;
+        Ok(sid)
+    }
+
+    pub fn list_schedules(&self, id: Option<&str>) -> Result<Vec<ScheduleRow>> {
+        let conn = self.conn();
+        let rows = conn
+            .prepare(
+                "SELECT id, instance_id, kind, spec, tz, message, next_at FROM schedules
+                 WHERE ?1 IS NULL OR instance_id=?1 ORDER BY next_at, id",
+            )?
+            .query_map([id], |r| {
+                Ok(ScheduleRow {
+                    id: r.get(0)?,
+                    instance_id: r.get(1)?,
+                    kind: r.get(2)?,
+                    spec: r.get(3)?,
+                    tz: r.get(4)?,
+                    message: r.get(5)?,
+                    next_at: r.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    pub fn remove_schedule(&self, id: &str, sid: &str) -> Result<bool> {
+        Ok(self.conn().execute(
+            "DELETE FROM schedules WHERE instance_id=?1 AND id=?2",
+            params![id, sid],
+        )? > 0)
+    }
+
+    /// 提醒到期：写一条 `system.schedule` 事件（外部 ID 为 `计划@原定时刻`，所以不会
+    /// 重复触发），并推进或删除计划。
+    pub fn fire_schedule(
+        &self,
+        s: &ScheduleRow,
+        due: &str,
+        skipped: u64,
+        next_at: Option<&str>,
+    ) -> Result<()> {
+        let ts = now();
+        let seq = {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            let payload = json!({
+                "kind": "schedule",
+                "schedule_id": s.id,
+                "text": s.message,
+                "due": due,
+                "skipped": skipped,
+            });
+            let inserted = tx.execute(
+                "INSERT OR IGNORE INTO events (instance_id, source, external_id, body, sender, at, wake)
+                 VALUES (?1, 'system.schedule', ?2, ?3, NULL, ?4, 1)",
+                params![s.instance_id, format!("{}@{due}", s.id), payload.to_string(), ts],
+            )?;
+            let seq = if inserted == 1 {
+                Some(insert_timeline(
+                    &tx,
+                    &s.instance_id,
+                    "system",
+                    &ts,
+                    &payload,
+                )?)
+            } else {
+                None
+            };
+            match next_at {
+                Some(n) => tx.execute(
+                    "UPDATE schedules SET next_at=?2 WHERE id=?1",
+                    params![s.id, n],
+                )?,
+                None => tx.execute("DELETE FROM schedules WHERE id=?1", [&s.id])?,
+            };
+            tx.commit()?;
+            seq
+        };
+        if let Some(seq) = seq {
+            self.item(&s.instance_id, seq);
+        }
+        Ok(())
+    }
+}
+
+/// 以序号不大于 `cursor` 的已提交输出构造观察。
+#[allow(clippy::too_many_arguments)]
+fn observation(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    job: &str,
+    script_id: &str,
+    cursor: i64,
+    exit: Option<i32>,
+    signal: Option<&str>,
+    background: Option<&str>,
+) -> Result<Observation> {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT stream, data FROM job_output WHERE instance_id=?1 AND job_id=?2 AND block<=?3
+             ORDER BY block",
+        )?;
+        let rows = stmt.query_map(params![id, job, cursor], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })?;
+        for row in rows {
+            let (stream, data) = row?;
+            if stream == "stderr" {
+                err.extend_from_slice(&data);
+            } else {
+                out.extend_from_slice(&data);
+            }
+        }
+    }
+    let gaps: Vec<(i64, i64)> = tx
+        .prepare(
+            "SELECT from_block, to_block FROM job_output_gaps WHERE instance_id=?1 AND job_id=?2
+               AND from_block<=?3 ORDER BY from_block",
+        )?
+        .query_map(params![id, job, cursor], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let total = (out.len() + err.len()) as u64;
+    let (stdout, t1) = truncate_stream(&String::from_utf8_lossy(&out));
+    let (stderr, t2) = truncate_stream(&String::from_utf8_lossy(&err));
+    let mut notes = Vec::new();
+    for (a, b) in merge_gaps(gaps) {
+        notes.push(if a == b {
+            format!("output block {a} lost")
+        } else {
+            format!("output blocks {a}-{b} lost")
+        });
+    }
+    let (rounds, warn): (i64, i64) = tx.query_row(
+        "SELECT rounds, compact_warn FROM instances WHERE id=?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if rounds >= ROUND_LIMIT {
+        notes.push(format!(
+            "连续 {rounds} 轮没有 agent wait，也没有新事件，已暂停发起请求；新事件到来时继续"
+        ));
+    } else if rounds >= ROUND_HINT {
+        notes.push(format!(
+            "已连续 {rounds} 轮没有 agent wait，也没有新事件。任务完成后用 agent wait 等待"
+        ));
+    }
+    if warn == 1 {
+        notes.push("上下文即将压缩，以后仍需要的事实请写入记忆".into());
+        tx.execute("UPDATE instances SET compact_warn=2 WHERE id=?1", [id])?;
+    }
+    Ok(Observation {
+        script_id: script_id.into(),
+        job_id: Some(job.into()),
+        stdout,
+        stderr,
+        exit,
+        signal: signal.map(str::to_string),
+        truncated_total: (t1 || t2).then_some(total),
+        background: background.map(str::to_string),
+        notes,
+    })
+}
+
+fn merge_gaps(mut v: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    v.sort();
+    let mut out: Vec<(i64, i64)> = Vec::new();
+    for (a, b) in v {
+        match out.last_mut() {
+            Some(last) if a <= last.1 + 1 => last.1 = last.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncation_keeps_head_and_tail() {
+        let s = "a".repeat(10_000) + &"b".repeat(10_000);
+        let (t, cut) = truncate_stream(&s);
+        assert!(cut);
+        assert!(t.starts_with(&"a".repeat(OBS_KEEP)));
+        assert!(t.ends_with(&"b".repeat(OBS_KEEP)));
+        assert_eq!(
+            merge_gaps(vec![(3, 3), (1, 2), (6, 7)]),
+            vec![(1, 3), (6, 7)]
+        );
+    }
+}

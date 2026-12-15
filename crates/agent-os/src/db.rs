@@ -6,7 +6,8 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use rusqlite::Connection;
 
-const MIGRATIONS: &[&str] = &[r#"
+const MIGRATIONS: &[&str] = &[
+    r#"
 CREATE TABLE instances (
   id TEXT PRIMARY KEY,
   epoch INTEGER NOT NULL DEFAULT 0,
@@ -167,7 +168,41 @@ CREATE TABLE admin_audit (
   result TEXT NOT NULL,
   detail TEXT NOT NULL
 );
-"#];
+"#,
+    // 2：Runtime（docs/implementation/runtime.md 的“数据表”）。
+    r#"
+ALTER TABLE timeline ADD COLUMN wake INTEGER NOT NULL DEFAULT 0;
+UPDATE timeline SET wake=1 WHERE type='message.in'
+  OR (type='system' AND json_extract(payload,'$.kind') IN ('booted','schedule'))
+  OR (type='job' AND json_extract(payload,'$.event')='done');
+CREATE INDEX timeline_wake ON timeline(instance_id, wake, seq);
+ALTER TABLE instances ADD COLUMN delivered_seq INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE instances ADD COLUMN window_start INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE instances ADD COLUMN window_snapshot INTEGER;
+ALTER TABLE instances ADD COLUMN window_summary TEXT;
+ALTER TABLE instances ADD COLUMN next_job INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE instances ADD COLUMN boot_id TEXT;
+ALTER TABLE instances ADD COLUMN compact_warn INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE instances ADD COLUMN rounds INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE instances ADD COLUMN crashes TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE jobs ADD COLUMN kind TEXT NOT NULL DEFAULT 'command';
+ALTER TABLE jobs ADD COLUMN foreground INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE jobs ADD COLUMN final_block INTEGER;
+ALTER TABLE jobs ADD COLUMN cursor INTEGER;
+ALTER TABLE scripts ADD COLUMN wait INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE schedules (
+  id TEXT PRIMARY KEY,
+  instance_id TEXT NOT NULL REFERENCES instances(id),
+  kind TEXT NOT NULL,
+  spec TEXT NOT NULL,
+  tz TEXT,
+  message TEXT NOT NULL,
+  next_at TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX schedules_due ON schedules(next_at);
+"#,
+];
 
 pub fn open(path: &Path) -> Result<Connection> {
     let conn =

@@ -101,6 +101,14 @@ pub fn render(row: &TimelineRow) -> String {
             } else if let Some(sig) = p.get("signal").and_then(Value::as_str) {
                 out.push_str(&format!("[killed by {}]\n", escape(sig)));
             }
+            for note in p
+                .get("notes")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                out.push_str(&format!("[{}]\n", escape(note.as_str().unwrap_or(""))));
+            }
         }
         "job" => {
             let job = escape(str_of(p, "job_id"));
