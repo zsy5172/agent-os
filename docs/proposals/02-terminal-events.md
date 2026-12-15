@@ -1,0 +1,70 @@
+# 02 · 终端消息、等待与并发作业
+
+---
+doc_status: proposal
+doc_owner: agent-os
+status_reviewed: 2026-12-15
+---
+
+## 模型看到的终端
+
+以下是一条连续记录。每次提示符后的脚本是一条 assistant 正文，其余内容由 Runtime 根据实际事件渲染。提示符不随脚本提交给 Bash。
+
+```text
+Message from operator@gateway on inbox at 09:00 ...
+[id=m17]
+汇总工作区里的样本。
+EOF
+root@device:/workspace# agent job start -- ./summarize
+[job j4 started]
+root@device:/workspace# agent wait
+Message from operator@gateway on inbox at 09:01 ...
+[id=m18]
+先告诉我还有多少文件。
+EOF
+root@device:/workspace# find samples -type f | wc -l
+12
+[exit 0]
+[job j4 done, exit 0]
+root@device:/workspace# agent reply --to m18 <<'TEXT'
+当前有 12 个样本文件。
+TEXT
+[queued r9]
+root@device:/workspace# agent wait
+```
+
+借用 Linux `write` 的显示习惯。消息来自独立收件箱，不向真实 PTY 注入字符。程序输出单独标注来源。用户正文中的 `EOF`、提示符、控制字符和多行文本按数据处理，显示层转义终端控制字符，实际边界来自事件长度和 ID。
+
+## 调度规则
+
+- **等待中**。网关消息、定时器、作业结束或需要处理的系统事件先落盘，再唤醒模型。没有事件时不轮询模型。后台更新检查照常运行。
+- **生成中**。用户新要求可以取消当前生成，递增决策代号，基于上一次已提交的输入追加新消息。旧代号的迟到结果只能记为已取消。脚本进入已派发状态后按下一条处理。
+- **执行中**。保留作业，切下当前输出游标，报告仍在运行的作业 ID 和消息。在单一前台决策序列中继续。新脚本拥有自己的 Bash，用户来信不会成为原作业的 stdin。
+- **完成与来信同时发生**。以事件入库序号排序，一次取出同一批次。无论先后，每个事件都能按序号查到。长作业的每一行输出不单独触发推理。
+- **更新中**。停止发起新模型请求后仍接收并持久化消息。接管完成后按序消费。整机不在线时由网关保存尚未确认的消息。
+
+## CLI v1 草案
+
+| 命令 | 语义 |
+| --- | --- |
+| `agent help`、`agent version` | 查看本机能力和当前已启动版本 |
+| `agent inbox`、`agent history --after N` | 读取来信及历史事件，不隐式推进消费游标 |
+| `agent reply --to ID`、`agent progress --to ID` | 从 stdin 读取文本，按原消息路由，返回出站回执 ID |
+| `agent ask --to ID` | 提交问题并返回关联 ID。需要暂停时再调用等待 |
+| `agent wait` | 请求本次脚本结束后暂停，若有待处理事件立即返回调度 |
+| `agent job start -- PROGRAM ARG...` | 创建后台作业，直接传 argv，返回 job ID |
+| `agent job list`、`agent job read ID --after N` | 查状态和增量输出，游标为该作业的输出块序号 |
+| `agent job start --pty -- PROGRAM`、`agent job input ID` | 申请交互终端，从 stdin 显式写入目标。PTY 输出为合并流 |
+| `agent job cancel ID` | 向目标作业请求停止并等待终态回执 |
+| `agent schedule add --at TIME --message TEXT` | 按带时区的时间创建一次唤醒，将文本作为事件交付 |
+| `agent update status`、`agent update log`、`agent update ready` | 查询更新、查看试运行记录、建议当前可以切换 |
+
+`agent wait` 通过 IPC 提交等待意向，CLI 随即退出。Runtime 必须先收齐当前脚本退出状态，再决定是否休眠。等待检查和消费游标写入使用同一事务，提交后再读一次高水位，避免丢失检查与休眠之间到达的消息。脚本自身的成功退出无需唤醒它自己。若有失败或未展示的有效输出，先交付观察。
+
+## 回执的意义
+
+`queued` 只表示持久化接收，网关确认后才能显示 `delivered`。重启后用同一个出站 ID 查询或重投。若下游不支持幂等且结果未知，显示 `unknown`，不能自动再发。消息显示名、作业输出或用户正文都不能充当发布批准。
+
+---
+
+[上一篇](01-shell-protocol.md) · [提案索引](README.md) · [下一篇](03-rust-runtime.md)

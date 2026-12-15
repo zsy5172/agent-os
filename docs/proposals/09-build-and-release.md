@@ -1,0 +1,111 @@
+# 09 · 单仓库构建与签名发布
+
+---
+doc_status: proposal
+doc_owner: agent-os
+status_reviewed: 2026-12-15
+---
+
+## 一个仓库，两种权限
+
+`master` 是发布源。对目标分支配置必须通过 PR、必需检查和独立批准，新提交使旧批准失效。提议身份无绕过权。除审核合并外，不给设备部署或发布环境再加人工确认。这里描述待配置的规则，不代表仓库已经启用。
+
+- `pull_request` 运行只读测试，不取正式签名身份，不向正式通道发布。用一次性执行环境，禁止在有发布凭据的作业中执行未合并代码。
+- 合并产生的 `push` 触发 `release.yml`，对实际合并 SHA 重新构建。正式作业不直接信任 PR 生成的二进制或缓存。串行发布，拒绝将迟到的旧提交提升为最新版本。
+
+## 构建图
+
+```mermaid
+flowchart TD
+  P[合并后的提交] --> D[按锁文件和输入摘要规划]
+  D --> R[Recovery UKI]
+  D --> S[Debian 根镜像]
+  D --> A[Rust 程序包]
+  R --> M[检查组件兼容性]
+  S --> M
+  A --> M
+  M --> I[按需制作 GPT 安装盘]
+  M --> T[启动和旧版升级测试]
+  I --> T
+  T --> V[校验摘要并签署清单]
+  V --> G[上传草稿并核对资产]
+  G --> L[发布不可变 Release]
+```
+
+## Workflow 合同
+
+建议在 `.github/workflows/` 放置下列文件。顶层用 `jobs.<id>.uses` 调用声明 `workflow_call` 的子流程。Job 间传递小型输出和有摘要的 Actions Artifact，设备只读正式 Release。
+
+| 文件 | 输入与命令 | 产出 |
+| --- | --- | --- |
+| `ci.yml` | PR，运行 fmt、clippy、测试、公开内容检查 | 受保护分支所需检查 |
+| `release.yml` | `push.branches: [master]`，串行队列，固定合并 SHA | 版本序号、构建计划、组件依赖 |
+| `build-agent.yml` | `cargo xtask build-agent` | 目标架构程序包、协议范围 |
+| `build-recovery.yml` | `cargo xtask build-recovery` | UKI、内核标识、启动环境测试 |
+| `build-system.yml` | `cargo xtask build-system` | SquashFS、内核模块与软件包清单 |
+| `build-disk.yml` | `cargo xtask build-disk` | 首发或布局变化时生成出厂盘，复用组件时明确返回结果 |
+| `test-upgrade.yml` | `cargo xtask test-boot` 和 `cargo xtask test-upgrade` | 实际制品的试启动、掉电与回退报告 |
+| `publish.yml` | 读取通过验证的输出和来源，签名，上传，核对，发布 | 已发布版本及资产标识 |
+
+`cargo xtask` 是拟在 `.cargo/config.toml` 定义的别名。顶层默认 `contents: read`，仅发布作业授予写 Release 所需的 `contents: write`。使用 OIDC 访问独立签名服务时仅签名作业获 `id-token: write`，签名服务约束仓库、工作流、受保护分支和来源提交。正式签名作业不执行候选二进制。第三方 Action 固定到审核过的提交。
+
+### 典型构建调用
+
+下列是 `xtask` 的底层调用示意，命令在隔离的构建目录内运行。`SOURCES` 指向固定快照的 APT 源文件，`WORK`、`OUT` 是新建的空目录。制镜任务需要相应的挂载和文件所有权处理能力。PR 和正式作业不能共享可写执行目录。
+
+```bash
+set -eu
+cargo build --release --locked --target x86_64-unknown-linux-musl -p recovery
+cargo build --release --locked -p runtime -p cli -p supervisor -p shell
+
+mmdebstrap --variant=minbase --architectures=amd64 \
+  --include="$(paste -sd, images/system/packages.list)" \
+  trixie "$WORK/rootfs" "$SOURCES"
+```
+
+包表每行一个包名。Rust 构建命令中的包名对应 workspace 成员。`xtask` 在两段调用之间检查启动驱动，安装匹配的模块、服务与网络配置，设置二进制属主和模式、创建挂载点，清理构建身份。Recovery 的 `/init` 和救援工具按独立清单打入 `newc` 格式的 initramfs。`KERNEL` 是同一批内核包解出的内核文件。
+
+```bash
+set -eu
+mksquashfs "$WORK/rootfs" "$OUT/system-amd64.squashfs" -comp zstd -noappend
+ukify build --linux="$KERNEL" --initrd="$WORK/recovery.cpio.gz" \
+  --output="$OUT/recovery-amd64.efi"
+```
+
+打包程序时只收录 Runtime、CLI 和版本化资源，产物根目录固定为 `bin/` 和 `share/`。Supervisor 与 Executor 跟随正式根镜像。发布前校验压缩包内路径和展开后的文件列表，禁止把整个构建目录打包。
+
+## 重建条件
+
+1. Rust 工具链、锁文件、目标架构、构建开关、默认提示词和依赖源码参与程序包缓存键。依赖图不完整则重建。
+2. 固定 Debian 快照及包版本、固件、内核、服务配置、Supervisor 与 Executor。内核变化同时重建 Recovery 和 System。制镜时使用空目录白名单，清除设备标识、机器密钥、缓存和运行记录。
+3. 不变组件可引用旧的不可变资产，引用需包含原版本和摘要。发布前确认仍可下载，保留所有受支持组合引用的资产。只改文档时只跑文档检查，不发布设备版本。
+4. 工作目录与制品按体积预算拆在独立 Job。压缩出厂盘，每个 Release 资产小于 2 GiB。过大时按有序分片发布，记录每片长度与摘要及重组后的整体摘要。
+
+## 发布清单 v1
+
+正式发布必须提供 `manifest.json` 和分离的 `manifest.json.sig`。以下为字段结构示例，缩写的摘要不可用于安装。
+
+```json
+{
+  "schema": 1, "channel": "stable", "arch": "x86_64",
+  "sequence": 18, "version": "0.1.18", "commit": "<merge-sha>",
+  "min_updater": 1, "layout": 1, "ipc": [1, 1], "db": [4, 5],
+  "components": {
+    "recovery": {"tag":"v0.1.17","asset":"recovery-amd64.efi","size":90000000,"sha256":"<r1>","kernel":"k1"},
+    "system": {"tag":"v0.1.18","asset":"system-amd64.squashfs","size":480000000,"sha256":"<s2>","kernel":"k1"},
+    "agent": {"tag":"v0.1.18","asset":"agent-amd64.tar.zst","size":16000000,"sha256":"<a8>"}
+  }
+}
+```
+
+`size` 为传输字节数，范围为闭区间。`kernel` 的实际值绑定内核版本和模块集。使用 Ed25519 对清单文件原始字节签名，验证方不得重排 JSON 后验签。验证公钥来自预置的信任集合，不接受同一下载目录自行提供的公钥。正式密钥轮换需先以旧信任发布兼容过渡版本。
+
+## 发布顺序与重跑
+
+发布序号在单条稳定通道内单调递增。对合并 SHA 分配一次序号，重跑复用原记录。先创建目标指向该 SHA 的草稿，上传全部新资产并回读比对，确认清单对应的完整组合已在虚拟机验证，再公开发布。草稿失败可续传，已发布相同提交和摘要返回成功，同序号不同摘要必须终止。发布后不覆盖同名包，修复通过新 PR 和新序号交付。
+
+QEMU 测试使用与生产隔离的测试签名身份或外置测试信任，生产设备绝不接受测试公钥。最终发布对受测字节原样签名，若改变镜像内容必须重新测试。
+
+---
+
+[上一篇](08-self-improvement.md) · [提案索引](README.md) · [下一篇](10-background-update.md)
