@@ -18,7 +18,7 @@ status_reviewed: 2026-12-15
 | `runtime` | `agent-runtime`。接收事件，组装上下文，提交脚本，向 Supervisor 报告推理结果类别 |
 | `shell` | `agent-executor`。独立进程持有作业、PTY、输出缓冲和终态 |
 | `cli` | `agent`。参数、标准输入输出及 IPC 客户端 |
-| `updater` | `agent-updater`。检查通道、规划组件和下载，清单校验代码也供 Supervisor 复核。随系统镜像发布，不依赖 Runtime 或模型服务 |
+| `updater` | `agent-updater`。检查通道指针、规划组件和下载，清单校验代码也供 Supervisor 复核。随系统镜像发布，不依赖 Runtime 或模型服务 |
 | `supervisor` | `agent-supervisor`。启动、写入备用槽和候选启动项、切换、独立健康检查、回退。与 Runtime 分开发布 |
 | `recovery` | 早期启动时校验并选择系统组合。常规更新不写系统槽，只在救援时从救援副本恢复。静态构建，不依赖 Runtime 数据库可用 |
 | `xtask` | 在开发机与 CI 共用的构建、制镜与验证命令 |

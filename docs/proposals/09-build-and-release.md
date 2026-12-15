@@ -12,6 +12,7 @@ status_reviewed: 2026-12-15
 
 - `pull_request` 运行只读测试，不取正式签名身份，不向正式通道发布。用一次性执行环境，禁止在有发布凭据的作业中执行未合并代码。
 - 合并产生的 `push` 触发 `release.yml`，对实际合并 SHA 重新构建。正式作业不直接信任 PR 生成的二进制或缓存。串行发布，拒绝将迟到的旧提交提升为最新版本。
+- GitHub 的 `concurrency` 组只保留一个运行中和一个排队中的运行，更晚的合并会取消排队中的旧运行。所以一次发布可能包含多个合并：清单用 `previous_commit` 和 `commit` 给出本版包含的提交范围。被取消的运行不分配序号，最新一次运行失败时，重跑或下一次合并会带上全部未发布的提交。
 
 ## 构建图
 
@@ -30,6 +31,8 @@ flowchart TD
   T --> V[校验摘要并签署清单]
   V --> G[上传草稿并核对资产]
   G --> L[发布不可变 Release]
+  L --> C[更新 canary 指针]
+  C --> K[浸泡通过后提升到 stable]
 ```
 
 ## Workflow 合同
@@ -39,13 +42,14 @@ flowchart TD
 | 文件 | 输入与命令 | 产出 |
 | --- | --- | --- |
 | `ci.yml` | PR，运行 fmt、clippy、测试、公开内容检查 | 受保护分支所需检查 |
-| `release.yml` | `push.branches: [master]`，串行队列，固定合并 SHA | 版本序号、构建计划、组件依赖 |
+| `release.yml` | `push.branches: [master]`，`concurrency` 组串行，固定触发 SHA | 版本序号、构建计划、组件依赖 |
 | `build-agent.yml` | `cargo xtask build-agent` | 目标架构程序包、协议范围 |
 | `build-recovery.yml` | `cargo xtask build-recovery` | UKI、内核标识、启动环境测试 |
 | `build-system.yml` | `cargo xtask build-system` | SquashFS、内核模块与软件包清单 |
 | `build-disk.yml` | `cargo xtask build-disk` | 首发或布局变化时生成出厂盘，复用组件时明确返回结果 |
 | `test-upgrade.yml` | `cargo xtask test-boot` 和 `cargo xtask test-upgrade` | 实际制品的试启动、掉电与回退报告 |
-| `publish.yml` | 读取通过验证的输出和来源，签名，上传，核对，发布 | 已发布版本及资产标识 |
+| `publish.yml` | 读取通过验证的输出和来源，签名，上传，核对，发布，更新 canary 指针 | 已发布版本及资产标识 |
+| `promote.yml` | 每天定时运行，读取浸泡检查和 `release/withdrawn.txt` | 提升到 stable 的版本，重签的两个通道指针 |
 
 `cargo xtask` 是拟在 `.cargo/config.toml` 定义的别名。顶层默认 `contents: read`，仅发布作业授予写 Release 所需的 `contents: write`。使用 OIDC 访问独立签名服务时仅签名作业获 `id-token: write`，签名服务约束仓库、工作流、受保护分支和来源提交。正式签名作业不执行候选二进制。第三方 Action 固定到审核过的提交。
 
@@ -87,11 +91,11 @@ ukify build --linux="$KERNEL" --initrd="$WORK/recovery.cpio.gz" \
 
 ```json
 {
-  "schema": 1, "channel": "stable", "arch": "x86_64",
-  "sequence": 18, "version": "0.1.18", "commit": "<merge-sha>",
+  "schema": 1, "arch": "x86_64",
+  "sequence": 18, "version": "0.1.18",
+  "commit": "<merge-sha>", "previous_commit": "<prev-release-sha>",
   "min_updater": 1, "layout": 1, "ipc": [1, 1], "db": [4, 5],
   "min_from_sequence": 12,
-  "transitions": [{"sequence": 12, "tag": "v0.1.12", "min_from_sequence": 1}],
   "components": {
     "recovery": {"tag":"v0.1.17","asset":"recovery-amd64.efi","size":90000000,"sha256":"<r1>","kernel":"k1"},
     "system": {"tag":"v0.1.18","asset":"system-amd64.squashfs","size":480000000,"sha256":"<s2>","kernel":"k1"},
@@ -100,11 +104,41 @@ ukify build --linux="$KERNEL" --initrd="$WORK/recovery.cpio.gz" \
 }
 ```
 
-`size` 为传输字节数，范围为闭区间。`min_from_sequence` 是能直接升级到本版的最低已确认序号。`transitions` 列出仍受支持的过渡版本及各自的 `min_from_sequence`，发布时从上一版清单继承并追加。`kernel` 的实际值绑定内核版本和模块集。使用 Ed25519 对清单文件原始字节签名，验证方不得重排 JSON 后验签。验证公钥来自预置的信任集合，不接受同一下载目录自行提供的公钥。正式密钥轮换需先以旧信任发布兼容过渡版本。
+`size` 为传输字节数，范围为闭区间。`min_from_sequence` 是能直接升级到本版的最低已确认序号。`kernel` 的实际值绑定内核版本和模块集。清单不写通道，同一份字节先进入 canary，浸泡通过后原样进入 stable。使用 Ed25519 对清单文件原始字节签名，验证方不得重排 JSON 后验签，签名密钥须在下文的 `keys.json` 中有效。不接受同一下载目录自行提供的公钥。
+
+## 通道与发布节奏
+
+设备不读 `releases/latest`，改读 `channels` 分支上的签名通道指针 `canary.json` 和 `stable.json`。Release 只是不可变的资产仓库，装哪个版本由指针决定。
+
+```json
+{
+  "schema": 1, "channel": "stable",
+  "sequence": 18, "tag": "v0.1.18", "manifest_sha256": "<m18>",
+  "transitions": [{"sequence": 12, "tag": "v0.1.12", "min_from_sequence": 1}],
+  "withdrawn": [16], "keys_version": 3,
+  "signed_at": "2026-12-15T02:00:00Z", "expires": "2026-12-22T02:00:00Z"
+}
+```
+
+- **canary**：每次发布在 Release 公开后把 `canary.json` 指向新版本。金丝雀设备把 `channel` 配成 `canary`，首版是维护者自己的设备和浸泡机。
+- **浸泡**：自托管的浸泡机先装当前 stable，再升级到新的 canary 版本，按 [12](12-implementation-plan.md) 的真实模型试用任务连续运行（首版建议 48 小时），使用单独的模型凭据和预算。出现回退、拒绝记录或指标未达放行线即失败。结果作为该提交的状态检查写回仓库。
+- **提升**：`promote.yml` 每天运行一次，从浸泡通过且未撤回的 canary 版本中选序号最高的写入 `stable.json`。浸泡中的新版本不妨碍提升已经通过的旧版本，持续合并不会让 stable 停滞。提升作业还要保证每个仍受支持的 stable 序号都有一条只经过 stable 版本的升级路径，缺过渡版本时先提升它，并维护 `transitions`。提升不加人工确认，浸泡时长写在仓库配置里，紧急时经 PR 缩短。
+- **撤回**：有问题的版本经 PR 写进 `release/withdrawn.txt`。提升作业不再选它，两个指针的 `withdrawn` 都带上它，设备不再安装。已在运行该版本的设备不自动降级，等下一个可用版本。
+- **过期**：`promote.yml` 每天重签两个指针，`expires` 首版建议 7 天。指针过期、`signed_at` 早于本机见过的指针，或本机时钟未同步时，设备只暂停安装新版本，当前系统照常运行，`agent update status` 显示原因。
+- **并发**：指针只经 fast-forward 推送更新，两个作业同时推送时后到的重读再算。指针序号只增不减，撤回只追加 `withdrawn`。
+
+## 签名密钥分两级
+
+镜像预置的信任集合只含根公钥。根私钥离线保存，不进入 CI，只用来签 `channels` 分支上的 `keys.json`。它列出当前有效的发布公钥、各自的有效期和递增的 `version`。发布密钥由 OIDC 约束的签名服务持有，签清单和通道指针。
+
+- 设备保存见过的最高 `keys.json` 版本。指针的 `keys_version` 更高时，先下载新的 `keys.json` 并用根公钥验证。版本回退的 `keys.json` 一律拒绝。状态盘丢失后退回镜像内置的信任集合。
+- 轮换或撤销发布密钥只需根密钥签一份去掉旧钥的新 `keys.json`，不需要过渡版本。撤销只阻止安装尚未安装的清单，已确认的组合照常运行。
+- 轮换根密钥时，新 `keys.json` 同时由新旧根签名，设备逐版本验证后更新本机信任集合。
+- 清单与签发时有效的 `keys.json` 一起保存在候选目录和救援副本中，Recovery 据此离线验证。
 
 ## 发布顺序与重跑
 
-发布序号在单条稳定通道内单调递增。对合并 SHA 分配一次序号，重跑复用原记录。先创建目标指向该 SHA 的草稿，上传全部新资产并回读比对，确认清单对应的完整组合已在虚拟机验证，再公开发布。草稿失败可续传，已发布相同提交和摘要返回成功，同序号不同摘要必须终止。发布后不覆盖同名包，修复通过新 PR 和新序号交付。
+发布序号全局单调递增，两个通道共用同一序号空间，stable 只是跳过部分序号。对合并 SHA 分配一次序号，重跑复用原记录。先创建目标指向该 SHA 的草稿，上传全部新资产并回读比对，确认清单对应的完整组合已在虚拟机验证，再公开发布。草稿失败可续传，已发布相同提交和摘要返回成功，同序号不同摘要必须终止。发布后不覆盖同名包，修复通过新 PR 和新序号交付。
 
 QEMU 测试使用与生产隔离的测试签名身份或外置测试信任，生产设备绝不接受测试公钥。最终发布对受测字节原样签名，若改变镜像内容必须重新测试。
 

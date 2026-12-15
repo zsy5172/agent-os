@@ -25,7 +25,7 @@ status_reviewed: 2026-12-15
 ## 从提案到运行中的版本
 
 - [08 · 从失败记录到自我改进 PR](08-self-improvement.md) — 如何产生可独立复现的公开变更
-- [09 · 单仓库构建与签名发布](09-build-and-release.md) — 从 master 构建、试启动、签名并发布
+- [09 · 单仓库构建与签名发布](09-build-and-release.md) — 从 master 构建、试启动、签名，经 canary 浸泡后提升到 stable
 - [10 · 后台下载与重启时机](10-background-update.md) — 更新与正常任务并行的调度规则
 - [11 · 版本切换、健康检查与回退](11-activation-and-rollback.md) — 断电之后如何选出最后一个可用组合
 
