@@ -76,7 +76,7 @@ TASK
 | `agent backend resume s4` | 重连现有进程或按厂商会话 ID 恢复。不能恢复时明确返回原因 |
 | `agent backend close s4` | 停止接收新输入，收尾并关闭会话，保留历史 |
 
-Runtime 生成本地 ID 并持久化第一次输入，Docker Exec 承载子进程和标准流。适配器用 argv 启动进程，用户正文作为数据传入，不拼接为 Shell 命令。stdout 中的协议事件和 stderr 诊断分开处理。终态按请求 ID 投递一次 `backend.completed`、`backend.failed` 或 `backend.unknown`，普通进度只更新日志。父会话可在此期间继续处理用户来信。
+Runtime 生成本地 ID 并持久化第一次输入，`runsc exec` 承载子进程和标准流。适配器用 argv 启动进程，用户正文作为数据传入，不拼接为 Shell 命令。stdout 中的协议事件和 stderr 诊断分开处理。终态按请求 ID 投递一次 `backend.completed`、`backend.failed` 或 `backend.unknown`，普通进度只更新日志。父会话可在此期间继续处理用户来信。
 
 并行修改同一项目时优先分配独立工作目录或 Git worktree。文件冲突由调用方处理，取消无法撤销已经写入的文件。子会话不能因打印了一段看似控制消息的内容而成为主会话。
 

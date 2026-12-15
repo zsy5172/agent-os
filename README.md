@@ -22,9 +22,9 @@ Agent 拥有自己环境内的 root 权限。遇到难以修复的依赖冲突�
 
 ## 运行环境
 
-目标平台为 x86_64 和 ARM64 Linux。宿主运行一个 Rust 服务，使用 Docker Engine 和 gVisor Systrap 隔离各实例，无需 KVM。依赖内核模块或特殊设备的软件可能无法运行。
+目标平台为 x86_64 和 ARM64 Linux。一个 Rust 服务直接调用 gVisor 的 `runsc`，为每个 Agent 启动独立的 Linux 环境。使用 Systrap，无需 KVM。依赖内核模块或特殊设备的软件可能无法运行。
 
-[验证记录](docs/implementation/gvisor-systrap.md)包含双实例运行、独立重建和可选嵌套 Docker 的测试结果。欢迎从[项目文档](docs/README.md)了解使用方式，或在 Issues 中分享一个你希望 Agent 长期完成的任务。
+[验证记录](docs/implementation/gvisor-systrap.md)包含一个 Rust 进程同时管理两个实例、单独重建其中一个并保留工作区的测试结果。欢迎从[项目文档](docs/README.md)了解使用方式，或在 Issues 中分享一个你希望 Agent 长期完成的任务。
 
 ## 许可证
 

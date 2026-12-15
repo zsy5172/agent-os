@@ -8,7 +8,7 @@ status_reviewed: 2026-12-15
 
 ## 一份本地数据库
 
-一个 Runtime 使用一份宿主 SQLite。使用 WAL、外键和短事务，写入串行化。配置、消息、脚本回执和重置进度都按实例归属。数据库、WAL 与备份均不挂入 Agent 的电脑。模型通过 `agent history` 和 `agent inbox` 查询自己的记录。大输出按实例限量留存，工作文件保存在独立卷。
+一个 Runtime 使用一份宿主 SQLite。使用 WAL、外键和短事务，写入串行化。配置、消息、脚本回执和重置进度都按实例归属。数据库、WAL 与备份均不挂入 Agent 的电脑。模型通过 `agent history` 和 `agent inbox` 查询自己的记录。大输出按实例限量留存，工作文件保存在实例专属工作区。
 
 以下是能直接演练派发条件的最小表结构。其余业务字段按需补充。
 
@@ -16,7 +16,7 @@ status_reviewed: 2026-12-15
 PRAGMA foreign_keys = ON;
 CREATE TABLE instances (
   id TEXT PRIMARY KEY, epoch INTEGER NOT NULL, decision INTEGER NOT NULL,
-  state TEXT NOT NULL, container_id TEXT UNIQUE, volume TEXT NOT NULL UNIQUE,
+  state TEXT NOT NULL, runsc_id TEXT UNIQUE, workspace_id TEXT NOT NULL UNIQUE,
   prompt TEXT NOT NULL, config_rev INTEGER NOT NULL
 );
 CREATE TABLE events (
@@ -27,25 +27,26 @@ CREATE TABLE events (
 CREATE TABLE scripts (
   instance_id TEXT NOT NULL REFERENCES instances(id), id TEXT NOT NULL,
   epoch INTEGER NOT NULL, decision INTEGER NOT NULL, body BLOB NOT NULL,
-  phase TEXT NOT NULL, exec_id TEXT, PRIMARY KEY(instance_id, id)
+  phase TEXT NOT NULL, job_id TEXT, PRIMARY KEY(instance_id, id),
+  UNIQUE(instance_id, job_id)
 );
 ```
 
-`epoch` 在替换容器时改变，标识这台电脑的一次创建。`decision` 在取消生成、切换主后端或重置时递增，阻止迟到的生成结果被执行。`config_rev` 标记生成时引用的实例配置，保存对应的提示词版本。三者均属于单个实例。
+`epoch` 在每次启动沙箱时递增。重新连接仍在运行的沙箱不改变代次。`decision` 在取消生成、切换主后端或重置时递增，阻止迟到的生成结果被执行。`config_rev` 标记生成时引用的实例配置，保存对应的提示词版本。三者均属于单个实例。
 
 ## 消息和脚本
 
 1. 入站先按实例、来源和外部 ID 去重，提交后才确认接收。每次生成固定本次可见的事件上界和配置版本。完整脚本、生成记录与已消费位置一起提交。断流不推进消费位置。
-2. 在创建 Docker Exec 前记录派发意图。下列语句只有返回一行且事务提交成功才允许继续。目标 ID 来自当前实例记录。把 Docker 返回的 Exec ID 写入脚本记录后才能请求启动，启动前再次检查实例状态。重置与派发由同一实例循环串行决定。
-3. 终态、输出引用与下一条观察一起提交。处于 `prepared` 的记录恢复时重查条件。决策或代次已变化则取消。处于 `dispatching` 的先核对 Exec，无法证明结果时记为 `unknown`。不能只凭本地超时重发。
+2. 宿主分配作业 ID，在同一事务记录目标和派发意图。下列语句返回一行且提交成功后，才可按绑定的完整 runsc ID 调用 `runsc exec`。派发、停机和重置由同一实例循环串行决定。
+3. 终态、输出引用与下一条观察一起提交。处于 `prepared` 的记录恢复时重查条件。决策或代次已变化则取消。处于 `dispatching` 的先按作业 ID 核对已保存的回执，无法证明结果时记为 `unknown`。不能只凭本地超时重发。
 
 ```sql
-UPDATE scripts SET phase='dispatching'
+UPDATE scripts SET phase='dispatching', job_id=:job
 WHERE instance_id=:instance AND id=:script AND phase='prepared'
   AND EXISTS (SELECT 1 FROM instances i
               WHERE i.id=scripts.instance_id AND i.epoch=scripts.epoch
                 AND i.decision=scripts.decision AND i.state='running'
-                AND i.container_id=:container)
+                AND i.runsc_id=:runsc)
 RETURNING id;
 ```
 
@@ -53,7 +54,7 @@ RETURNING id;
 | --- | --- |
 | 收件箱、检查点与定时器 | 每实例独立游标。按计划 ID 和到期时刻去重，休眠前再检查未消费事件 |
 | 出站队列 | 先记录回复 ID 和原消息路由，再发送。下游支持幂等时复用该 ID，无法确认时查询或标记未知 |
-| 重置请求 | 保存实例 ID、原代次、请求 ID、旧容器 ID、目标代次和阶段。每个实例最多一个进行中的请求，见 [14](14-sandboxes.md) |
+| 重置请求 | 保存实例 ID、原代次、请求 ID、旧 runsc ID、目标代次和阶段。每个实例最多一个进行中的请求，见 [14](14-sandboxes.md) |
 | 后端会话 | 厂商会话 ID 只在本实例和对应后端中解释。来信与回复保留原关联 |
 
 ## 上下文如何恢复

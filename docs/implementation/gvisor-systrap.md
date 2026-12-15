@@ -6,7 +6,7 @@ status_reviewed: 2026-12-15
 
 # gVisor Systrap 验证记录
 
-2026-12-15 在 Linux 测试环境运行独立探针。目标是验证一个进程能否管理多个沙箱，以及沙箱内的 Docker 能否真正构建和运行子容器。测试程序与工作流保留在独立实验分支，以下链接固定到对应提交。没有发布设备版本。
+2026-12-15 在 Linux 测试环境运行独立探针。目标是验证一个进程能否管理多个沙箱，以及沙箱内的 Docker 能否真正构建和运行子容器。测试程序与工作流保留在独立实验分支，以下链接固定到对应提交。第一项验证直接调用 runsc 的方式。后两项仅记录独立兼容性实验。
 
 ## 单进程管理两个实例
 
@@ -17,7 +17,7 @@ status_reviewed: 2026-12-15
 - 向同名路径写入不同内容并各自回读。销毁 A 时仍能访问 B。重新创建 A 后工作区内容保留，临时文件消失，B 的临时文件仍在。两种架构均通过。
 - 最小探针为便于复现跳过宿主 cgroup 配置，网络关闭。它验证路径可见性与生命周期，未验证资源上限或抵御恶意代码的能力。
 
-## systemd 和嵌套 Docker
+## 兼容性实验一 · systemd 和嵌套 Docker
 
 在另一项测试中，runner 的 Docker 以 runsc 为运行时启动系统容器。容器内 PID 1 是 systemd，由它启动独立的 Docker daemon。未向容器挂载宿主 Docker socket。内外层运行时都关闭外网，制作外层镜像时需要联网。
 
@@ -28,7 +28,7 @@ status_reviewed: 2026-12-15
 
 内层从 scratch 复制静态 BusyBox，执行 Dockerfile 的 RUN，再运行子容器并检查输出。随后启动一个后台容器，验证暂停状态、恢复、exec 和删除。Debian 走 BuildKit，Ubuntu 走传统构建器。使用私有 cgroup 命名空间、沙箱内 cgroup v2、systemd 驱动、overlayfs 和可执行的临时存储。镜像与包来自测试当天的软件源，复测时需检查实际版本。
 
-## 同时管理两个带 Docker 的环境
+## 兼容性实验二 · 同时管理两个带 Docker 的环境
 
 [组合测试源码](https://github.com/zsy5172/agent-os/blob/e8545bd4da3e8e409674fea514a7782f8ebfea80/tests/gvisor/pair.rs) · [工作流](https://github.com/zsy5172/agent-os/blob/e8545bd4da3e8e409674fea514a7782f8ebfea80/.github/workflows/gvisor-lab.yml) · [双架构结果](https://github.com/zsy5172/agent-os/actions/runs/49559085239)
 
@@ -38,11 +38,11 @@ status_reviewed: 2026-12-15
 2. 记录 `beta` 的子容器 ID，销毁并重建 `alpha`。新 `alpha` 的 `/tmp` 标记消失，Docker 容器清单为空，工作区仍读到 `alpha`。
 3. `beta` 的子容器 ID 保持不变，再次执行 `docker exec` 仍读到 `beta`。未测量重建期间的请求延迟或连续可用性。
 
-组合测试通过外层 Docker 调用 runsc，并为系统容器配置了额外的 capabilities、可写的私有 cgroup 和 `seccomp=unconfined`。这是一次性测试环境的兼容性配置。选配镜像仍需独立验证最小权限、实际启动路径与存储限制。
+组合测试通过外层 Docker 调用 runsc，并为系统容器配置了额外的 capabilities、可写的私有 cgroup 和 `seccomp=unconfined`。这些设置仅用于一次性兼容性实验。普通环境不会自动得到这些权限，单独安装 Docker 软件包未必能够复现实验结果。
 
 ## 重现与失败样本
 
-在一次性 runner 上按[固定的工作流](https://github.com/zsy5172/agent-os/blob/da5c7fea1411f9d90725f28c4f8ba8c63a0bcd97/.github/workflows/gvisor-lab.yml)执行。它为测试注册临时 Docker runtime 并重启外层 Docker 服务，不应直接套用到已有业务的主机。runsc 按架构核对 SHA-512，辅助程序与可执行文件保持同一版本。
+如只复现主线探针，准备对应架构的 runsc、Rust、Python 和静态 BusyBox，按工作流的准备与双实例步骤运行，跳过嵌套测试。完整兼容性实验在一次性 runner 上按[固定的工作流](https://github.com/zsy5172/agent-os/blob/da5c7fea1411f9d90725f28c4f8ba8c63a0bcd97/.github/workflows/gvisor-lab.yml)执行。它为测试注册临时 Docker runtime 并重启外层 Docker 服务，不应直接套用到已有业务的主机。runsc 按架构核对 SHA-512，辅助程序与可执行文件保持同一版本。
 
 | 观察 | 对实现的影响 |
 | --- | --- |
@@ -53,6 +53,6 @@ status_reviewed: 2026-12-15
 
 ## 与当前设计的关系
 
-首版选用 Docker Engine 调用 runsc，沿用组合实验的外层容器管理路径。直接运行 runsc 的实验仍保留作对照。探针中的 Rust 进程模拟管理员创建与重建实例。实验程序通过 Docker CLI 驱动，尚未验证产品中的 bollard 调用、脚本原样传输、CLI 反向通道和 `agent reset` 链路。
+主线由宿主 Rust 服务直接调用 runsc。Docker 不作为宿主依赖，也不随系统归档交付。嵌套 Docker 的测试结果不构成产品支持承诺或发布条件。
 
-实验未覆盖外网、Compose、端口发布、跨重建保留内层 Docker 镜像与卷、长期负载或真实模型调用。普通工作镜像和选配 Docker 镜像仍需独立验收。详见 [12](../proposals/12-implementation-plan.md) 和 [14](../proposals/14-sandboxes.md)。
+主线探针使用 BusyBox sh 和只读根。可写根目录跨停启保留、完整 Bash 传输、CLI 双向流、`agent reset`、资源限额和联网仍需单独验证。详见 [12](../proposals/12-implementation-plan.md) 和 [14](../proposals/14-sandboxes.md)。
