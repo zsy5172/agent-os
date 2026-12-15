@@ -6,7 +6,7 @@ status_reviewed: 2026-12-15
 
 # Agent OS 提案索引
 
-从 00 开始按编号阅读。每个主题只在一处定义关键约束，例如消息交付看 02，落盘顺序看 04，更新切换看 11。编号表示阅读顺序，具体开发顺序见 12。
+从 00 开始按编号阅读。消息交付看 02，落盘顺序看 04，更新切换看 11。开发顺序和验收矩阵见 12。接入第三方 Agent 时先看 13。
 
 ## 行为与交互
 
@@ -25,13 +25,14 @@ status_reviewed: 2026-12-15
 ## 从提案到运行中的版本
 
 - [08 · 从失败记录到自我改进 PR](08-self-improvement.md) — 如何产生可独立复现的公开变更
-- [09 · 单仓库构建与签名发布](09-build-and-release.md) — 从 master 构建、试启动、签名，经 canary 浸泡后提升到 stable
+- [09 · 单仓库构建与 GitHub Release](09-build-and-release.md) — 从 master 构建、试启动并发布正式制品
 - [10 · 后台下载与重启时机](10-background-update.md) — 更新与正常任务并行的调度规则
 - [11 · 版本切换、健康检查与回退](11-activation-and-rollback.md) — 断电之后如何选出最后一个可用组合
 
-## 落地
+## 落地与扩展
 
 - [12 · 执行计划与验收用例](12-implementation-plan.md) — 逐步提交范围、测试输入与通过条件
+- [13 · 第三方 Agent 的三层接入](13-agent-backends.md) — 从调用 CLI、管理独立会话到接替主 Agent
 
 ## 如何讨论一项改动
 

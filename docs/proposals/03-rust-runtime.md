@@ -15,15 +15,19 @@ status_reviewed: 2026-12-15
 | `protocol` | 事件、IPC 信封、版本清单与兼容版本。无网络、无数据库依赖 |
 | `providers` | 各家模型的请求映射、流式收集与终止原因。只产出观察或正文 |
 | `database` | SQLite 事务、迁移、检查点及恢复查询 |
-| `runtime` | `agent-runtime`。接收事件，组装上下文，提交脚本，向 Supervisor 报告推理结果类别 |
+| `runtime` | `agent-runtime`。接收事件，组装上下文，管理主会话，原生模式下提交脚本 |
 | `shell` | `agent-executor`。独立进程持有作业、PTY、输出缓冲和终态 |
 | `cli` | `agent`。参数、标准输入输出及 IPC 客户端 |
-| `updater` | `agent-updater`。检查通道指针、规划组件和下载，清单校验代码也供 Supervisor 复核。随系统镜像发布，不依赖 Runtime 或模型服务 |
+| `updater` | `agent-updater`。检查指定仓库的正式 Release、规划组件和下载，清单校验代码也供 Supervisor 复核。随系统镜像发布，不依赖 Runtime 或模型服务 |
 | `supervisor` | `agent-supervisor`。启动、写入备用槽和候选启动项、切换、独立健康检查、回退。与 Runtime 分开发布 |
 | `recovery` | 早期启动时校验并选择系统组合。常规更新不写系统槽，只在救援时从救援副本恢复。静态构建，不依赖 Runtime 数据库可用 |
 | `xtask` | 在开发机与 CI 共用的构建、制镜与验证命令 |
 
 首版使用 Tokio 调度异步任务，HTTP 客户端可选 reqwest + rustls，结构化数据使用 serde，SQLite 使用 rusqlite 独立写入线程。禁止在异步任务里持有事务等待模型响应。
+
+## 模型与完整 Agent 的边界
+
+`ModelProvider` 负责一次生成，原生 Agent 自己决定下一步。`AgentBackend` 负责一次完整的会话交互，允许后端自己执行多轮工具操作。L1 直接复用 Shell 和作业接口。L2、L3 共享 [13](13-agent-backends.md) 的进程适配器，按能力逐步实现。Runtime 始终持有设备收件箱、前台调度权和出站队列。
 
 ## 运行方式
 
