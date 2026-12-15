@@ -50,5 +50,8 @@ jobs:
             --cap-add SYS_ADMIN --cap-add NET_ADMIN --cap-add SYS_PTRACE \
             --tmpfs /run --tmpfs /tmp --tmpfs /var/lib/docker:rw,exec --tmpfs /var/lib/containerd:rw,exec lab-systemd
           trap 'docker logs --tail 30 lab-dind; docker exec lab-dind journalctl --no-pager -n 30 -u docker || true; docker rm -f lab-dind' EXIT
-          sleep 5
+          for i in {1..30}; do
+            docker exec lab-dind systemctl is-active dbus.service && break
+            sleep 1
+          done
           timeout 150 docker exec -i lab-dind bash < tests/gvisor/nested.sh
