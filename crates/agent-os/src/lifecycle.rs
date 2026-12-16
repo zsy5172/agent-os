@@ -243,7 +243,8 @@ impl Lifecycle {
 
     /// 服务启动时核对：中断的操作标为失败；仍启用的实例先尝试接回运行中的沙箱，
     /// 接不回时重新启动。驱动记录宿主 boot id 时，boot id 未变说明宿主没有重启，
-    /// 记为 `init_crash`，否则记为 `host_reboot`。停用实例的中间状态复位。
+    /// 记为 `init_crash`，否则记为 `host_reboot`。停用的实例若仍有沙箱在运行（停机
+    /// 途中服务退出），强制停止并清理，结算作业，状态复位为 `stopped`。
     pub async fn reconcile(self: &Arc<Self>) -> anyhow::Result<()> {
         let n = self.store.fail_interrupted_operations()?;
         if n > 0 {
@@ -272,8 +273,22 @@ impl Lifecycle {
                 if let Err(e) = self.boot(&inst, reason, false, false).await {
                     tracing::warn!(instance = %inst.id, "恢复启动失败：{e}");
                 }
-            } else if inst.state != "stopped" {
-                self.store.set_state(&inst.id, "stopped", None)?;
+            } else {
+                // 停用的实例：停机可能在保存意图之后、沙箱停止之前中断，旧沙箱仍在
+                // 运行，再次启动时会有两代访问同一工作区。先核对并清理。
+                if let Some(rid) = inst.runsc_id.as_deref()
+                    && inst.epoch > 0
+                    && let Err(e) = self.sup.reap(&inst.id, rid).await
+                {
+                    tracing::warn!(instance = %inst.id, "停用实例的旧沙箱无法清理：{e}");
+                    let msg = format!("停用实例的旧沙箱无法清理：{e}");
+                    self.store.set_state(&inst.id, "error", Some(&msg))?;
+                    continue;
+                }
+                if inst.state != "stopped" {
+                    self.store.settle_jobs(&inst.id)?;
+                    self.store.set_state(&inst.id, "stopped", None)?;
+                }
             }
         }
         Ok(())
@@ -340,4 +355,116 @@ pub enum CancelError {
     Driver(String),
     #[error(transparent)]
     Store(#[from] StoreError),
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::supervisor::launcher::{BridgeIo, Launched, Launcher, SandboxState};
+    use crate::supervisor::{CallReply, HostApi, SandboxSupervisor, Stats};
+    use crate::testutil::fixture;
+
+    /// 只记沙箱状态的假启动器。
+    #[derive(Default)]
+    struct FakeLauncher {
+        sandboxes: Mutex<HashMap<String, SandboxState>>,
+    }
+
+    #[async_trait]
+    impl Launcher for FakeLauncher {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        fn problem(&self) -> Option<String> {
+            None
+        }
+        async fn launch(&self, _req: &StartRequest) -> Result<Launched, DriverError> {
+            Err(DriverError::Failed("not in this test".into()))
+        }
+        async fn bridge(&self, _i: &str, _r: &str) -> Result<BridgeIo, DriverError> {
+            Err(DriverError::Unavailable("no bridge".into()))
+        }
+        async fn state(&self, runsc_id: &str) -> SandboxState {
+            self.sandboxes
+                .lock()
+                .unwrap()
+                .get(runsc_id)
+                .copied()
+                .unwrap_or(SandboxState::Missing)
+        }
+        async fn kill(&self, runsc_id: &str, _force: bool) -> Result<(), DriverError> {
+            if let Some(s) = self.sandboxes.lock().unwrap().get_mut(runsc_id) {
+                *s = SandboxState::Stopped;
+            }
+            Ok(())
+        }
+        async fn destroy(&self, _instance: &str, runsc_id: &str) {
+            self.sandboxes.lock().unwrap().remove(runsc_id);
+        }
+        async fn stats(&self, _runsc_id: &str) -> Option<Stats> {
+            None
+        }
+    }
+
+    struct NoApi;
+
+    #[async_trait]
+    impl HostApi for NoApi {
+        async fn call(
+            &self,
+            _i: &str,
+            _e: i64,
+            _j: Option<String>,
+            _a: Vec<String>,
+            _s: Vec<u8>,
+        ) -> CallReply {
+            CallReply::err(1, "unused")
+        }
+    }
+
+    /// 审查 P1：停机保存了 `enabled=false` 之后、沙箱停止之前服务退出，重启核对要
+    /// 停掉并清理仍在运行的旧沙箱，不能只把状态改成 `stopped`。
+    #[tokio::test]
+    async fn reconcile_reaps_sandbox_of_disabled_instance() {
+        let fx = fixture();
+        fx.store.set_enabled(&fx.id, false).unwrap();
+        fx.store.set_state(&fx.id, "stopping", None).unwrap();
+        fx.store
+            .job_started(&fx.id, "j1", "job", "sleep 999")
+            .unwrap();
+        let launcher = Arc::new(FakeLauncher::default());
+        launcher
+            .sandboxes
+            .lock()
+            .unwrap()
+            .insert(fx.runsc_id.clone(), SandboxState::Running);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let sup = SandboxSupervisor::new(
+            fx.store.clone(),
+            launcher.clone(),
+            Arc::new(NoApi),
+            tx,
+            Duration::from_secs(5),
+        );
+        let lc = Lifecycle::new(fx.store.clone(), sup, Duration::from_secs(5));
+        lc.reconcile().await.unwrap();
+        assert_eq!(
+            launcher.state(&fx.runsc_id).await,
+            SandboxState::Missing,
+            "old sandbox of a disabled instance left running"
+        );
+        let inst = fx.store.get_instance(&fx.id).unwrap();
+        assert_eq!(inst.state, "stopped");
+        assert!(!inst.enabled);
+        assert_eq!(
+            fx.count("SELECT COUNT(*) FROM jobs WHERE instance_id=?1 AND state='running'"),
+            0
+        );
+    }
 }

@@ -145,6 +145,12 @@ pub trait Supervisor: Send + Sync {
         let _ = (instance, epoch, runsc_id);
         false
     }
+    /// 服务启动核对时清理停用实例可能残留的沙箱（停机途中服务退出）：仍在运行就
+    /// 强制停止，已停止就删除，不存在时什么也不做。
+    async fn reap(&self, instance: &str, runsc_id: &str) -> Result<(), DriverError> {
+        let _ = (instance, runsc_id);
+        Ok(())
+    }
     /// 是否记录宿主 boot id，用来区分 `host_reboot` 与 `init_crash`（14）。
     fn tracks_boot_id(&self) -> bool {
         false

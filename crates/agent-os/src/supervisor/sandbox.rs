@@ -315,4 +315,23 @@ impl Supervisor for SandboxSupervisor {
     fn tracks_boot_id(&self) -> bool {
         self.launcher.name() == "runsc"
     }
+
+    async fn reap(&self, instance: &str, runsc_id: &str) -> Result<(), DriverError> {
+        if let Some(p) = self.launcher.problem() {
+            return Err(DriverError::Unavailable(p));
+        }
+        match self.launcher.state(runsc_id).await {
+            SandboxState::Missing => return Ok(()),
+            SandboxState::Running => {
+                tracing::warn!(instance, runsc_id, "停用的实例仍有运行中的沙箱，强制停止");
+                self.launcher.kill(runsc_id, true).await?;
+                if !self.wait_stopped(runsc_id, Duration::from_secs(10)).await {
+                    return Err(DriverError::Failed("强制停止后沙箱仍在运行".into()));
+                }
+            }
+            SandboxState::Stopped => {}
+        }
+        self.launcher.destroy(instance, runsc_id).await;
+        Ok(())
+    }
 }
