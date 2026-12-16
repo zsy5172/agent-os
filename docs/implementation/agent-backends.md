@@ -1,0 +1,340 @@
+---
+doc_status: proposal
+doc_owner: agent-os
+status_reviewed: 2026-12-16
+---
+
+# Codex 后端的实现
+
+本篇记录 [13](../proposals/13-agent-backends.md) 如何落到代码：宿主侧的 Codex 账号进程、实例内执行服务的中继、线程绑定与恢复、L3 主后端的分批、结算与投递、L2 受管子会话、交接、管理端接口和验收测试。它建立在 [Runtime](runtime.md)、[管理端后端](admin-backend.md)、[存储](storage.md) 和 [管理 Agent 与实例间消息](main-agent.md) 之上。
+
+提案没有规定、由本实现自定的细节标了“自定”，汇总在[自定的默认值](#自定的默认值)。固定版本为 Codex 0.178.0。
+
+## 范围
+
+| 提案内容 | 本篇实现 |
+| --- | --- |
+| L1 普通程序 | 不需要新代码，原生 Shell 照常运行任何程序 |
+| 账号与宿主权限 | 每账号一个 app-server 进程，独立系统用户、独立 `CODEX_HOME` 和临时目录，生成的配置关闭记忆、插件、技能、hooks、MCP 等，启动后核对生效配置。设备码登录、官方密钥引用、退出、失效与换身份 |
+| 执行环境与中继 | 每个实例代次一个回环 WebSocket 监听和随机令牌，经 `runsc exec` 启动实例内的 `codex exec-server --listen stdio`，逐条消息转一行 JSON-RPC |
+| 线程绑定与恢复 | 注册、选定、核对、派发四步，L2 与 L3 共用。旧代与已交接线程的迟到事件只归档 |
+| L3 主后端 | 收件、分批、派发、追加、取消、结算、自动回复与抑制，Runtime 与 app-server 重启后的对账 |
+| L2 受管子会话 | `agent backend list/start/status/send/events/interrupt/resume/close`，终态只通知父会话一次 |
+| 交接 | 更换主后端或账号时预检、等旧回合结束、同一事务切换、交接摘要 |
+| 管理端 | 账号增删、登录、退出、状态；实例的主后端、账号和 Codex 补充要求；提示词预览；会话、请求与事件；中断主线程 |
+
+不做的部分见[限制](#限制)。
+
+## 结构
+
+```text
+crates/agent-os/src/
+  backend/
+    mod.rs          能力声明、会话角色与请求终态的公共类型
+    jsonrpc.rs      按行分隔的 JSON-RPC 客户端：请求关联、通知分发、拒绝对方请求
+    codex/
+      mod.rs        Hub：按账号管理 app-server 连接，按实例代次管理执行环境
+      account.rs    账号进程：目录、系统身份、生成配置、初始化与核对、登录、退出、重启
+      relay.rs      执行中继：回环监听、令牌、消息与行的转换、撤销
+      binding.rs    线程绑定：环境注册与核对、线程新建或恢复、选回环境、核对、派发参数
+      proto.rs      用到的 Codex 协议字段与解析
+      instructions.rs  开发者说明：环境说明、管理说明、管理员补充要求
+  runtime/
+    codex_loop.rs   L3 主后端循环：分批、派发、追加、结算、对账
+    backend_cli.rs  L2：agent backend 的宿主端
+    store_backend.rs  会话、请求、事件与结算的数据库操作
+  admin/codex.rs    账号与后端相关的管理端接口
+```
+
+`supervisor::Supervisor` 增加 `exec(instance, epoch, argv)`，返回一条连着实例内新进程标准流的管道。runsc 驱动用 `runsc exec <完整 runsc ID> <argv>` 实现，进程以实例 root 运行，不经过实例网络。只供测试的宿主进程启动器直接在宿主运行同样的命令。模拟驱动返回不可用。执行前核对实例仍处于该代次的运行状态，否则拒绝。
+
+### 接口草案如何落地
+
+提案的 `AgentBackend` 与 `Session` 是草案。目前只有 Codex 一个后端，两组方法落在 `codex::Hub` 上：`open_thread`、`resume_thread`、`start_turn`、`steer`、`interrupt`、`archive` 和按线程订阅事件。能力声明 `backend::Capabilities { stream_events, follow_up, steer, interrupt, resume }` 对 Codex 0.178.0 全部为真。出现第二个后端时再抽出特征（自定）。
+
+## 数据表
+
+迁移版本 5，SQLite 和 PostgreSQL 同时增加，内容相同。
+
+| 表或字段 | 用途 |
+| --- | --- |
+| `codex_accounts` | 账号 ID、显示名、方式（`chatgpt` 或 `api_key`）、密钥引用（`api_key` 时为模型连接名）、系统用户号、状态（`logged_out`、`pending`、`ready`、`error`）、身份（登录方式、邮箱、套餐、工作区，`account/read` 的结果）、诊断、时间 |
+| `instances.codex_account`、`instances.codex_prompt`、`instances.main_session` | 实例选用的账号、管理员为 Codex 写的补充要求、当前 L3 主会话 |
+| `instance_configs.codex_account`、`instance_configs.codex_prompt` | 配置修订同时保存，恢复修订时一起恢复 |
+| `backend_sessions` | 本地会话：实例、角色（`main` 或 `sub`）、父会话、后端名和版本、账号与账号身份、Codex 线程 ID、工作目录、状态（`idle`、`running`、`blocked`、`detached`、`closed`、`handed_off`）、绑定代次、开发者说明摘要、交接摘要、时间 |
+| `backend_requests` | 本地请求：会话、实例、代次、决策代号、类型（`turn` 或 `steer`）、本批消息（入站事件序号的 JSON 数组）、交付上界、`auto_reply_to`、原路由、客户端消息 ID、Codex 回合 ID、阶段（`pending`、`submitted`、`running`、`completed`、`interrupted`、`failed`、`unknown`）、最终回答、诊断、是否已通知父会话、时间 |
+| `backend_events` | 会话内递增序号、请求、类型（`started`、`progress`、`output`、`completed`、`interrupted`、`failed`、`blocked`、`unknown`）、Codex 回合与项 ID、内容（JSON）、时间。每个会话保留最近 2000 条（自定） |
+| `outbox.request_id` | 自动回复对应的本地请求。部分唯一索引 `outbox_auto_reply ON outbox(instance_id, reply_to, request_id, kind) WHERE request_id IS NOT NULL` 保证重复终态和重启对账只写一条 |
+
+本地会话 ID 显示为 `s<id>`。
+
+## 账号进程
+
+### 目录与系统身份
+
+`[codex] accounts_dir`（默认 `/var/lib/agent-os-codex`，自定）下每个账号一个目录，属主是该账号的系统用户，权限 0700：
+
+```text
+<accounts_dir>/            root，0711
+  <账号 ID>/               账号用户，0700
+    home/                  HOME
+    codex/                 CODEX_HOME：config.toml、environments.toml、auth.json、线程记录
+    tmp/                   TMPDIR
+```
+
+系统用户号为 `uid_base`（默认 64000）加账号的序号，组号相同（自定）。Runtime 以 root 启动 app-server，`setgroups([])`、`setgid`、`setuid` 后执行，环境变量只保留 `PATH=/usr/local/bin:/usr/bin:/bin`、`HOME`、`CODEX_HOME`、`TMPDIR`、`LANG=C.UTF-8`，以及 `[codex] pass_env` 列出的名字（用于代理和证书，自定）。标准流以外的文件描述符都带 `CLOEXEC`，数据库、实例目录和其他账号目录对该用户不可读。Runtime 不是 root 时 Codex 后端不可用，管理端显示原因。系统身份隔离只能在代码里为测试关闭，配置文件不能选择（与 [Runtime](runtime.md) 的宿主进程启动器相同）。
+
+### 生成的配置
+
+每次启动前覆盖写入，账号用户只读：
+
+```toml
+# config.toml
+approval_policy = "never"
+sandbox_mode = "danger-full-access"
+cli_auth_credentials_store = "file"
+check_for_update_on_startup = false
+web_search = "disabled"
+
+[features]
+memories = false
+plugins = false
+remote_plugin = false
+apps = false
+hooks = false
+browser_use = false
+computer_use = false
+image_generation = false
+skill_mcp_dependency_install = false
+tool_suggest = false
+browser_use_external = false
+in_app_browser = false
+in_app_local_automation = false
+daemon_auto_start = false
+daemon_updates = false
+shell_snapshot = false
+workspace_dependencies = false
+
+[memories]
+generate_memories = false
+use_memories = false
+
+[skills.bundled]
+enabled = false
+```
+
+```toml
+# environments.toml
+include_local = false
+```
+
+配置不含 `mcp_servers`、模型提供方和源站地址。启动后用 `config/read` 核对 `features.memories`、`features.plugins`、`features.hooks`、`memories.*`、`skills.bundled.enabled` 的生效值，任一项不符就把账号标为 `error` 并结束进程。`web_search` 是模型服务端的工具，不在宿主执行，首版关闭（自定）。0.178.0 默认开启的功能中，浏览器、守护进程、本机自动化、Shell 快照和依赖安装无法确认执行位置，一并关闭（自定）。多 Agent 协作工具在实例内执行（已实测），保留。
+
+### 初始化与版本
+
+`initialize` 带 `clientInfo {name: "agent-os"}` 和 `capabilities {experimentalApi: true}`，随后发 `initialized`。响应的 `userAgent` 中的版本号必须等于 `[codex] version`，否则账号为 `error`。之后 `account/read` 取登录状态和身份。
+
+进程退出时，关联的会话标为 `blocked`，未结算的请求留给对账。Runtime 按 1、2、4 … 60 秒退避重启进程（自定），重启后重新注册环境、重新载入线程。
+
+### 登录与退出
+
+- **ChatGPT**：`POST /api/codex/accounts/{id}/login {"type":"chatgpt"}` 调用 `account/login/start {type:"chatgptDeviceCode"}`，验证地址和一次性代码只在这次响应里返回给发起的管理员，不写入数据库、审计或日志。验证地址必须是 `https://auth.openai.com/` 或 `https://chatgpt.com/` 下的地址，否则取消登录并报错（自定）。收到匹配 `loginId` 的 `account/login/completed` 后用 `account/read` 核对，成功则为 `ready` 并保存身份。
+- **API Key**：账号方式为 `api_key` 时，密钥引用是 `[[model_connections]]` 里一个连接的名字。先检查该连接：`kind` 必须是 `openai`，`base_url` 未设置或等于 `https://api.openai.com/v1`。不满足时在读取密钥前拒绝。通过后按连接的 `api_key_env` 或 `api_key_file` 读取密钥，经标准流交给 `account/login/start {type:"apiKey"}`。不设置任何源站。
+- **退出**：`account/logout`，账号为 `logged_out`。
+- **失效**：`account/updated` 或请求报未登录时，账号改为 `logged_out` 或 `error`，关联会话为 `blocked`，暂停新派发，来信照常入库。
+- **换身份**：登录成功后的身份（方式、邮箱、工作区）与会话保存的账号身份不同，该会话不再派发，下一次派发按[交接](#交接)新建线程。
+
+## 执行中继
+
+每个实例代次一个绑定，键为（账号、环境 ID、完整 runsc ID、代次），环境 ID 为 `<实例 ID>-e<epoch>`。
+
+1. 在 `127.0.0.1:0` 监听，生成 32 字节随机令牌（十六进制）。
+2. `environment/add {environmentId, execServerUrl: "ws://127.0.0.1:<端口>/", authBearerToken}`，随后 `environment/info` 检查可达。
+3. 中继只接受回环来源。握手时用常数时间比较 `Authorization: Bearer <令牌>`，再核对实例仍在该代次运行。不符返回 401 或 410。
+4. 每条接受的连接经 `Supervisor::exec` 在实例内启动一个 `<exec_server> exec-server --listen stdio`。WebSocket 的一条文本或二进制消息写为一行，消息内含换行时断开连接（一行 JSON-RPC 不能含换行），实例输出的一行发为一条文本消息。单条消息上限 16 MiB，每个方向最多缓冲 64 条，写入等待 30 秒（自定），超出即断开。stderr 逐行记调试日志，每条连接最多 64 KiB。连接断开时结束该进程，残帧丢弃。
+5. 停止、重建、归档或换代时撤销绑定：关闭监听，断开已有连接并结束进程。旧端口和令牌从此无效。
+
+同代断线后 Codex 会用同一地址和令牌重连，中继给新连接新开一个执行服务。原执行会话不能续接，断线时正在执行的命令由实例内进程结束，结果记为 `unknown`，见[结算](#结算)。
+
+### 版本核对
+
+注册环境前用 `Supervisor::exec` 在实例内运行 `<exec_server> --version`，输出中的版本必须等于 `[codex] version`。不符或无法运行时，该实例的会话为 `blocked`，诊断写进会话记录，不注册环境。
+
+## 线程绑定
+
+L2 和 L3 共用。
+
+1. **注册**：上节的中继与 `environment/add`。
+2. **选定**：
+   - 新线程：`thread/start`，`cwd` 为工作目录（主线程 `/workspace`），`approvalPolicy: "never"`，`sandbox: "danger-full-access"`，`developerInstructions` 见[开发者说明](#开发者说明)，`environments: [{environmentId, cwd}]`。随后 `thread/memoryMode/set {mode: "disabled"}`。
+   - 已有线程：核对会话的账号和账号身份与当前一致。`thread/read` 看线程是否已载入，未载入时 `thread/resume`。确认没有进行中的回合后，`thread/settings/update {environments: [本代环境]}` 选回唯一环境。
+3. **核对**：`thread/read {includeTurns: false}` 的 `thread.environments` 必须恰好一项，环境 ID 与工作目录都与登记一致。连接状态用 `environment/status` 单独核对，`ready` 才派发。
+4. **派发**：每次 `turn/start` 都带 `environments: [本代环境]`。派发前在同一事务核对会话仍是该实例的当前会话、代次和决策代号未变。
+
+不调用 `thread/environment/attach`。`approvalPolicy` 和 `sandbox` 只由 Runtime 设置，实例没有修改它们的接口。
+
+### 开发者说明
+
+`codex::instructions::developer_instructions(inst)` 依次拼接：提案中的四行环境说明；实例有管理权时附 [17](main-agent.md#管理-agent-看到什么) 的管理说明；管理员的 `codex_prompt`。不沿用原生后端的提示词。子会话的环境说明改为说明自己是主 Agent 分派的子会话、最终回答交回主 Agent（自定）。
+
+文本的 SHA-256 存在会话上。0.178.0 的 `thread/settings/update` 不能改开发者说明，所以说明变化（改补充要求、授予或收回管理权）后，下一回合开始前按交接新建主线程。宿主对每个 `agent admin` 请求按当时的管理权判断，收回立即生效。
+
+## L3 主后端循环
+
+实例主后端为 `codex` 且处于运行状态时，`runtime::Manager` 为该代次启动 `CodexLoop`，不启动原生循环。循环沿用实例的 `delivered_seq`：序号不大于它的会话记录已交给某个回合。
+
+### 收件与分批
+
+1. 读取 `delivered_seq` 之后、唤醒的会话记录。
+2. 依次选入。遇到 `message.in` 时用 `runtime::auto_reply_allowed(source, kind)` 判断资格：第一条有资格的来信成为目标；遇到第二条有资格的来信就停在它之前，留到下一回合。
+3. 同一事务中写入请求（阶段 `pending`，本批事件序号、交付上界、`auto_reply_to`、原路由、代次、决策代号、客户端消息 ID），并把 `delivered_seq` 推进到交付上界。
+4. 渲染输入：第一行 `自动回复目标：m12` 或 `自动回复目标：none`（自定措辞），空一行，然后按 [02](../proposals/02-terminal-events.md) 逐条渲染本批记录。交接后的第一回合在最前面附交接摘要。
+
+### 派发
+
+`turn/start {threadId, clientUserMessageId: "<实例 ID>:r<请求 ID>", input, environments}`。收到回执后请求为 `running` 并记下回合 ID。回执是错误时请求为 `failed`，写一条系统事件说明原因。回执丢失（连接断开、超时 60 秒）时请求为 `submitted`，交给对账。同一线程有进行中的回合时不发 `turn/start`（该版本对进行中的线程会把它当作追加）。
+
+### 追加
+
+回合进行中到达新的有资格来信时，满足以下全部条件才 `turn/steer`：来源不是 `agent`；与当前目标的来源和发送方都相同；当前会话是主会话。先写一条 `steer` 请求，`turn/steer {threadId, clientUserMessageId, input, expectedTurnId}`。回执的回合 ID 与当前回合一致才把这条来信并入原请求的本批消息，推进 `delivered_seq`。明确被拒（回合已结束、ID 不匹配）时这条请求为 `failed`，来信留在队列。回执丢失时对账：读线程，看当前回合里有没有 `clientId` 等于该消息 ID 的 `userMessage`。
+
+其他实例的来信、系统事件始终排队。
+
+### 取消
+
+`POST /api/instances/{id}/backend/interrupt` 或停机、换代时发 `turn/interrupt {threadId, turnId}`。回执只表示已提交，按匹配的 `turn/completed` 结算，取消与自然结束竞争时以实际终态为准。中断后调用 `thread/backgroundTerminals/clean`，结束回合留下的后台命令。
+
+### 结算
+
+收到 `turn/completed`，或对账从 `thread/read` 读到回合终态时，在一个事务里：
+
+1. 请求阶段改为终态。已是终态的请求不再改变（重复终态只认第一次）。
+2. 收集该回合的 `agentMessage`：通知收到的完整项与 `thread/read` 的项按项 ID 合并，增量只用于显示。
+3. 回合在派发后发生过本环境的 `thread/environment/disconnected`，或核对不到执行会话时，请求为 `unknown`，不投递（自定：断线期间的命令结果无法核实）。
+4. 只有同时满足以下条件才自动回复：状态 `completed`；该回合恰好一条 `phase` 为 `final_answer` 且正文非空的 `agentMessage`；请求的代次、决策代号与实例当前值一致；会话仍是当前主会话；`auto_reply_to` 非空；本实例 `outbox` 中没有指向目标或已并入的追加消息、类型为 `reply` 或 `ask` 的显式出站记录（含 `held`）。满足时按原路由写出站记录（类型 `reply`，`request_id` 为本请求），实例间消息沿用 [17](main-agent.md#投递) 的投递和暂停规则。
+5. 写一条会话记录 `backend.turn`（不唤醒、不交给模型），载荷含请求、终态、最终回答、是否已投递与原因。
+
+`commentary`、`partial_answer`、`phase` 缺失的文字都不投递。多个或零个最终回答时只记录，诊断写入 `backend.turn`。
+
+### 对账
+
+循环启动（Runtime 重启、app-server 重启、新代次）时，对本会话所有 `pending`、`submitted`、`running` 的请求：
+
+- 能读到线程：按客户端消息 ID 找到回合。回合已终止就按上节结算（旧代次的请求只归档，不投递）；仍在进行且代次一致就继续等待；代次不同就中断它并记 `unknown`。找不到回合：`pending` 视为未提交，`submitted` 记 `unknown`。
+- 读不到线程：记 `unknown`。
+
+`unknown` 的请求不自动重发，本批消息不再交付，会话记录里写一条唤醒的系统事件说明哪些消息的结果未知（自定）。
+
+### 换代与停机
+
+实例停止、重启、重建或归档时，循环收到代次变化：中断进行中的回合，撤销中继绑定，L2 子会话标为 `detached`。下一代启动时分配新环境 ID，保留线程，重新走绑定四步。旧代回合的迟到事件只写进 `backend_events` 并归档。
+
+## L2 受管子会话
+
+实例内命令经 bridge 到宿主的 `runtime::backend_cli`：
+
+| 命令 | 实现 |
+| --- | --- |
+| `agent backend list` | 实例设置了 Codex 账号时列出 `codex`、版本、账号状态和能力，否则输出空列表 |
+| `agent backend start codex [--cwd DIR]` | stdin 为任务。持久化会话（角色 `sub`，父会话为调用方实例当前主会话或原生会话）和第一条请求，返回 `s4`，后台新建线程并派发 |
+| `agent backend status sN` | 后端版本、会话状态、活动请求、能力 |
+| `agent backend send sN [--steer]` | stdin 追加一条消息。忙时排队，当前回合结束后作为下一回合派发；带 `--steer` 时实时追加，回合已结束则返回 1 |
+| `agent backend events sN [--after K]` | 按本地事件序号读取，最多 200 条；日志被截断时先输出缺失范围 |
+| `agent backend interrupt sN` | 中断当前请求，等待终态最多 30 秒，超时输出 `unknown` |
+| `agent backend resume sN` | 会话为 `detached` 或 `blocked` 时重新绑定本代环境，不能恢复时说明原因 |
+| `agent backend close sN` | 停止接收输入，等进行中的回合结束后归档线程，会话为 `closed`，历史保留 |
+
+每个命令按调用方实例校验：会话必须属于调用方实例、角色为 `sub`，代次与当前一致或已 `resume`。L2 命令不能操作主会话，也不能操作其他实例的会话（返回 1，“没有会话 sN”）。账号取实例设置，未设置时 `start` 返回 1。
+
+事件：`item/completed` 的 `agentMessage` 记为 `output`，命令执行、文件修改等其他项记为 `progress`（内容只保留类型、命令、退出码和截断的输出），回合开始记 `started`。请求终态在结算事务里写一次 `completed`、`interrupted`、`failed` 或 `unknown` 事件，并向父实例写一条唤醒的系统事件 `[backend s4 completed: <最终回答首行>]`（自定措辞），用请求上的“已通知”标记保证只写一次。子会话的回答不进出站队列。
+
+## 交接
+
+修改实例的主后端或 Codex 账号时：
+
+1. **预检**：目标为 `codex` 时，`[codex]` 已配置、账号存在且为 `ready`、Hub 可用；目标为 `native` 时模型连接有效。失败返回 422，原主会话不变。
+2. **旧回合**：当前主会话有进行中的请求时返回 409 `handoff_pending`，管理员先中断或等它结束（自定：不在后台排队交接）。
+3. **切换**：一个事务里写新配置修订、`bump_decision`、旧主会话改为 `handed_off`、清空 `main_session`，并写一条交给模型的系统事件 `handoff`，正文是交接摘要：原后端、原线程、最近 10 条来信与出站的首行、结果未知的请求（自定）。实例绑定旧账号的 L2 会话改为 `closed`，不跨账号恢复。
+4. 新后端从 `delivered_seq` 之后继续，交接摘要随第一回合交付。旧会话的迟到事件只归档。
+
+开发者说明变化和账号换身份走第 3、4 步，不改配置。
+
+## 管理端接口
+
+| 接口 | 说明 |
+| --- | --- |
+| `GET /api/codex/accounts`、`POST /api/codex/accounts` | 列出、新建账号：`{"id", "name", "method": "chatgpt"\|"api_key", "api_key_connection"}` |
+| `GET /api/codex/accounts/{id}`、`DELETE /api/codex/accounts/{id}` | 详情（状态、身份、使用它的实例），删除（仍被实例引用时 409） |
+| `POST /api/codex/accounts/{id}/login`、`POST .../logout` | 登录（ChatGPT 返回 `verification_url`、`user_code`）、退出 |
+| `POST`、`PATCH /api/instances` | 主后端可选 `codex`，增加 `codex_account`、`codex_prompt`（0 到 20000 字符，自定）。主后端为 `codex` 时必须有账号 |
+| `GET /api/instances/{id}/prompt-preview` | 主后端为 `codex` 时返回待使用的开发者说明 |
+| `GET /api/instances/{id}/backend` | 主会话、子会话、最近的请求 |
+| `GET /api/instances/{id}/backend/sessions/{sid}/events?after=` | 会话事件 |
+| `POST /api/instances/{id}/backend/interrupt` | 中断主线程当前回合 |
+
+账号的增删、登录、退出写审计，详情不含验证地址、一次性代码和密钥。`agent admin create --backend codex --account A` 与网页新建走同一校验。
+
+## 配置
+
+```toml
+[codex]
+app_server = ["/usr/local/bin/codex", "app-server"]
+exec_server = "/opt/agent-os/bin/codex"   # 实例内路径，来自只读工具目录
+version = "0.178.0"
+accounts_dir = "/var/lib/agent-os-codex"
+uid_base = 64000
+pass_env = []                              # 例如 ["HTTPS_PROXY", "SSL_CERT_FILE"]
+```
+
+没有 `[codex]` 节时 Codex 后端不可用，主后端只能选 `native`。宿主与工具目录里的 `codex` 由管理员放置同一版本，见[限制](#限制)。
+
+## 自定的默认值
+
+| 项目 | 取值 |
+| --- | --- |
+| 接口草案 | 只有一个后端，方法落在 `codex::Hub`，出现第二个后端时再抽特征 |
+| 账号目录 | `/var/lib/agent-os-codex`，账号目录 0700 |
+| 系统用户号 | `uid_base`（64000）加账号序号，组号相同 |
+| 传给 app-server 的环境变量 | 固定的 5 个加 `pass_env` |
+| 凭据存储 | `cli_auth_credentials_store = "file"`，在账号目录里 |
+| 网页搜索 | 关闭 |
+| 进程重启退避 | 1、2、4 … 60 秒 |
+| 设备码验证地址 | 只接受 `https://auth.openai.com/`、`https://chatgpt.com/` |
+| 官方 API 地址 | `https://api.openai.com/v1`，或连接未设置 `base_url` |
+| 中继限额 | 单条 16 MiB，每方向 64 条，写入等待 30 秒，stderr 每连接 64 KiB |
+| 输入信头 | `自动回复目标：mN` 或 `自动回复目标：none` |
+| 派发回执等待 | 60 秒 |
+| 客户端消息 ID | `<实例 ID>:r<请求 ID>` |
+| 断线期间的回合 | 结算为 `unknown`，不投递 |
+| 结果未知时 | 写一条唤醒的系统事件 |
+| 子会话说明 | 说明是主 Agent 分派的子会话，最终回答交回主 Agent |
+| 子会话事件保留 | 每会话 2000 条，`events` 每次最多 200 条 |
+| 子会话终态通知 | `[backend sN <终态>: <最终回答首行>]` |
+| 交接时有进行中的回合 | 返回 409，由管理员中断或等待 |
+| 交接摘要 | 原后端、原线程、最近 10 条往来的首行、结果未知的请求 |
+| `codex_prompt` 长度 | 0 到 20000 字符 |
+
+## 验收对应
+
+| 验收 | 测试 |
+| --- | --- |
+| A18 | `tests/a18_backends.rs`：模拟 app-server 验证 L2 的取消、进度、恢复，L3 的唯一主会话与回复去重 |
+| A25 | 不在 CI：需要 gVisor 与真实 Codex，见[实现记录](#实现记录) |
+| A53 | `tests/a53_codex_peers.rs`：两个 Codex 主后端实例，模拟 app-server 给固定回答 |
+| A60 | 配置核对、记忆关闭、两实例各自的线程与环境（模拟）；真实 Codex 下读各自的 `AGENTS.md`（`tests/codex_real.rs`，设置 `AGENT_OS_TEST_CODEX` 时运行） |
+| A61、A62 | `tests/a61_rebind.rs`：重连、换代、撤销、app-server 与 Runtime 重启、`unknown` 不重放 |
+| A63、A64、A65 | `runtime/codex_loop` 的单元测试与 `tests/a63_auto_reply.rs` |
+| A66 | `tests/a66_handoff.rs` |
+| A67 | 中继的分帧、超长消息、断流在 `backend/codex/relay` 的单元测试；arm64 与替代方案对照未做 |
+| A68 | `tests/a68_accounts.rs`：模拟 app-server 的设备码与密钥登录、自定义地址在读密钥前拒绝、账号目录与身份隔离、L2 越权 |
+
+## 实现记录
+
+（实现完成后补充提交、测试环境与结果。）
+
+## 限制
+
+- 没有在 x86_64 以外的架构上测试，没有对照 `stdio-mux` 和 `environments.toml` 的 `program` 方式（A67 的后半部分）。
+- 云端开发环境连不上 OpenAI，没有用真实账号做设备码登录、真实限流和真实模型的 `phase` 字段。这些只用模拟服务和模拟 app-server 验证。
+- 发行包里还没有放 `codex` 二进制，管理员需要自己把同一版本放到宿主路径和工具目录。
+- 仓库没有管理页前端，新增内容只有后端接口。
