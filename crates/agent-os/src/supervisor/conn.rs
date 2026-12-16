@@ -13,7 +13,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::protocol::{
     BootState, Frame, JobInfo, Msg, VERSION_MAX, VERSION_MIN, read_frame, write_frame,
 };
-use crate::store::Store;
+use crate::store::{Store, StoreError};
 
 use super::launcher::{Launcher, SandboxState};
 use super::{CallReply, DriverError, HostApi, SupEvent};
@@ -247,7 +247,7 @@ pub async fn run(
     }
 }
 
-/// 一次会话。返回是否完成了握手。
+/// 一次会话。完成了握手且没有因写库失败而断开时返回真，用来复位重连退避。
 async fn session(
     link: &Arc<Link>,
     io: super::launcher::BridgeIo,
@@ -308,6 +308,7 @@ async fn session(
         }
     });
 
+    let mut store_failed = false;
     loop {
         let f = match read_frame(&mut r).await {
             Ok(Some(f)) => f,
@@ -359,22 +360,37 @@ async fn session(
             Msg::Error { message } => {
                 tracing::warn!(instance = %link.instance, "init 报告：{message}");
             }
-            msg => {
-                if let Some((job, n)) = apply_event(store, &link.instance, msg, &f.payload) {
+            msg => match apply_event(store, &link.instance, msg, &f.payload) {
+                Ok(Some((job, n))) => {
                     let _ = tx.send(Frame::new(Msg::Ack { job, n }));
                 }
-            }
+                Ok(None) => {}
+                Err(e) => {
+                    // 不确认，也不再处理本连接上的后续事件：确认是按作业累计的，
+                    // 确认后面的事件会让 init 一并释放这条没写进去的。断开后按退避
+                    // 重连，init 在新连接上重发所有未确认事件。
+                    tracing::warn!(instance = %link.instance, "作业事件写入失败，不确认并断开连接：{e}");
+                    store_failed = true;
+                    break;
+                }
+            },
         }
     }
     drop(tx);
     writer.abort();
     let _ = child.kill().await;
-    true
+    !store_failed
 }
 
-/// 把一个作业事件写入数据库，返回需要确认的 `(作业, n)`。写入失败时仍然确认，
-/// 并记录日志：重复投递同一事件不会改变结果（插入均为幂等）。
-fn apply_event(store: &Store, instance: &str, msg: Msg, payload: &[u8]) -> Option<(String, u64)> {
+/// 把一个作业事件写入数据库。提交成功后返回需要确认的 `(作业, n)`；重复投递的
+/// 事件写入是幂等的，确认已经持久化后同样返回，可以再次确认。写入失败返回错误，
+/// 调用方不确认。
+fn apply_event(
+    store: &Store,
+    instance: &str,
+    msg: Msg,
+    payload: &[u8],
+) -> Result<Option<(String, u64)>, StoreError> {
     let (job, n, res) = match msg {
         Msg::JobStarted {
             job,
@@ -424,11 +440,84 @@ fn apply_event(store: &Store, instance: &str, msg: Msg, payload: &[u8]) -> Optio
         }
         other => {
             tracing::debug!(instance, "忽略消息 {other:?}");
-            return None;
+            return Ok(None);
         }
     };
     if let Err(e) = res {
-        tracing::warn!(instance, job = %job, "作业事件写入失败：{e}");
+        tracing::warn!(instance, job = %job, n, "作业事件写入失败：{e}");
+        return Err(e);
     }
-    Some((job, n))
+    Ok(Some((job, n)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::Stream;
+    use crate::testutil::fixture;
+
+    fn output(n: u64, block: u64) -> Msg {
+        Msg::Output {
+            job: "j1".into(),
+            n,
+            block,
+            stream: Stream::Stdout,
+        }
+    }
+
+    /// 审查 P1：输出写入回滚时不能确认，否则 init 会释放没有持久化的块。
+    #[test]
+    fn failed_write_is_not_acked() {
+        let fx = fixture();
+        fx.store
+            .job_started(&fx.id, "j1", "script", "echo")
+            .unwrap();
+        fx.fail_inserts("job_output");
+        let r = apply_event(&fx.store, &fx.id, output(7, 0), b"synthetic\n");
+        assert!(r.is_err(), "acked a rolled-back write: {r:?}");
+        assert_eq!(
+            fx.count("SELECT COUNT(*) FROM job_output WHERE instance_id=?1"),
+            0
+        );
+        // 存储恢复后 init 在新连接上重发，写入成功才确认；再次重发同一事件仍确认。
+        fx.heal("job_output");
+        let r = apply_event(&fx.store, &fx.id, output(7, 0), b"synthetic\n").unwrap();
+        assert_eq!(r, Some(("j1".to_string(), 7)));
+        let r = apply_event(&fx.store, &fx.id, output(7, 0), b"synthetic\n").unwrap();
+        assert_eq!(r, Some(("j1".to_string(), 7)));
+        assert_eq!(
+            fx.count("SELECT COUNT(*) FROM job_output WHERE instance_id=?1"),
+            1
+        );
+    }
+
+    /// 顶层退出写入失败时同样不确认，作业不会被 init 当作已交付而丢失终态。
+    #[test]
+    fn failed_top_exit_is_not_acked() {
+        let fx = fixture();
+        fx.store.job_started(&fx.id, "j1", "job", "sleep").unwrap();
+        fx.fail_inserts("timeline");
+        let exit = |n| Msg::TopExit {
+            job: "j1".into(),
+            n,
+            exit: Some(0),
+            signal: None,
+            cursor: 0,
+            syntax: false,
+        };
+        assert!(apply_event(&fx.store, &fx.id, exit(3), b"").is_err());
+        assert_eq!(
+            fx.count("SELECT COUNT(*) FROM jobs WHERE instance_id=?1 AND state='running'"),
+            1
+        );
+        fx.heal("timeline");
+        assert_eq!(
+            apply_event(&fx.store, &fx.id, exit(3), b"").unwrap(),
+            Some(("j1".to_string(), 3))
+        );
+        assert_eq!(
+            fx.count("SELECT COUNT(*) FROM jobs WHERE instance_id=?1 AND state='done'"),
+            1
+        );
+    }
 }
