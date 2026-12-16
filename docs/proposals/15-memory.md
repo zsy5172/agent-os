@@ -1,7 +1,7 @@
 ---
 doc_status: proposal
 doc_owner: agent-os
-status_reviewed: 2026-12-15
+status_reviewed: 2026-12-16
 ---
 
 # 15 · 工作约定与长期记忆
@@ -110,7 +110,7 @@ Agent 用普通 Bash 命令读写这些文件，不需要专用工具或 CLI。�
 
 ## 第三方 Agent
 
-记忆快照只用于原生 Agent。L3 主后端自行组织上下文，Runtime 不向它注入快照。Codex 主后端关闭 Codex 自己的记忆，因为它的账号目录由多个实例共用，见 [13](13-agent-backends.md)。第三方后端的说明文件由它自己读取，Agent OS 不合并、不同步。切换主后端时，交接摘要注明 `AGENTS.md` 和记忆目录的位置，新后端可以自行读取。
+记忆快照只用于原生 Agent。L3 主后端自行组织上下文，Runtime 不向它注入快照。Codex 账号可供多个实例共用，首次启动 app-server 前关闭账号级记忆的生成和使用，覆盖 L2 和 L3，见 [13](13-agent-backends.md)。第三方后端的说明文件由它自己读取，Agent OS 不合并、不同步。切换主后端时，交接摘要注明 `AGENTS.md` 和记忆目录的位置，新后端可以自行读取。
 
 ## 暂不做
 

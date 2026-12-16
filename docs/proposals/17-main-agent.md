@@ -67,7 +67,7 @@ status_reviewed: 2026-12-16
 | --- | --- |
 | `agent admin list`、`agent admin show ID` | 实例列表与详情 |
 | `agent admin models` | 可引用的模型连接、Codex 账号和模型名 |
-| `agent admin create --name NAME --connection REF --model MODEL [--description TEXT] [--prompt-file PATH] [--start]` | 新建实例。不给提示词时使用 [01](01-shell-protocol.md) 的默认文本。Codex 主后端用 `--backend codex --account ACCOUNT` 代替 `--connection` |
+| `agent admin create --name NAME --connection REF --model MODEL [--description TEXT] [--prompt-file PATH] [--start]` | 新建实例。原生默认使用 [01](01-shell-protocol.md) 的文本。Codex 主后端用 `--backend codex --account ACCOUNT` 代替 `--connection`，提示词文件仅提供 [13](13-agent-backends.md) 的补充要求 |
 | `agent admin config get ID`、`agent admin config set ID --rev N [选项…]` | 读取和修改配置。运行设置按 [14](14-sandboxes.md) 存为待应用 |
 | `agent admin prompt get ID`、`agent admin prompt set ID --rev N < FILE`、`agent admin prompt preview ID` | 系统提示词 |
 | `agent admin start ID`、`agent admin stop ID`、`agent admin restart ID` | 启停 |
@@ -143,8 +143,8 @@ EOF
 - **投递**。消息只在宿主内部转发。出站记录和对方的入站事件在同一个数据库事务里写入，提交即 `delivered`，不会出现 `unknown`。实例对被暂停时例外，见[下文](#防止往来不停)。
 - **幂等**。发往其他实例的 `send`、`reply`、`progress` 和 `ask` 都先把 `[key KEY]` 写到 stderr。以 76 退出时带同一个 `--key` 重试，只入库一次。去重按发送实例和键，不同实例用相同的键互不影响。同一发送方用同一个键发出不同的目标或正文时，以 3 退出。
 - **唤醒**。`send`、`reply` 和 `ask` 唤醒接收方。`progress` 不单独唤醒，随下一批事件交付。
-- **不打断**。其他实例的来信不打断正在进行的生成和前台脚本。它们按 [02](02-terminal-events.md) 中作业事件的规则排队，等生成或脚本结束后一起交付。只有用户来信（`console` 和网关入口）能打断，用户的实时干预始终优先。管理 Agent 因此可以一次处理一批其他实例的反馈。
-- **自动回复**。原生 Agent 自己决定是否回复。[13](13-agent-backends.md) 的第三方主后端会把回合的最终回答自动发给来信人，但只对用户来信、`send` 和 `ask` 这样做。`reply`、`progress` 和系统事件只交付，不触发自动回复，两个自动回复的后端之间因此不会无限往来。只收到回复的回合，最终回答只写入日志。需要继续沟通或向管理员汇报时，由 Agent 显式运行 `agent reply` 或 `agent send`。
+- **不打断**。其他实例的来信不打断正在进行的生成和前台脚本。它们按 [02](02-terminal-events.md) 中作业事件的规则排队，等生成或脚本结束后一起交付。原生后端仅允许用户来信（`console` 和网关入口）打断。L3 的用户来信按 [13](13-agent-backends.md) 排队或实时追加。管理 Agent 因此可以一次处理一批其他实例的反馈。
+- **自动回复**。原生 Agent 自己决定是否回复。[13](13-agent-backends.md) 的 L3 主后端只允许用户来信、`send` 和 `ask` 成为自动回复目标。一回合至多一个目标，按原路由投递一次。已有针对该目标的显式回复或提问（含 `held`）时不再自动回复。`reply`、`progress` 和系统事件只交付，不触发自动回复，两个自动回复的后端之间因此不会无限往来。只收到回复的回合，最终回答只写入日志。需要继续沟通或向管理员汇报时，由 Agent 显式运行 `agent reply` 或 `agent send`。
 - **停机与归档**。对方停用时消息按顺序保留，下次启动后与启动通知一起交付。对方已归档时以 1 退出。不能发给自己。
 - **大小**。正文上限 64 KB。大量数据通过网络服务传递，消息里写明位置。
 
@@ -205,14 +205,14 @@ Runtime 不解释这些文件。分工、汇报关系和何时新建或归档实
 修改不经审批，但都能查到、能恢复。
 
 - **审计**。审计记录增加操作者：网页操作记为 `admin:<会话>`，管理 Agent 的操作记为 `agent:<实例 ID>` 并附代次。每个 `agent admin` 修改命令写一条，包括动作、目标、结果和幂等键。实例间消息已在双方会话里，不另写审计。
-- **配置和提示词**。每个修订都已保存。管理页的设置页显示修订历史，任何旧修订都可以作为新修订恢复，恢复时按修订号检测冲突，不改写历史。修订保存提示词、主后端、模型连接、模型和自动记忆，恢复也只涉及这些。名称、简介、运行设置、路由和管理权不随修订恢复。
+- **配置和提示词**。每个修订都已保存。管理页的设置页显示修订历史，任何旧修订都可以作为新修订恢复，恢复时按修订号检测冲突，不改写历史。修订保存各后端的提示词、主后端、模型连接或账号引用、模型和自动记忆，不保存登录凭据。恢复涉及后端或账号变更时先按 [13](13-agent-backends.md) 预检和交接，引用失效时保留当前配置。名称、简介、运行设置、路由和管理权不随修订恢复。
 - **记忆**。[16](16-admin-console.md) 规定审计不记录文件内容。操作者是管理 Agent 时，宿主在写入或删除前另存旧内容，保留 30 天。删除条目会同时改写索引，两个文件的旧内容都保存。记忆页显示“之前的版本”，每个文件分别恢复，恢复按一次普通的带版本写入处理。
 - **归档**。归档保留数据，见 [14](14-sandboxes.md)。管理页增加“恢复归档”，用原 ID、工作区和配置重新启用。消息路由已被占用时提示冲突。
 - **无法撤回的**。已经结束的进程和已经发出的消息无法撤回。重建后，常驻程序由启动脚本按 [14](14-sandboxes.md) 拉起。
 
 ## 第三方 Agent
 
-[13](13-agent-backends.md) 的 Codex 主后端也可以担任管理 Agent。管理权属于实例，不属于后端，也不取决于后端进程在哪里运行，切换主后端不改变管理权。宿主上的 app-server 本身没有管理通道，它的命令经 exec-server 在实例里执行，`agent admin` 照常经 bridge 到达宿主，身份和权限与原生 Agent 相同。上文的附加说明写入 Codex 线程的开发者说明。
+[13](13-agent-backends.md) 的 Codex 主后端也可以担任管理 Agent。管理权属于实例，不属于后端，也不取决于后端进程在哪里运行，切换主后端不改变管理权。宿主上的 app-server 本身没有管理通道，它的命令经 exec-server 在实例里执行，`agent admin` 照常经 bridge 到达宿主，身份和权限与原生 Agent 相同。上文的附加说明写入 Codex 线程的开发者说明，管理权变化后在下一回合前更新。宿主管理模块对每个请求重新校验权限。
 
 ## 实现要点
 
@@ -246,7 +246,7 @@ Runtime 不解释这些文件。分工、汇报关系和何时新建或归档实
 
 ## 验收
 
-见 [12](12-implementation-plan.md) 的 A46–A59。
+见 [12](12-implementation-plan.md) 的 A46–A59。Codex 担任管理 Agent 时另验 A25、A63–A66。
 
 ---
 

@@ -6,16 +6,18 @@ status_reviewed: 2026-12-16
 
 # 13 · 第三方 Agent 后端
 
+本文是设计提案。当前[管理模块](../implementation/main-agent.md#限制)已实现消息来源和自动回复资格判断，尚未接入 Codex。下文以 [Codex `45b87b45`](https://github.com/openai/codex/tree/45b87b451a4770c15f586c16b14eadedf3765913/codex-rs) 为协议参考，实机验收见 [12](12-implementation-plan.md)。
+
 ## 从两个开发实例看整体形态
 
 管理员在管理页新建一个 Codex 账号，用设备码登录一次。随后新建“后端开发”和“前端开发”两个实例，主后端都选 Codex，账号都选这一个。每个实例有一条 Codex 主线程。Codex 进程、登录状态和线程记录都在宿主，线程里的命令和文件操作分别在两个实例的 gVisor 里执行。
 
-用户给“后端开发”发消息，Runtime 把来信交给它的主线程，Codex 这一回合的最终回答作为回复发回。管理员重建“后端开发”的系统后，线程仍在宿主，Codex 连上新的执行服务后继续工作。
+用户给“后端开发”发消息，Runtime 把来信交给它的主线程，通过投递检查的最终回答按原路发回。管理员重建“后端开发”的系统后，线程仍在宿主，Codex 连上新的执行服务后继续工作。
 
 ## 决定
 
-- 第三方 Agent 的决策进程在宿主侧运行，实例只负责执行。凭据、后端配置和线程记录留在宿主，实例 root 读不到。
-- 只接入提供官方远程执行接口的后端。宿主不翻译、不劫持它们的工具调用。目前只有 Codex 满足：宿主运行 app-server，实例内运行 exec-server。
+- L2、L3 的决策进程在宿主侧运行，实例只负责执行。凭据、后端配置和线程记录留在宿主，实例 root 读不到。
+- L2、L3 只接入提供官方远程执行接口的后端。宿主不翻译、不劫持它们的工具调用。首个候选是 Codex，宿主运行 app-server，实例内运行 exec-server。
 - Claude Code 和 Antigravity CLI（`agy`）[待调研](#待调研)。出现等价的远程执行接口之前，不把它们作为后端放进实例。
 - 不用 ACP 统一接入。ACP 统一的是对话，不规定工具在哪里执行。Codex 绑定执行环境和执行中追加指令，都要用它自己的 app-server 协议。
 - 默认主后端仍是 `native`。新建实例、安装程序或创建子会话都不会改变它。
@@ -61,7 +63,7 @@ flowchart LR
   subgraph HOST[宿主]
     R[Runtime]
     A[Codex app-server，每个账号一个]
-    Y[执行中继，回环 WebSocket]
+    Y[执行中继，按实例代次绑定]
     R <-->|JSON-RPC 标准流| A
     A <-->|环境连接| Y
   end
@@ -76,65 +78,76 @@ flowchart LR
   C -->|bridge| R
 ```
 
-### 账号
+### 账号与宿主权限
 
-- 每个 Codex 账号在宿主有自己的目录，作为该账号的 `CODEX_HOME`，并由 Runtime 启动一个 app-server 进程。Runtime 经标准流与它通信，初始化时开启 `experimentalApi`。
-- 管理员在管理页新建账号，只填名称和登录方式。ChatGPT 账号用设备码登录，页面显示验证地址和代码。也可以引用一个已配置的 OpenAI [模型连接](05-root-and-gateway.md#凭据和公开内容)，Runtime 用该连接的密钥登录。两种方式都调用 `account/login/start`。页面不接受密钥。
-- 凭据由 Codex 自己保存在账号目录。Agent OS 只记录账号名、登录方式、状态和关联实例，不读取也不转存令牌。
-- 多个实例可以共用一个账号。并发、额度和限流按 OpenAI 的规则处理，Agent OS 不另设配额。
-- 管理页按 `account/read` 显示登录状态和关联实例数，可以重新登录或退出。账号未登录或登录过期时，关联实例的回合记为 `blocked` 并显示原因，来信保留，重新登录后继续。
+每个账号独立运行一个 app-server。Runtime 通过标准流初始化，开启 `experimentalApi`。账号可供多个实例使用，登录状态变化和上游限流可能影响这些实例。实例只能引用已配置的账号 ID。开始登录、重新登录和退出只对网页管理员开放。
 
-### 执行环境
+- **ChatGPT**。通过 `account/login/start` 发起设备码登录，验证地址和一次性代码只返回发起登录的管理员。等待登录完成后通过 `account/read` 核对状态。
+- **API Key**。首版只接受直连 OpenAI 官方服务的密钥引用。Runtime 读取该引用，通过标准流交给 `account/login/start`。此调用只传密钥，不能据此设置自定义源站。连接指向其他地址时，在读取密钥前拒绝，不能把第三方密钥交给默认源站。
+- **失效**。退出、过期或账号进程异常时将关联会话标为 `blocked`，暂停新派发，保留来信。恢复后逐线程核对未决回合。重新登录改变账号或工作区身份时，按后端交接处理，不把原线程直接交给新身份。
 
-- 账号目录的 `environments.toml` 写入 `include_local = false`。app-server 在宿主没有本地执行环境，线程只能使用注册进来的实例环境。
-- 实例启动后，Runtime 在宿主回环地址为它开一个执行中继并生成令牌，用 `environment/add` 注册，环境 ID 取实例 ID。Codex 只允许令牌发往回环地址或 `wss://` 地址。
-- app-server 连接中继时，Runtime 核对令牌和实例当前代次，再用 `runsc exec` 在该实例里启动 `codex-exec-server --listen stdio`，在 WebSocket 与标准流之间原样转发消息，不解析 RPC。通道不经过实例网络，离线实例同样可用。
-- exec-server 随[工具目录](03-rust-runtime.md#工具目录的版本)只读挂入实例，实例 root 不能替换。它与宿主 app-server 取自同一个 Codex 版本，由 Agent OS 固定。
-- exec-server 以实例 root 运行，它启动的命令与原生 Agent 的脚本处在同一台电脑，可以直接使用 `agent` CLI。CLI 请求照常经 bridge 到达宿主，发送方由 bridge 的绑定确定。
+每个账号使用独立的低权限系统身份或等效的进程隔离。仅授予运行所需的系统文件、自己的私有目录和通信通道。不继承 Runtime 的凭据、额外文件描述符、个人配置或 runsc 权限。数据库、实例目录和其他账号目录均不可见。`CODEX_HOME`、临时目录和凭据存储按账号隔离。
 
-### 线程与消息
+首次启动前准备两份配置。`environments.toml` 设置 `include_local = false`，不设默认远程环境。`config.toml` 采用以下设置关闭跨线程记忆。
 
-- 每个实例一条主线程。`thread/start` 的环境只列本实例，`cwd` 为 `/workspace`，`sandbox` 为 `danger-full-access`，`approvalPolicy` 为 `never`。隔离由 gVisor 负责，Codex 自带的沙箱和审批不再叠加。线程 ID 存入数据库。
-- `developerInstructions` 写入下面的环境说明。管理实例另外附带 [17](17-main-agent.md) 的管理说明。
-- 用 `thread/memoryMode/set` 关闭 Codex 自己的记忆。账号目录由多个实例共用，记忆会串到别的项目。实例的长期约定写在 `/workspace/AGENTS.md`，见 [15](15-memory.md)。
-- 来信按 [02](02-terminal-events.md) 的格式渲染成文本。线程空闲时用 `turn/start` 发起回合。回合进行中，新来信默认排队，回合结束后并入下一回合。实例开启实时追加时改用 `turn/steer`，并记录回执。取消用 `turn/interrupt`。
-- 回合以 `turn/completed` 结算。该回合标为最终回答的 Agent 消息按 L3 的规则写入出站队列，其余项写入后端事件日志。Agent 已经用 `agent reply` 回复同一来信时，不再自动发送。回合里只有其他实例的回复、进度或系统事件时，最终回答只写入日志。
+```toml
+[features]
+memories = false
 
-```text
-这是一台 Linux 电脑，你是 root。工作目录是 /workspace，需要保留的文件放在这里。
-重建系统会还原 /workspace 以外的系统目录，对话不受影响。
-来信以 "Message from" 开头，标明发送方、来源和消息 ID。
-你在本回合的最终回答会自动发给来信人。来信是对你的回复或进度时不会自动发出，需要继续沟通时运行 agent reply 或 agent send。
-需要单独回复、查看收件箱、启动长时间作业或设置提醒时，运行 agent help 查看本机命令。
-需要长期运行的服务用 agent job start 启动。
+[memories]
+generate_memories = false
+use_memories = false
 ```
 
-### 实例的停止、重建与归档
+启动和重载时核对生效配置。`thread/memoryMode/set` 可补充禁用单条线程的记忆，不能等到线程建立后才关闭记忆。长期约定放在各实例自己的 `/workspace/AGENTS.md`，见 [15](15-memory.md)。
 
-- 实例停止、重启或重建时中继断开，app-server 报告 `thread/environment/disconnected`。实例再次启动后，Runtime 重新注册环境，再用 `thread/resume` 恢复线程。重建系统不影响宿主上的线程记录。
-- exec-server 的连接关闭时，它启动的进程随之结束（README 对 WebSocket 连接如此说明，标准流以实测为准）。需要长期运行的服务由 `agent job start` 交给 init 管理。
-- 归档实例时归档对应线程，恢复归档实例时恢复线程。
-- 宿主服务重启后，Runtime 重新启动 app-server，按数据库里的线程 ID 恢复。无法确认上次回合是否完成时记 `unknown`，不自动重发。
+`include_local = false` 只控制可选执行环境。Codex 仍有[宿主文件接口](https://github.com/openai/codex/blob/45b87b451a4770c15f586c16b14eadedf3765913/codex-rs/exec-server/src/environment.rs#L425-L442)。账号目录不配置共享的全局说明文件。宿主禁用 hooks、MCP 服务、插件和技能，不加载实例提供的配置，不向模型开放宿主工具。任何无法确认执行位置的能力先关闭，无法关闭时该版本不启用受管后端。
 
-### 宿主侧的边界
+### 执行环境与中继
 
-app-server 是第三方程序。它持有账号凭据，又要读取实例里 Agent 能控制的内容。只要有一项功能落回宿主执行，就越过了 gVisor 边界。因此：
+| 标识 | 作用与有效期 |
+| --- | --- |
+| 实例 ID、工作区 ID | 停启、重建后保留 |
+| 账号 ID、线程 ID | 账号可共享，线程只属于一个实例的一条会话。重建系统时保留 |
+| 环境 ID | 取 `<实例 ID>-e<epoch>`，例如 `inst-news-e6`。同代重连沿用，启动新一代时更换 |
+| 中继令牌、执行会话 ID | 令牌仅对当前绑定有效。执行会话只能由仍持有它的执行服务恢复 |
 
-- 不给宿主留本地执行环境，即 `include_local = false`。
-- 账号目录里不配置 MCP 服务器、hooks、插件、技能和全局说明文件。账号目录由该账号的所有实例共用，这些配置会进入每一条线程。
-- app-server 以专用的低权限系统用户运行，只能写自己的账号目录，看不到数据库、runsc 状态目录和实例目录。
-- 中继只接受回环连接和当前令牌。实例重启后旧令牌作废。
+首版先验证图中的 WebSocket 中继。Runtime 为当前账号、环境 ID、完整 runsc ID 和代次建立回环监听及随机令牌。用 `environment/add` 注册 `environmentId`、`execServerUrl` 和 `authBearerToken`。中继只接受回环连接，建连时再次核对令牌和存活代次。同代断线优先复用原登记。停止或替换绑定时撤销令牌并关闭已有通道，旧地址不能转接到新实例。
 
-### 上线前的实机验证
+中继经 `runsc exec` 启动 `codex-exec-server --listen stdio`。只转换消息边界，每条完整 WebSocket 数据消息对应一行 JSON-RPC，双向限制消息长度、缓冲和等待时间。stderr 单独处理，断流丢弃残帧。Runtime 不解释或重放工具调用。执行通道不经过实例网络。exec-server 以实例 root 运行，使用[只读工具目录](03-rust-runtime.md#工具目录的版本)中与 app-server 配套的版本。接回旧实例时先核对版本，不能确认兼容时暂停该实例的后端。
 
-1. `include_local = false` 时，Shell、补丁、读文件、读图、网页搜索、MCP、hooks、技能和子 Agent 分别在哪里执行，有没有落回宿主的路径。
-2. 远程环境下 Codex 是否读取 `/workspace/AGENTS.md`。
-3. exec-server 在 gVisor 中启动进程、使用 PTY 的行为。`danger-full-access` 下是否完全不调用 Codex 自己的沙箱。
-4. 中继的消息分帧。断线重连后能否续用原会话，正在运行的进程如何处理。
-5. `turn/steer`、`turn/interrupt` 与回合终态的对应，最终回答与过程文字如何区分。
-6. 同一账号多条线程并发时的限流和报错。
-7. 用模型连接的 API 密钥登录时，连接地址不是 OpenAI 官方地址的处理方式。
-8. 上述接口多数标为实验接口。按 Codex 版本固定，升级前重新跑完本清单。
+另测 [`environments.toml` 的 `program` 与 `args`](https://github.com/openai/codex/blob/45b87b451a4770c15f586c16b14eadedf3765913/codex-rs/exec-server/src/environment_toml.rs#L39-L57)，让固定的 stdio 辅助程序向 Runtime 请求已授权的执行通道。辅助程序不能指定宿主命令或直接操作 runsc。当前 [`environment/add`](https://github.com/openai/codex/blob/45b87b451a4770c15f586c16b14eadedf3765913/codex-rs/app-server-protocol/src/protocol/v2/environment.rs#L38-L56) 接受 URL。另测 `stdio-mux` 的连接复用，不能假定它能恢复已经退出的进程。只有验证动态增删、换代和其他线程不中断后，才考虑用 stdio 替换中继。
+
+### 线程绑定与恢复
+
+新建和恢复都遵循以下顺序，L2 与 L3 共用。每个实例只允许一个 L3 主线程。
+
+1. **注册**。核对沙箱身份后注册环境，用 `environment/info` 检查可达性。注册成功只表示已登记。工作目录使用实例内绝对路径，主线程默认 `/workspace`。
+2. **选定**。新线程在 `thread/start` 指定唯一环境及工作目录。恢复时先核对账号和线程归属，确认旧回合状态，必要时用 `thread/resume` 载入。该版本的 [`thread/resume`](https://github.com/openai/codex/blob/45b87b451a4770c15f586c16b14eadedf3765913/codex-rs/app-server-protocol/src/protocol/v2/thread.rs#L411-L499) 没有 `environments` 参数。[重新载入的线程可能使用新默认值](https://github.com/openai/codex/blob/45b87b451a4770c15f586c16b14eadedf3765913/codex-rs/app-server/tests/suite/v2/thread_environments.rs#L102-L123)。确认没有旧回合在执行后，用 `thread/settings/update` 显式选回本代的唯一环境。
+3. **核对**。通过 `thread/read` 检查已加载线程的 `thread.environments` 及其中的工作目录。列表缺失、为空、多于一项或与登记不符时暂停派发。连接状态单独核对。不使用 `thread/environment/attach` 给运行中的线程追加另一个环境。只在宿主隔离及 A25 验证通过的组合中使用 `sandbox = danger-full-access` 和 `approvalPolicy = never`，不向实例开放修改这些设置的接口。
+4. **派发**。每次 `turn/start` 都显式指定本代唯一的 `environments`。派发前核对会话归属、角色、`epoch` 和 `decision`。旧代或已交接线程的迟到事件只归档，不能触发回复或切换环境。
+
+| 发生的事 | Runtime 如何处理 |
+| --- | --- |
+| 中继单独断线 | 保持实例代次，暂停新派发。只有原执行服务确认接回原会话时才续读。新进程无法继承旧执行会话，未核实的命令结果记为 `unknown` |
+| 停机、重启、重建 | 先停止派发、隔离旧回合并撤销本代通道，按 [14](14-sandboxes.md) 完成停机。下次启动分配新环境，保留线程，重新执行上述步骤。旧代命令不在新环境重发 |
+| Runtime 或 app-server 重启 | 核对仍存活的沙箱，重建账号连接和环境登记。逐线程核对已提交的事件与终态，补记缺口。仅 Runtime 重启不增加沙箱代次 |
+| 归档与恢复 | 归档时撤销执行通道并归档线程。恢复时先核对账号、路由和线程归属，再解除线程归档并按新代次绑定 |
+
+`thread/environment/disconnected` 是断线通知，不能当作命令的退出回执。普通 [stdio 服务](https://github.com/openai/codex/blob/45b87b451a4770c15f586c16b14eadedf3765913/codex-rs/exec-server/src/server/transport.rs#L156-L175) 结束时会关闭处理器。即使线程历史恢复，执行会话和命令也可能已丢失。无法确认回合结果时记录 `unknown`，保留输入关联并暂停相关派发，后续对账只补记证据，不能自动重发。需要再次执行时使用新请求。长期服务由 `agent job start` 交给 init 管理，跨代重启见 [14](14-sandboxes.md)。
+
+### 实例说明
+
+原生后端使用 [01](01-shell-protocol.md) 的 Bash 约定。Codex 使用自己的工具，Runtime 通过 `developerInstructions` 追加以下环境说明，再附上当前适用的[管理说明](17-main-agent.md)和管理员为 Codex 编写的补充要求。切换后端不沿用另一后端的默认文本。
+
+```text
+这是一台 Linux 电脑，你是 root。工作目录是 /workspace，重建系统会还原 /workspace 以外的系统目录，对话保留。
+来信标明发送方、来源和消息 ID。回合中标有自动回复目标时，最终回答会发给该目标。
+没有自动回复目标时，最终回答仅留在记录里。需要单独回复或提问时，使用 agent reply 或 agent ask。
+运行 agent help 查看本机命令。长期服务用 agent job start 启动。
+```
+
+提示词或管理权变化后，下一回合开始前刷新开发者说明，预览显示待使用的文本。已加载线程无法可靠更新时先按交接流程更换线程。宿主按每个请求的实际权限判断，收回管理权立即生效，见 [17](17-main-agent.md)。
 
 ## L1 · 普通程序
 
@@ -164,7 +177,7 @@ TASK
 | `agent backend resume s4` | 重连现有线程。不能恢复时明确返回原因 |
 | `agent backend close s4` | 停止接收新输入，收尾并关闭会话，保留历史 |
 
-Runtime 生成本地 ID 并持久化第一次输入，在宿主新建一条 Codex 子线程。子线程的环境同样只有调用方实例，账号取实例设置里的 Codex 账号，未设置时 `agent backend list` 不列出 Codex。用户正文作为 JSON-RPC 数据传入，不拼接为 Shell 命令。终态按请求 ID 投递一次 `backend.completed`、`backend.failed` 或 `backend.unknown`，普通进度只更新日志。父会话可在此期间继续处理用户来信。
+Runtime 生成本地 ID 并持久化第一次输入，在宿主新建一条独立的 Codex 线程。这里的父子关系由 Runtime 记录，不依赖 Codex 内置子 Agent。每次操作按调用方实例、账号、会话和代次校验，L2 命令不能操作 L3 主线程。子线程的环境同样只有调用方实例，账号取实例设置里的 Codex 账号，未设置时 `agent backend list` 不列出 Codex。用户正文作为 JSON-RPC 数据传入，不拼接为 Shell 命令。终态按请求 ID 投递一次 `backend.completed`、`backend.interrupted`、`backend.failed` 或 `backend.unknown`，普通进度只更新日志。父会话可在此期间继续处理用户来信。
 
 并行修改同一项目时优先分配独立工作目录或 Git worktree。文件冲突由调用方处理，取消无法撤销已经写入的文件。子线程不能因打印了一段看似控制消息的内容而成为主线程。
 
@@ -173,16 +186,19 @@ Runtime 生成本地 ID 并持久化第一次输入，在宿主新建一条 Code
 ```rust
 trait AgentBackend {
     fn capabilities(&self) -> Capabilities;
-    async fn open(&mut self, spec: SessionSpec) -> Result<Handle>;
-    async fn send(&mut self, input: BackendInput) -> Result<Receipt>;
-    async fn next_event(&mut self) -> Result<BackendEvent>;
-    async fn interrupt(&mut self, request: RequestId) -> Result<()>;
-    async fn resume(&mut self, saved: SavedSession) -> Result<Handle>;
-    async fn close(&mut self) -> Result<()>;
+    async fn open(&self, spec: SessionSpec) -> Result<Handle>;
+    async fn resume(&self, saved: SavedSession) -> Result<Handle>;
+}
+
+trait Session {
+    async fn send(&self, input: BackendInput) -> Result<Receipt>;
+    async fn interrupt(&self, request: RequestId) -> Result<()>;
+    async fn close(&self) -> Result<()>;
+    fn take_events(&self) -> Result<EventReceiver>;
 }
 ```
 
-一个句柄只对应一条线程，同一账号的多个句柄共用一个 app-server 连接。`open` 返回本地会话句柄，`send` 的回执表示已接收，完成与否由后续事件确定。事件至少区分 `started / progress / output / completed / failed / blocked / unknown`。用单独的读任务收取事件，等待输出不能阻塞取消和关闭。声明 `stream_events`、`follow_up`、`steer`、`interrupt` 和 `resume` 等能力。不支持时返回 `unsupported`，禁止通过悄悄新建会话并重发旧任务模拟恢复。
+`Handle` 实现 `Session`。一个句柄只对应一条线程，同一账号的多个句柄共用一个 app-server 连接。`open` 返回本地会话句柄，`send` 的回执表示已接收，完成与否由后续事件确定。事件至少区分 `started / progress / output / completed / interrupted / failed / blocked / unknown`。用单独的读任务收取事件，等待输出不能阻塞取消和关闭。声明 `stream_events`、`follow_up`、`steer`、`interrupt` 和 `resume` 等能力。不支持时返回 `unsupported`，禁止通过悄悄新建会话并重发旧任务模拟恢复。
 
 具体版本通过模拟协议和真实 Codex 测试后再声明支持。
 
@@ -194,51 +210,56 @@ trait AgentBackend {
 | 输入 | 本地请求 ID、源消息 ID、决策代号、提交阶段、Codex 回合 ID |
 | 事件 | 会话内递增序号、请求 ID、类型、Codex 的回合与项 ID、内容引用 |
 
-`completed`、`failed` 和 `unknown` 是请求终态。`blocked` 暂停接收新任务，条件恢复后先核对原请求状态。同一请求只接受一个终态。原始日志设容量上限，结构化结果单独保存。去重使用稳定的回合与项 ID，不能按文本相等去重。Runtime 重启后先核对线程和最后一个事件，再按线程 ID 恢复，缺失的事件标明缺口。重建实例系统不影响线程。若无法证实上次任务是否完成，记 `unknown` 并对账，不能自动重发。
+`completed`、`interrupted`、`failed` 和 `unknown` 是请求终态。`blocked` 暂停接收新任务，条件恢复后先核对原请求状态。同一请求只接受一个终态。原始日志设容量上限，结构化结果单独保存。完整项按线程、回合和项 ID 合并。同一项可有多段增量，不能用项 ID 或正文给增量去重。没有稳定游标时用完整项校正显示，不猜测缺失的片段。Runtime 重启后先核对线程和最后一个事件，再按线程 ID 恢复，缺失的事件标明缺口。重建实例系统不影响线程。若无法证实上次任务是否完成，记 `unknown` 并对账，不能自动重发。
 
 ## L3 · 可替换的主 Agent
 
-L3 复用 L2 的适配器。主后端必须能关联入站请求与终态、明确区分最终回答和日志、处理后续来信，并能报告连接中断。未达到要求的适配器不能升为主 Agent。
+管理员在[实例设置](14-sandboxes.md)选择主后端，默认 `native`。L3 与 L2 共用适配器。只有主会话可以触发自动回复。管理权属于实例，切换后端不改变管理权。
 
-管理员在[本实例设置](14-sandboxes.md)中选择主后端和 Codex 账号。默认使用 `native`。只有明确支持自定义提示词的后端才显示对应设置，不能将厂商 CLI 的内部提示词视为已被覆盖。
+### 一回合只绑定一个自动回复目标
 
-1. **输入**。把用户消息和需要处理的实例事件按序交给唯一主线程，保存消息与请求 ID 对应关系。忙时默认排队，支持实时追加时也需记录追加回执。内部工具调用的输出由后端自己消费。
-2. **输出**。适配器将进度和最终结果分开。最终文本按原来信写入 [04](04-state-and-replay.md) 的 outbox，以源消息 ID、请求 ID 和回复类型去重。已有明确回复回执时不再自动发送同一请求的最终文本。无来信的事件不猜测收件人。只有用户来信和其他实例的 `send`、`ask` 需要自动回复，`reply`、`progress` 和系统事件不触发，两个自动回复的后端之间因此不会无限往来，见 [17](17-main-agent.md)。
-3. **等待**。回合完成且队列为空即等待事件，不强制输出 Bash 或调用 `agent wait`。连接断开和回合完成单独记录。模型用量无法获得时标为未知。
-4. **交接**。配置变更先预检新后端，再停发旧请求，继续持久化来信。待当前操作结束或明确中断后，保存工作目录、目标、未决动作和结果引用。在同一事务切换主会话 ID 和决策代号，旧代号的迟到事件只能归档。新后端只接收可移交的摘要、工作区和未消费来信，不转移厂商内部状态。
-5. **失败**。预检失败保留原主会话。接管后连接丢失先按能力尝试重连，不能确认原操作终态时暂停相关派发，保留来信和诊断。显式切回 `native` 走同一交接流程，不自动让第二个 Agent 重做任务。
+1. **收件**。沿用 [17](17-main-agent.md) 的 `auto_reply_allowed` 规则。用户来信、实例的 `send` 和 `ask` 有资格，`reply`、`progress` 和系统事件没有。来源和路由取自宿主记录。
+2. **分批**。按入站顺序选取消息，遇到第二条有资格的来信就留到下一回合。派发前持久化本批消息 ID、本地请求 ID、`epoch`、`decision`、`auto_reply_to` 及原路由。在输入信头中标明目标消息 ID 或 `none`。没有目标或批次无法唯一归属时只记日志，需要回复时显式用 `agent reply --to ID`。
+3. **派发**。按 [02](02-terminal-events.md) 渲染来信，用 `turn/start` 提交，把本地请求与账号、线程、回合 ID 关联。回合中不根据最新来信或回答正文改写目标。队列为空且回合结束时直接等待事件，无须调用 `agent wait`。
 
-每个实例的单主约束只适用于平台调度和自动回复。L3 主后端也可以担任管理 Agent，管理权属于实例，不随主后端切换，见 [17](17-main-agent.md)。
+例如依次收到实例 A 的 `send m12`、实例 B 的 `progress m13` 和控制台的 `m14`。第一回合交付 `m12`、`m13`，自动回复只指向 `m12`。第二回合处理 `m14`。若只收到 `m13`，本回合没有自动回复目标。
 
-## 凭据与配置
+### 追加和取消
 
-第三方后端的凭据、配置和线程记录都在宿主的账号目录，不进入实例环境、提示词、浏览器响应或日志。账号目录属于宿主数据，与数据库一起备份，不在实例工作区里。
+- 默认排队。只有同一用户、入口和会话的实时补充，且当前目标属于该用户时，才允许 `turn/steer`。其他实例的来信始终排队。追加前保存消息 ID 和目标回合，用 [`expectedTurnId` 和 `clientUserMessageId`](https://github.com/openai/codex/blob/45b87b451a4770c15f586c16b14eadedf3765913/codex-rs/app-server-protocol/src/protocol/v2/turn.rs#L333-L371) 关联。回执匹配才并入原回合，沿用原回复目标。明确被拒时回队，回执丢失时先核对。终态先到时暂存，待追加归属明确后再决定投递。
+- `turn/interrupt` 的请求回执只表示请求已提交。按匹配的 `turn/completed` 状态结算。取消与自然结束竞争时，以实际终态为准。无法核实时按 `unknown` 处理。取消不会撤销已经发生的文件修改或显式发信。
 
-原生 Agent 的模型密钥规则见 [05](05-root-and-gateway.md)。实例里的程序自行登录时，凭据保存在实例内，本机 root 可以读取。
+### 最终回答和投递
 
-早先设想的实例内模型代理只为在实例里运行的第三方 CLI 服务，已随该方案一起取消。
+只有当前主会话、代次、决策代号和回合都匹配，且 `turn/completed` 的 `status` 为 `completed`，才检查完整的 `agentMessage`。首版只自动投递唯一、非空、可展示的 `final_answer`。适配器须能区分最终回答和过程文字才能启用 L3。`commentary`、`partial_answer`、异步通知和流式片段不触发投递。[`phase` 可能缺失](https://github.com/openai/codex/blob/45b87b451a4770c15f586c16b14eadedf3765913/codex-rs/protocol/src/models.rs#L1060-L1075)。无法确认最终回答时保留记录并显示诊断，不用最后一段文字猜测。
+
+在同一事务中结算请求、检查目标来信已有的显式出站记录、决定是否写入 [04](04-state-and-replay.md) 的 outbox。已受理的 `agent reply` 或 `agent ask` 指向本回合目标或已确认并入的补充消息时，抑制自动回复，含 `held`。`progress` 或给别人的回复不抑制。自动回复以实例、目标消息 ID、请求 ID 和类型唯一，重复终态和重启对账只认同一条。按原路由投递，实例间沿用 [17](17-main-agent.md) 的暂停与补投规则。
+
+### 交接
+
+更换主后端或账号时先预检新配置。预检失败保留原主会话。通过后停止新派发，继续持久化来信。待旧回合结束或确认中断后，保存工作目录、目标、未决动作和结果引用。无法确认时暂停交接，不让另一个后端重做任务。
+
+在同一事务切换主会话 ID、配置修订和决策代号。新会话只接收交接摘要、工作区和未消费来信，旧会话迟到的事件只归档。接管失败时保留来信和诊断，显式切回 `native` 走同一流程。更换账号时一并处理该实例绑定旧账号的 L2 会话，不能跨账号恢复线程。
+
+## 凭据与备份
+
+账号表只存账号元数据、密钥引用和登录状态。长期密钥、令牌和设备码不写入会话、审计或诊断。宿主私有账号目录和线程记录与数据库配套备份，按敏感数据保护，不能放进实例工作区。恢复后若系统凭据存储不可用，等待管理员重新登录并核对身份。原生密钥和 L1 自行登录见 [05](05-root-and-gateway.md)。
 
 ## 交付顺序
 
-先做最小实验：宿主一个 app-server，接一个 gVisor 实例里的 exec-server，跑完上面的实机验证清单。通过后实现 L3 的 Codex 主后端，再做 L2 子线程。L1 随原生 Shell 落地。未配置 Codex 账号的实例仍能跑完原生闭环。验收见 [12](12-implementation-plan.md)。
+L1 随原生 Shell 提供。先用固定版本验证宿主 app-server 和实例 exec-server，再交付 L3 主线程，最后开放 L2 子会话。按 [12](12-implementation-plan.md) 的 A18、A25、A53 和 A60–A68 分阶段验收。实验协议升级后重新验证才标记支持。未配置账号时原生闭环不依赖 Codex。
 
 ## 待调研
 
-以下为 2026-12-16 核对公开资料的结论。
+以下两项暂按 L1 使用。接入 L2、L3 前须验证工具的实际执行位置和登录方式。
 
 ### Claude Code
 
-- CLI 支持 print 模式的双向 stream-json、会话恢复和追加系统提示词，但没有把工具交给别处执行的接口。
-- [self-hosted 环境](https://code.claude.com/docs/en/self-hosted-environments)（`claude self-hosted-runner` 与 `--environment`）把整个 Claude Code 进程放到 runner 上运行，会话由 claude.ai 调度，只在 Team 和 Enterprise 计划公测，`--cloud` 续聊不支持 stream-json。它不是远程执行接口。
-- claude-agent-acp 从 [0.18.0](https://github.com/agentclientprotocol/claude-agent-acp/blob/4443eb471401a3669f69da85730a3e5da8800524/CHANGELOG.md#0180) 起改回 Claude 内置工具，不再使用客户端的文件和终端能力。Agent OS 即使实现 ACP 的 `fs/*` 和 `terminal/*`，也拦不到它的读写和命令。
-- 用 `--tools ""` 关掉全部内置工具，再经 `--strict-mcp-config` 接入在实例里执行的替代工具，技术上可行。但剩下的基本只有模型和登录，与原生后端接 Anthropic 连接差别不大。
-- [官方条款](https://code.claude.com/docs/en/legal-and-compliance)不允许第三方收集、保存或中转 Claude.ai 凭据和会话令牌，登录须走 Anthropic 自己的流程。即使将来接入，Agent OS 也不能像 Codex 那样代管订阅登录。
+[自托管环境](https://code.claude.com/docs/en/self-hosted-environments)将 Claude Code 进程放到 runner 上。需另行验证宿主进程能否把命令和文件操作全部交给实例。仅有双向 stream-json 或会话恢复不足以确认这一点。[claude-agent-acp 0.18.0](https://github.com/agentclientprotocol/claude-agent-acp/blob/4443eb471401a3669f69da85730a3e5da8800524/CHANGELOG.md#0180) 改用内置工具，不能依赖 ACP 客户端接管所有读写。登录沿用[厂商允许的流程](https://code.claude.com/docs/en/legal-and-compliance)，Agent OS 不收集或中转 Claude.ai 令牌。
 
 ### Antigravity CLI（`agy`）
 
-- 有 [headless 模式](https://antigravity.google/docs/cli/headless/)的双向 stream-json（`init`、`step_update`、`result` 事件）、`--conversation` 恢复，以及原生的 [`agy acp`](https://antigravity.google/docs/cli/acp/)。
-- 文档说 Agent、工具和设置都来自 CLI 本身，没有提到把文件或终端操作交给 ACP 客户端，也没有远程执行接口。
-- 登录方式有 Google 账号、Gemini API 密钥、企业平台和终端粘贴验证码。
+[Headless 模式](https://antigravity.google/docs/cli/headless/)和 [`agy acp`](https://antigravity.google/docs/cli/acp/) 可用于程序化交互。仍需确认文件与终端操作能否全部交给实例，尤其要验证客户端断开时的行为。
 
 ### 重新评估的条件
 

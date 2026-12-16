@@ -1,7 +1,7 @@
 ---
 doc_status: proposal
 doc_owner: agent-os
-status_reviewed: 2026-12-15
+status_reviewed: 2026-12-16
 ---
 
 # 02 · 终端消息、等待与并发作业
@@ -35,7 +35,7 @@ root@device:/workspace# agent wait
 
 借用 Linux `write` 的显示习惯。消息来自独立收件箱，不向真实 PTY 注入字符。程序输出单独标注来源。用户正文中的 `EOF`、提示符、控制字符和多行文本按数据处理，显示层转义终端控制字符，实际边界来自事件长度和 ID。
 
-[13](13-agent-backends.md) 的受管会话通过 `agent backend` 操作。子会话进度写入日志，完成事件按作业规则投递。第三方主 Agent 自行组织内部工具调用，Runtime 只向当前主会话投递来信。
+[13](13-agent-backends.md) 的受管会话通过 `agent backend` 操作。子会话进度写入日志，完成事件按作业规则投递。第三方主 Agent 自行组织内部工具调用，Runtime 将实例来信交给当前主会话。L3 的分批、实时追加、取消和自动回复按 [13](13-agent-backends.md) 执行，不套用下文的原生打断规则。
 
 ## 原生 Agent 调度规则
 
