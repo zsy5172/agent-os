@@ -15,10 +15,31 @@ use crate::util::parse_time;
 use super::Settings;
 use super::context::{self, Built};
 use super::provider::{Client, Outcome, ProviderError, Usage};
-use super::store_ext::{Foreground, ROUND_LIMIT};
+use super::store_ext::{Dispatch, Foreground, ROUND_LIMIT};
 
 const RETRY_MIN: Duration = Duration::from_secs(5);
 const RETRY_MAX: Duration = Duration::from_secs(600);
+
+/// 一次请求需要退避后重试。`after` 是提供方 `Retry-After` 要求的等待时长。
+#[derive(Debug, Clone, Copy)]
+struct Retry {
+    after: Option<Duration>,
+}
+
+impl Retry {
+    const BACKOFF: Self = Self { after: None };
+}
+
+/// 本次重试前的等待（04）：提供方给了 `Retry-After` 就按它等待，否则按当前指数
+/// 退避；都限制在 5 秒到 10 分钟之间。
+fn retry_delay(after: Option<Duration>, backoff: Duration) -> Duration {
+    after.unwrap_or(backoff).clamp(RETRY_MIN, RETRY_MAX)
+}
+
+/// 下一次的指数退避：翻倍，上限 10 分钟。
+fn next_backoff(backoff: Duration) -> Duration {
+    (backoff * 2).min(RETRY_MAX)
+}
 
 pub struct AgentLoop {
     pub id: String,
@@ -84,7 +105,7 @@ impl AgentLoop {
         let mut rx = self.store.subscribe();
         let mut redispatched = false;
         let mut limit_noted = false;
-        let mut retry = RETRY_MIN;
+        let mut backoff = RETRY_MIN;
         tracing::info!(instance = %self.id, epoch = self.epoch, "模型循环开始");
         loop {
             let Ok(st) = self.store.loop_state(&self.id) else {
@@ -132,11 +153,11 @@ impl AgentLoop {
             }
             limit_noted = false;
             match self.think(&mut rx).await {
-                Some(wait) => {
-                    tokio::time::sleep(wait.min(retry)).await;
-                    retry = (retry * 2).min(RETRY_MAX);
+                Some(r) => {
+                    tokio::time::sleep(retry_delay(r.after, backoff)).await;
+                    backoff = next_backoff(backoff);
                 }
-                None => retry = RETRY_MIN,
+                None => backoff = RETRY_MIN,
             }
         }
         tracing::info!(instance = %self.id, epoch = self.epoch, "模型循环结束");
@@ -211,8 +232,8 @@ impl AgentLoop {
             .cloned()
     }
 
-    /// 一次生成。返回 `Some(等待时长)` 表示需要退避后重试。
-    async fn think(&self, rx: &mut broadcast::Receiver<Notice>) -> Option<Duration> {
+    /// 一次生成。返回 `Some` 表示需要退避后重试。
+    async fn think(&self, rx: &mut broadcast::Receiver<Notice>) -> Option<Retry> {
         let Ok(inst) = self.store.get_instance(&self.id) else {
             return None;
         };
@@ -243,7 +264,7 @@ impl AgentLoop {
             Ok(b) => b,
             Err(e) => {
                 tracing::warn!(instance = %self.id, "请求构造失败：{e}");
-                return Some(RETRY_MIN);
+                return Some(Retry::BACKOFF);
             }
         };
         if built.tokens * 10 >= ctx * 8 {
@@ -287,15 +308,14 @@ impl AgentLoop {
                     retry_after,
                 })) => {
                     tracing::warn!(instance = %self.id, "模型请求失败，稍后重试：{message}");
-                    return Some(retry_after.unwrap_or(RETRY_MIN).max(RETRY_MIN));
+                    return Some(Retry { after: retry_after });
                 }
                 Gen::Done(Err(e)) => {
                     self.fail_generation(&inst, &st, "error", &e.to_string(), Some(&built));
                     return None;
                 }
                 Gen::Done(Ok(outcome)) => {
-                    self.finish(&inst, &conn, decision, &built, outcome).await;
-                    return None;
+                    return self.finish(&inst, &conn, decision, &built, outcome).await;
                 }
             }
         }
@@ -339,22 +359,26 @@ impl AgentLoop {
                 .unwrap_or(st.delivered_seq)
         });
         let had_wake = built.is_some_and(|b| b.had_wake);
-        let _ = self.store.record_generation(
-            &self.id,
-            json!({
-                "status": status,
-                "error": error,
-                "connection": inst.model_connection,
-                "model": inst.model,
-                "config_rev": inst.config_rev,
-                "decision": st.decision,
-                "upto": upto,
-            }),
-        );
-        let _ = self.store.mark_delivered(&self.id, upto, had_wake);
+        let generation = json!({
+            "status": status,
+            "error": error,
+            "connection": inst.model_connection,
+            "model": inst.model,
+            "config_rev": inst.config_rev,
+            "decision": st.decision,
+            "upto": upto,
+        });
+        if let Err(e) = self
+            .store
+            .finish_generation(&self.id, &generation, upto, had_wake)
+        {
+            tracing::warn!(instance = %self.id, "生成记录写入失败：{e}");
+        }
         let _ = self.store.set_loop_state(&self.id, self.epoch, "waiting");
     }
 
+    /// 生成完成。可执行的脚本经 `prepare_dispatch` 与生成记录、交付位置在同一事务
+    /// 写入，提交后才派发；写入失败时什么都不推进，返回退避重试。
     async fn finish(
         &self,
         inst: &Instance,
@@ -362,7 +386,7 @@ impl AgentLoop {
         decision: i64,
         built: &Built,
         outcome: Outcome,
-    ) {
+    ) -> Option<Retry> {
         let base = json!({
             "connection": conn.name,
             "provider": match conn.kind { crate::config::ProviderKind::Openai => "openai", crate::config::ProviderKind::Anthropic => "anthropic" },
@@ -378,49 +402,52 @@ impl AgentLoop {
             v["usage"] = usage_json(usage);
             v
         };
-        let body = match outcome {
-            Outcome::Text(t, u) => {
-                let _ = self.store.record_generation(&self.id, with("ok", &u));
-                t
-            }
+        let (body, generation) = match outcome {
+            Outcome::Text(t, u) => (t, with("ok", &u)),
             Outcome::Truncated(u) | Outcome::Refused(u) | Outcome::Empty(u) => {
-                let status = "not_executed";
-                let mut v = with(status, &u);
+                let mut v = with("not_executed", &u);
                 v["reason"] = json!("回答被截断、被拒绝或没有正文，不执行");
-                let _ = self.store.record_generation(&self.id, v);
-                let _ = self
-                    .store
-                    .mark_delivered(&self.id, built.upto, built.had_wake);
+                if let Err(e) =
+                    self.store
+                        .finish_generation(&self.id, &v, built.upto, built.had_wake)
+                {
+                    tracing::warn!(instance = %self.id, "生成记录写入失败：{e}");
+                    return Some(Retry::BACKOFF);
+                }
                 let _ = self.store.set_loop_state(&self.id, self.epoch, "waiting");
-                return;
+                return None;
             }
         };
-        let _ = self
-            .store
-            .mark_delivered(&self.id, built.upto, built.had_wake);
         let Ok(st) = self.store.loop_state(&self.id) else {
-            return;
+            return Some(Retry::BACKOFF);
         };
         let Some(runsc_id) = st.runsc_id.clone() else {
-            return;
+            tracing::info!(instance = %self.id, "没有运行中的沙箱，脚本不执行");
+            return None;
         };
+        let command = first_line(&body);
         let prepared = self.store.prepare_dispatch(
             &self.id,
-            self.epoch,
-            decision,
-            &runsc_id,
-            &body,
-            &first_line(&body),
+            &Dispatch {
+                epoch: self.epoch,
+                decision,
+                runsc_id: &runsc_id,
+                body: &body,
+                command: &command,
+                generation: &generation,
+                upto: built.upto,
+                had_wake: built.had_wake,
+            },
         );
-        let (_, job, _) = match prepared {
-            Ok(Some(p)) => p,
+        let job = match prepared {
+            Ok(Some(p)) => p.job_id,
             Ok(None) => {
                 tracing::info!(instance = %self.id, "派发条件不成立，脚本不执行");
-                return;
+                return None;
             }
             Err(e) => {
-                tracing::warn!(instance = %self.id, "派发记录失败：{e}");
-                return;
+                tracing::warn!(instance = %self.id, "派发记录失败，稍后重新生成：{e}");
+                return Some(Retry::BACKOFF);
             }
         };
         match self
@@ -434,10 +461,12 @@ impl AgentLoop {
             }
             Err(e) => tracing::warn!(instance = %self.id, job, "派发失败：{e}"),
         }
+        None
     }
 
     /// 压缩（04、15）：单独的摘要请求，失败时退回确定性截断；写一条系统记录作为
-    /// 新窗口的起点。
+    /// 新窗口的起点。压缩范围在发出摘要请求前确定，摘要生成期间新到的记录（来信、
+    /// 作业结束等）不在摘要里，留在新窗口中交给模型。上一份摘要一并交给摘要请求。
     async fn compact(
         &self,
         inst: &Instance,
@@ -452,34 +481,39 @@ impl AgentLoop {
             return;
         };
         let (a, b) = (first.seq, last.seq);
-        let req = context::summary_request(inst, &rows, conn.max_output_tokens);
+        let open: Vec<String> = self
+            .store
+            .list_jobs(&self.id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|j| j.state == "running")
+            .map(|j| j.job_id)
+            .collect();
+        let previous = st.window_summary.as_deref();
+        let req = context::summary_request(inst, previous, &rows, &open, conn.max_output_tokens);
         let summary = match self.client.complete(conn, &inst.model, &req).await {
             Ok(Outcome::Text(t, _)) => t,
             other => {
                 if let Err(e) = other {
                     tracing::warn!(instance = %self.id, "摘要请求失败，使用确定性截断：{e}");
                 }
-                let open: Vec<String> = self
-                    .store
-                    .list_jobs(&self.id)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|j| j.state == "running")
-                    .map(|j| j.job_id)
-                    .collect();
-                context::fallback_summary(&rows, &open)
+                context::fallback_summary(previous, &rows, &open)
             }
         };
         let text = format!("seq {a}–{b} 已压缩，原文: agent history --after {}", a - 1);
-        if let Ok(seq) = self.store.record_system(
-            &self.id,
-            json!({"kind": "compacted", "text": text, "from": a, "to": b, "summary": summary}),
-            false,
-            false,
-        ) {
-            let _ = self
-                .store
-                .start_window(&self.id, seq - 1, None, Some(&summary));
+        if self
+            .store
+            .record_system(
+                &self.id,
+                json!({"kind": "compacted", "text": text, "from": a, "to": b, "summary": summary}),
+                false,
+                false,
+            )
+            .is_ok()
+        {
+            // 新窗口从 b 之后开始：摘要请求期间写入的记录（序号在 b 与压缩记录之间）
+            // 仍在窗口里。
+            let _ = self.store.start_window(&self.id, b, None, Some(&summary));
         }
     }
 }
@@ -487,3 +521,6 @@ impl AgentLoop {
 pub fn is_loop_state(s: &str) -> bool {
     matches!(s, "waiting" | "thinking" | "executing")
 }
+
+#[cfg(test)]
+mod tests;

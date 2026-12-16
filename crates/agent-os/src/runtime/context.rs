@@ -3,6 +3,7 @@
 //! assistant 消息（脚本原文），两条脚本之间的记录渲染后拼成一条 user 消息，末尾是
 //! 提示符。把各段终端记录依次拼接，与管理端“终端”视图逐字节相同（A40）。
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::memory::Workspace;
@@ -110,35 +111,130 @@ pub fn build(
     })
 }
 
-/// 压缩用的摘要请求。
-pub fn summary_request(inst: &Instance, rows: &[TimelineRow], max_tokens: u64) -> ChatRequest {
-    let mut text = String::new();
+/// 本段记录里尚未回复的来信：没有 `reply` 以它为回复对象。
+fn unanswered(rows: &[TimelineRow]) -> Vec<&TimelineRow> {
+    let replied: HashSet<&str> = rows
+        .iter()
+        .filter(|r| r.kind == "message.out" && r.payload["kind"].as_str() == Some("reply"))
+        .filter_map(|r| r.payload["reply_to"].as_str())
+        .collect();
+    rows.iter()
+        .filter(|r| {
+            r.kind == "message.in"
+                && !replied.contains(r.payload["message_id"].as_str().unwrap_or(""))
+        })
+        .collect()
+}
+
+fn ids(rows: &[&TimelineRow]) -> String {
+    let v: Vec<&str> = rows
+        .iter()
+        .filter_map(|r| r.payload["message_id"].as_str())
+        .collect();
+    if v.is_empty() {
+        "无".into()
+    } else {
+        v.join(" ")
+    }
+}
+
+/// 压缩用的摘要请求（04）：上一窗口的摘要、本窗口要压缩的记录、未结束的作业和
+/// 本段记录里尚未回复的来信。上一份摘要必须交给摘要模型，否则第二次压缩会丢掉
+/// 只存在于第一次摘要里的用户目标。
+pub fn summary_request(
+    inst: &Instance,
+    previous: Option<&str>,
+    rows: &[TimelineRow],
+    open_jobs: &[String],
+    max_tokens: u64,
+) -> ChatRequest {
+    let mut text = format!("实例：{}\n\n", inst.name);
+    if let Some(p) = previous {
+        text.push_str("上一份压缩摘要：\n");
+        text.push_str(p);
+        if !p.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push('\n');
+    }
+    if let (Some(a), Some(b)) = (rows.first(), rows.last()) {
+        text.push_str(&format!("终端记录（seq {}–{}）：\n", a.seq, b.seq));
+    }
     for r in rows {
         text.push_str(&render(r));
     }
+    let jobs = if open_jobs.is_empty() {
+        "无".to_string()
+    } else {
+        open_jobs.join(" ")
+    };
+    text.push_str(&format!(
+        "\n未结束的作业：{jobs}\n本段记录里尚未回复的来信：{}\n",
+        ids(&unanswered(rows))
+    ));
     ChatRequest {
-        system: "你在为一个运行在 Linux 终端里的智能体压缩上下文。阅读下面的终端记录，\
-用纯文本写一份摘要，保留：当前用户目标、尚未处理的来信（含消息 ID）、进行中的作业\
-（作业号与用途）、尚未完成的外部动作、最近一段脚本和它的结果。不要输出命令，不要\
-编造记录里没有的内容。"
+        system: "你在为一个运行在 Linux 终端里的智能体压缩上下文。阅读下面的上一份摘要\
+（如果有）和终端记录，用纯文本写一份新的摘要，取代上一份。保留：当前用户目标与\
+用户的纠正（上一份摘要里仍然有效的部分要并入，不能丢）、尚未处理的来信（含消息 ID）、\
+进行中的作业（作业号与用途）、尚未完成的外部动作、最近一段脚本和它的结果。不要输出\
+命令，不要编造记录里没有的内容，不要把结果未知的动作写成成功。"
             .into(),
-        messages: vec![(
-            Role::User,
-            format!("实例：{}\n\n终端记录：\n{text}", inst.name),
-        )],
+        messages: vec![(Role::User, text)],
         max_tokens,
     }
 }
 
-/// 摘要请求失败时的确定性截断：最近 10 条来信原文、未结束的作业、最后一段脚本与观察，
-/// 较早部分只给序号范围。
-pub fn fallback_summary(rows: &[TimelineRow], open_jobs: &[String]) -> String {
+/// 确定性截断里上一份摘要保留的字节数：超过时保留首尾各一半。
+const PREVIOUS_KEEP: usize = 16 * 1024;
+
+fn clip(s: &str, keep: usize) -> String {
+    if s.len() <= keep {
+        return s.to_string();
+    }
+    let mut head = keep / 2;
+    while !s.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = s.len() - keep / 2;
+    while !s.is_char_boundary(tail) {
+        tail += 1;
+    }
+    format!("{}\n…\n{}", &s[..head], &s[tail..])
+}
+
+/// 摘要请求失败时的确定性截断：上一份摘要、最近 10 条来信与尚未回复的来信原文、
+/// 未结束的作业、最后一段脚本与观察，较早部分只给序号范围。
+pub fn fallback_summary(
+    previous: Option<&str>,
+    rows: &[TimelineRow],
+    open_jobs: &[String],
+) -> String {
     let mut out = String::new();
+    if let Some(p) = previous {
+        out.push_str("上一份摘要：\n");
+        let p = clip(p, PREVIOUS_KEEP);
+        out.push_str(&p);
+        if !p.ends_with('\n') {
+            out.push('\n');
+        }
+    }
     let msgs: Vec<&TimelineRow> = rows.iter().filter(|r| r.kind == "message.in").collect();
-    let start = msgs.len().saturating_sub(10);
-    if !msgs.is_empty() {
-        out.push_str("最近的来信：\n");
-        for r in &msgs[start..] {
+    let recent: HashSet<i64> = msgs[msgs.len().saturating_sub(10)..]
+        .iter()
+        .map(|r| r.seq)
+        .collect();
+    let open: Vec<&TimelineRow> = unanswered(rows);
+    let open_seqs: HashSet<i64> = open[open.len().saturating_sub(20)..]
+        .iter()
+        .map(|r| r.seq)
+        .collect();
+    let shown: Vec<&&TimelineRow> = msgs
+        .iter()
+        .filter(|r| recent.contains(&r.seq) || open_seqs.contains(&r.seq))
+        .collect();
+    if !shown.is_empty() {
+        out.push_str("最近的来信与尚未回复的来信：\n");
+        for r in shown {
             out.push_str(&render(r));
         }
     }

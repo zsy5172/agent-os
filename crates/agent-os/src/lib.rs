@@ -14,5 +14,7 @@ pub mod runtime;
 pub mod service;
 pub mod store;
 pub mod supervisor;
+#[cfg(test)]
+pub(crate) mod testutil;
 pub mod tls;
 pub mod util;

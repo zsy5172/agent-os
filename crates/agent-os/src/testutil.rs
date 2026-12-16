@@ -1,0 +1,236 @@
+//! 只供单元测试：临时数据库里的一个已启动实例、记录派发的假驱动、假模型服务。
+//! 只用合成数据。
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde_json::{Value, json};
+
+use crate::config::{ModelConnection, ProviderKind};
+use crate::store::{Inbound, Network, NewInstance, RuntimeSettings, Store};
+use crate::supervisor::{BootInfo, DriverError, StartRequest, Stats, Supervisor};
+
+pub struct Fixture {
+    pub store: Arc<Store>,
+    pub id: String,
+    pub epoch: i64,
+    pub runsc_id: String,
+    pub dir: tempfile::TempDir,
+}
+
+/// 临时目录里的真实 SQLite 数据库和一个处于等待中的实例。
+pub fn fixture() -> Fixture {
+    let _ = rustls::crypto::CryptoProvider::install_default((*crate::tls::provider()).clone());
+    let dir = tempfile::tempdir().unwrap();
+    let conn = crate::db::open(&dir.path().join("state.db")).unwrap();
+    let store = Arc::new(Store::new(conn, dir.path()));
+    let inst = store
+        .create_instance(NewInstance {
+            name: "demo".into(),
+            backend: "native".into(),
+            model_connection: "fake".into(),
+            model: "fake-model".into(),
+            model_proxy: false,
+            prompt: String::new(),
+            auto_memory: false,
+            routes: vec![],
+            runtime: RuntimeSettings {
+                base_system: "debian-13".into(),
+                cpu: 1.0,
+                memory_mb: 512,
+                pids: 256,
+                network: Network::Offline,
+            },
+        })
+        .unwrap();
+    let (epoch, runsc_id) = store.begin_boot(&inst.id).unwrap();
+    store
+        .finish_boot(&inst.id, epoch, json!({"reason": "first_start"}))
+        .unwrap();
+    Fixture {
+        store,
+        id: inst.id,
+        epoch,
+        runsc_id,
+        dir,
+    }
+}
+
+impl Fixture {
+    pub fn message(&self, ext: &str, body: &str) -> Inbound {
+        self.store
+            .insert_inbound(&self.id, "console", "admin", ext, body)
+            .unwrap()
+    }
+
+    /// 在当前连接上建一个临时触发器，使对 `table` 的插入回滚（故障注入）。
+    pub fn fail_inserts(&self, table: &str) {
+        self.store
+            .conn()
+            .execute_batch(&format!(
+                "CREATE TEMP TRIGGER fail_{table} BEFORE INSERT ON main.{table}
+                 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;"
+            ))
+            .unwrap();
+    }
+
+    pub fn heal(&self, table: &str) {
+        self.store
+            .conn()
+            .execute_batch(&format!("DROP TRIGGER temp.fail_{table};"))
+            .unwrap();
+    }
+
+    pub fn count(&self, sql: &str) -> i64 {
+        self.store
+            .conn()
+            .query_row(sql, [&self.id], |r| r.get(0))
+            .unwrap()
+    }
+}
+
+/// 记录派发的假驱动。
+#[derive(Default)]
+pub struct FakeSup {
+    pub dispatched: Mutex<Vec<(String, String)>>,
+}
+
+#[async_trait]
+impl Supervisor for FakeSup {
+    fn name(&self) -> &'static str {
+        "fake"
+    }
+    async fn start(&self, _req: StartRequest) -> Result<BootInfo, DriverError> {
+        Ok(BootInfo::default())
+    }
+    async fn stop(&self, _i: &str, _f: bool, _t: Duration) -> Result<(), DriverError> {
+        Ok(())
+    }
+    async fn cancel_job(&self, _i: &str, _j: &str) -> Result<(), DriverError> {
+        Ok(())
+    }
+    fn wake(&self, _i: &str, _in: &Inbound, _s: &str, _b: &str) {}
+    fn is_alive(&self, _i: &str) -> bool {
+        true
+    }
+    fn stats(&self, _i: &str) -> Option<Stats> {
+        None
+    }
+    fn supports_dispatch(&self) -> bool {
+        true
+    }
+    async fn dispatch(
+        &self,
+        _instance: &str,
+        _epoch: i64,
+        job: &str,
+        _decision: i64,
+        script: &[u8],
+    ) -> Result<(), DriverError> {
+        self.dispatched
+            .lock()
+            .unwrap()
+            .push((job.into(), String::from_utf8_lossy(script).into()));
+        Ok(())
+    }
+}
+
+/// 假 OpenAI 兼容模型。摘要请求（系统提示词含“压缩上下文”）按 `summaries`
+/// 依次回答，用完或为 `None` 时返回 400；其他请求回答 `agent wait`。`on_summary`
+/// 在回答摘要请求之前调用，用来模拟摘要生成期间到达的事件。
+#[derive(Clone, Default)]
+pub struct FakeModel {
+    pub requests: Arc<Mutex<Vec<Value>>>,
+    pub summaries: Arc<Mutex<Vec<Option<String>>>>,
+    #[allow(clippy::type_complexity)]
+    pub on_summary: Arc<Mutex<Option<Box<dyn FnMut() + Send>>>>,
+}
+
+impl FakeModel {
+    pub fn summary_requests(&self) -> Vec<String> {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| is_summary(r))
+            .map(|r| {
+                r["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .skip(1)
+                    .map(|m| m["content"].as_str().unwrap_or(""))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .collect()
+    }
+}
+
+fn is_summary(req: &Value) -> bool {
+    req["messages"][0]["content"]
+        .as_str()
+        .is_some_and(|s| s.contains("压缩上下文"))
+}
+
+async fn chat(
+    axum::extract::State(f): axum::extract::State<FakeModel>,
+    axum::Json(req): axum::Json<Value>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let summary = is_summary(&req);
+    f.requests.lock().unwrap().push(req);
+    let content = if summary {
+        if let Some(cb) = f.on_summary.lock().unwrap().as_mut() {
+            cb();
+        }
+        let next = {
+            let mut q = f.summaries.lock().unwrap();
+            if q.is_empty() { None } else { q.remove(0) }
+        };
+        match next {
+            Some(t) => t,
+            None => {
+                return (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::Json(json!({"error": {"message": "synthetic failure"}})),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        "agent wait".to_string()
+    };
+    axum::Json(json!({
+        "id": "chatcmpl-test",
+        "object": "chat.completion",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+    }))
+    .into_response()
+}
+
+/// 启动假模型，返回它和指向它的模型连接（密钥是写在临时目录里的合成值）。
+pub async fn fake_model(dir: &std::path::Path) -> (FakeModel, ModelConnection) {
+    let f = FakeModel::default();
+    let app = axum::Router::new()
+        .route("/v1/chat/completions", axum::routing::post(chat))
+        .with_state(f.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let key = dir.join("model.key");
+    std::fs::write(&key, "synthetic-test-key").unwrap();
+    let conn = ModelConnection {
+        name: "fake".into(),
+        models: vec!["fake-model".into()],
+        kind: ProviderKind::Openai,
+        base_url: Some(format!("http://{addr}/v1")),
+        api_key_env: None,
+        api_key_file: Some(key),
+        context_tokens: 128_000,
+        max_output_tokens: 1024,
+    };
+    (f, conn)
+}

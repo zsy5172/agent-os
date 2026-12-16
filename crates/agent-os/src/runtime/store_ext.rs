@@ -58,6 +58,28 @@ pub struct ScheduleRow {
     pub next_at: String,
 }
 
+/// 一次生成要派发的脚本，见 [`Store::prepare_dispatch`]。
+pub struct Dispatch<'a> {
+    pub epoch: i64,
+    pub decision: i64,
+    pub runsc_id: &'a str,
+    pub body: &'a str,
+    /// 作业列表里显示的命令（脚本第一行）。
+    pub command: &'a str,
+    /// 生成记录的内容，与脚本在同一事务写入。
+    pub generation: &'a Value,
+    /// 本次请求包含的最后一条记录，提交后成为交付位置。
+    pub upto: i64,
+    pub had_wake: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Prepared {
+    pub script_id: String,
+    pub job_id: String,
+    pub seq: i64,
+}
+
 fn truncate_stream(s: &str) -> (String, bool) {
     if s.len() <= 2 * OBS_KEEP {
         return (s.to_string(), false);
@@ -161,14 +183,30 @@ impl Store {
         Ok(rows)
     }
 
-    /// 本次请求已交付到 `upto`。请求里含新的唤醒记录时，连续轮数复位。
-    pub fn mark_delivered(&self, id: &str, upto: i64, had_wake: bool) -> Result<()> {
-        self.conn().execute(
-            "UPDATE instances SET delivered_seq=MAX(delivered_seq, ?2),
-               rounds=CASE WHEN ?3 THEN 0 ELSE rounds END WHERE id=?1",
-            params![id, upto, had_wake],
-        )?;
-        Ok(())
+    /// 一次生成结束且不派发脚本（失败、截断、拒绝、没有正文）：在同一事务里写生成
+    /// 记录并把交付位置推进到 `upto`。请求里含新的唤醒记录时，连续轮数复位。
+    pub fn finish_generation(
+        &self,
+        id: &str,
+        generation: &Value,
+        upto: i64,
+        had_wake: bool,
+    ) -> Result<i64> {
+        let ts = now();
+        let seq = {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            let seq = insert_timeline(&tx, id, "generation", &ts, generation)?;
+            tx.execute(
+                "UPDATE instances SET delivered_seq=MAX(delivered_seq, ?2),
+                   rounds=CASE WHEN ?3 THEN 0 ELSE rounds END WHERE id=?1",
+                params![id, upto, had_wake],
+            )?;
+            tx.commit()?;
+            seq
+        };
+        self.item(id, seq);
+        Ok(seq)
     }
 
     pub fn set_compact_warn(&self, id: &str, v: i64) -> Result<()> {
@@ -236,29 +274,26 @@ impl Store {
     }
 
     /// 派发条件（04）：代次、决策代号、运行状态与完整 runsc ID 都未变时，在同一
-    /// 事务里写入脚本、分配作业号并建立作业记录。条件不成立返回 `None`。
-    pub fn prepare_dispatch(
-        &self,
-        id: &str,
-        epoch: i64,
-        decision: i64,
-        runsc_id: &str,
-        body: &str,
-        command: &str,
-    ) -> Result<Option<(String, String, i64)>> {
+    /// 事务里写入生成记录与脚本、分配作业号、建立作业记录并推进交付位置。事务提交后
+    /// 才经 bridge 派发。条件不成立返回 `None`，什么也不写：交付位置不动，来信留给
+    /// 下一次生成。任一写入失败时整个事务回滚。
+    pub fn prepare_dispatch(&self, id: &str, d: &Dispatch<'_>) -> Result<Option<Prepared>> {
         let ts = now();
         let out = {
             let mut conn = self.conn();
             let tx = conn.transaction()?;
             let n = tx.execute(
-                "UPDATE instances SET next_job=next_job+1, rounds=rounds+1
+                "UPDATE instances SET next_job=next_job+1,
+                   rounds=CASE WHEN ?5 THEN 1 ELSE rounds+1 END,
+                   delivered_seq=MAX(delivered_seq, ?6)
                  WHERE id=?1 AND epoch=?2 AND decision=?3 AND runsc_id=?4
                    AND enabled=1 AND state IN ('waiting','thinking','executing')",
-                params![id, epoch, decision, runsc_id],
+                params![id, d.epoch, d.decision, d.runsc_id, d.had_wake, d.upto],
             )?;
             if n == 0 {
                 return Ok(None);
             }
+            let generation_seq = insert_timeline(&tx, id, "generation", &ts, d.generation)?;
             let next: i64 =
                 tx.query_row("SELECT next_job FROM instances WHERE id=?1", [id], |r| {
                     r.get(0)
@@ -268,20 +303,28 @@ impl Store {
             tx.execute(
                 "INSERT INTO scripts (instance_id, id, epoch, decision, body, phase, job_id, at)
                  VALUES (?1, ?2, ?3, ?4, ?5, 'dispatching', ?6, ?7)",
-                params![id, script_id, epoch, decision, body.as_bytes(), job_id, ts],
+                params![
+                    id,
+                    script_id,
+                    d.epoch,
+                    d.decision,
+                    d.body.as_bytes(),
+                    job_id,
+                    ts
+                ],
             )?;
             tx.execute(
                 "INSERT INTO jobs (instance_id, job_id, epoch, command, state, started_at, kind, foreground)
                  VALUES (?1, ?2, ?3, ?4, 'running', ?5, 'script', 1)",
-                params![id, job_id, epoch, command, ts],
+                params![id, job_id, d.epoch, d.command, ts],
             )?;
             let payload = json!({
                 "script_id": script_id,
-                "epoch": epoch,
-                "decision": decision,
+                "epoch": d.epoch,
+                "decision": d.decision,
                 "phase": "dispatching",
                 "job_id": job_id,
-                "body": body,
+                "body": d.body,
             });
             let seq = insert_timeline(&tx, id, "script", &ts, &payload)?;
             tx.execute(
@@ -289,16 +332,24 @@ impl Store {
                 params![id, ts],
             )?;
             tx.commit()?;
-            (script_id, job_id, seq)
+            (
+                Prepared {
+                    script_id,
+                    job_id,
+                    seq,
+                },
+                generation_seq,
+            )
         };
-        self.item(id, out.2);
+        let (out, generation_seq) = out;
+        self.item(id, generation_seq);
+        self.item(id, out.seq);
         self.notify(Notice::State {
             instance: id.into(),
         });
         Ok(Some(out))
     }
 
-    /// 本代仍在前台的脚本。
     pub fn foreground_script(&self, id: &str, epoch: i64) -> Result<Option<Foreground>> {
         Ok(self
             .conn()
