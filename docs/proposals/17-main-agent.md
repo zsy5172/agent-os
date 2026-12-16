@@ -48,7 +48,7 @@ status_reviewed: 2026-12-16
 | 以 `console` 或其他消息入口的身份发消息 | 不能 |
 | 进入其他实例的 Shell、写入作业 stdin、读写记忆以外的工作区文件 | 不能，网页管理员也不能 |
 | 登录与会话、`[admin]` 配置、TLS | 不能 |
-| 定义模型连接、读取长期密钥 | 不能。只能引用已配置的连接名 |
+| 定义模型连接、登录或退出 Codex 账号、读取长期密钥 | 不能。只能引用已配置的连接名和已有账号 |
 | 宿主 Shell、宿主路径、OCI 配置和 runsc 参数 | 不能 |
 
 自己的配置只读，有两个原因：附加的管理说明（见下文）要由管理员掌握，管理 Agent 也可能选到不可用的模型而把自己锁住。它自己的工作习惯可以写进自己的 `AGENTS.md`，见 [15](15-memory.md)。
@@ -64,8 +64,8 @@ status_reviewed: 2026-12-16
 | 命令 | 作用 |
 | --- | --- |
 | `agent admin list`、`agent admin show ID` | 实例列表与详情 |
-| `agent admin models` | 可引用的模型连接和模型名 |
-| `agent admin create --name NAME --connection REF --model MODEL [--description TEXT] [--prompt-file PATH] [--start]` | 新建实例。不给提示词时使用 [01](01-shell-protocol.md) 的默认文本 |
+| `agent admin models` | 可引用的模型连接、Codex 账号和模型名 |
+| `agent admin create --name NAME --connection REF --model MODEL [--description TEXT] [--prompt-file PATH] [--start]` | 新建实例。不给提示词时使用 [01](01-shell-protocol.md) 的默认文本。Codex 主后端用 `--backend codex --account ACCOUNT` 代替 `--connection` |
 | `agent admin config get ID`、`agent admin config set ID --rev N [选项…]` | 读取和修改配置。运行设置按 [14](14-sandboxes.md) 存为待应用 |
 | `agent admin prompt get ID`、`agent admin prompt set ID --rev N < FILE`、`agent admin prompt preview ID` | 系统提示词 |
 | `agent admin start ID`、`agent admin stop ID`、`agent admin restart ID` | 启停 |

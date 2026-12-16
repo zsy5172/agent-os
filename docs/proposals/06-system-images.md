@@ -27,7 +27,7 @@ status_reviewed: 2026-12-15
 | --- | --- |
 | 实例系统目录 | 首次启动时解包为私有可写 rootfs。普通停启复用，重置时从归档生成全新目录，`/root` 也随之清空 |
 | 实例工作区 | 首次创建时单独分配，绑定到 `/workspace`。停启和重置都保留。身份不符或目录缺失时停止并报告 |
-| 工具目录 | `agent` 与执行脚本用的静态 Bash，随宿主软件包发布，只读挂到 `/opt/agent-os`。实例启动时绑定当时的版本，见 [03](03-rust-runtime.md) |
+| 工具目录 | `agent` 与执行脚本用的静态 Bash，以及与宿主 Codex app-server 同版本的 `codex-exec-server`（见 [13](13-agent-backends.md)），随宿主软件包发布，只读挂到 `/opt/agent-os`。实例启动时绑定当时的版本，见 [03](03-rust-runtime.md) |
 
 系统目录和工作区是互相独立的宿主目录，不能将工作区放在会被清理的 rootfs 之下。首版用独立副本换取简单的停启语义，磁盘占用随实例数量增加。用 `--overlay2=none` 直接写入副本。`root:self` 的文件只为实例内的临时层提供后端，[正常销毁会清理该文件](https://github.com/gvisor/gvisor/blob/release-20261207.4/runsc/container/container.go#L1234-L1251)，不能依靠它保留安装结果。启动前核对目录归属和写权限。数据库和工作区需另行备份：本地 SQLite 备份数据目录中的数据库文件，远端 PostgreSQL 按数据库自己的方式备份（例如 `pg_dump`）。
 
