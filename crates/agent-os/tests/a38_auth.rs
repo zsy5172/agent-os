@@ -164,10 +164,10 @@ async fn address_is_blocked_after_ten_failures() {
     assert!(wait > 14 * 60 && wait <= 15 * 60, "{wait}");
     let audit: Vec<String> = {
         let conn = h.state.store.conn();
-        let mut st = conn
+        let st = conn
             .prepare("SELECT result FROM admin_audit WHERE action='login'")
             .unwrap();
-        st.query_map([], |r| r.get(0))
+        st.query_map((), |r| r.get(0))
             .unwrap()
             .map(Result::unwrap)
             .collect()

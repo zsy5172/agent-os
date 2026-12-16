@@ -74,7 +74,8 @@ pub fn open_runtime_with(cfg: &Config, launcher: Option<Arc<dyn Launcher>>) -> R
         .mode(0o700)
         .create(data)
         .with_context(|| format!("无法创建数据目录 {}", data.display()))?;
-    let conn = db::open(&data.join("agent-os.db"))?;
+    let target = cfg.database.target(data)?;
+    let conn = db::open(&target)?;
     let store = Arc::new(Store::new(conn, data));
     let api = Api::new(store.clone());
     let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -150,6 +151,8 @@ pub async fn run(config_path: &Path) -> Result<()> {
             .create(&cfg.runtime.data_dir)?;
         lock_data_dir(&cfg.runtime.data_dir)?
     };
+    // PostgreSQL 用咨询锁保证同一 schema 只有一个服务；SQLite 已由数据目录锁保证。
+    let _db_lock = db::lock(&cfg.database.target(&cfg.runtime.data_dir)?)?;
     let _ = rustls::crypto::CryptoProvider::install_default((*tls::provider()).clone());
     let rt = open_runtime(&cfg)?;
     rt.life.reconcile().await?;
@@ -225,7 +228,8 @@ pub async fn run(config_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `SIGHUP`：重新读取配置，模型连接立即生效。`listen`、`tls` 与 `[runtime]` 的变化需要重启服务。
+/// `SIGHUP`：重新读取配置，模型连接立即生效。`listen`、`tls`、`[runtime]` 与
+/// `[database]` 的变化需要重启服务。
 fn reload(
     path: &Path,
     state: &Arc<AppState>,
@@ -243,8 +247,9 @@ fn reload(
     if new.admin.listen != old.admin.listen
         || new.admin.tls != old.admin.tls
         || format!("{:?}", new.runtime) != format!("{:?}", old.runtime)
+        || new.database != old.database
     {
-        tracing::warn!("listen、tls 或 [runtime] 已修改，需要重启服务才能生效");
+        tracing::warn!("listen、tls、[runtime] 或 [database] 已修改，需要重启服务才能生效");
     }
     if let Some(p) = &new.admin.startup_problem {
         tracing::error!("新配置的 [admin] 有错误，保留原配置：{p}");
@@ -254,6 +259,7 @@ fn reload(
     merged.admin.listen = old.admin.listen.clone();
     merged.admin.tls = old.admin.tls.clone();
     merged.runtime = old.runtime.clone();
+    merged.database = old.database.clone();
     if let (TlsMode::Files { cert, key }, Some(rc)) = (&merged.admin.tls, rustls_cfg) {
         match tls::load_files(cert, key) {
             Ok(c) => {

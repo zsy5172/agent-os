@@ -1,5 +1,6 @@
 //! 配置文件。`[admin]` 见 16 与管理端后端实现，`[runtime]` 与
-//! `[[model_connections]]` 见 `docs/implementation/runtime.md` 的“配置”。
+//! `[[model_connections]]` 见 `docs/implementation/runtime.md` 的“配置”，
+//! `[database]` 见 `docs/implementation/storage.md`。
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -18,6 +19,160 @@ pub struct Config {
     pub runtime: RuntimeConfig,
     pub model_connections: Vec<ModelConnection>,
     pub admin: AdminConfig,
+    pub database: DatabaseConfig,
+}
+
+/// `[database]`。不写时使用数据目录中的 SQLite。
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DatabaseConfig {
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default = "default_schema")]
+    pub schema: String,
+    #[serde(default)]
+    pub password_env: Option<String>,
+    #[serde(default)]
+    pub password_file: Option<PathBuf>,
+    #[serde(default)]
+    pub ca_file: Option<PathBuf>,
+    #[serde(default = "default_connect_timeout")]
+    pub connect_timeout_secs: u64,
+    /// 只为给出明确的错误：密码不能写在配置文件里。
+    #[serde(default, skip_serializing)]
+    password: Option<toml::Value>,
+}
+
+impl Default for DatabaseConfig {
+    fn default() -> Self {
+        Self {
+            url: None,
+            schema: default_schema(),
+            password_env: None,
+            password_file: None,
+            ca_file: None,
+            connect_timeout_secs: default_connect_timeout(),
+            password: None,
+        }
+    }
+}
+
+fn default_schema() -> String {
+    "public".into()
+}
+fn default_connect_timeout() -> u64 {
+    10
+}
+
+enum DbUrl<'a> {
+    Sqlite(&'a Path),
+    Postgres(&'a str),
+}
+
+impl DatabaseConfig {
+    fn kind(&self) -> Result<Option<DbUrl<'_>>> {
+        let Some(url) = &self.url else {
+            return Ok(None);
+        };
+        if let Some(p) = url.strip_prefix("sqlite:") {
+            let p = Path::new(p);
+            if !p.is_absolute() {
+                bail!("[database] url 中的 SQLite 路径必须是绝对路径: {url}");
+            }
+            return Ok(Some(DbUrl::Sqlite(p)));
+        }
+        if url.starts_with("postgres://") || url.starts_with("postgresql://") {
+            return Ok(Some(DbUrl::Postgres(url)));
+        }
+        bail!("[database] url 只支持 sqlite:/绝对路径 或 postgres:// 地址")
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.password.is_some() {
+            bail!("[database] 不能直接写 password，请用 password_env 或 password_file");
+        }
+        let pg = match self.kind()? {
+            Some(DbUrl::Postgres(url)) => {
+                crate::db::PgSettings::check_url(url).context("[database] url")?;
+                true
+            }
+            _ => false,
+        };
+        let pg_only = self.schema != default_schema()
+            || self.password_env.is_some()
+            || self.password_file.is_some()
+            || self.ca_file.is_some()
+            || self.connect_timeout_secs != default_connect_timeout();
+        if !pg && pg_only {
+            bail!(
+                "[database] 的 schema、password_env、password_file、ca_file、connect_timeout_secs 只用于 PostgreSQL"
+            );
+        }
+        if self.password_env.is_some() && self.password_file.is_some() {
+            bail!("[database] password_env 与 password_file 只能写一个");
+        }
+        let s = self.schema.as_bytes();
+        let schema_ok = !s.is_empty()
+            && s.len() <= 63
+            && (s[0].is_ascii_lowercase() || s[0] == b'_')
+            && s.iter()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_');
+        if !schema_ok {
+            bail!(
+                "[database] schema 只能包含小写字母、数字和下划线，以小写字母或下划线开头，最长 63 个字符: {}",
+                self.schema
+            );
+        }
+        if !(1..=300).contains(&self.connect_timeout_secs) {
+            bail!("[database] connect_timeout_secs 必须在 1 到 300 之间");
+        }
+        Ok(())
+    }
+
+    /// 解析出要打开的数据库。读取密码环境变量或密码文件。
+    pub fn target(&self, data_dir: &Path) -> Result<crate::db::Target> {
+        use crate::db::Target;
+        let url = match self.kind()? {
+            None => return Ok(Target::Sqlite(data_dir.join("agent-os.db"))),
+            Some(DbUrl::Sqlite(p)) => return Ok(Target::Sqlite(p.to_path_buf())),
+            Some(DbUrl::Postgres(url)) => url,
+        };
+        let password = if let Some(var) = &self.password_env {
+            let v = std::env::var(var)
+                .ok()
+                .filter(|v| !v.is_empty())
+                .with_context(|| format!("[database] 密码环境变量 {var} 未设置"))?;
+            Some(v)
+        } else if let Some(path) = &self.password_file {
+            check_secret_file(path);
+            let v = std::fs::read_to_string(path)
+                .with_context(|| format!("[database] 无法读取密码文件 {}", path.display()))?;
+            let v = v.trim_end_matches(['\r', '\n']).to_string();
+            if v.is_empty() {
+                bail!("[database] 密码文件为空: {}", path.display());
+            }
+            Some(v)
+        } else {
+            None
+        };
+        let s = crate::db::PgSettings::new(
+            url,
+            &self.schema,
+            password,
+            self.ca_file.as_deref(),
+            std::time::Duration::from_secs(self.connect_timeout_secs),
+        )?;
+        Ok(Target::Postgres(Box::new(s)))
+    }
+}
+
+fn check_secret_file(path: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    if let Ok(m) = std::fs::metadata(path)
+        && m.mode() & 0o077 != 0
+    {
+        tracing::warn!(path = %path.display(), mode = format!("{:o}", m.mode() & 0o777), "数据库密码文件权限宽于 0600");
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -463,6 +618,8 @@ struct RawFile {
     model_connections: Vec<ModelConnection>,
     #[serde(default)]
     admin: Option<toml::Value>,
+    #[serde(default)]
+    database: DatabaseConfig,
 }
 
 impl Config {
@@ -491,6 +648,7 @@ impl Config {
                 },
             },
         };
+        raw.database.validate()?;
         let mut names = std::collections::HashSet::new();
         for c in &raw.model_connections {
             if !names.insert(c.name.clone()) {
@@ -502,6 +660,7 @@ impl Config {
             runtime: raw.runtime,
             model_connections: raw.model_connections,
             admin,
+            database: raw.database,
         })
     }
 }
@@ -554,6 +713,69 @@ mod tests {
         let c = Config::parse("[admin]\nusername = \"admin\"\npassword = \"secret\"\n").unwrap();
         assert!(c.admin.credentials.is_none());
         assert!(c.admin.startup_problem.is_some());
+    }
+
+    #[test]
+    fn database_defaults_to_sqlite_in_data_dir() {
+        let c = Config::parse("").unwrap();
+        let t = c.database.target(Path::new("/var/lib/agent-os")).unwrap();
+        assert!(
+            matches!(t, crate::db::Target::Sqlite(p) if p == Path::new("/var/lib/agent-os/agent-os.db"))
+        );
+        let c = Config::parse("[database]\nurl = \"sqlite:/srv/a.db\"\n").unwrap();
+        let t = c.database.target(Path::new("/x")).unwrap();
+        assert!(matches!(t, crate::db::Target::Sqlite(p) if p == Path::new("/srv/a.db")));
+        assert!(Config::parse("[database]\nurl = \"sqlite:a.db\"\n").is_err());
+        assert!(Config::parse("[database]\nurl = \"mysql://h/db\"\n").is_err());
+    }
+
+    #[test]
+    fn database_password_never_in_config() {
+        let base = "[database]\nurl = \"postgres://agent_os@db.example.test/agent_os\"\n";
+        assert!(Config::parse(base).is_ok());
+        let c = Config::parse(&format!("{base}password = \"x\"\n"));
+        assert!(c.unwrap_err().to_string().contains("password_env"));
+        let c = Config::parse(
+            "[database]\nurl = \"postgres://agent_os:secret@db.example.test/agent_os\"\n",
+        );
+        assert!(format!("{:#}", c.unwrap_err()).contains("密码"));
+        assert!(
+            Config::parse(
+                "[database]\nurl = \"postgres://agent_os@db.example.test/agent_os?password=x\"\n"
+            )
+            .is_err()
+        );
+        assert!(
+            Config::parse(&format!(
+                "{base}password_env = \"A\"\npassword_file = \"/etc/agent-os/db\"\n"
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn database_options_checked() {
+        let base = "[database]\nurl = \"postgres://agent_os@db.example.test/agent_os\"\n";
+        assert!(Config::parse(&format!("{base}schema = \"agent_os_2\"\n")).is_ok());
+        for bad in ["Agent", "1x", "a-b", "a;b", ""] {
+            assert!(
+                Config::parse(&format!("{base}schema = \"{bad}\"\n")).is_err(),
+                "{bad}"
+            );
+        }
+        for mode in ["prefer", "allow", "verify-ca"] {
+            assert!(
+                Config::parse(&format!(
+                    "[database]\nurl = \"postgres://u@h/d?sslmode={mode}\"\n"
+                ))
+                .is_err()
+            );
+        }
+        assert!(
+            Config::parse("[database]\nurl = \"postgres://u@h/d?options=-c%20x%3Dy\"\n").is_err()
+        );
+        assert!(Config::parse("[database]\nschema = \"other\"\n").is_err());
+        assert!(Config::parse(&format!("{base}connect_timeout_secs = 0\n")).is_err());
     }
 
     #[test]

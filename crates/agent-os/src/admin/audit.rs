@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
+use crate::db::{self, params};
 use axum::Json;
 use axum::extract::{Query, State};
-use rusqlite::params;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -62,16 +62,16 @@ pub async fn list(
         .query_map(params![q.before.unwrap_or(i64::MAX), limit], |r| {
             let detail: String = r.get(7)?;
             Ok(json!({
-                "id": r.get::<_, i64>(0)?,
-                "at": r.get::<_, String>(1)?,
-                "session": r.get::<_, Option<String>>(2)?,
-                "source_addr": r.get::<_, String>(3)?,
-                "action": r.get::<_, String>(4)?,
-                "instance_id": r.get::<_, Option<String>>(5)?,
-                "result": r.get::<_, String>(6)?,
+                "id": r.get::<i64>(0)?,
+                "at": r.get::<String>(1)?,
+                "session": r.get::<Option<String>>(2)?,
+                "source_addr": r.get::<String>(3)?,
+                "action": r.get::<String>(4)?,
+                "instance_id": r.get::<Option<String>>(5)?,
+                "result": r.get::<String>(6)?,
                 "detail": serde_json::from_str::<Value>(&detail).unwrap_or(Value::Null),
             }))
         })?
-        .collect::<rusqlite::Result<_>>()?;
+        .collect::<db::Result<_>>()?;
     Ok(Json(json!({ "items": items })))
 }

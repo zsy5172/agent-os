@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use crate::db::{self, Conn, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
@@ -23,7 +23,7 @@ pub enum StoreError {
     #[error("invalid: {0}")]
     Invalid(String),
     #[error(transparent)]
-    Db(#[from] rusqlite::Error),
+    Db(#[from] db::DbError),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -213,13 +213,13 @@ impl Operation {
 }
 
 pub struct Store {
-    conn: Mutex<Connection>,
+    conn: Mutex<Conn>,
     hub: broadcast::Sender<Notice>,
     data_dir: PathBuf,
 }
 
 impl Store {
-    pub fn new(conn: Connection, data_dir: &Path) -> Self {
+    pub fn new(conn: Conn, data_dir: &Path) -> Self {
         let (hub, _) = broadcast::channel(1024);
         Self {
             conn: Mutex::new(conn),
@@ -236,7 +236,7 @@ impl Store {
         let _ = self.hub.send(n);
     }
 
-    pub fn conn(&self) -> MutexGuard<'_, Connection> {
+    pub fn conn(&self) -> MutexGuard<'_, Conn> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -296,7 +296,7 @@ impl Store {
         let ids: Vec<String> = conn
             .prepare("SELECT id FROM instances WHERE archived = 0 OR ?1 ORDER BY created_at, id")?
             .query_map([include_archived], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
+            .collect::<db::Result<_>>()?;
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
             if let Some(i) = load_instance(&conn, &id)? {
@@ -468,8 +468,8 @@ impl Store {
             payload["epoch"] = json!(epoch);
             let body = serde_json::to_string(&payload)?;
             let inserted = tx.execute(
-                "INSERT OR IGNORE INTO events (instance_id, source, external_id, body, sender, at, wake)
-                 VALUES (?1, 'system.booted', ?2, ?3, NULL, ?4, 1)",
+                "INSERT INTO events (instance_id, source, external_id, body, sender, at, wake)
+                 VALUES (?1, 'system.booted', ?2, ?3, NULL, ?4, 1) ON CONFLICT DO NOTHING",
                 params![id, epoch.to_string(), body, ts],
             )?;
             let seq = if inserted == 1 {
@@ -573,8 +573,8 @@ impl Store {
             let mut conn = self.conn();
             let tx = conn.transaction()?;
             let inserted = tx.execute(
-                "INSERT OR IGNORE INTO events (instance_id, source, external_id, body, sender, at, wake)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)",
+                "INSERT INTO events (instance_id, source, external_id, body, sender, at, wake)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1) ON CONFLICT DO NOTHING",
                 params![instance, source, external_id, body, sender, ts],
             )?;
             let event_seq: i64 = tx.query_row(
@@ -649,12 +649,12 @@ impl Store {
             } else {
                 "queued"
             };
-            tx.execute(
+            let id: i64 = tx.query_row(
                 "INSERT INTO outbox (instance_id, kind, reply_to, route, body, status, at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) RETURNING id",
                 params![instance, kind, event_seq, route, body, status, ts],
+                |r| r.get(0),
             )?;
-            let id = tx.last_insert_rowid();
             let out_id = format!("r{id}");
             let payload = json!({
                 "out_id": out_id,
@@ -833,7 +833,7 @@ impl Store {
                  WHERE instance_id=?1 AND seq>?2 ORDER BY seq ASC LIMIT ?3",
             )?
             .query_map(params![instance, after, limit], row_to_timeline)?
-            .collect::<rusqlite::Result<_>>()?
+            .collect::<db::Result<_>>()?
         } else {
             let mut v: Vec<TimelineRow> = conn
                 .prepare(
@@ -844,7 +844,7 @@ impl Store {
                     params![instance, before.unwrap_or(i64::MAX), limit],
                     row_to_timeline,
                 )?
-                .collect::<rusqlite::Result<_>>()?;
+                .collect::<db::Result<_>>()?;
             v.reverse();
             v
         };
@@ -981,7 +981,7 @@ impl Store {
                 "SELECT job_id FROM jobs WHERE instance_id=?1 AND state='running' ORDER BY job_id",
             )?
             .query_map([instance], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
+            .collect::<db::Result<_>>()?;
         conn.execute(
             "UPDATE jobs SET state='interrupted', ended_at=?2 WHERE instance_id=?1 AND state='running'",
             params![instance, now()],
@@ -998,7 +998,7 @@ impl Store {
                  ORDER BY started_at DESC, job_id DESC",
             )?
             .query_map([instance], row_to_job)?
-            .collect::<rusqlite::Result<_>>()?;
+            .collect::<db::Result<_>>()?;
         Ok(v)
     }
 
@@ -1023,8 +1023,8 @@ impl Store {
         data: &[u8],
     ) -> Result<()> {
         self.conn().execute(
-            "INSERT OR IGNORE INTO job_output (instance_id, job_id, block, stream, data)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO job_output (instance_id, job_id, block, stream, data)
+             VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO NOTHING",
             params![instance, job_id, block, stream, data],
         )?;
         Ok(())
@@ -1065,14 +1065,14 @@ impl Store {
                     data: String::from_utf8_lossy(&data).into_owned(),
                 })
             })?
-            .collect::<rusqlite::Result<_>>()?;
+            .collect::<db::Result<_>>()?;
         let gaps = conn
             .prepare(
                 "SELECT from_block, to_block FROM job_output_gaps WHERE instance_id=?1 AND job_id=?2
                  ORDER BY from_block",
             )?
             .query_map(params![instance, job_id], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
+            .collect::<db::Result<_>>()?;
         Ok((blocks, gaps))
     }
 
@@ -1164,7 +1164,7 @@ impl Store {
                  FROM operations WHERE instance_id=?1 ORDER BY started_at DESC LIMIT ?2",
             )?
             .query_map(params![instance, limit], row_to_op)?
-            .collect::<rusqlite::Result<_>>()?;
+            .collect::<db::Result<_>>()?;
         Ok(v)
     }
 
@@ -1244,7 +1244,7 @@ pub enum OpConflict {
 }
 
 impl OpConflict {
-    fn db(e: rusqlite::Error) -> Self {
+    fn db(e: db::DbError) -> Self {
         OpConflict::Store(StoreError::Db(e))
     }
 }
@@ -1272,14 +1272,15 @@ pub fn wakes(kind: &str, payload: &Value) -> bool {
 }
 
 pub(crate) fn insert_timeline(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &Conn,
     instance: &str,
     kind: &str,
     at: &str,
     payload: &Value,
-) -> rusqlite::Result<i64> {
-    tx.execute(
-        "INSERT INTO timeline (instance_id, type, at, payload, wake) VALUES (?1, ?2, ?3, ?4, ?5)",
+) -> db::Result<i64> {
+    let seq = tx.query_row(
+        "INSERT INTO timeline (instance_id, type, at, payload, wake) VALUES (?1, ?2, ?3, ?4, ?5)
+         RETURNING seq",
         params![
             instance,
             kind,
@@ -1287,15 +1288,16 @@ pub(crate) fn insert_timeline(
             payload.to_string(),
             wakes(kind, payload)
         ],
+        |r| r.get(0),
     )?;
     tx.execute(
         "UPDATE instances SET last_activity_at=?2 WHERE id=?1",
         params![instance, at],
     )?;
-    Ok(tx.last_insert_rowid())
+    Ok(seq)
 }
 
-fn insert_config_rev(tx: &rusqlite::Transaction<'_>, id: &str, rev: i64) -> Result<()> {
+fn insert_config_rev(tx: &Conn, id: &str, rev: i64) -> Result<()> {
     tx.execute(
         "INSERT INTO instance_configs (instance_id, rev, prompt, backend, model_connection, model,
            model_proxy, auto_memory, created_at)
@@ -1306,7 +1308,7 @@ fn insert_config_rev(tx: &rusqlite::Transaction<'_>, id: &str, rev: i64) -> Resu
     Ok(())
 }
 
-fn insert_routes(tx: &rusqlite::Transaction<'_>, id: &str, routes: &[String]) -> Result<()> {
+fn insert_routes(tx: &Conn, id: &str, routes: &[String]) -> Result<()> {
     for r in routes {
         if r == CONSOLE {
             return Err(StoreError::Invalid("console 是保留入口".into()));
@@ -1317,9 +1319,7 @@ fn insert_routes(tx: &rusqlite::Transaction<'_>, id: &str, routes: &[String]) ->
         );
         match res {
             Ok(_) => {}
-            Err(rusqlite::Error::SqliteFailure(e, _))
-                if e.code == rusqlite::ErrorCode::ConstraintViolation =>
-            {
+            Err(e) if e.is_unique_violation() => {
                 return Err(StoreError::Conflict(format!("route {r}")));
             }
             Err(e) => return Err(e.into()),
@@ -1328,7 +1328,7 @@ fn insert_routes(tx: &rusqlite::Transaction<'_>, id: &str, routes: &[String]) ->
     Ok(())
 }
 
-fn load_instance(conn: &Connection, id: &str) -> Result<Option<Instance>> {
+fn load_instance(conn: &Conn, id: &str) -> Result<Option<Instance>> {
     let row = conn
         .query_row(
             "SELECT id, name, enabled, archived, state, epoch, decision, runsc_id, workspace_id,
@@ -1366,8 +1366,8 @@ fn load_instance(conn: &Connection, id: &str) -> Result<Option<Instance>> {
                         last_activity_at: r.get(22)?,
                         archived_at: r.get(23)?,
                     },
-                    r.get::<_, String>(16)?,
-                    r.get::<_, String>(17)?,
+                    r.get::<String>(16)?,
+                    r.get::<String>(17)?,
                 ))
             },
         )
@@ -1380,7 +1380,7 @@ fn load_instance(conn: &Connection, id: &str) -> Result<Option<Instance>> {
     inst.routes = conn
         .prepare("SELECT route FROM instance_routes WHERE instance_id=?1 ORDER BY route")?
         .query_map([id], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
+        .collect::<db::Result<_>>()?;
     Ok(Some(inst))
 }
 
@@ -1394,7 +1394,7 @@ fn placeholder_runtime() -> RuntimeSettings {
     }
 }
 
-fn row_to_timeline(r: &rusqlite::Row<'_>) -> rusqlite::Result<TimelineRow> {
+fn row_to_timeline(r: &db::Row) -> db::Result<TimelineRow> {
     let payload: String = r.get(4)?;
     Ok(TimelineRow {
         seq: r.get(0)?,
@@ -1405,7 +1405,7 @@ fn row_to_timeline(r: &rusqlite::Row<'_>) -> rusqlite::Result<TimelineRow> {
     })
 }
 
-fn row_to_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
+fn row_to_job(r: &db::Row) -> db::Result<Job> {
     Ok(Job {
         job_id: r.get(0)?,
         epoch: r.get(1)?,
@@ -1420,7 +1420,7 @@ fn row_to_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
     })
 }
 
-fn row_to_op(r: &rusqlite::Row<'_>) -> rusqlite::Result<Operation> {
+fn row_to_op(r: &db::Row) -> db::Result<Operation> {
     let params: String = r.get(3)?;
     Ok(Operation {
         id: r.get(0)?,

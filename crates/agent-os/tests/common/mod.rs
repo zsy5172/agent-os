@@ -68,6 +68,51 @@ impl Default for Opts {
     }
 }
 
+/// 设置 `AGENT_OS_TEST_PG_URL` 时，测试改用 PostgreSQL：每次生成配置都用一个新 schema，
+/// 重启时沿用同一份配置文本，因此沿用同一个 schema。
+pub fn test_database() -> String {
+    match pg_url() {
+        Some(url) => {
+            let ca = pg_ca_file()
+                .map(|p| format!("ca_file = \"{}\"\n", p.display()))
+                .unwrap_or_default();
+            format!(
+                "[database]\nurl = \"{url}\"\nschema = \"{}\"\n{ca}\n",
+                fresh_schema()
+            )
+        }
+        None => String::new(),
+    }
+}
+
+pub fn pg_url() -> Option<String> {
+    std::env::var("AGENT_OS_TEST_PG_URL")
+        .ok()
+        .filter(|u| !u.is_empty())
+}
+
+/// 可选：服务器用自签名 CA 时，`AGENT_OS_TEST_PG_CA_FILE` 指向该 CA。
+pub fn pg_ca_file() -> Option<std::path::PathBuf> {
+    std::env::var_os("AGENT_OS_TEST_PG_CA_FILE")
+        .filter(|v| !v.is_empty())
+        .map(Into::into)
+}
+
+pub fn fresh_schema() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .subsec_nanos();
+    format!(
+        "t_{}_{}_{}",
+        std::process::id(),
+        nanos,
+        N.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
 pub fn config_text(data_dir: &std::path::Path, o: &Opts) -> String {
     let creds = if o.credentials {
         format!(
@@ -78,7 +123,7 @@ pub fn config_text(data_dir: &std::path::Path, o: &Opts) -> String {
         String::new()
     };
     format!(
-        r#"[runtime]
+        r#"{database}[runtime]
 data_dir = "{dir}"
 driver = "{driver}"
 sim_echo = {echo}
@@ -101,6 +146,7 @@ listen = "127.0.0.1:0"
 tls = "{tls}"
 {creds}{extra}
 "#,
+        database = test_database(),
         dir = data_dir.display(),
         echo = o.sim_echo,
         tls = o.tls,

@@ -1,7 +1,7 @@
 //! Runtime 对宿主记录的读写：派发条件、作业事件、观察、转后台、窗口与提醒。
 //! 每个写入在一个短事务里完成，提交后广播通知。
 
-use rusqlite::{OptionalExtension, params};
+use crate::db::{self, Conn, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::store::{Notice, Observation, Result, Store, StoreError, insert_timeline};
@@ -179,7 +179,7 @@ impl Store {
                     payload: serde_json::from_str(&payload).unwrap_or(Value::Null),
                 })
             })?
-            .collect::<rusqlite::Result<_>>()?;
+            .collect::<db::Result<_>>()?;
         Ok(rows)
     }
 
@@ -198,7 +198,7 @@ impl Store {
             let tx = conn.transaction()?;
             let seq = insert_timeline(&tx, id, "generation", &ts, generation)?;
             tx.execute(
-                "UPDATE instances SET delivered_seq=MAX(delivered_seq, ?2),
+                "UPDATE instances SET delivered_seq=CASE WHEN delivered_seq > ?2 THEN delivered_seq ELSE ?2 END,
                    rounds=CASE WHEN ?3 THEN 0 ELSE rounds END WHERE id=?1",
                 params![id, upto, had_wake],
             )?;
@@ -255,11 +255,12 @@ impl Store {
         {
             return Ok(sid);
         }
-        conn.execute(
-            "INSERT INTO memory_snapshots (instance_id, digest, content, created_at) VALUES (?1, ?2, ?3, ?4)",
+        Ok(conn.query_row(
+            "INSERT INTO memory_snapshots (instance_id, digest, content, created_at) VALUES (?1, ?2, ?3, ?4)
+             RETURNING id",
             params![id, digest, content, now()],
-        )?;
-        Ok(conn.last_insert_rowid())
+            |r| r.get(0),
+        )?)
     }
 
     pub fn memory_snapshot_by_id(&self, sid: i64) -> Result<Option<(String, String)>> {
@@ -285,7 +286,7 @@ impl Store {
             let n = tx.execute(
                 "UPDATE instances SET next_job=next_job+1,
                    rounds=CASE WHEN ?5 THEN 1 ELSE rounds+1 END,
-                   delivered_seq=MAX(delivered_seq, ?6)
+                   delivered_seq=CASE WHEN delivered_seq > ?6 THEN delivered_seq ELSE ?6 END
                  WHERE id=?1 AND epoch=?2 AND decision=?3 AND runsc_id=?4
                    AND enabled=1 AND state IN ('waiting','thinking','executing')",
                 params![id, d.epoch, d.decision, d.runsc_id, d.had_wake, d.upto],
@@ -363,7 +364,7 @@ impl Store {
                 |r| {
                     let body: Vec<u8> = r.get(3)?;
                     Ok(Foreground {
-                        seq: r.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                        seq: r.get::<Option<i64>>(4)?.unwrap_or(0),
                         script_id: r.get(0)?,
                         job_id: r.get(1)?,
                         at: r.get(2)?,
@@ -452,8 +453,9 @@ impl Store {
     pub fn job_started(&self, id: &str, job: &str, kind: &str, command: &str) -> Result<()> {
         let foreground = kind == "boot";
         self.conn().execute(
-            "INSERT OR IGNORE INTO jobs (instance_id, job_id, epoch, command, state, started_at, kind, foreground)
-             SELECT id, ?2, epoch, ?3, 'running', ?4, ?5, ?6 FROM instances WHERE id=?1",
+            "INSERT INTO jobs (instance_id, job_id, epoch, command, state, started_at, kind, foreground)
+             SELECT id, ?2, epoch, ?3, 'running', ?4, ?5, ?6 FROM instances WHERE id=?1
+             ON CONFLICT DO NOTHING",
             params![id, job, command, now(), kind, foreground],
         )?;
         Ok(())
@@ -482,7 +484,8 @@ impl Store {
 
     pub fn job_run_exit(&self, id: &str, job: &str, run: u32) -> Result<()> {
         self.conn().execute(
-            "UPDATE jobs SET restarts=MAX(restarts, ?3) WHERE instance_id=?1 AND job_id=?2",
+            "UPDATE jobs SET restarts=CASE WHEN restarts > ?3 THEN restarts ELSE ?3 END
+             WHERE instance_id=?1 AND job_id=?2",
             params![id, job, run],
         )?;
         Ok(())
@@ -641,7 +644,7 @@ impl Store {
                     payload: serde_json::from_str(&payload).unwrap_or(Value::Null),
                 })
             })?
-            .collect::<rusqlite::Result<_>>()?;
+            .collect::<db::Result<_>>()?;
         Ok(rows)
     }
 
@@ -774,7 +777,7 @@ impl Store {
         let rows = conn
             .prepare(
                 "SELECT id, instance_id, kind, spec, tz, message, next_at FROM schedules
-                 WHERE ?1 IS NULL OR instance_id=?1 ORDER BY next_at, id",
+                 WHERE instance_id=?1 OR ?1 IS NULL ORDER BY next_at, id",
             )?
             .query_map([id], |r| {
                 Ok(ScheduleRow {
@@ -787,7 +790,7 @@ impl Store {
                     next_at: r.get(6)?,
                 })
             })?
-            .collect::<rusqlite::Result<_>>()?;
+            .collect::<db::Result<_>>()?;
         Ok(rows)
     }
 
@@ -819,9 +822,14 @@ impl Store {
                 "skipped": skipped,
             });
             let inserted = tx.execute(
-                "INSERT OR IGNORE INTO events (instance_id, source, external_id, body, sender, at, wake)
-                 VALUES (?1, 'system.schedule', ?2, ?3, NULL, ?4, 1)",
-                params![s.instance_id, format!("{}@{due}", s.id), payload.to_string(), ts],
+                "INSERT INTO events (instance_id, source, external_id, body, sender, at, wake)
+                 VALUES (?1, 'system.schedule', ?2, ?3, NULL, ?4, 1) ON CONFLICT DO NOTHING",
+                params![
+                    s.instance_id,
+                    format!("{}@{due}", s.id),
+                    payload.to_string(),
+                    ts
+                ],
             )?;
             let seq = if inserted == 1 {
                 Some(insert_timeline(
@@ -854,7 +862,7 @@ impl Store {
 /// 以序号不大于 `cursor` 的已提交输出构造观察。
 #[allow(clippy::too_many_arguments)]
 fn observation(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &Conn,
     id: &str,
     job: &str,
     script_id: &str,
@@ -866,12 +874,12 @@ fn observation(
     let mut out = Vec::new();
     let mut err = Vec::new();
     {
-        let mut stmt = tx.prepare(
+        let stmt = tx.prepare(
             "SELECT stream, data FROM job_output WHERE instance_id=?1 AND job_id=?2 AND block<=?3
              ORDER BY block",
         )?;
         let rows = stmt.query_map(params![id, job, cursor], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+            Ok((r.get::<String>(0)?, r.get::<Vec<u8>>(1)?))
         })?;
         for row in rows {
             let (stream, data) = row?;
@@ -888,7 +896,7 @@ fn observation(
                AND from_block<=?3 ORDER BY from_block",
         )?
         .query_map(params![id, job, cursor], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
+        .collect::<db::Result<_>>()?;
     let total = (out.len() + err.len()) as u64;
     let (stdout, t1) = truncate_stream(&String::from_utf8_lossy(&out));
     let (stderr, t2) = truncate_stream(&String::from_utf8_lossy(&err));

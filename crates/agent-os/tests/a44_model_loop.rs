@@ -59,13 +59,14 @@ async fn console_message_gets_model_reply() {
     let mid = r.body["message_id"].as_str().unwrap().to_string();
 
     let path = format!("/api/instances/{id}/timeline");
+    // 回信在脚本运行中途送达，脚本的观察（含退出码）稍后才写入，两者都等到。
     eventually_for(Duration::from_secs(30), || async {
         let tl = c.get(&path).await.body;
-        tl["items"]
-            .as_array()
-            .unwrap()
+        let items = tl["items"].as_array().unwrap();
+        items
             .iter()
             .any(|i| i["type"] == "message.out" && i["status"] == "delivered")
+            && items.iter().any(|i| i["type"] == "observation")
     })
     .await;
     let tl = c.get(&path).await.body;

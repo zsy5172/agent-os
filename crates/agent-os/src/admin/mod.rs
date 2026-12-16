@@ -66,7 +66,7 @@ impl AppState {
         let conn = self.store.conn();
         let res = match fp {
             Some(fp) => conn.execute("DELETE FROM admin_sessions WHERE password_fp != ?1", [fp]),
-            None => conn.execute("DELETE FROM admin_sessions", []),
+            None => conn.execute("DELETE FROM admin_sessions", ()),
         };
         if let Err(e) = res {
             tracing::warn!("清理会话失败：{e}");
@@ -213,8 +213,8 @@ impl From<StoreError> for ApiError {
     }
 }
 
-impl From<rusqlite::Error> for ApiError {
-    fn from(e: rusqlite::Error) -> Self {
+impl From<crate::db::DbError> for ApiError {
+    fn from(e: crate::db::DbError) -> Self {
         ApiError::internal(e)
     }
 }

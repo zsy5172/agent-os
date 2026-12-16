@@ -141,12 +141,13 @@ async fn audit_and_database_hold_no_secrets() {
     // 数据库只存令牌的哈希，不存令牌和密码。
     let conn = h.state.store.conn();
     let dump: String = conn
-        .query_row(
-            "SELECT group_concat(token_hash || csrf || password_fp || username, '|') FROM admin_sessions",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
+        .prepare("SELECT token_hash || csrf || password_fp || username FROM admin_sessions")
+        .unwrap()
+        .query_map((), |r| r.get::<String>(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect::<Vec<_>>()
+        .join("|");
     assert!(!dump.contains(&token));
     assert!(!dump.contains(PASSWORD));
     assert!(dump.contains(&agent_os::util::sha256_hex(token.as_bytes())));
@@ -162,7 +163,7 @@ async fn idle_and_expired_sessions_are_refused() {
         .conn()
         .execute(
             "UPDATE admin_sessions SET last_seen_at='2000-01-01T00:00:00Z'",
-            [],
+            (),
         )
         .unwrap();
     assert_eq!(
@@ -176,7 +177,7 @@ async fn idle_and_expired_sessions_are_refused() {
         .conn()
         .execute(
             "UPDATE admin_sessions SET created_at='2000-01-01T00:00:00Z'",
-            [],
+            (),
         )
         .unwrap();
     assert_eq!(

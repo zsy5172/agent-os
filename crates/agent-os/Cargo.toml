@@ -43,6 +43,10 @@ zstd = "0.14.5"
 croner = "5.0.2"
 chrono-tz = "0.10.4"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
+tokio-postgres = { version = "0.7.19", default-features = false, features = ["runtime"] }
+tokio-postgres-rustls = "0.14.0"
+webpki-roots = "1.0.12"
+bytes = "1"
 
 [dev-dependencies]
 tempfile = "3.27.0"

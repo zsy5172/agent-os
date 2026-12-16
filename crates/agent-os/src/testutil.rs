@@ -19,11 +19,37 @@ pub struct Fixture {
     pub dir: tempfile::TempDir,
 }
 
-/// 临时目录里的真实 SQLite 数据库和一个处于等待中的实例。
+/// 临时目录里的真实 SQLite 数据库和一个处于等待中的实例。设置
+/// `AGENT_OS_TEST_PG_URL` 时改用 PostgreSQL 里的一个新 schema。
 pub fn fixture() -> Fixture {
     let _ = rustls::crypto::CryptoProvider::install_default((*crate::tls::provider()).clone());
     let dir = tempfile::tempdir().unwrap();
-    let conn = crate::db::open(&dir.path().join("state.db")).unwrap();
+    let conn = match std::env::var("AGENT_OS_TEST_PG_URL") {
+        Ok(url) if !url.is_empty() => {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static N: AtomicU64 = AtomicU64::new(0);
+            let schema = format!(
+                "u_{}_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .subsec_nanos(),
+                N.fetch_add(1, Ordering::Relaxed)
+            );
+            let ca = std::env::var_os("AGENT_OS_TEST_PG_CA_FILE").map(std::path::PathBuf::from);
+            let s = crate::db::PgSettings::new(
+                &url,
+                &schema,
+                None,
+                ca.as_deref(),
+                Duration::from_secs(10),
+            )
+            .unwrap();
+            crate::db::open(&crate::db::Target::Postgres(Box::new(s))).unwrap()
+        }
+        _ => crate::db::open_sqlite(&dir.path().join("state.db")).unwrap(),
+    };
     let store = Arc::new(Store::new(conn, dir.path()));
     let inst = store
         .create_instance(NewInstance {
@@ -64,22 +90,32 @@ impl Fixture {
             .unwrap()
     }
 
-    /// 在当前连接上建一个临时触发器，使对 `table` 的插入回滚（故障注入）。
+    /// 建一个触发器，使对 `table` 的插入失败（故障注入）。SQLite 用当前连接上的
+    /// 临时触发器，PostgreSQL 用测试 schema 里的触发器。
     pub fn fail_inserts(&self, table: &str) {
-        self.store
-            .conn()
-            .execute_batch(&format!(
+        let conn = self.store.conn();
+        let sql = match conn.backend() {
+            crate::db::Backend::Sqlite => format!(
                 "CREATE TEMP TRIGGER fail_{table} BEFORE INSERT ON main.{table}
                  BEGIN SELECT RAISE(ABORT, 'injected failure'); END;"
-            ))
-            .unwrap();
+            ),
+            crate::db::Backend::Postgres => format!(
+                "CREATE OR REPLACE FUNCTION fail_insert() RETURNS trigger LANGUAGE plpgsql
+                   AS $f$BEGIN RAISE EXCEPTION 'injected failure'; END$f$;
+                 CREATE TRIGGER fail_{table} BEFORE INSERT ON {table}
+                   FOR EACH ROW EXECUTE FUNCTION fail_insert();"
+            ),
+        };
+        conn.execute_batch(&sql).unwrap();
     }
 
     pub fn heal(&self, table: &str) {
-        self.store
-            .conn()
-            .execute_batch(&format!("DROP TRIGGER temp.fail_{table};"))
-            .unwrap();
+        let conn = self.store.conn();
+        let sql = match conn.backend() {
+            crate::db::Backend::Sqlite => format!("DROP TRIGGER temp.fail_{table};"),
+            crate::db::Backend::Postgres => format!("DROP TRIGGER fail_{table} ON {table};"),
+        };
+        conn.execute_batch(&sql).unwrap();
     }
 
     pub fn count(&self, sql: &str) -> i64 {
