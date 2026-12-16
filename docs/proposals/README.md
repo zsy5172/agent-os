@@ -23,6 +23,7 @@ Agent OS 是安装在现有 Linux 上的 Rust 应用。管理员在同一服务�
 - [06 · 最低系统要求与基础系统归档](06-system-images.md)
 - [14 · 宿主管理多个 Agent，每个 Agent 只有一台电脑](14-sandboxes.md)
 - [16 · 管理端：登录、实例、会话与记忆](16-admin-console.md)
+- [17 · 管理 Agent 与实例间消息](17-main-agent.md)
 
 ## 开发、验证与扩展
 
