@@ -8,14 +8,14 @@ status_reviewed: 2026-12-15
 
 ## 一个服务，两种入口
 
-宿主只运行一个自研服务 `agent-os`，内嵌管理页、SQLite、模型适配和实例调度。每个启用的实例对应一个 Tokio 任务，独立处理来信、决策和作业。等待模型时不持有数据库事务或全局锁。
+宿主只运行一个自研服务 `agent-os`，内嵌管理页、数据库访问、模型适配和实例调度。数据库默认是数据目录里的一份本地 SQLite，也可以在配置里改用远端 PostgreSQL，见 [04](04-state-and-replay.md)。每个启用的实例对应一个 Tokio 任务，独立处理来信、决策和作业。等待模型时不持有数据库事务或全局锁。
 
 每台电脑内只有一个项目提供的程序 `agent`。它随宿主软件包发布，只读挂到 `/opt/agent-os`。实例启动时它以 `agent init` 作为 PID 1 托管脚本和作业，模型调用它时它是 CLI。每个实例由单独的 gVisor Sentry 隔离。宿主通过 Rust 进程 API 调用本机 `runsc`，固定可执行文件和参数格式。
 
 ```mermaid
 flowchart TD
   M[管理员浏览器] --> R[Rust Runtime]
-  R --> DB[本地 SQLite]
+  R --> DB[(本地 SQLite 或远端 PostgreSQL)]
   R --> P[模型接口]
   R <-->|bridge A| A[实例 A 的 init]
   R <-->|bridge B| B[实例 B 的 init]
@@ -62,7 +62,7 @@ init 负责检查和执行脚本、管理进程组、收集输出并回收孤儿
 
 ## 断线、重启与恢复
 
-同一数据目录只允许一个 Runtime 持有进程锁。每个沙箱及其辅助进程放在独立于 Runtime 服务的 cgroup 中。停止服务时允许 bridge 退出，保留 init 和作业。
+同一数据目录只允许一个 Runtime 持有进程锁。使用 PostgreSQL 时，Runtime 还在数据库中持有咨询锁，同一数据库的同一 schema 只允许一个 Runtime 写入。每个沙箱及其辅助进程放在独立于 Runtime 服务的 cgroup 中。停止服务时允许 bridge 退出，保留 init 和作业。
 
 1. **仅连接中断**。Runtime 退避重建 bridge。核对实例和协议后，查询已派发作业及 init 在断线期间接收的本地作业，从已提交游标继续读取。只重连时不改变代次，不重复执行启动脚本。
 2. **Runtime 重启**。先按本地记录核对各实例，再走同一重连流程。按 [04](04-state-and-replay.md) 提交输出、缺口和终态后确认。`runsc state` 只能说明实例状态，不能证明脚本成功。

@@ -323,6 +323,8 @@ agent schedule add --cron "0 9 * * *" --tz Asia/Shanghai --message "生成日报
 
 ## 配置
 
+数据库在 `[database]` 中选择，默认是数据目录中的 SQLite，见 [storage](storage.md)。
+
 `[runtime]` 增加下列字段：
 
 ```toml

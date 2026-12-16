@@ -33,6 +33,17 @@ models = ["example-model"]
 # context_tokens = 128000
 # max_output_tokens = 8192
 
+[database]
+# 不写本节时使用数据目录中的 SQLite（<data_dir>/agent-os.db）。
+# 使用远端 PostgreSQL 时写连接地址；地址里不能带密码。修改后需要重启服务。
+# url = "postgres://agent_os@db.example.test:5432/agent_os"
+# schema = "public"                       # 不存在时自动创建；一个 schema 只能由一个服务使用
+# 密码不写进配置：用环境变量名或 0600 的文件路径。
+# password_env = "AGENT_OS_DB_PASSWORD"
+# password_file = "/etc/agent-os/keys/db"
+# ca_file = "/etc/agent-os/db-ca.pem"     # 自签名 CA；写了就只信任它，不写时用公共根证书
+# connect_timeout_secs = 10
+
 [admin]
 # 默认监听所有地址的 7700 端口，并启用自签名 TLS。
 # listen = ["0.0.0.0:7700", "[::]:7700"]

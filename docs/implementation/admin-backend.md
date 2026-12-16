@@ -28,7 +28,7 @@ rust-toolchain.toml
 crates/agent-os/
   src/main.rs                 命令行：serve（默认）、admin hash-password、admin tls-fingerprint
   src/config.rs               配置文件与重新加载
-  src/db.rs                   SQLite 打开、WAL、迁移
+  src/db/                     数据库：默认 SQLite，可选 PostgreSQL（见 storage）
   src/store.rs                实例、事件、会话记录、出站、作业、操作的读写
   src/render.rs               终端渲染与控制字符转义
   src/memory.rs               工作区记忆文件与记忆快照
