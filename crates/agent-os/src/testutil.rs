@@ -57,7 +57,6 @@ pub fn fixture() -> Fixture {
             backend: "native".into(),
             model_connection: "fake".into(),
             model: "fake-model".into(),
-            model_proxy: false,
             prompt: String::new(),
             auto_memory: false,
             routes: vec![],

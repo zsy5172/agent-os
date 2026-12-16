@@ -76,7 +76,6 @@ pub(super) fn detail_json(state: &AppState, i: &Instance) -> Result<Value, Store
         "backend": i.backend,
         "model_connection": i.model_connection,
         "model": i.model,
-        "model_proxy": i.model_proxy,
         "auto_memory": i.auto_memory,
         "prompt": i.prompt,
         "prompt_is_default": i.prompt == prompt::default_prompt(),
@@ -131,7 +130,6 @@ pub struct CreateReq {
     backend: Option<String>,
     model_connection: Option<String>,
     model: Option<String>,
-    model_proxy: Option<bool>,
     prompt: Option<String>,
     auto_memory: Option<bool>,
     routes: Option<Vec<String>>,
@@ -193,7 +191,6 @@ pub async fn create(
             backend,
             model_connection: conn_name,
             model,
-            model_proxy: req.model_proxy.unwrap_or(false),
             prompt: prompt_text,
             auto_memory: req.auto_memory.unwrap_or(true),
             routes,
@@ -247,7 +244,6 @@ pub struct PatchReq {
     backend: Option<String>,
     model_connection: Option<String>,
     model: Option<String>,
-    model_proxy: Option<bool>,
     prompt: Option<String>,
     auto_memory: Option<bool>,
     routes: Option<Vec<String>>,
@@ -299,7 +295,6 @@ pub async fn patch(
         p.model_connection = req.model_connection;
         p.model = req.model;
     }
-    p.model_proxy = req.model_proxy;
     if let Some(t) = req.prompt {
         validate::prompt(&t)?;
         p.prompt = Some(t);

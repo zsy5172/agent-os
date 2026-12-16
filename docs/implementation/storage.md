@@ -98,7 +98,7 @@ PostgreSQL 按语句推断每个参数的类型，`Value` 按推断出的类型�
 | JSON 存为 `TEXT` | 同样存为文本，查询时转 `jsonb` |
 | `PRAGMA user_version` | `agent_os_schema(version)` |
 
-迁移版本 1（管理端表）和 2（Runtime 字段，见 [runtime](runtime.md) 的“数据表”）在两种后端都有。版本 2 中的 `ALTER TABLE ... ADD COLUMN` 与按 JSON 回填的 `UPDATE` 在 PostgreSQL 写成等价语句。之后新增迁移时两边同时增加，版本号保持一致；测试会比较两种后端最终的表名和列名。
+迁移版本 1（管理端表）和 2（Runtime 字段，见 [runtime](runtime.md) 的“数据表”）在两种后端都有。版本 2 中的 `ALTER TABLE ... ADD COLUMN` 与按 JSON 回填的 `UPDATE` 在 PostgreSQL 写成等价语句。版本 3 删除 `instances` 与 `instance_configs` 的 `model_proxy` 列：13 号提案取消了本机模型代理，这个开关从未接到实际功能。之后新增迁移时两边同时增加，版本号保持一致；测试会比较两种后端最终的表名和列名。
 
 ## 保证如何对应
 

@@ -89,7 +89,6 @@ pub struct Instance {
     pub backend: String,
     pub model_connection: String,
     pub model: String,
-    pub model_proxy: bool,
     pub auto_memory: bool,
     pub routes: Vec<String>,
     pub runtime_applied: RuntimeSettings,
@@ -114,7 +113,6 @@ pub struct NewInstance {
     pub backend: String,
     pub model_connection: String,
     pub model: String,
-    pub model_proxy: bool,
     pub prompt: String,
     pub auto_memory: bool,
     pub routes: Vec<String>,
@@ -127,7 +125,6 @@ pub struct InstancePatch {
     pub backend: Option<String>,
     pub model_connection: Option<String>,
     pub model: Option<String>,
-    pub model_proxy: Option<bool>,
     pub prompt: Option<String>,
     pub auto_memory: Option<bool>,
     pub routes: Option<Vec<String>>,
@@ -261,9 +258,9 @@ impl Store {
             let tx = conn.transaction()?;
             tx.execute(
                 "INSERT INTO instances (id, state, workspace_id, prompt, config_rev, name, backend,
-                   model_connection, model, model_proxy, auto_memory, runtime_applied, runtime_pending,
+                   model_connection, model, auto_memory, runtime_applied, runtime_pending,
                    created_at, updated_at)
-                 VALUES (?1, 'stopped', ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?11)",
+                 VALUES (?1, 'stopped', ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10, ?10)",
                 params![
                     id,
                     workspace_id,
@@ -272,7 +269,6 @@ impl Store {
                     new.backend,
                     new.model_connection,
                     new.model,
-                    new.model_proxy,
                     new.auto_memory,
                     runtime,
                     ts
@@ -336,9 +332,6 @@ impl Store {
             if let Some(v) = patch.model {
                 next.model = v;
             }
-            if let Some(v) = patch.model_proxy {
-                next.model_proxy = v;
-            }
             if let Some(v) = patch.prompt {
                 next.prompt = v;
             }
@@ -361,7 +354,6 @@ impl Store {
                 || next.backend != cur.backend
                 || next.model_connection != cur.model_connection
                 || next.model != cur.model
-                || next.model_proxy != cur.model_proxy
                 || next.prompt != cur.prompt
                 || next.auto_memory != cur.auto_memory
                 || next.runtime_pending != cur.runtime_pending;
@@ -371,15 +363,14 @@ impl Store {
             let rev = cur.config_rev + 1;
             tx.execute(
                 "UPDATE instances SET name=?2, backend=?3, model_connection=?4, model=?5,
-                   model_proxy=?6, prompt=?7, auto_memory=?8, runtime_pending=?9,
-                   config_rev=?10, updated_at=?11 WHERE id=?1",
+                   prompt=?6, auto_memory=?7, runtime_pending=?8,
+                   config_rev=?9, updated_at=?10 WHERE id=?1",
                 params![
                     id,
                     next.name,
                     next.backend,
                     next.model_connection,
                     next.model,
-                    next.model_proxy,
                     next.prompt,
                     next.auto_memory,
                     serde_json::to_string(&next.runtime_pending)?,
@@ -1300,8 +1291,8 @@ pub(crate) fn insert_timeline(
 fn insert_config_rev(tx: &Conn, id: &str, rev: i64) -> Result<()> {
     tx.execute(
         "INSERT INTO instance_configs (instance_id, rev, prompt, backend, model_connection, model,
-           model_proxy, auto_memory, created_at)
-         SELECT id, ?2, prompt, backend, model_connection, model, model_proxy, auto_memory, ?3
+           auto_memory, created_at)
+         SELECT id, ?2, prompt, backend, model_connection, model, auto_memory, ?3
          FROM instances WHERE id=?1",
         params![id, rev, now()],
     )?;
@@ -1332,7 +1323,7 @@ fn load_instance(conn: &Conn, id: &str) -> Result<Option<Instance>> {
     let row = conn
         .query_row(
             "SELECT id, name, enabled, archived, state, epoch, decision, runsc_id, workspace_id,
-               config_rev, prompt, backend, model_connection, model, model_proxy, auto_memory,
+               config_rev, prompt, backend, model_connection, model, auto_memory,
                runtime_applied, runtime_pending, last_error, created_at, updated_at, started_at,
                last_activity_at, archived_at
              FROM instances WHERE id=?1",
@@ -1354,20 +1345,19 @@ fn load_instance(conn: &Conn, id: &str) -> Result<Option<Instance>> {
                         backend: r.get(11)?,
                         model_connection: r.get(12)?,
                         model: r.get(13)?,
-                        model_proxy: r.get(14)?,
-                        auto_memory: r.get(15)?,
+                        auto_memory: r.get(14)?,
                         routes: Vec::new(),
                         runtime_applied: placeholder_runtime(),
                         runtime_pending: placeholder_runtime(),
-                        last_error: r.get(18)?,
-                        created_at: r.get(19)?,
-                        updated_at: r.get(20)?,
-                        started_at: r.get(21)?,
-                        last_activity_at: r.get(22)?,
-                        archived_at: r.get(23)?,
+                        last_error: r.get(17)?,
+                        created_at: r.get(18)?,
+                        updated_at: r.get(19)?,
+                        started_at: r.get(20)?,
+                        last_activity_at: r.get(21)?,
+                        archived_at: r.get(22)?,
                     },
+                    r.get::<String>(15)?,
                     r.get::<String>(16)?,
-                    r.get::<String>(17)?,
                 ))
             },
         )

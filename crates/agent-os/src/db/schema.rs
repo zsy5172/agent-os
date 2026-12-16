@@ -198,6 +198,11 @@ CREATE TABLE schedules (
 );
 CREATE INDEX schedules_due ON schedules(next_at);
 "#,
+    // 3：取消本机模型代理（13 号提案改为宿主侧 Codex 后端）。
+    r#"
+ALTER TABLE instances DROP COLUMN model_proxy;
+ALTER TABLE instance_configs DROP COLUMN model_proxy;
+"#,
 ];
 
 pub const POSTGRES: &[&str] = &[
@@ -395,5 +400,10 @@ CREATE TABLE schedules (
   created_at TEXT COLLATE "C" NOT NULL
 );
 CREATE INDEX schedules_due ON schedules(next_at);
+"#,
+    // 3：取消本机模型代理（13 号提案改为宿主侧 Codex 后端）。
+    r#"
+ALTER TABLE instances DROP COLUMN model_proxy;
+ALTER TABLE instance_configs DROP COLUMN model_proxy;
 "#,
 ];

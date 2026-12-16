@@ -23,7 +23,7 @@ status_reviewed: 2026-12-16
 | [14](../proposals/14-sandboxes.md) | 六种启动原因、`agent reset`、init 退出后恢复 |
 | [15](../proposals/15-memory.md) | 窗口开头的记忆快照、压缩前提醒、`memory.changed` 随下一批事件交付 |
 
-不在本篇：[13](../proposals/13-agent-backends.md) 的 L2、L3（`agent backend`）、交互终端作业（`--pty`、`agent job input`）、可选的单一 `bash` 工具通道、Responses 接口的消息阶段、模型代理、发布流水线。见[限制](#限制)。
+不在本篇：[13](../proposals/13-agent-backends.md) 的 L2、L3（`agent backend`）、交互终端作业（`--pty`、`agent job input`）、可选的单一 `bash` 工具通道、Responses 接口的消息阶段、发布流水线。见[限制](#限制)。
 
 ## 代码结构
 
@@ -435,7 +435,7 @@ cni_bin_dir = "/usr/lib/cni"
 
 ## 限制
 
-- 模型代理（[13](../proposals/13-agent-backends.md) 的本机模型代理）、L2 和 L3 后端、交互终端作业（`--pty`、`agent job input`）没有实现。
+- [13](../proposals/13-agent-backends.md) 的 L2 和 L3 后端、交互终端作业（`--pty`、`agent job input`）没有实现。13 号已取消本机模型代理，配置里的开关已删除，见[存储](storage.md)的迁移版本 3。
 - `scripts/build-rootfs.sh`（Debian 13）没有在本环境跑通：测试环境无法访问 Debian 镜像源。真实测试用的是 busybox 归档。
 - 只在 x86_64 上测过，没有测 ARM64。
 - CI 没有 runsc 任务，`a45_runsc` 在 CI 中跳过；真实沙箱需要 root、runsc 和 CNI 插件。

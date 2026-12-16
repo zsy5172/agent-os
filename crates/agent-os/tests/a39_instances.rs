@@ -27,7 +27,6 @@ async fn create_uses_defaults_and_makes_private_workspace() {
     assert_eq!(v["model"], "demo-model");
     assert_eq!(v["backend"], "native");
     assert_eq!(v["auto_memory"], true);
-    assert_eq!(v["model_proxy"], false);
     assert_eq!(v["prompt_is_default"], true);
     assert_eq!(v["state"], "stopped");
     assert_eq!(v["enabled"], false);
