@@ -131,6 +131,15 @@ PostgreSQL 按语句推断每个参数的类型，`Value` 按推断出的类型�
 
 ## 实现记录
 
+### 提交
+
+| 提交 | 内容 |
+| --- | --- |
+| 04e226d | 提案 03/04/05/06/09/12 改为两种后端，本篇文档，示例配置 |
+| cc030f6 | `db/` 两种后端、`[database]` 配置、咨询锁、存储层语句改为通用写法、两种后端的测试、CI 的 PostgreSQL 任务 |
+
+### 测试
+
 2026-12-16，Rust 1.97.0，PostgreSQL 16.15（本机）与 CI 服务容器 `postgres:16`。
 
 测试默认使用 SQLite。设置 `AGENT_OS_TEST_PG_URL` 后，集成测试的配置加上 `[database]`，单元测试的临时数据库也改用 PostgreSQL，每个测试用一个新 schema；故障注入的触发器在两种后端各有写法；服务器使用自签名 CA 时，另设 `AGENT_OS_TEST_PG_CA_FILE`。
@@ -149,6 +158,7 @@ PostgreSQL 按语句推断每个参数的类型，`Value` 按推断出的类型�
 | 终止持锁连接 | 手工 | 记录错误并重连，锁重新取得 |
 | 另一个数据目录的服务使用同一 schema | 手工 | 启动失败：“schema … 已被另一个 agent-os 使用” |
 | fmt、clippy `-D warnings` | 本机 | 通过 |
+| CI：原有任务与新增的 `postgres` 任务（`postgres:16` 服务容器） | GitHub Actions，cc030f6 | 都通过 |
 
 PostgreSQL 上第一次全量运行时，`console_message_gets_model_reply` 偶尔失败（10 次中 2 次）：测试在回信送达后立即检查脚本的退出码，而退出码稍后才写入。SQLite 上写得快，很少碰到。测试改为两者都等到后，PostgreSQL 上连续 12 次通过。
 
