@@ -1,5 +1,5 @@
 ---
-doc_status: proposal
+doc_status: implemented
 doc_owner: agent-os
 status_reviewed: 2026-12-16
 ---
@@ -34,7 +34,8 @@ crates/agent-os/src/
 │   ├── instances.rs  # 列表、详情、新建、修改、提示词、生命周期、修订、恢复归档、管理权
 │   ├── memory.rs     # 记忆读写、删除、整理、旧版本
 │   ├── peers.rs      # 实例间消息、暂停与恢复
-│   └── events.rs     # 发给管理 Agent 的系统事件
+│   ├── events.rs     # 发给管理 Agent 的系统事件
+│   └── records.rs    # 管理权、修订、恢复归档、记忆旧版本的数据库读写
 ├── runtime/admin_cli.rs  # agent admin / send / peers / help 的参数解析与文本输出
 └── admin/            # HTTP 处理函数变薄：解析请求，调用 Control，转换响应
 ```
@@ -273,10 +274,44 @@ max_instances = 20   # 只限制 agent admin create
 
 ## 实现记录
 
-（实现完成后补充提交、测试环境与结果。）
+代码在提交 `1637ab6`，验收测试在 `b6515ae`，crate 版本 `agent-os 0.1.0`。
+
+### 测试环境
+
+x86_64 Linux 容器，Rust 1.97.0。集成测试用 `driver = "sim"` 在临时数据目录中启动真实的管理端，`agent` 命令经宿主接口 `Api::call` 直接调用，参数里带上 CLI 会补上的 `--key`；CLI 自身的键生成、stdin 和 `--prompt-file` 改写由 `guest::cli` 的单元测试覆盖。全部测试分别在 SQLite 和本机 PostgreSQL 16（设置 `AGENT_OS_TEST_PG_URL`）上运行，`cargo fmt --check` 和 `cargo clippy --all-targets -- -D warnings` 通过。
+
+### 结果
+
+| 用例 | 测试 | 覆盖 |
+| --- | --- | --- |
+| A46 | `a46_main_agent.rs` | 普通实例 77、帮助不列管理命令；授予后可用、帮助多一行；旧代次与参数里自报 ID 无效；收回后已受理的停止照常完成、下一请求 77；授予另一实例时自动收回，最多一个 |
+| A47 | 同上 | 命令行新建、修改、提示词、启停、重建（原因 `admin_reset`）、归档；`--rev` 不一致 3 并写出当前修订号；缺少或不符的 `--confirm` 为 2；操作自己、授予、以 console 发信、读密钥为 77；审计按 `agent:<ID>` 和前缀筛选；`max_instances` 只限命令行 |
+| A48 | 同上 | `create`、`config set`、`send` 用同一个键重试只执行一次，`operation --key` 查到结果，新建返回同一个 ID |
+| A49 | `a49_peer_messages.rs` | 信头 `<名称>@<ID>` 与入站编号；`reply`、`ask` 唤醒并带出站编号，`progress` 不唤醒；伪造信头无效；停用时收信、启动后与启动通知同批交付；发给自己、超长、空正文、已归档和不存在的目标被拒；`agent peers` |
+| A50 | 同上 | 第 `peer_per_hour + 1` 条触发暂停，三方各一条唤醒事件；`held` 不进对方会话；管理员来信照常；恢复后按序补投一次，信头为原发送时间；`progress` 不计数；`peer_per_hour = 0` 不暂停 |
+| A51 | `a51_admin_recovery.rs` | 修订历史、带 `If-Match` 恢复与冲突；管理 Agent 改记忆保存旧版本，网页修改不保存；命令行归档后网页恢复，工作区和配置不变 |
+| A52 | 同上 | 其他实例 `error` 唤醒管理实例且只写给它；网页操作不唤醒；管理实例收不到其他实例的会话；预览有管理说明、收回后消失；授予和收回的事件不唤醒 |
+| A53 | `manage::peers` 单元测试 | 只有 `auto_reply_allowed` 的规则，见[限制](#限制) |
+| A54 | `a49_peer_messages.rs` | 原生后端的打断只依据 `has_message_after`，实例间的 `send`、`reply`、`progress` 不使它为真，管理员来信使它为真；来信都留在事件里 |
+| A55 | `a46_main_agent.rs` | 不同发送方同键互不影响；同键同内容只入库一次，换正文或目标为 3；`reply`、`progress`、`ask` 与回复用户来信同样按键去重 |
+| A56 | 同上 | 网页与管理 Agent 同键互不影响，同一操作者同键不同请求为 3；记忆写入在操作未结束时重试报告成功且不重复，期间文件被改为 3 |
+| A57 | 同上 | 目标有在途操作时授予返回 409 `operation_in_flight`，结束后可授予 |
+| A58 | 同上 | 命令行整理的来信来源为 `agent`、发送方为管理实例，网页整理仍为 `console` |
+| A59 | 同上 | `admin history` 含收到和发出的消息（包括回声驱动的回复），`--last`；`create --json`、`list --json`；`--create` 遇到已有文件为 3；恢复旧修订不改名称、简介、运行设置和管理权 |
+| 迁移 | `src/db/v4_tests.rs` | 从第 3 版迁移后旧数据保留（旧操作记为 `legacy:<ID>`），四个新约束在两种后端上一致 |
+
+另有单元测试覆盖退出码映射、宽字符表格、自动回复规则、来信与回复的终端格式。全部测试通过。
+
+### 与文档的差异
+
+- **按键去重回复用户来信**。CLI 无法区分回复对象，四个消息命令都带键；宿主对回复 `console` 的消息同样按 `(实例, 键)` 去重，同键不同正文为 3。
+- **管理端的幂等键**。网页的新建、修改和恢复实例对暂停的接口接受可选的 `Idempotency-Key`，不带时与原来一样；生命周期操作仍必须带。
+- **发给已归档实例**。返回 404（退出码 1），错误代码 `archived`；发给不存在的实例为 `not_found`。
 
 ## 限制
 
-- 13 的 Codex 主后端未实现，A53 只验证了自动回复规则，没有端到端测试；Codex 线程的开发者说明也就无处附加。
+- 13 的 Codex 主后端未实现，A53 只验证了自动回复规则，没有端到端测试；Codex 线程的开发者说明也就无处附加。13 修订后的 L3 规则（一回合至多一个目标、已有显式回复或提问时不再自动回复）和 A63–A66 留给该后端实现。
+- 以 76 退出的情形（bridge 在请求发出后中断）没有在测试里真实切断连接，用“同一个键重试”等价验证宿主侧只执行一次。
+- 自动恢复（`recovered`）的系统事件已写入代码，A52 的测试没有制造真实的反复故障来触发它。
 - 仓库没有管理页前端，管理页新增内容只有后端接口。
 - 代码里没有 `paused` 实例状态，管理 Agent 只会收到 `error` 的唤醒事件。
