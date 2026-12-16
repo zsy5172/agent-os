@@ -377,7 +377,9 @@ cni_bin_dir = "/usr/lib/cni"
 | a50d283 | runsc 驱动、OCI 模板、系统目录、CNI 联网、生命周期恢复、宿主接口、模型循环、提醒 |
 | 8c9dd87 | 模型循环端到端测试；修复 init 退出后 bridge 因阻塞读取 stdin 不退出 |
 | 568408b | 真实 runsc 测试；修复 `runsc run --detach` 继承管道导致启动卡住；用量带回实例地址 |
-| 本提交 | 本篇文档、Debian 基础系统脚本、测试用 busybox 基础系统脚本 |
+| fc73e48 | 本篇文档、Debian 基础系统脚本、测试用 busybox 基础系统脚本 |
+| 59be83f | 归档解包测试改用当前用户作属主，非 root 的 CI 也能通过 |
+| f5f963e | 默认分支改名为 `main`，CI 在 `main` 上触发 |
 
 ### 测试环境
 
@@ -390,7 +392,7 @@ cni_bin_dir = "/usr/lib/cni"
 
 ### 结果
 
-`cargo fmt --check`、`cargo clippy --all-targets --locked -- -D warnings`、`cargo test --locked` 全部通过。
+`cargo fmt --check`、`cargo clippy --all-targets --locked -- -D warnings`、`cargo test --locked` 全部通过，以 root 和非 root 用户各跑过一遍；GitHub Actions 的 CI 同样通过。
 
 | 测试 | 驱动 | 内容 | 结果 |
 | --- | --- | --- | --- |
