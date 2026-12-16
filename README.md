@@ -1,31 +1,149 @@
 # Agent OS
 
-**给每个 AI Agent 一台可以长期使用的 Linux 电脑。**
+**Give every AI agent a Linux computer of its own, for the long haul.**
 
-把 Agent OS 安装在已有的 Linux 服务器上，就能为不同任务配置各自的 Agent。每个 Agent 都有自己的终端、文件、消息和工作习惯。你用自然语言交代任务，它用 Bash 操作自己的电脑。
+English · [简体中文](README.zh-CN.md)
 
-> 项目处于设计和原型验证阶段。已有双架构隔离实验、[管理端后端](docs/implementation/admin-backend.md)和 [Runtime](docs/implementation/runtime.md)（gVisor runsc 驱动、init、bridge、原生模型循环），尚无可安装的软件包和管理页面。
+Agent OS is a Rust service you install on an existing Linux server. It runs many independent agents side by side and gives each one its own sandboxed Linux machine: a terminal, a filesystem, a message inbox and its own working habits. You describe the job in plain language, and the agent gets it done with Bash on its own computer.
 
-## 一台会积累工具的电脑
+> **Status: early and experimental.** The design is written up in full, and a working core exists: the [admin backend](docs/implementation/admin-backend.md), the [runtime](docs/implementation/runtime.md) (gVisor `runsc` driver, in-sandbox init and bridge, native model loop), [storage](docs/implementation/storage.md) on SQLite or PostgreSQL, and [admin agents with instance-to-instance messaging](docs/implementation/main-agent.md). There is no installable package and no web UI yet, so expect rough edges and breaking changes. Feedback and contributions are very welcome.
 
-假设你说，“每天早上帮我汇总昨天的订单。如果有重复记录，单独列出来。”
+## Why Agent OS?
 
-第一天，Agent 可以检查文件格式，写一个小程序，用几份样本核对结果，再把程序和测试保存在 `/workspace`。第二天，它只需运行已有程序。数据源更换列名时，它可以补一个测试，再修好读取逻辑。
+Most agents start from zero every time. Agent OS gives them a computer that keeps what they build.
 
-任务在后台运行时，你依然可以发消息追问进度。没有新事件时，Agent 可以等待，已有程序继续工作。
+Say you ask: *"Every morning, summarise yesterday's orders and list any duplicate records separately."*
 
-## 在一台服务器上运行多个 Agent
+- **On day one**, the agent inspects the file format, writes a small program, checks it against a few samples, and saves the program and its tests in `/workspace`.
+- **On day two**, it just runs the program it already has.
+- **When the data source renames a column**, it adds a test and fixes the parser.
 
-管理员在网页上添加实例，为每个实例选择模型、编辑系统提示词、分配资源和绑定消息入口。每个 Agent 都有自己的工作区和软件环境。联网的 Agent 可以像局域网里的电脑一样协作。例如，开发 Agent 可以提供一个数据清洗服务，日报 Agent 通过 HTTP 调用它，把结果存进自己的工作区。
+While a job runs in the background you can still message the agent and ask how it's going. When nothing new happens, the agent simply waits, and no model calls are made while it idles.
 
-Agent 拥有自己环境内的 root 权限。遇到难以修复的依赖冲突时，它可以运行 `agent reset`，从干净的系统环境继续工作。保存在 `/workspace` 的文件、消息和会话记录会留下。重置会终止正在运行的程序，无法恢复已经删除的文件或撤销外部操作。
+## Features
 
-## 运行环境
+- **One computer per agent.** Each agent runs in its own gVisor sandbox, with root inside it, its own `/workspace`, background jobs and reminders.
+- **Plain Bash as the protocol.** The model's answer *is* the script. Messages arrive like letters in the terminal, separate from whatever is running, and the agent answers with `agent reply`.
+- **Many agents on one server.** Through the admin API, an administrator adds instances, picks a model for each, edits its system prompt, sets resource limits and binds message inputs. Stopping one never stops another.
+- **Agents that work together.** Networked agents reach each other like machines on a LAN (one serves a data-cleaning API, another calls it with `curl`), and they can message each other directly with `agent send`.
+- **Safe resets.** `agent reset` rebuilds an agent's system from a clean base image. Running programs stop, but files in `/workspace`, messages, conversation history and memory are kept.
+- **Long-term memory.** Preferences and corrections go into memory files in the workspace (`AGENTS.md`, `MEMORY.md`), so they survive context compaction and resets. Admins can read and edit them.
+- **Agents that manage agents.** Grant one instance admin rights and it can create, configure and look after the others with `agent admin`.
+- **Built to survive restarts.** Restarting the host service doesn't stop running programs; output buffered in the meantime is read back on reconnect.
+- **Bring your own model.** Model connections are OpenAI- or Anthropic-style endpoints set in TOML. API keys come from environment variables or files, never from the config itself.
 
-目标平台为 x86_64 和 ARM64 Linux。一个 Rust 服务直接调用 gVisor 的 `runsc`，为每个 Agent 启动独立的 Linux 环境。使用 Systrap，无需 KVM。依赖内核模块或特殊设备的软件可能无法运行。
+## How it works
 
-[验证记录](docs/implementation/gvisor-systrap.md)包含一个 Rust 进程同时管理两个实例、单独重建其中一个并保留工作区的测试结果。欢迎从[项目文档](docs/README.md)了解使用方式，或在 Issues 中分享一个你希望 Agent 长期完成的任务。
+```text
+             Linux host (x86_64 / ARM64)
+ ┌────────────────────────────────────────────────┐
+ │  agent-os  (one Rust service)                  │
+ │   ├─ admin API   (HTTPS :7700, password login) │
+ │   ├─ model loop  ──► your model endpoints      │
+ │   ├─ storage     (SQLite or PostgreSQL)        │
+ │   └─ runsc driver                              │
+ │        │                                       │
+ │   ┌────┴───────────┐   ┌────────────────┐      │
+ │   │ gVisor sandbox │   │ gVisor sandbox │ ...  │
+ │   │  agent init    │   │  agent init    │      │
+ │   │  bash, apt, …  │   │  bash, apt, …  │      │
+ │   │  /workspace    │   │  /workspace    │      │
+ │   └────────────────┘   └────────────────┘      │
+ └────────────────────────────────────────────────┘
+```
 
-## 许可证
+The host service calls gVisor's `runsc` directly on the Systrap platform, so **no KVM is needed**. Inside each sandbox, `agent init` runs as PID 1 and talks to the host over a framed protocol; the base system is a Debian 13 image. Software that depends on kernel modules or special devices may not work. See the [gVisor validation notes](docs/implementation/gvisor-systrap.md) for what has been tested.
 
-[GNU Affero General Public License v3.0](LICENSE)
+## Quick start
+
+> Agent OS isn't packaged yet. These steps build it from source for development and experimentation.
+
+### Requirements
+
+- Linux on x86_64 or ARM64
+- Rust via `rustup` (the pinned toolchain in `rust-toolchain.toml` is picked up automatically)
+- For real sandboxes: root, [gVisor](https://gvisor.dev) `runsc`, and CNI plugins for networking
+
+### Build and test
+
+```sh
+git clone https://github.com/zsy5172/agent-os.git
+cd agent-os
+cargo build --release
+cargo test
+```
+
+### Try it without a sandbox
+
+The `sim` driver runs instances in-process, with no isolation and no model loop. It's meant for development and front-end work.
+
+```sh
+sudo mkdir -p /etc/agent-os
+sudo cp configs/agent-os.example.toml /etc/agent-os/agent-os.toml   # driver = "sim" by default
+./target/release/agent-os admin hash-password       # put the hash in [admin] password_hash
+sudo ./target/release/agent-os                      # same as `agent-os serve`
+```
+
+The admin API listens on port 7700 with a self-signed certificate; `agent-os admin tls-fingerprint` prints its fingerprint. Pass `--config <path>` to use a config file somewhere else.
+
+### Run real sandboxes
+
+Set `[runtime] driver = "runsc"` and build what the sandboxes need:
+
+```sh
+scripts/build-tools.sh          # static `agent` and `bash` → /opt/agent-os (needs a musl target, musl-tools, bash-static)
+sudo scripts/build-rootfs.sh    # Debian 13 base system → /var/lib/agent-os/images (needs mmdebstrap, zstd)
+```
+
+Then add at least one `[[model_connections]]` entry. The [runtime notes](docs/implementation/runtime.md) have the details.
+
+## Configuration
+
+Everything lives in one TOML file, `/etc/agent-os/agent-os.toml` by default. Start from [`configs/agent-os.example.toml`](configs/agent-os.example.toml), which documents each field.
+
+| Section | What it controls |
+| --- | --- |
+| `[runtime]` | data directory, driver (`sim` or `runsc`), base systems, timeouts, sandbox networking |
+| `[[model_connections]]` | model endpoints (`openai` or `anthropic` style), models, context and output limits, API key by env var or file |
+| `[database]` | storage backend, see below |
+| `[admin]` | listen addresses, TLS mode, username, Argon2id password hash, session lifetimes |
+
+**Database.** With no `[database]` section, Agent OS uses SQLite at `<data_dir>/agent-os.db`, with nothing else to set up. To use a remote PostgreSQL instead, set `url = "postgres://user@host:5432/db"` and supply the password through `password_env` or `password_file`, never in the URL. CI runs the full test suite against both backends. See [storage](docs/implementation/storage.md).
+
+## Documentation
+
+Agent OS is developed docs-first: designs are written as proposals, and what has actually been built is recorded separately, with commits, tests and limitations. The docs are in Chinese for now.
+
+- [Overview](docs/README.md): what admins and agents see, collaboration, restart vs. reset
+- [Proposals](docs/proposals/README.md): the full design, from the Bash protocol to sandboxes, memory, the admin console and third-party agent backends
+- Implementation records: [admin backend](docs/implementation/admin-backend.md) · [runtime](docs/implementation/runtime.md) · [storage](docs/implementation/storage.md) · [admin agent and messaging](docs/implementation/main-agent.md) · [Codex backend (in progress)](docs/implementation/agent-backends.md) · [gVisor validation](docs/implementation/gvisor-systrap.md)
+
+## Roadmap
+
+Not built yet, according to the docs:
+
+- Web admin console (the backend API exists; the front end doesn't)
+- Third-party agent backends such as Codex ([proposal 13](docs/proposals/13-agent-backends.md), implementation in progress)
+- Interactive terminal jobs (`--pty`, `agent job input`)
+- Packaging, install and update ([proposal 09](docs/proposals/09-build-and-release.md))
+- Wider testing: the runtime on ARM64, `runsc` in CI, the Anthropic adapter against a real endpoint
+
+## Contributing
+
+Contributions of every size are welcome: bug reports, questions, docs fixes and code.
+
+- **Have a long-running job you'd like an agent to own?** Open an issue and tell us about it. Real use cases shape the design.
+- **Changing behaviour?** Start from the relevant proposal. Code follows the docs, so if an interface changes, update its examples and test cases in the same PR.
+- **Before opening a PR**, run what CI runs:
+
+  ```sh
+  cargo fmt --all --check
+  cargo clippy --all-targets --locked -- -D warnings
+  cargo test --locked
+  ```
+
+- **Docs** follow the conventions in the [contributing guide](docs/CONTRIBUTING.md). Use synthetic data only: no real terminal sessions, private paths, user identifiers or secrets.
+
+## License
+
+Agent OS is licensed under the [GNU Affero General Public License v3.0](LICENSE).

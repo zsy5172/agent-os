@@ -1,0 +1,149 @@
+# Agent OS
+
+**给每个 AI Agent 一台可以长期使用的 Linux 电脑。**
+
+[English](README.md) · 简体中文
+
+Agent OS 是一个安装在已有 Linux 服务器上的 Rust 服务。它在同一台服务器上运行多个独立的 Agent，每个 Agent 都有一台属于自己的沙箱 Linux 电脑：终端、文件、消息收件箱和自己的工作习惯。你用自然语言交代任务，它用 Bash 操作自己的电脑完成。
+
+> **状态：早期、实验性。** 设计已完整成文，核心部分已实现：[管理端后端](docs/implementation/admin-backend.md)、[Runtime](docs/implementation/runtime.md)（gVisor `runsc` 驱动、沙箱内的 init 与 bridge、原生模型循环）、支持 SQLite 和 PostgreSQL 的[存储层](docs/implementation/storage.md)，以及[管理 Agent 与实例间消息](docs/implementation/main-agent.md)。目前还没有可安装的软件包和管理页面，接口仍可能变化。欢迎反馈和参与。
+
+## 为什么需要 Agent OS？
+
+大多数 Agent 每次都从零开始。Agent OS 给它们一台能留住成果的电脑。
+
+假设你说：“每天早上帮我汇总昨天的订单。如果有重复记录，单独列出来。”
+
+- **第一天**，Agent 检查文件格式，写一个小程序，用几份样本核对结果，再把程序和测试保存在 `/workspace`。
+- **第二天**，它只需运行已有程序。
+- **数据源更换列名时**，它补一个测试，再修好读取逻辑。
+
+任务在后台运行时，你依然可以发消息追问进度。没有新事件时，Agent 只是等待，不调用模型。
+
+## 功能
+
+- **每个 Agent 一台电脑。** 每个 Agent 运行在独立的 gVisor 沙箱里，在沙箱内拥有 root，有自己的 `/workspace`、后台作业和提醒。
+- **纯 Bash 协议。** 模型的回答就是脚本。新消息像一封终端来信，独立于正在执行的程序，Agent 用 `agent reply` 回复。
+- **一台服务器运行多个 Agent。** 管理员通过管理端接口添加实例，为每个实例选择模型、编辑系统提示词、分配资源和绑定消息入口。停止其中一个不会影响其他实例。
+- **Agent 之间可以协作。** 联网的 Agent 像局域网里的电脑一样互访（一台提供数据清洗服务，另一台用 `curl` 调用），也可以用 `agent send` 直接互发消息。
+- **安全重置。** `agent reset` 从干净的基础系统重建本机。正在运行的程序会退出，`/workspace` 中的文件、消息、会话记录和记忆会留下。
+- **长期记忆。** 你纠正过的做法和交代的偏好记在工作区的记忆文件（`AGENTS.md`、`MEMORY.md`）里，上下文压缩或系统重置后仍然有效。管理员可以查看和修改。
+- **Agent 也能管理 Agent。** 给某个实例开启管理权，它就能用 `agent admin` 新建、配置和照看其他实例。
+- **不怕重启。** 重启宿主服务不会停止正在运行的程序，重连后补读期间暂存的输出。
+- **自选模型。** 在 TOML 中配置 OpenAI 或 Anthropic 风格的模型接口。密钥来自环境变量或文件，不写进配置。
+
+## 工作原理
+
+```text
+             Linux 宿主（x86_64 / ARM64）
+ ┌────────────────────────────────────────────────┐
+ │  agent-os（一个 Rust 服务）                    │
+ │   ├─ 管理端接口（HTTPS :7700，密码登录）       │
+ │   ├─ 模型循环  ──► 你的模型接口                │
+ │   ├─ 存储      （SQLite 或 PostgreSQL）        │
+ │   └─ runsc 驱动                                │
+ │        │                                       │
+ │   ┌────┴───────────┐   ┌────────────────┐      │
+ │   │ gVisor 沙箱    │   │ gVisor 沙箱    │ ...  │
+ │   │  agent init    │   │  agent init    │      │
+ │   │  bash、apt …   │   │  bash、apt …   │      │
+ │   │  /workspace    │   │  /workspace    │      │
+ │   └────────────────┘   └────────────────┘      │
+ └────────────────────────────────────────────────┘
+```
+
+宿主服务以 Systrap 平台直接调用 gVisor 的 `runsc`，**无需 KVM**。每个沙箱内，`agent init` 作为 PID 1 运行，通过帧协议与宿主通信；基础系统是 Debian 13 镜像。依赖内核模块或特殊设备的软件可能无法运行。已验证的范围见 [gVisor 验证记录](docs/implementation/gvisor-systrap.md)。
+
+## 快速开始
+
+> Agent OS 还没有安装包。下面的步骤从源码构建，用于开发和试用。
+
+### 环境要求
+
+- x86_64 或 ARM64 Linux
+- 通过 `rustup` 安装的 Rust（会自动使用 `rust-toolchain.toml` 中固定的版本）
+- 运行真实沙箱还需要：root、[gVisor](https://gvisor.dev) `runsc` 和用于联网的 CNI 插件
+
+### 构建与测试
+
+```sh
+git clone https://github.com/zsy5172/agent-os.git
+cd agent-os
+cargo build --release
+cargo test
+```
+
+### 不用沙箱先试一试
+
+`sim` 驱动在进程内模拟实例，没有隔离，也不运行模型循环，用于开发和前端联调。
+
+```sh
+sudo mkdir -p /etc/agent-os
+sudo cp configs/agent-os.example.toml /etc/agent-os/agent-os.toml   # 默认 driver = "sim"
+./target/release/agent-os admin hash-password       # 把输出的哈希填进 [admin] password_hash
+sudo ./target/release/agent-os                      # 等同于 `agent-os serve`
+```
+
+管理端接口默认监听 7700 端口并使用自签名证书，`agent-os admin tls-fingerprint` 显示证书指纹。用 `--config <路径>` 指定其他配置文件。
+
+### 运行真实沙箱
+
+把 `[runtime] driver` 改为 `"runsc"`，再构建沙箱需要的文件：
+
+```sh
+scripts/build-tools.sh          # 静态 `agent` 和 `bash` → /opt/agent-os（需要 musl 目标、musl-tools、bash-static）
+sudo scripts/build-rootfs.sh    # Debian 13 基础系统 → /var/lib/agent-os/images（需要 mmdebstrap、zstd）
+```
+
+然后至少添加一个 `[[model_connections]]`。详见 [Runtime 实现记录](docs/implementation/runtime.md)。
+
+## 配置
+
+所有配置在一个 TOML 文件里，默认是 `/etc/agent-os/agent-os.toml`。从 [`configs/agent-os.example.toml`](configs/agent-os.example.toml) 开始，其中逐项说明了每个字段。
+
+| 配置节 | 作用 |
+| --- | --- |
+| `[runtime]` | 数据目录、驱动（`sim` 或 `runsc`）、基础系统、超时、沙箱网络 |
+| `[[model_connections]]` | 模型接口（`openai` 或 `anthropic` 风格）、模型、上下文与输出上限、密钥的环境变量或文件 |
+| `[database]` | 存储后端，见下文 |
+| `[admin]` | 监听地址、TLS 模式、用户名、Argon2id 密码哈希、会话时长 |
+
+**数据库。** 不写 `[database]` 时使用数据目录中的 SQLite（`<data_dir>/agent-os.db`），无需额外设置。使用远端 PostgreSQL 时写 `url = "postgres://user@host:5432/db"`，密码通过 `password_env` 或 `password_file` 提供，不写进地址。CI 会对两种后端各跑一遍全部测试。见[存储层实现](docs/implementation/storage.md)。
+
+## 文档
+
+Agent OS 以文档驱动开发：设计写成提案，已实现的行为另行记录提交、测试和限制。
+
+- [了解 Agent OS](docs/README.md)：管理员和 Agent 分别看到什么、Agent 之间的协作、重启与重置的区别
+- [提案索引](docs/proposals/README.md)：完整设计，从 Bash 协议到沙箱、记忆、管理端和第三方 Agent 后端
+- 实现记录：[管理端后端](docs/implementation/admin-backend.md) · [Runtime](docs/implementation/runtime.md) · [存储](docs/implementation/storage.md) · [管理 Agent 与实例间消息](docs/implementation/main-agent.md) · [Codex 后端（进行中）](docs/implementation/agent-backends.md) · [gVisor 验证记录](docs/implementation/gvisor-systrap.md)
+
+## 路线图
+
+按文档记录，以下尚未实现：
+
+- 管理页面（后端接口已有，前端还没有）
+- Codex 等第三方 Agent 后端（[13 号提案](docs/proposals/13-agent-backends.md)，实现进行中）
+- 交互终端作业（`--pty`、`agent job input`）
+- 打包、安装与更新（[09 号提案](docs/proposals/09-build-and-release.md)）
+- 更多测试：Runtime 在 ARM64 上的测试、CI 中的 `runsc` 任务、`anthropic` 适配器对真实接口的测试
+
+## 参与贡献
+
+欢迎任何规模的贡献：问题报告、提问、文档修正和代码。
+
+- **有一个希望 Agent 长期完成的任务？** 在 Issues 中分享。真实的使用场景会影响设计。
+- **要改变行为？** 从相应的提案开始。代码要忠实反映文档；接口变化时，在同一个 PR 中更新引用它的示例和用例。
+- **提交 PR 前**，运行与 CI 相同的检查：
+
+  ```sh
+  cargo fmt --all --check
+  cargo clippy --all-targets --locked -- -D warnings
+  cargo test --locked
+  ```
+
+- **文档**遵循[文档贡献指南](docs/CONTRIBUTING.md)的约定。只用合成数据：不要粘贴真实终端会话、私有路径、用户标识或密钥。
+
+## 许可证
+
+Agent OS 以 [GNU Affero General Public License v3.0](LICENSE) 授权。
