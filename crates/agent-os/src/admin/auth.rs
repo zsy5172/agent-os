@@ -59,6 +59,17 @@ pub struct Authed {
     pub ctx: ReqCtx,
 }
 
+impl Authed {
+    /// 管理代码里的操作者（17）。
+    pub fn actor(&self) -> crate::manage::Actor {
+        crate::manage::Actor::Admin {
+            session: self.token_hash.clone(),
+            addr: self.ctx.client_ip.to_string(),
+            username: self.username.clone(),
+        }
+    }
+}
+
 fn cookie_name(ctx: &ReqCtx) -> &'static str {
     if ctx.https {
         SECURE_COOKIE

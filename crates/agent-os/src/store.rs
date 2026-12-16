@@ -13,6 +13,8 @@ use crate::util::{now, random_id};
 
 /// `console` 是每个实例固定的消息入口，不进入可配置路由表。
 pub const CONSOLE: &str = "console";
+/// 其他实例经宿主转发的来信入口（17）。
+pub const AGENT: &str = "agent";
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -99,6 +101,10 @@ pub struct Instance {
     pub started_at: Option<String>,
     pub last_activity_at: Option<String>,
     pub archived_at: Option<String>,
+    /// 管理权（17）。最多一个实例为真。
+    pub can_manage: bool,
+    /// 简介，`agent peers` 显示（17）。
+    pub description: String,
 }
 
 impl Instance {
@@ -117,11 +123,13 @@ pub struct NewInstance {
     pub auto_memory: bool,
     pub routes: Vec<String>,
     pub runtime: RuntimeSettings,
+    pub description: String,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct InstancePatch {
     pub name: Option<String>,
+    pub description: Option<String>,
     pub backend: Option<String>,
     pub model_connection: Option<String>,
     pub model: Option<String>,
@@ -194,6 +202,7 @@ pub struct OutputBlock {
 pub struct Operation {
     pub id: String,
     pub instance_id: String,
+    pub actor: String,
     pub kind: String,
     pub params: Value,
     pub phase: String,
@@ -208,6 +217,11 @@ impl Operation {
         !matches!(self.phase.as_str(), "succeeded" | "failed")
     }
 }
+
+/// 新建实例的同一事务里执行的写入，参数为新实例 ID（17）。
+pub type AfterInsert<'a> = &'a dyn Fn(&Conn, &str) -> Result<()>;
+/// 修改配置的同一事务里执行的写入，参数为新修订号（17）。
+pub type AfterUpdate<'a> = &'a dyn Fn(&Conn, i64) -> Result<()>;
 
 pub struct Store {
     conn: Mutex<Conn>,
@@ -249,6 +263,15 @@ impl Store {
     // ---- 实例 ----
 
     pub fn create_instance(&self, new: NewInstance) -> Result<Instance> {
+        self.create_instance_with(new, None)
+    }
+
+    /// 同 [`Store::create_instance`]，`after_insert` 在同一事务里执行，用于保存幂等结果（17）。
+    pub fn create_instance_with(
+        &self,
+        new: NewInstance,
+        after_insert: Option<AfterInsert<'_>>,
+    ) -> Result<Instance> {
         let id = random_id("inst-");
         let workspace_id = random_id("ws-");
         let ts = now();
@@ -259,8 +282,8 @@ impl Store {
             tx.execute(
                 "INSERT INTO instances (id, state, workspace_id, prompt, config_rev, name, backend,
                    model_connection, model, auto_memory, runtime_applied, runtime_pending,
-                   created_at, updated_at)
-                 VALUES (?1, 'stopped', ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10, ?10)",
+                   created_at, updated_at, description)
+                 VALUES (?1, 'stopped', ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10, ?10, ?11)",
                 params![
                     id,
                     workspace_id,
@@ -271,11 +294,15 @@ impl Store {
                     new.model,
                     new.auto_memory,
                     runtime,
-                    ts
+                    ts,
+                    new.description
                 ],
             )?;
             insert_config_rev(&tx, &id, 1)?;
             insert_routes(&tx, &id, &new.routes)?;
+            if let Some(f) = &after_insert {
+                f(&tx, &id)?;
+            }
             tx.commit()?;
         }
         create_private_dir(&self.workspace_path(&workspace_id))?;
@@ -309,6 +336,18 @@ impl Store {
         expected_rev: i64,
         patch: InstancePatch,
     ) -> Result<Instance> {
+        self.update_instance_with(id, expected_rev, patch, None)
+    }
+
+    /// 同 [`Store::update_instance`]，`after_update` 在同一事务里以新修订号执行（17）。
+    /// 没有变化时不执行。
+    pub fn update_instance_with(
+        &self,
+        id: &str,
+        expected_rev: i64,
+        patch: InstancePatch,
+        after_update: Option<AfterUpdate<'_>>,
+    ) -> Result<Instance> {
         {
             let mut conn = self.conn();
             let tx = conn.transaction()?;
@@ -322,6 +361,9 @@ impl Store {
             let mut next = cur.clone();
             if let Some(v) = patch.name {
                 next.name = v;
+            }
+            if let Some(v) = patch.description {
+                next.description = v;
             }
             if let Some(v) = patch.backend {
                 next.backend = v;
@@ -351,6 +393,7 @@ impl Store {
             };
             let changed = routes_changed
                 || next.name != cur.name
+                || next.description != cur.description
                 || next.backend != cur.backend
                 || next.model_connection != cur.model_connection
                 || next.model != cur.model
@@ -364,7 +407,7 @@ impl Store {
             tx.execute(
                 "UPDATE instances SET name=?2, backend=?3, model_connection=?4, model=?5,
                    prompt=?6, auto_memory=?7, runtime_pending=?8,
-                   config_rev=?9, updated_at=?10 WHERE id=?1",
+                   config_rev=?9, updated_at=?10, description=?11 WHERE id=?1",
                 params![
                     id,
                     next.name,
@@ -375,13 +418,17 @@ impl Store {
                     next.auto_memory,
                     serde_json::to_string(&next.runtime_pending)?,
                     rev,
-                    now()
+                    now(),
+                    next.description
                 ],
             )?;
             insert_config_rev(&tx, id, rev)?;
             if let Some(routes) = patch.routes {
                 tx.execute("DELETE FROM instance_routes WHERE instance_id=?1", [id])?;
                 insert_routes(&tx, id, &routes)?;
+            }
+            if let Some(f) = &after_update {
+                f(&tx, rev)?;
             }
             tx.commit()?;
         }
@@ -392,13 +439,35 @@ impl Store {
     }
 
     pub fn set_state(&self, id: &str, state: &str, last_error: Option<&str>) -> Result<()> {
-        self.conn().execute(
-            "UPDATE instances SET state=?2, last_error=COALESCE(?3, last_error), updated_at=?4 WHERE id=?1",
-            params![id, state, last_error, now()],
-        )?;
+        let before: Option<(String, String)> = {
+            let conn = self.conn();
+            let before = if state == "error" {
+                conn.query_row("SELECT state, name FROM instances WHERE id=?1", [id], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .optional()?
+            } else {
+                None
+            };
+            conn.execute(
+                "UPDATE instances SET state=?2, last_error=COALESCE(?3, last_error), updated_at=?4 WHERE id=?1",
+                params![id, state, last_error, now()],
+            )?;
+            before
+        };
         self.notify(Notice::State {
             instance: id.into(),
         });
+        // 其他实例进入 error 时唤醒管理 Agent（17）。
+        if let Some((prev, name)) = before
+            && prev != "error"
+        {
+            self.manager_notice(
+                Some(id),
+                &format!("instance {name} {id} error: {}", last_error.unwrap_or("")),
+                true,
+            );
+        }
         Ok(())
     }
 
@@ -446,6 +515,7 @@ impl Store {
     /// 新一代就绪：同一事务写入就绪状态与 `system.booted` 事件，见 04 与 14。
     pub fn finish_boot(&self, id: &str, epoch: i64, boot: Value) -> Result<i64> {
         let ts = now();
+        let mut recovered = None;
         let seq = {
             let mut conn = self.conn();
             let tx = conn.transaction()?;
@@ -464,6 +534,10 @@ impl Store {
                 params![id, epoch.to_string(), body, ts],
             )?;
             let seq = if inserted == 1 {
+                let reason = payload["reason"].as_str().unwrap_or("");
+                if matches!(reason, "init_crash" | "host_reboot") {
+                    recovered = Some(reason.to_string());
+                }
                 insert_timeline(&tx, id, "system", &ts, &payload)?
             } else {
                 tx.query_row(
@@ -483,6 +557,16 @@ impl Store {
         self.notify(Notice::State {
             instance: id.into(),
         });
+        // 自动恢复随下一批事件交付给管理 Agent（17）。
+        if let Some(reason) = recovered
+            && let Ok(i) = self.get_instance(id)
+        {
+            self.manager_notice(
+                Some(id),
+                &format!("instance {} {id} recovered: {reason}", i.name),
+                false,
+            );
+        }
         Ok(seq)
     }
 
@@ -513,10 +597,15 @@ impl Store {
         {
             let mut conn = self.conn();
             let tx = conn.transaction()?;
+            let routes: Vec<String> = tx
+                .prepare("SELECT route FROM instance_routes WHERE instance_id=?1 ORDER BY route")?
+                .query_map([id], |r| r.get(0))?
+                .collect::<db::Result<_>>()?;
             tx.execute("DELETE FROM instance_routes WHERE instance_id=?1", [id])?;
             tx.execute(
-                "UPDATE instances SET archived=1, enabled=0, state='stopped', archived_at=?2, updated_at=?2 WHERE id=?1",
-                params![id, now()],
+                "UPDATE instances SET archived=1, enabled=0, state='stopped', archived_at=?2,
+                   updated_at=?2, can_manage=0, archived_routes=?3 WHERE id=?1",
+                params![id, now(), serde_json::to_string(&routes)?],
             )?;
             tx.commit()?;
         }
@@ -616,6 +705,20 @@ impl Store {
         reply_to: &str,
         body: &str,
     ) -> Result<(String, i64)> {
+        self.record_outbound_keyed(instance, kind, reply_to, body, None)
+            .map(|(id, seq, _)| (id, seq))
+    }
+
+    /// 同 [`Store::record_outbound`]，带幂等键时按 `(实例, 键)` 去重（17）：同一请求返回原
+    /// 记录和 `true`，键用于不同请求时返回 `Conflict("idempotency")`。
+    pub fn record_outbound_keyed(
+        &self,
+        instance: &str,
+        kind: &str,
+        reply_to: &str,
+        body: &str,
+        key: Option<&str>,
+    ) -> Result<(String, i64, bool)> {
         if !matches!(kind, "reply" | "progress" | "ask") {
             return Err(StoreError::Invalid(format!("outbound kind {kind}")));
         }
@@ -624,9 +727,26 @@ impl Store {
             .and_then(|s| s.parse().ok())
             .ok_or_else(|| StoreError::Invalid(format!("message id {reply_to}")))?;
         let ts = now();
+        let digest = request_digest(&json!({"kind": kind, "reply_to": reply_to, "body": body}));
         let (out_id, seq) = {
             let mut conn = self.conn();
             let tx = conn.transaction()?;
+            if let Some(k) = key {
+                let prev: Option<(i64, Option<i64>, Option<String>)> = tx
+                    .query_row(
+                        "SELECT id, timeline_seq, digest FROM outbox
+                         WHERE instance_id=?1 AND idem_key=?2",
+                        params![instance, k],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?;
+                if let Some((id, seq, d)) = prev {
+                    if d.as_deref() != Some(digest.as_str()) {
+                        return Err(StoreError::Conflict("idempotency".into()));
+                    }
+                    return Ok((format!("r{id}"), seq.unwrap_or(0), true));
+                }
+            }
             let route: String = tx
                 .query_row(
                     "SELECT source FROM events WHERE seq=?1 AND instance_id=?2",
@@ -641,9 +761,20 @@ impl Store {
                 "queued"
             };
             let id: i64 = tx.query_row(
-                "INSERT INTO outbox (instance_id, kind, reply_to, route, body, status, at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) RETURNING id",
-                params![instance, kind, event_seq, route, body, status, ts],
+                "INSERT INTO outbox (instance_id, kind, reply_to, route, body, status, at,
+                   idem_key, digest)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) RETURNING id",
+                params![
+                    instance,
+                    kind,
+                    event_seq,
+                    route,
+                    body,
+                    status,
+                    ts,
+                    key,
+                    key.map(|_| digest.clone())
+                ],
                 |r| r.get(0),
             )?;
             let out_id = format!("r{id}");
@@ -666,7 +797,7 @@ impl Store {
             instance: instance.into(),
             seq,
         });
-        Ok((out_id, seq))
+        Ok((out_id, seq, false))
     }
 
     pub fn set_outbound_status(&self, instance: &str, out_id: &str, status: &str) -> Result<()> {
@@ -1069,34 +1200,33 @@ impl Store {
 
     // ---- 操作 ----
 
-    /// 新建生命周期操作。同一幂等键返回原操作；同一实例已有在途操作时返回
-    /// `Err(Conflict)` 与在途操作。
+    /// 新建生命周期操作。同一操作者同一幂等键：请求摘要相同返回原操作，不同返回
+    /// `KeyReused`；同一实例已有在途的生命周期操作时返回 `InFlight`（17）。
     pub fn create_operation(
         &self,
+        actor: &str,
         instance: &str,
         kind: &str,
         key: &str,
         params_json: &Value,
     ) -> std::result::Result<(Operation, bool), OpConflict> {
+        let digest =
+            request_digest(&json!({"instance": instance, "kind": kind, "params": params_json}));
         let mut conn = self.conn();
         let tx = conn.transaction().map_err(OpConflict::db)?;
-        if let Some(op) = tx
-            .query_row(
-                "SELECT id, instance_id, kind, params, phase, result, error, started_at, finished_at
-                 FROM operations WHERE instance_id=?1 AND idempotency_key=?2",
-                params![instance, key],
-                row_to_op,
-            )
-            .optional()
-            .map_err(OpConflict::db)?
-        {
-            return Ok((op, false));
+        if let Some((op, d)) = find_op_by_key(&tx, actor, key).map_err(OpConflict::Store)? {
+            if d.as_deref() == Some(digest.as_str()) {
+                return Ok((op, false));
+            }
+            return Err(OpConflict::KeyReused(Box::new(op)));
         }
         if let Some(op) = tx
             .query_row(
-                "SELECT id, instance_id, kind, params, phase, result, error, started_at, finished_at
-                 FROM operations WHERE instance_id=?1 AND phase NOT IN ('succeeded','failed')
-                 ORDER BY started_at DESC LIMIT 1",
+                &format!(
+                    "SELECT {OP_COLS} FROM operations WHERE instance_id=?1
+                       AND phase NOT IN ('succeeded','failed') AND {LIFECYCLE_FILTER}
+                     ORDER BY started_at DESC LIMIT 1"
+                ),
                 [instance],
                 row_to_op,
             )
@@ -1105,14 +1235,20 @@ impl Store {
         {
             return Err(OpConflict::InFlight(Box::new(op)));
         }
-        let id = random_id("op-");
-        let ts = now();
-        tx.execute(
-            "INSERT INTO operations (id, instance_id, kind, idempotency_key, params, phase, started_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6)",
-            params![id, instance, kind, key, params_json.to_string(), ts],
+        let id = insert_operation(
+            &tx,
+            &NewOp {
+                actor,
+                instance: Some(instance),
+                kind,
+                key,
+                digest: &digest,
+                params: params_json,
+                phase: "pending",
+                result: None,
+            },
         )
-        .map_err(OpConflict::db)?;
+        .map_err(OpConflict::Store)?;
         tx.commit().map_err(OpConflict::db)?;
         drop(conn);
         let op = self.get_operation(&id).map_err(OpConflict::Store)?;
@@ -1122,11 +1258,20 @@ impl Store {
         Ok((op, true))
     }
 
+    /// 按操作者与幂等键查找操作，连同请求摘要。
+    pub fn operation_by_key(
+        &self,
+        actor: &str,
+        key: &str,
+    ) -> Result<Option<(Operation, Option<String>)>> {
+        let conn = self.conn();
+        find_op_by_key(&conn, actor, key)
+    }
+
     pub fn get_operation(&self, id: &str) -> Result<Operation> {
         self.conn()
             .query_row(
-                "SELECT id, instance_id, kind, params, phase, result, error, started_at, finished_at
-                 FROM operations WHERE id=?1",
+                &format!("SELECT {OP_COLS} FROM operations WHERE id=?1"),
                 [id],
                 row_to_op,
             )
@@ -1134,13 +1279,16 @@ impl Store {
             .ok_or(StoreError::NotFound)
     }
 
+    /// 当前在途的生命周期操作。修改配置和记忆的记录不计入。
     pub fn current_operation(&self, instance: &str) -> Result<Option<Operation>> {
         Ok(self
             .conn()
             .query_row(
-                "SELECT id, instance_id, kind, params, phase, result, error, started_at, finished_at
-                 FROM operations WHERE instance_id=?1 AND phase NOT IN ('succeeded','failed')
-                 ORDER BY started_at DESC LIMIT 1",
+                &format!(
+                    "SELECT {OP_COLS} FROM operations WHERE instance_id=?1
+                       AND phase NOT IN ('succeeded','failed') AND {LIFECYCLE_FILTER}
+                     ORDER BY started_at DESC LIMIT 1"
+                ),
                 [instance],
                 row_to_op,
             )
@@ -1150,10 +1298,10 @@ impl Store {
     pub fn recent_operations(&self, instance: &str, limit: i64) -> Result<Vec<Operation>> {
         let conn = self.conn();
         let v = conn
-            .prepare(
-                "SELECT id, instance_id, kind, params, phase, result, error, started_at, finished_at
-                 FROM operations WHERE instance_id=?1 ORDER BY started_at DESC LIMIT ?2",
-            )?
+            .prepare(&format!(
+                "SELECT {OP_COLS} FROM operations WHERE instance_id=?1
+                     ORDER BY started_at DESC LIMIT ?2"
+            ))?
             .query_map(params![instance, limit], row_to_op)?
             .collect::<db::Result<_>>()?;
         Ok(v)
@@ -1197,7 +1345,8 @@ impl Store {
     pub fn fail_interrupted_operations(&self) -> Result<usize> {
         Ok(self.conn().execute(
             "UPDATE operations SET phase='failed', error='服务重启，操作中断', finished_at=?1
-             WHERE phase NOT IN ('succeeded','failed')",
+             WHERE phase NOT IN ('succeeded','failed') AND kind IN
+               ('start','stop','restart','reset','archive','recover')",
             [now()],
         )?)
     }
@@ -1231,7 +1380,75 @@ impl Store {
 #[derive(Debug)]
 pub enum OpConflict {
     InFlight(Box<Operation>),
+    /// 同一操作者用同一个幂等键发出了不同的请求。
+    KeyReused(Box<Operation>),
     Store(StoreError),
+}
+
+/// 操作表的列，顺序与 `row_to_op` 一致。
+pub(crate) const OP_COLS: &str =
+    "id, instance_id, kind, params, phase, result, error, started_at, finished_at, actor";
+
+/// 生命周期类操作。只有它们互相排斥（同一实例同时只有一个在途）。
+pub(crate) const LIFECYCLE_FILTER: &str =
+    "kind IN ('start','stop','restart','reset','archive','recover')";
+
+/// 请求摘要：规范化 JSON 的 SHA-256。
+pub fn request_digest(v: &Value) -> String {
+    crate::util::sha256_hex(v.to_string().as_bytes())
+}
+
+pub(crate) struct NewOp<'a> {
+    pub actor: &'a str,
+    pub instance: Option<&'a str>,
+    pub kind: &'a str,
+    pub key: &'a str,
+    pub digest: &'a str,
+    pub params: &'a Value,
+    pub phase: &'a str,
+    pub result: Option<&'a str>,
+}
+
+/// 写入一条操作记录，返回操作 ID。阶段为成功或失败时同时写结束时间。
+pub(crate) fn insert_operation(tx: &Conn, op: &NewOp<'_>) -> Result<String> {
+    let id = random_id("op-");
+    let ts = now();
+    let done = matches!(op.phase, "succeeded" | "failed");
+    tx.execute(
+        "INSERT INTO operations (id, instance_id, actor, kind, idempotency_key, digest, params,
+           phase, result, started_at, finished_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            id,
+            op.instance,
+            op.actor,
+            op.kind,
+            op.key,
+            op.digest,
+            op.params.to_string(),
+            op.phase,
+            op.result,
+            ts,
+            if done { Some(ts.clone()) } else { None }
+        ],
+    )?;
+    Ok(id)
+}
+
+pub(crate) fn find_op_by_key(
+    conn: &Conn,
+    actor: &str,
+    key: &str,
+) -> Result<Option<(Operation, Option<String>)>> {
+    Ok(conn
+        .query_row(
+            &format!(
+                "SELECT {OP_COLS}, digest FROM operations WHERE actor=?1 AND idempotency_key=?2"
+            ),
+            params![actor, key],
+            |r| Ok((row_to_op(r)?, r.get::<Option<String>>(10)?)),
+        )
+        .optional()?)
 }
 
 impl OpConflict {
@@ -1250,9 +1467,13 @@ fn create_private_dir(path: &Path) -> std::io::Result<()> {
 
 /// 会话记录是否唤醒模型：来信、启动通知、提醒和后台作业的完成会唤醒；
 /// `memory.changed`、管理员取消作业等随下一批事件交付（02、15、16）。
+/// 其他实例的 `progress` 不唤醒（17）；`notice` 系统事件按写入时的 `wake` 决定。
 pub fn wakes(kind: &str, payload: &Value) -> bool {
     match kind {
-        "message.in" => true,
+        "message.in" => {
+            !(payload.get("source").and_then(Value::as_str) == Some(AGENT)
+                && payload.get("kind").and_then(Value::as_str) == Some("progress"))
+        }
         "system" => matches!(
             payload.get("kind").and_then(Value::as_str),
             Some("booted" | "schedule")
@@ -1299,7 +1520,7 @@ fn insert_config_rev(tx: &Conn, id: &str, rev: i64) -> Result<()> {
     Ok(())
 }
 
-fn insert_routes(tx: &Conn, id: &str, routes: &[String]) -> Result<()> {
+pub(crate) fn insert_routes(tx: &Conn, id: &str, routes: &[String]) -> Result<()> {
     for r in routes {
         if r == CONSOLE {
             return Err(StoreError::Invalid("console 是保留入口".into()));
@@ -1325,7 +1546,7 @@ fn load_instance(conn: &Conn, id: &str) -> Result<Option<Instance>> {
             "SELECT id, name, enabled, archived, state, epoch, decision, runsc_id, workspace_id,
                config_rev, prompt, backend, model_connection, model, auto_memory,
                runtime_applied, runtime_pending, last_error, created_at, updated_at, started_at,
-               last_activity_at, archived_at
+               last_activity_at, archived_at, can_manage, description
              FROM instances WHERE id=?1",
             [id],
             |r| {
@@ -1355,6 +1576,8 @@ fn load_instance(conn: &Conn, id: &str) -> Result<Option<Instance>> {
                         started_at: r.get(20)?,
                         last_activity_at: r.get(21)?,
                         archived_at: r.get(22)?,
+                        can_manage: r.get(23)?,
+                        description: r.get(24)?,
                     },
                     r.get::<String>(15)?,
                     r.get::<String>(16)?,
@@ -1414,7 +1637,8 @@ fn row_to_op(r: &db::Row) -> db::Result<Operation> {
     let params: String = r.get(3)?;
     Ok(Operation {
         id: r.get(0)?,
-        instance_id: r.get(1)?,
+        instance_id: r.get::<Option<String>>(1)?.unwrap_or_default(),
+        actor: r.get(9)?,
         kind: r.get(2)?,
         params: serde_json::from_str(&params).unwrap_or(Value::Null),
         phase: r.get(4)?,

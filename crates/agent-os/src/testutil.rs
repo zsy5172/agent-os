@@ -54,6 +54,7 @@ pub fn fixture() -> Fixture {
     let inst = store
         .create_instance(NewInstance {
             name: "demo".into(),
+            description: String::new(),
             backend: "native".into(),
             model_connection: "fake".into(),
             model: "fake-model".into(),

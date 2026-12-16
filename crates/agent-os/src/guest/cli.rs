@@ -11,6 +11,8 @@ pub const HELP: &str = "agent：本机与 Agent OS 宿主之间的接口
   agent reply --to ID           从 stdin 读正文，回复来信 ID
   agent progress --to ID        从 stdin 读正文，发送进度
   agent ask --to ID             从 stdin 读正文，向来信人提问
+  agent send ID                 从 stdin 读正文，发消息给另一个实例
+  agent peers                   本机上的其他实例：ID、名称、状态、地址、简介
   agent wait                    本次脚本结束后等待新事件
   agent inbox                   最近的来信
   agent history --after N       序号大于 N 的会话记录
@@ -27,24 +29,96 @@ pub const HELP: &str = "agent：本机与 Agent OS 宿主之间的接口
   agent version                 版本
 
 需要宿主的命令在宿主不可用时以 75 退出（请求没有发出），连接中断时以 76 退出
-（结果未知，不要自动重试）。
+（结果未知）。发消息的命令先在 stderr 写出 [key KEY]；以 76 退出时带 --key KEY
+重试同一条命令，宿主不会重复投递。
 ";
 
 /// 这些命令从 stdin 读取正文。
 fn reads_stdin(args: &[String]) -> bool {
+    let a: Vec<&str> = args.iter().map(String::as_str).collect();
     matches!(
-        args.first().map(String::as_str),
-        Some("reply" | "progress" | "ask")
+        a.as_slice(),
+        ["reply" | "progress" | "ask" | "send", ..]
+            | ["admin", "prompt", "set", ..]
+            | ["admin", "memory", "write", ..]
     )
 }
 
-pub fn main(args: Vec<String>) -> i32 {
+/// 修改类命令（17）：没有 `--key` 时由 CLI 生成。
+fn mutating(args: &[String]) -> bool {
+    let a: Vec<&str> = args.iter().map(String::as_str).collect();
+    matches!(
+        a.as_slice(),
+        ["reply" | "progress" | "ask" | "send", ..]
+            | [
+                "admin",
+                "create" | "start" | "stop" | "restart" | "reset" | "archive",
+                ..
+            ]
+            | ["admin", "config" | "prompt", "set", ..]
+            | ["admin", "job", "cancel", ..]
+            | ["admin", "memory", "write" | "delete" | "tidy", ..]
+            | ["admin", "peers", "resume", ..]
+    )
+}
+
+/// `k` 加 16 个随机字符。
+pub fn new_key() -> String {
+    const ALPHABET: &[u8] = b"abcdefghijkmnpqrstuvwxyz23456789";
+    let mut buf = [0u8; 16];
+    rand::fill(&mut buf[..]);
+    let body: String = buf
+        .iter()
+        .map(|b| ALPHABET[(*b as usize) % ALPHABET.len()] as char)
+        .collect();
+    format!("k{body}")
+}
+
+/// 改写后的参数、stdin 和 CLI 生成的键。
+pub type Prepared = (Vec<String>, Vec<u8>, Option<String>);
+
+/// 发送前的准备：生成幂等键、读 stdin、把 `--prompt-file` 改为经 stdin 发送。
+/// 返回改写后的参数、stdin 和生成的键。
+pub fn prepare(
+    mut args: Vec<String>,
+    read_stdin: impl FnOnce() -> std::io::Result<Vec<u8>>,
+) -> Result<Prepared, String> {
     let mut stdin = Vec::new();
-    if reads_stdin(&args)
-        && let Err(e) = std::io::stdin().read_to_end(&mut stdin)
+    if args.first().map(String::as_str) == Some("admin")
+        && args.get(1).map(String::as_str) == Some("create")
+        && let Some(i) = args.iter().position(|a| a == "--prompt-file")
     {
-        eprintln!("agent: 无法读取 stdin：{e}");
-        return 1;
+        let Some(path) = args.get(i + 1).cloned() else {
+            return Err("--prompt-file 需要一个路径".into());
+        };
+        stdin = std::fs::read(&path).map_err(|e| format!("无法读取 {path}：{e}"))?;
+        args.splice(i..i + 2, ["--prompt-stdin".to_string()]);
+    } else if reads_stdin(&args) {
+        stdin = read_stdin().map_err(|e| format!("无法读取 stdin：{e}"))?;
+    }
+    let mut key = None;
+    if mutating(&args) && !args.iter().any(|a| a == "--key") {
+        let k = new_key();
+        args.push("--key".into());
+        args.push(k.clone());
+        key = Some(k);
+    }
+    Ok((args, stdin, key))
+}
+
+pub fn main(args: Vec<String>) -> i32 {
+    let (args, stdin, key) = match prepare(args, || {
+        let mut buf = Vec::new();
+        std::io::stdin().read_to_end(&mut buf).map(|_| buf)
+    }) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("agent: {e}");
+            return 2;
+        }
+    };
+    if let Some(k) = &key {
+        eprintln!("[key {k}]");
     }
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -84,5 +158,70 @@ pub fn main(args: Vec<String>) -> i32 {
             eprintln!("agent: 无法连接本机 init：{e}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn adds_key_to_mutating_commands_only() {
+        let (args, stdin, key) = prepare(v(&["send", "inst-a"]), || Ok(b"hi".to_vec())).unwrap();
+        let k = key.unwrap();
+        assert_eq!(k.len(), 17);
+        assert!(k.starts_with('k'));
+        assert_eq!(args, v(&["send", "inst-a", "--key", &k]));
+        assert_eq!(stdin, b"hi");
+
+        let (args, _, key) = prepare(v(&["admin", "list"]), || unreachable!()).unwrap();
+        assert!(key.is_none());
+        assert_eq!(args, v(&["admin", "list"]));
+
+        let (args, _, key) =
+            prepare(v(&["reply", "--to", "m1", "--key", "x"]), || Ok(vec![])).unwrap();
+        assert!(key.is_none());
+        assert_eq!(args, v(&["reply", "--to", "m1", "--key", "x"]));
+
+        let (_, _, key) =
+            prepare(v(&["admin", "memory", "tidy", "inst-a"]), || unreachable!()).unwrap();
+        assert!(key.is_some());
+    }
+
+    #[test]
+    fn prompt_file_is_sent_as_stdin() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("p.md");
+        std::fs::write(&p, "你是新闻助手").unwrap();
+        let (args, stdin, key) = prepare(
+            v(&[
+                "admin",
+                "create",
+                "--name",
+                "新闻",
+                "--prompt-file",
+                p.to_str().unwrap(),
+            ]),
+            || unreachable!(),
+        )
+        .unwrap();
+        let k = key.unwrap();
+        assert_eq!(
+            args,
+            v(&[
+                "admin",
+                "create",
+                "--name",
+                "新闻",
+                "--prompt-stdin",
+                "--key",
+                &k
+            ])
+        );
+        assert_eq!(stdin, "你是新闻助手".as_bytes());
     }
 }

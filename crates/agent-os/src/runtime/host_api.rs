@@ -7,12 +7,13 @@ use async_trait::async_trait;
 use serde_json::json;
 
 use crate::lifecycle::Lifecycle;
+use crate::manage::Control;
 use crate::render::render;
 use crate::store::{Store, StoreError};
 use crate::supervisor::{CallReply, HostApi};
 use crate::util::{fmt_time, random_id};
 
-use super::schedule;
+use super::{admin_cli, schedule};
 
 /// `agent inbox` 的条数与 `agent history` 每次的上限。
 pub const INBOX_LIMIT: i64 = 20;
@@ -23,6 +24,7 @@ const READ_BLOCKS: i64 = 1024;
 pub struct Api {
     store: Arc<Store>,
     life: OnceLock<Weak<Lifecycle>>,
+    control: OnceLock<Weak<Control>>,
 }
 
 impl Api {
@@ -30,11 +32,21 @@ impl Api {
         Arc::new(Self {
             store,
             life: OnceLock::new(),
+            control: OnceLock::new(),
         })
     }
 
     pub fn set_lifecycle(&self, life: &Arc<Lifecycle>) {
         let _ = self.life.set(Arc::downgrade(life));
+    }
+
+    /// 管理命令与实例间消息（17）经 `Control` 处理。
+    pub fn set_control(&self, ctl: &Arc<Control>) {
+        let _ = self.control.set(Arc::downgrade(ctl));
+    }
+
+    fn control(&self) -> Option<Arc<Control>> {
+        self.control.get().and_then(Weak::upgrade)
     }
 
     fn outbound(&self, instance: &str, kind: &str, to: &str, body: &[u8]) -> CallReply {
@@ -222,6 +234,7 @@ impl Api {
         match life.submit(
             instance,
             "reset",
+            &format!("agent:{instance}"),
             &random_id("agent-reset"),
             json!({"reason": "agent_reset"}),
         ) {
@@ -236,16 +249,37 @@ impl HostApi for Api {
     async fn call(
         &self,
         instance: &str,
-        _epoch: i64,
+        epoch: i64,
         job: Option<String>,
         args: Vec<String>,
         stdin: Vec<u8>,
     ) -> CallReply {
         let a: Vec<&str> = args.iter().map(String::as_str).collect();
         match a.as_slice() {
-            [kind @ ("reply" | "progress" | "ask"), "--to", to] => {
-                self.outbound(instance, kind, to, &stdin)
-            }
+            [kind @ ("reply" | "progress" | "ask"), "--to", to] => match self.control() {
+                Some(ctl) => admin_cli::outbound(&ctl, instance, kind, &a[1..], &stdin),
+                None => self.outbound(instance, kind, to, &stdin),
+            },
+            [kind @ ("reply" | "progress" | "ask"), rest @ ..] => match self.control() {
+                Some(ctl) => admin_cli::outbound(&ctl, instance, kind, rest, &stdin),
+                None => CallReply::err(75, "agent: 宿主暂时不可用\n"),
+            },
+            [] | ["help"] => match self.control() {
+                Some(ctl) => admin_cli::help(&ctl, instance),
+                None => CallReply::ok(crate::guest::cli::HELP),
+            },
+            ["admin", rest @ ..] => match self.control() {
+                Some(ctl) => admin_cli::admin(&ctl, instance, epoch, rest, &stdin).await,
+                None => CallReply::err(75, "agent: 宿主暂时不可用\n"),
+            },
+            ["send", rest @ ..] => match self.control() {
+                Some(ctl) => admin_cli::send(&ctl, instance, rest, &stdin),
+                None => CallReply::err(75, "agent: 宿主暂时不可用\n"),
+            },
+            ["peers", rest @ ..] => match self.control() {
+                Some(ctl) => admin_cli::peers(&ctl, instance, rest),
+                None => CallReply::err(75, "agent: 宿主暂时不可用\n"),
+            },
             ["wait"] => match job {
                 Some(j) => match self.store.set_wait(instance, &j) {
                     Ok(true) => CallReply::ok(""),

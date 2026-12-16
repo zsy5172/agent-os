@@ -15,6 +15,7 @@ use crate::admin::{self, AppState};
 use crate::config::{Config, Driver, TlsMode};
 use crate::db;
 use crate::lifecycle::Lifecycle;
+use crate::manage::Control;
 use crate::runtime::host_api::Api;
 use crate::runtime::{Manager, Settings};
 use crate::store::Store;
@@ -54,6 +55,9 @@ pub struct Runtime {
     pub sup: Arc<dyn Supervisor>,
     /// 模型循环与提醒计时器，由调用方在核对实例之后 `spawn`。
     pub manager: Arc<Manager>,
+    /// 管理端与宿主接口共用的管理代码（17）。
+    pub ctl: Arc<Control>,
+    pub api: Arc<Api>,
 }
 
 /// 打开数据库并建立驱动与生命周期。须在 Tokio 运行时内调用。
@@ -104,6 +108,8 @@ pub fn open_runtime_with(cfg: &Config, launcher: Option<Arc<dyn Launcher>>) -> R
         Duration::from_secs(cfg.runtime.stop_timeout_secs),
     );
     api.set_lifecycle(&life);
+    let ctl = Control::new(store.clone(), life.clone(), cfg.clone());
+    api.set_control(&ctl);
     life.listen(events_rx);
     let manager = Manager::new(
         store.clone(),
@@ -120,6 +126,8 @@ pub fn open_runtime_with(cfg: &Config, launcher: Option<Arc<dyn Launcher>>) -> R
         sim,
         sup,
         manager,
+        ctl,
+        api,
     })
 }
 
@@ -157,7 +165,7 @@ pub async fn run(config_path: &Path) -> Result<()> {
     let rt = open_runtime(&cfg)?;
     rt.life.reconcile().await?;
     rt.manager.spawn();
-    let state = AppState::new(rt.store.clone(), rt.life.clone(), cfg.clone());
+    let state = AppState::new(rt.ctl.clone());
 
     let mut handles = Vec::new();
     let mut rustls_cfg: Option<RustlsConfig> = None;

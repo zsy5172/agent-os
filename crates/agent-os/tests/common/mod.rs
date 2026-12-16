@@ -169,6 +169,8 @@ pub struct Harness {
     pub origin: String,
     pub handle: axum_server::Handle<SocketAddr>,
     pub cert_pem: Option<String>,
+    /// 实例内 CLI 经 bridge 调用的宿主接口（17 的测试直接调用）。
+    pub api: Arc<agent_os::runtime::host_api::Api>,
 }
 
 impl Harness {
@@ -223,7 +225,8 @@ impl Harness {
             std::fs::read_to_string(agent_os::tls::SelfSigned::new(dir.path()).cert_path())
                 .expect("cert")
         });
-        let state = AppState::new(rt.store.clone(), rt.life.clone(), cfg);
+        let _ = cfg;
+        let state = AppState::new(rt.ctl.clone());
         let listener = service::bind("127.0.0.1:0".parse().unwrap()).expect("bind");
         let addr = listener.local_addr().unwrap();
         let handle = axum_server::Handle::new();
@@ -237,6 +240,7 @@ impl Harness {
             opts_text: text,
             state,
             sim: rt.sim.clone(),
+            api: rt.api.clone(),
             process,
             addr,
             base: origin.clone(),
@@ -532,4 +536,86 @@ pub fn terminal(tl: &Value) -> String {
         .iter()
         .map(|i| i["terminal"].as_str().unwrap_or(""))
         .collect()
+}
+
+/// 实例内一条 `agent` 命令的结果（经宿主接口直接调用，参数已含 CLI 会补上的 `--key`）。
+#[derive(Debug)]
+pub struct Cli {
+    pub code: i32,
+    pub out: String,
+    pub err: String,
+}
+
+impl Harness {
+    pub fn epoch(&self, id: &str) -> i64 {
+        self.state.store.get_instance(id).unwrap().epoch
+    }
+
+    /// 以实例 `id` 的当前代次调用宿主接口，相当于在该实例里运行 `agent ARGS < STDIN`。
+    pub async fn cli(&self, id: &str, args: &[&str], stdin: &str) -> Cli {
+        self.cli_epoch(id, self.epoch(id), args, stdin).await
+    }
+
+    pub async fn cli_epoch(&self, id: &str, epoch: i64, args: &[&str], stdin: &str) -> Cli {
+        use agent_os::supervisor::HostApi;
+        let r = self
+            .api
+            .call(
+                id,
+                epoch,
+                None,
+                args.iter().map(|s| s.to_string()).collect(),
+                stdin.as_bytes().to_vec(),
+            )
+            .await;
+        Cli {
+            code: r.code,
+            out: String::from_utf8_lossy(&r.stdout).into_owned(),
+            err: r.stderr,
+        }
+    }
+
+    /// 查询一个整数（测试直接读数据库）。
+    pub fn count(&self, sql: &str, id: &str) -> i64 {
+        self.state
+            .store
+            .conn()
+            .query_row(sql, agent_os::db::params![id], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// 某实例收到的入站事件：(来源, 发送方, 正文, 是否唤醒)。
+    pub fn events(&self, id: &str) -> Vec<(String, Option<String>, String, bool)> {
+        let conn = self.state.store.conn();
+        let st = conn
+            .prepare(
+                "SELECT source, sender, body, wake FROM events WHERE instance_id=?1 ORDER BY seq",
+            )
+            .unwrap();
+        st.query_map(agent_os::db::params![id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<i64>(3)? != 0))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    }
+}
+
+impl Client {
+    pub async fn set_manager(&self, id: &str, on: bool) -> Resp {
+        self.send(
+            self.req(Method::PUT, &format!("/api/instances/{id}/manage"))
+                .json(&json!({"can_manage": on})),
+        )
+        .await
+    }
+
+    pub async fn timeline_text(&self, id: &str) -> String {
+        terminal(
+            &self
+                .get(&format!("/api/instances/{id}/timeline"))
+                .await
+                .body,
+        )
+    }
 }

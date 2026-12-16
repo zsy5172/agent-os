@@ -463,6 +463,29 @@ pub fn open_sqlite(path: &Path) -> anyhow::Result<Conn> {
     Ok(conn)
 }
 
+/// 只供测试：打开数据库并只迁移到 `version`，之后可再用 [`migrate_all`] 升到最新。
+#[cfg(test)]
+pub(crate) fn open_at(target: &Target, version: usize) -> anyhow::Result<Conn> {
+    let conn = match target {
+        Target::Sqlite(path) => Conn {
+            inner: Inner::Sqlite(sqlite::Sqlite::open(path)?),
+        },
+        Target::Postgres(s) => Conn {
+            inner: Inner::Pg(Box::new(pg::PgConn::open(s)?)),
+        },
+    };
+    migrate_to(&conn, Some(version))?;
+    Ok(conn)
+}
+
+#[cfg(test)]
+pub(crate) fn migrate_all(conn: &Conn) -> anyhow::Result<()> {
+    migrate(conn)
+}
+
+#[cfg(test)]
+mod v4_tests;
+
 pub fn open_in_memory() -> anyhow::Result<Conn> {
     let conn = Conn {
         inner: Inner::Sqlite(sqlite::Sqlite::open_in_memory()?),
@@ -473,6 +496,11 @@ pub fn open_in_memory() -> anyhow::Result<Conn> {
 
 /// 两种后端的迁移版本号一致。数据库比程序新时拒绝运行。
 fn migrate(conn: &Conn) -> anyhow::Result<()> {
+    migrate_to(conn, None)
+}
+
+/// 迁移到 `upto` 版本（`None` 为最新）。测试用它构造旧版本的数据库。
+fn migrate_to(conn: &Conn, upto: Option<usize>) -> anyhow::Result<()> {
     let (scripts, version) = match &conn.inner {
         Inner::Sqlite(c) => (schema::SQLITE, c.user_version()?),
         Inner::Pg(c) => (schema::POSTGRES, c.schema_version()?),
@@ -482,7 +510,8 @@ fn migrate(conn: &Conn) -> anyhow::Result<()> {
     if version > target {
         anyhow::bail!("数据库格式版本 {version} 比本程序支持的 {target} 新");
     }
-    for (i, sql) in scripts.iter().enumerate().skip(version as usize) {
+    let end = upto.unwrap_or(scripts.len()).min(scripts.len());
+    for (i, sql) in scripts.iter().enumerate().take(end).skip(version as usize) {
         let v = (i + 1) as i64;
         match &conn.inner {
             Inner::Sqlite(c) => c.apply_migration(sql, v)?,

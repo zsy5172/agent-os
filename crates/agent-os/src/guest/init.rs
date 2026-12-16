@@ -436,7 +436,15 @@ impl Init {
     ) -> Reply {
         let a: Vec<&str> = args.iter().map(String::as_str).collect();
         match a.as_slice() {
-            [] | ["help"] | ["--help"] | ["-h"] => Reply::out(super::cli::HELP),
+            // 管理实例的帮助多一行，先问宿主；宿主不可达时打印本机帮助（17）。
+            [] | ["help"] | ["--help"] | ["-h"] => {
+                let r = self.call(vec!["help".into()], job, Vec::new()).await;
+                if r.code == 0 {
+                    r
+                } else {
+                    Reply::out(super::cli::HELP)
+                }
+            }
             ["version"] | ["--version"] => Reply::out(&format!(
                 "agent {} (protocol {}-{})\n",
                 env!("CARGO_PKG_VERSION"),

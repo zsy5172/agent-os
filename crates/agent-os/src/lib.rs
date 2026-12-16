@@ -6,6 +6,7 @@ pub mod config;
 pub mod db;
 pub mod guest;
 pub mod lifecycle;
+pub mod manage;
 pub mod memory;
 pub mod prompt;
 pub mod protocol;

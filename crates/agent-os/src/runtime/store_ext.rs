@@ -143,12 +143,14 @@ impl Store {
             .is_some())
     }
 
-    /// 是否有序号大于 `after` 的来信。
+    /// 是否有序号大于 `after` 的用户来信（`console` 和网关入口）。其他实例经
+    /// `agent` 入口发来的消息不打断生成和前台脚本（17）。
     pub fn has_message_after(&self, id: &str, after: i64) -> Result<bool> {
         Ok(self
             .conn()
             .query_row(
-                "SELECT 1 FROM timeline WHERE instance_id=?1 AND type='message.in' AND seq>?2 LIMIT 1",
+                "SELECT 1 FROM timeline WHERE instance_id=?1 AND type='message.in' AND seq>?2
+                   AND COALESCE(json_extract(payload,'$.source'),'') <> 'agent' LIMIT 1",
                 params![id, after],
                 |_| Ok(()),
             )

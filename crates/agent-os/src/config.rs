@@ -20,6 +20,50 @@ pub struct Config {
     pub model_connections: Vec<ModelConnection>,
     pub admin: AdminConfig,
     pub database: DatabaseConfig,
+    pub messages: MessagesConfig,
+    pub manager: ManagerConfig,
+}
+
+/// `[messages]`：实例间消息（17）。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MessagesConfig {
+    /// 一对实例一小时内双向的 send、reply、ask 条数上限，0 表示不限。
+    #[serde(default = "default_peer_per_hour")]
+    pub peer_per_hour: u64,
+}
+
+impl Default for MessagesConfig {
+    fn default() -> Self {
+        Self {
+            peer_per_hour: default_peer_per_hour(),
+        }
+    }
+}
+
+fn default_peer_per_hour() -> u64 {
+    60
+}
+
+/// `[manager]`：管理 Agent（17）。节名为自定，见 docs/implementation/main-agent.md。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagerConfig {
+    /// 未归档实例达到此数时，`agent admin create` 被拒绝。网页不受限。
+    #[serde(default = "default_max_instances")]
+    pub max_instances: u64,
+}
+
+impl Default for ManagerConfig {
+    fn default() -> Self {
+        Self {
+            max_instances: default_max_instances(),
+        }
+    }
+}
+
+fn default_max_instances() -> u64 {
+    20
 }
 
 /// `[database]`。不写时使用数据目录中的 SQLite。
@@ -620,6 +664,10 @@ struct RawFile {
     admin: Option<toml::Value>,
     #[serde(default)]
     database: DatabaseConfig,
+    #[serde(default)]
+    messages: MessagesConfig,
+    #[serde(default)]
+    manager: ManagerConfig,
 }
 
 impl Config {
@@ -661,6 +709,8 @@ impl Config {
             model_connections: raw.model_connections,
             admin,
             database: raw.database,
+            messages: raw.messages,
+            manager: raw.manager,
         })
     }
 }

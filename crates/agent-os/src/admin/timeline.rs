@@ -16,10 +16,9 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use super::auth::Authed;
 use super::instances::summary;
-use super::{ApiError, ApiResult, AppState, Body, audit};
-use crate::lifecycle::CancelError;
+use super::{ApiError, ApiResult, AppState, Body};
 use crate::render;
-use crate::store::{CONSOLE, Notice, Store, TimelineRow};
+use crate::store::{Notice, Store, TimelineRow};
 
 pub const MAX_MESSAGE: usize = 64 * 1024;
 /// 单块输出超过此值时条目只带首尾片段（16）。
@@ -230,34 +229,6 @@ fn valid_client_id(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
 }
 
-/// 以 `console` 身份写入来信。`client_msg_id` 重复时只入库一次。
-pub(super) fn post_console(
-    state: &AppState,
-    id: &str,
-    sender: &str,
-    client_id: &str,
-    body: &str,
-) -> ApiResult<Value> {
-    let inst = state.store.get_instance(id)?;
-    if inst.archived {
-        return Err(ApiError::conflict("archived", "实例已归档"));
-    }
-    let inbound = state
-        .store
-        .insert_inbound(id, CONSOLE, sender, client_id, body)?;
-    let alive = state.life.sup.is_alive(id);
-    if !inbound.duplicate && alive {
-        state.life.wake(id, &inbound, CONSOLE, body);
-    }
-    Ok(json!({
-        "message_id": inbound.message_id,
-        "seq": inbound.timeline_seq,
-        "duplicate": inbound.duplicate,
-        "delivery": if alive { "now" } else { "after_start" },
-        "state": inst.state,
-    }))
-}
-
 pub async fn send_message(
     State(state): State<Arc<AppState>>,
     a: Authed,
@@ -276,13 +247,13 @@ pub async fn send_message(
             "消息不能为空，且不超过 64 KB",
         ));
     }
-    let v = post_console(&state, &id, &a.username, &req.client_msg_id, &req.body)?;
+    let v = state
+        .ctl
+        .post_console(&id, &a.username, &req.client_msg_id, &req.body)?;
     let dup = v["duplicate"].as_bool() == Some(true);
     if !dup {
-        audit::record(
-            &state,
-            &a.ctx,
-            Some(&a.token_hash),
+        state.ctl.audit(
+            &a.actor(),
             "message.send",
             Some(&id),
             "success",
@@ -299,11 +270,10 @@ pub async fn send_message(
 
 pub async fn jobs(
     State(state): State<Arc<AppState>>,
-    _a: Authed,
+    a: Authed,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    state.store.get_instance(&id)?;
-    Ok(Json(json!({"items": state.store.list_jobs(&id)?})))
+    Ok(Json(json!({"items": state.ctl.jobs(&a.actor(), &id)?})))
 }
 
 #[derive(Deserialize)]
@@ -315,15 +285,15 @@ pub struct OutputQuery {
 
 pub async fn job_output(
     State(state): State<Arc<AppState>>,
-    _a: Authed,
+    a: Authed,
     Path((id, job)): Path<(String, String)>,
     Query(q): Query<OutputQuery>,
 ) -> ApiResult<Json<Value>> {
-    let j = state.store.get_job(&id, &job)?;
     let limit = q.limit.unwrap_or(100).clamp(1, 1000);
-    let (blocks, gaps) = state
-        .store
-        .job_output(&id, &job, q.after.unwrap_or(-1), limit)?;
+    let (j, blocks, gaps) =
+        state
+            .ctl
+            .job_output(&a.actor(), &id, &job, q.after.unwrap_or(-1), limit)?;
     let next = blocks.last().map(|b| b.block);
     Ok(Json(json!({
         "job": j,
@@ -341,33 +311,7 @@ pub async fn cancel_job(
     a: Authed,
     Path((id, job)): Path<(String, String)>,
 ) -> ApiResult<Json<Value>> {
-    let res = state.life.cancel_job(&id, &job).await;
-    let (result, out) = match res {
-        Ok(seq) => ("success", Ok(Json(json!({"job_id": job, "seq": seq})))),
-        Err(CancelError::NotRunning) => (
-            "rejected",
-            Err(ApiError::conflict("job_not_running", "作业不在运行")),
-        ),
-        Err(CancelError::InstanceStopped) => (
-            "rejected",
-            Err(ApiError::conflict("instance_not_running", "实例未运行")),
-        ),
-        Err(CancelError::Driver(m)) => (
-            "failed",
-            Err(ApiError::new(StatusCode::BAD_GATEWAY, "driver_error", m)),
-        ),
-        Err(CancelError::Store(e)) => ("failed", Err(e.into())),
-    };
-    if !matches!(&out, Err(e) if e.status == StatusCode::NOT_FOUND) {
-        audit::record(
-            &state,
-            &a.ctx,
-            Some(&a.token_hash),
-            "job.cancel",
-            Some(&id),
-            result,
-            json!({"job_id": job}),
-        );
-    }
-    out
+    Ok(Json(
+        state.ctl.cancel_job(&a.actor(), &id, &job, None).await?,
+    ))
 }

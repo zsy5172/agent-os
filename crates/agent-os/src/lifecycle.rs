@@ -42,14 +42,19 @@ impl Lifecycle {
     }
 
     /// 提交操作并在后台执行。返回操作和是否新建。
+    /// `actor` 是幂等范围：网页管理员为 `admin`，实例为 `agent:<ID>`，宿主自己为
+    /// `system:<ID>`（17）。
     pub fn submit(
         self: &Arc<Self>,
         instance: &str,
         kind: &str,
+        actor: &str,
         key: &str,
         params: Value,
     ) -> Result<(Operation, bool), OpConflict> {
-        let (op, created) = self.store.create_operation(instance, kind, key, &params)?;
+        let (op, created) = self
+            .store
+            .create_operation(actor, instance, kind, key, &params)?;
         if created {
             let this = self.clone();
             let op2 = op.clone();
@@ -302,7 +307,14 @@ impl Lifecycle {
                 match ev {
                     SupEvent::Exited { instance, epoch } => {
                         let key = format!("recover-{epoch}");
-                        match this.submit(&instance, "recover", &key, json!({"epoch": epoch})) {
+                        let actor = format!("system:{instance}");
+                        match this.submit(
+                            &instance,
+                            "recover",
+                            &actor,
+                            &key,
+                            json!({"epoch": epoch}),
+                        ) {
                             Ok(_) => tracing::warn!(instance, epoch, "init 意外退出，正在恢复"),
                             Err(OpConflict::InFlight(op)) => tracing::info!(
                                 instance,
@@ -312,6 +324,9 @@ impl Lifecycle {
                             ),
                             Err(OpConflict::Store(e)) => {
                                 tracing::warn!(instance, epoch, "提交恢复操作失败：{e}")
+                            }
+                            Err(OpConflict::KeyReused(_)) => {
+                                tracing::warn!(instance, epoch, "恢复操作的键已被占用")
                             }
                         }
                     }

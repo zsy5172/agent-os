@@ -1,19 +1,19 @@
 //! 管理端 HTTP 服务（16）。
 
 use std::net::SocketAddr;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use axum::extract::{FromRequest, Request};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::config::Config;
 use crate::lifecycle::Lifecycle;
-use crate::memory;
+use crate::manage::Control;
 use crate::store::{Store, StoreError};
 
 mod assets;
@@ -22,8 +22,8 @@ mod auth;
 mod guard;
 mod instances;
 mod memory_api;
-mod timeline;
-mod validate;
+pub(crate) mod timeline;
+pub(crate) mod validate;
 
 pub use auth::hash_password;
 pub use guard::{ListenerInfo, ReqCtx};
@@ -31,28 +31,24 @@ pub use guard::{ListenerInfo, ReqCtx};
 pub struct AppState {
     pub store: Arc<Store>,
     pub life: Arc<Lifecycle>,
-    config: RwLock<Arc<Config>>,
-    pub mem_locks: memory::Locks,
+    /// 与宿主接口共用的管理代码（17）。
+    pub ctl: Arc<Control>,
     /// 用户名错误时用来校验的哈希，使两种失败耗时相同。
     dummy_hash: String,
 }
 
 impl AppState {
-    pub fn new(store: Arc<Store>, life: Arc<Lifecycle>, config: Config) -> Arc<Self> {
+    pub fn new(ctl: Arc<Control>) -> Arc<Self> {
         Arc::new(Self {
-            store,
-            life,
-            config: RwLock::new(Arc::new(config)),
-            mem_locks: memory::Locks::default(),
+            store: ctl.store.clone(),
+            life: ctl.life.clone(),
+            ctl,
             dummy_hash: auth::dummy_hash(),
         })
     }
 
     pub fn config(&self) -> Arc<Config> {
-        self.config
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.ctl.config()
     }
 
     /// 重新加载后替换配置。密码哈希变化时删除旧会话。
@@ -62,7 +58,7 @@ impl AppState {
             .credentials
             .as_ref()
             .map(|c| c.fingerprint.clone());
-        *self.config.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(cfg);
+        self.ctl.set_config(cfg);
         let conn = self.store.conn();
         let res = match fp {
             Some(fp) => conn.execute("DELETE FROM admin_sessions WHERE password_fp != ?1", [fp]),
@@ -125,6 +121,19 @@ pub fn router(state: Arc<AppState>) -> Router {
                 .delete(memory_api::delete_entry),
         )
         .route("/audit", get(audit::list))
+        .route("/instances/{id}/manage", put(instances::set_manager))
+        .route(
+            "/instances/{id}/config-revisions",
+            get(instances::revisions),
+        )
+        .route(
+            "/instances/{id}/config-revisions/{rev}/restore",
+            post(instances::restore_revision),
+        )
+        .route("/instances/{id}/unarchive", post(instances::unarchive))
+        .route("/instances/{id}/memory/versions", get(memory_api::versions))
+        .route("/peer-pauses", get(instances::peer_pauses))
+        .route("/peer-pauses/resume", post(instances::resume_peers))
         .fallback(|| async { ApiError::not_found() });
     Router::new()
         .nest("/api", api)

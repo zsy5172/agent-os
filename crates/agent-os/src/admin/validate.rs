@@ -1,6 +1,6 @@
 //! 实例配置的校验。接口只接受已定义的设置（05、16）。
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::ApiError;
 use crate::config::Config;
@@ -10,7 +10,7 @@ pub const MAX_PROMPT: usize = 64 * 1024;
 pub const MAX_ROUTES: usize = 16;
 pub const BACKENDS: &[&str] = &["native"];
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeInput {
     pub base_system: Option<String>,
@@ -73,6 +73,18 @@ pub fn name(s: &str) -> Result<String, ApiError> {
     let t = s.trim();
     if t.is_empty() || t.chars().count() > 64 || t.chars().any(char::is_control) {
         return Err(invalid("name", "显示名须为 1 到 64 个字符，不含控制字符"));
+    }
+    Ok(t.to_string())
+}
+
+/// 实例简介：0 到 500 个字符，不含换行以外的控制字符（17，长度为自定）。
+pub fn description(s: &str) -> Result<String, ApiError> {
+    let t = s.trim();
+    if t.chars().count() > 500 || t.chars().any(|c| c.is_control() && c != '\n') {
+        return Err(invalid(
+            "description",
+            "简介不超过 500 个字符，不含控制字符",
+        ));
     }
     Ok(t.to_string())
 }

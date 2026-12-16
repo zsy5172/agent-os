@@ -60,12 +60,22 @@ pub fn render(row: &TimelineRow) -> String {
             } else {
                 format!("{}@{}", escape(from), escape(source))
             };
+            // 实例间消息的信头取原发送时间，补投的消息也显示原时间（17）。
+            let at = p.get("sent_at").and_then(Value::as_str).unwrap_or(&row.at);
             out.push_str(&format!(
                 "Message from {who} on {} at {} ...\n",
                 escape(source),
-                hhmm(&row.at)
+                hhmm(at)
             ));
             out.push_str(&format!("[id={}]\n", escape(str_of(p, "message_id"))));
+            if let Some(r) = p.get("reply_ref").and_then(Value::as_str) {
+                let label = match str_of(p, "kind") {
+                    "progress" => "progress on",
+                    "ask" => "question on",
+                    _ => "reply to",
+                };
+                out.push_str(&format!("[{label} {}]\n", escape(r)));
+            }
             push_block(&mut out, str_of(p, "body"));
             out.push_str("EOF\n");
         }
@@ -140,10 +150,15 @@ pub fn render(row: &TimelineRow) -> String {
                 out.push_str("]\n");
             }
             "memory.changed" => {
+                let by = p.get("by").and_then(Value::as_str).unwrap_or("admin");
                 out.push_str(&format!(
-                    "[memory changed by admin: {}]\n",
+                    "[memory changed by {}: {}]\n",
+                    escape(by),
                     escape(str_of(p, "path"))
                 ));
+            }
+            "notice" => {
+                out.push_str(&format!("[{}]\n", escape(str_of(p, "text"))));
             }
             "compacted" => {
                 out.push_str(&format!("[{}]\n", escape(str_of(p, "text"))));
@@ -187,6 +202,28 @@ mod tests {
             render(&r),
             "Message from admin@console on console at 09:12 ...\n[id=m42]\n把 /workspace/data 里的 CSV 汇总成日报。\nEOF\n"
         );
+    }
+
+    #[test]
+    fn agent_message_shows_sender_reference_and_sent_time() {
+        let r = row(
+            "message.in",
+            json!({"message_id":"m208","source":"agent","from":"新闻@inst-n4wd8r2vfc6e",
+                   "kind":"reply","reply_ref":"r57","sent_at":"2026-12-15T13:31:00.000Z",
+                   "sender_instance":"inst-n4wd8r2vfc6e","body":"今天共 12 条。"}),
+        );
+        assert_eq!(
+            render(&r),
+            "Message from 新闻@inst-n4wd8r2vfc6e on agent at 13:31 ...\n[id=m208]\n[reply to r57]\n今天共 12 条。\nEOF\n"
+        );
+        let mut p = r.payload.clone();
+        p["kind"] = json!("ask");
+        assert!(render(&row("message.in", p)).contains("[question on r57]\n"));
+        let n = row(
+            "system",
+            json!({"kind":"notice","text":"admin right granted"}),
+        );
+        assert_eq!(render(&n), "[admin right granted]\n");
     }
 
     #[test]
