@@ -181,8 +181,9 @@ mod tests {
             let mut h = tar::Header::new_gnu();
             h.set_size(3);
             h.set_mode(0o644);
-            h.set_uid(0);
-            h.set_gid(0);
+            // 解包保留属主；用当前用户，非 root 运行测试（如 CI）时也能设置。
+            h.set_uid(rustix::process::geteuid().as_raw().into());
+            h.set_gid(rustix::process::getegid().as_raw().into());
             h.set_mtime(0);
             h.set_cksum();
             b.append_data(&mut h, "etc/os-release", &b"x=1"[..])
