@@ -33,6 +33,8 @@ pub struct Link {
     state: watch::Sender<bool>,
     stopping: AtomicBool,
     alive: AtomicBool,
+    /// 最近一次握手被拒绝的原因。
+    refused: Mutex<Option<String>>,
 }
 
 impl Link {
@@ -48,7 +50,20 @@ impl Link {
             state: watch::channel(false).0,
             stopping: AtomicBool::new(false),
             alive: AtomicBool::new(true),
+            refused: Mutex::new(None),
         })
+    }
+
+    /// daemon 拒绝握手时的原因，含双方支持的协议范围。
+    pub fn refused(&self) -> Option<String> {
+        self.refused
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn is_connected(&self) -> bool {
+        *self.state.borrow()
     }
 
     pub fn is_alive(&self) -> bool {
@@ -285,10 +300,13 @@ async fn session(
             ..
         }))) if epoch == link.epoch => {}
         Ok(Ok(Some(Frame {
-            msg: Msg::HelloErr { reason, .. },
+            msg: Msg::HelloErr { reason, min, max },
             ..
         }))) => {
             tracing::warn!(instance = %link.instance, "握手被拒绝：{reason}");
+            *link.refused.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!(
+                "{reason}（daemon {min}–{max}，宿主 {VERSION_MIN}–{VERSION_MAX}）"
+            ));
             let _ = child.kill().await;
             return false;
         }
@@ -299,7 +317,12 @@ async fn session(
     };
     let (tx, mut rx) = mpsc::unbounded_channel::<Frame>();
     *link.out.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx.clone());
+    *link.refused.lock().unwrap_or_else(|e| e.into_inner()) = None;
     link.state.send_replace(true);
+    // 接回时握手未完成而暂停的实例，握手成功后恢复派发。
+    if let Err(e) = store.resume_paused(&link.instance, Some(link.epoch)) {
+        tracing::warn!(instance = %link.instance, "恢复暂停的实例失败：{e}");
+    }
     tracing::info!(instance = %link.instance, epoch = link.epoch, conn = conn_no, "已连接 daemon");
     tokio::spawn(redispatch(link.clone(), store.clone()));
 

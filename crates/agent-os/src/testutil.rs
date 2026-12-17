@@ -120,6 +120,53 @@ impl Fixture {
         conn.execute_batch(&sql).unwrap();
     }
 
+    /// 另建一个实例并设为管理实例，返回它的 ID。
+    pub fn manager(&self) -> String {
+        let inst = self
+            .store
+            .create_instance(NewInstance {
+                name: "boss".into(),
+                description: String::new(),
+                backend: "native".into(),
+                model_connection: "fake".into(),
+                model: "fake-model".into(),
+                prompt: String::new(),
+                auto_memory: false,
+                routes: vec![],
+                runtime: RuntimeSettings {
+                    base_system: "debian-13".into(),
+                    cpu: 1.0,
+                    memory_mb: 512,
+                    pids: 256,
+                    network: Network::Offline,
+                },
+                codex_account: None,
+                codex_prompt: String::new(),
+            })
+            .unwrap();
+        self.store.set_manager(&inst.id, true).unwrap();
+        inst.id
+    }
+
+    /// 发给 `instance` 的系统通知：`(正文, 是否唤醒)`，按顺序。
+    pub fn notices(&self, instance: &str) -> Vec<(String, bool)> {
+        let conn = self.store.conn();
+        let st = conn
+            .prepare(
+                "SELECT body, wake FROM events WHERE instance_id=?1 AND source='system.notice'
+                 ORDER BY seq",
+            )
+            .unwrap();
+        st.query_map([instance], |r| {
+            let body: String = r.get(0)?;
+            let v: Value = serde_json::from_str(&body).unwrap_or_default();
+            Ok((v["text"].as_str().unwrap_or("").to_string(), r.get(1)?))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+    }
+
     pub fn count(&self, sql: &str) -> i64 {
         self.store
             .conn()

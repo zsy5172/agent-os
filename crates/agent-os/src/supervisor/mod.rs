@@ -99,6 +99,9 @@ pub enum DriverError {
     Unavailable(String),
     #[error("{0}")]
     Failed(String),
+    /// 接回的沙箱握手未完成，实例已暂停（runtime.md 暂停）。
+    #[error("{0}")]
+    Paused(String),
 }
 
 #[async_trait]

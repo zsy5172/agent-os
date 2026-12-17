@@ -60,12 +60,17 @@ struct Bound {
     notes: broadcast::Receiver<Notification>,
 }
 
+/// Codex 核对失败造成的暂停，原因以此开头。
+const PAUSE_PREFIX: &str = "Codex 核对失败：";
+
 /// 本轮不能继续的原因。
 enum Hold {
     /// 实例已停止、换代或改回原生后端。
     Stop,
     /// 暂时不能派发，说明原因，稍后再试。
     Wait(String),
+    /// 注册执行环境或核对线程失败：实例暂停，稍后再试（runtime.md 暂停）。
+    Pause(String),
 }
 
 impl From<StoreError> for Hold {
@@ -99,13 +104,12 @@ fn target_of(batch: &TurnBatch) -> Option<(String, String)> {
 
 impl CodexLoop {
     fn current(&self) -> bool {
-        self.store
-            .loop_state(&self.id)
-            .is_ok_and(|s| s.epoch == self.epoch && s.enabled && is_loop_state(&s.state))
-            && self
-                .store
-                .get_instance(&self.id)
-                .is_ok_and(|i| i.backend == "codex")
+        self.store.loop_state(&self.id).is_ok_and(|s| {
+            s.epoch == self.epoch && s.enabled && (is_loop_state(&s.state) || s.state == "paused")
+        }) && self
+            .store
+            .get_instance(&self.id)
+            .is_ok_and(|i| i.backend == "codex")
     }
 
     pub async fn run(self) {
@@ -114,14 +118,40 @@ impl CodexLoop {
         let mut bound: Option<Bound> = None;
         let mut active: Option<Active> = None;
         let mut noted: Option<String> = None;
+        // 实例因 Codex 核对失败而暂停（runtime.md 暂停），可能是服务重启前的上一个循环标的。
+        let mut paused_here = self.store.get_instance(&self.id).is_ok_and(|i| {
+            i.state == "paused"
+                && i.last_error
+                    .as_deref()
+                    .is_some_and(|e| e.starts_with(PAUSE_PREFIX))
+        });
         loop {
             if !self.current() {
                 break;
             }
             match self.prepare(&mut bound, &mut active).await {
-                Ok(()) => noted = None,
+                Ok(()) => {
+                    noted = None;
+                    // 绑定成功说明执行环境已注册，握手也已完成，任何暂停都可以解除。
+                    paused_here = false;
+                    let _ = self.store.resume_paused(&self.id, Some(self.epoch));
+                }
                 Err(Hold::Stop) => break,
-                Err(Hold::Wait(why)) => {
+                Err(hold @ (Hold::Wait(_) | Hold::Pause(_))) => {
+                    let (why, pause) = match hold {
+                        Hold::Pause(w) => (w, true),
+                        Hold::Wait(w) => (w, false),
+                        Hold::Stop => unreachable!(),
+                    };
+                    if pause {
+                        paused_here |= self
+                            .store
+                            .pause_loop(&self.id, self.epoch, &why)
+                            .unwrap_or(false);
+                    } else if std::mem::take(&mut paused_here) {
+                        // 本循环造成的暂停已不是现在的原因，改回等待。
+                        let _ = self.store.resume_paused(&self.id, Some(self.epoch));
+                    }
                     if noted.as_deref() != Some(why.as_str()) {
                         tracing::warn!(instance = %self.id, "Codex 主后端暂停：{why}");
                         let _ = self.store.record_system(
@@ -187,7 +217,7 @@ impl CodexLoop {
         if self
             .store
             .get_instance(&self.id)
-            .is_ok_and(|i| i.epoch != self.epoch || !i.is_running())
+            .is_ok_and(|i| i.epoch != self.epoch || !i.is_up())
         {
             let _ = self.store.detach_sub_sessions(&self.id);
         }
@@ -357,7 +387,7 @@ impl CodexLoop {
             .await
             .map_err(|e| {
                 let _ = self.store.set_backend_session_status(session.id, "blocked");
-                Hold::Wait(e)
+                Hold::Pause(format!("{PAUSE_PREFIX}{e}"))
             })?;
         let notes = conn.rpc.subscribe();
         let thread = match binding::bind_thread(
@@ -373,7 +403,7 @@ impl CodexLoop {
             Err(BindError::Busy) => session.thread_id.clone().unwrap_or_default(),
             Err(BindError::Failed(e)) => {
                 let _ = self.store.set_backend_session_status(session.id, "blocked");
-                return Err(Hold::Wait(e));
+                return Err(Hold::Pause(format!("{PAUSE_PREFIX}{e}")));
             }
         };
         self.store.bind_backend_session(

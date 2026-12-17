@@ -13,6 +13,7 @@ const V: &str = "0.178.0";
 
 struct T {
     fx: Fixture,
+    sup: Arc<FakeSup>,
     fake: Arc<FakeCodex>,
     hub: Arc<Hub>,
     task: Option<tokio::task::JoinHandle<()>>,
@@ -38,6 +39,11 @@ async fn until(what: &str, mut f: impl FnMut() -> bool) {
 
 /// 账号已登录、实例主后端为 `codex`、循环已启动。
 async fn setup() -> T {
+    setup_with(FakeSup::default()).await
+}
+
+async fn setup_with(sup: FakeSup) -> T {
+    let sup = Arc::new(sup);
     let fx = fixture();
     fx.store
         .create_codex_account("a1", "A", "chatgpt", None, 64000)
@@ -53,7 +59,7 @@ async fn setup() -> T {
     fake.log_in("eric@example.com");
     let hub = Hub::new(
         fx.store.clone(),
-        Arc::new(FakeSup::default()),
+        sup.clone(),
         CodexConfig::default(),
         fake.spawner(),
         Backoff {
@@ -69,6 +75,7 @@ async fn setup() -> T {
     .await;
     let mut t = T {
         fx,
+        sup,
         fake,
         hub,
         task: None,
@@ -393,5 +400,49 @@ async fn runtime_restart_reconciles_without_replay() {
             .unwrap()
             .id,
         session.id
+    );
+}
+
+/// 暂停（runtime.md）：注册执行环境失败时实例进入 `paused` 并唤醒管理 Agent，循环继续
+/// 重试；原因消失后改回 `waiting`，再处理积压的来信。
+#[tokio::test]
+async fn verification_failure_pauses_until_it_succeeds() {
+    let sup = FakeSup::default();
+    *sup.exec_version.lock().unwrap() = Some("codex-cli 0.170.0".into());
+    let t = setup_with(sup).await;
+    let mgr = t.fx.manager();
+    let store = t.fx.store.clone();
+    let id = t.fx.id.clone();
+    until("暂停", || {
+        store.get_instance(&id).unwrap().state == "paused"
+    })
+    .await;
+    let inst = store.get_instance(&id).unwrap();
+    assert!(
+        inst.last_error
+            .as_deref()
+            .unwrap()
+            .starts_with(PAUSE_PREFIX),
+        "{:?}",
+        inst.last_error
+    );
+    let m = t.fx.message("e1", "在吗");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(starts(&t).is_empty(), "paused instance dispatched");
+    assert_eq!(store.get_instance(&id).unwrap().state, "paused");
+
+    *t.sup.exec_version.lock().unwrap() = None;
+    t.fx.message("e2", "现在呢");
+    until("恢复后回复", || !outbox(&t).is_empty()).await;
+    assert_eq!(outbox(&t)[0].0, m.event_seq);
+    let inst = store.get_instance(&id).unwrap();
+    assert!(inst.is_running(), "{}", inst.state);
+    assert_eq!(inst.last_error, None);
+    let notes = t.fx.notices(&mgr);
+    assert!(
+        notes
+            .iter()
+            .any(|(text, wake)| text.contains(" resumed") && !wake),
+        "{notes:?}"
     );
 }

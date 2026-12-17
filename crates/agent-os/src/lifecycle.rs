@@ -86,6 +86,14 @@ impl Lifecycle {
                 if self.alive_and_running(&inst) {
                     return Ok("already_running".into());
                 }
+                // 暂停或故障时沙箱可能仍在：按重启处理，先停止旧沙箱再启动新一代。
+                let inst = if self.sup.is_alive(&inst.id) {
+                    self.store.set_operation_phase(op, "stopping")?;
+                    self.stop(&inst, false).await?;
+                    self.store.get_instance(&inst.id)?
+                } else {
+                    inst
+                };
                 self.store.set_operation_phase(op, "starting")?;
                 let reason = if inst.epoch == 0 {
                     "first_start"
@@ -261,6 +269,8 @@ impl Lifecycle {
                             }
                             continue;
                         }
+                        // 驱动已把实例标为暂停，连接任务继续重试握手。
+                        Err(DriverError::Paused(_)) => continue,
                         Err(e) => {
                             self.store
                                 .set_state(&inst.id, "error", Some(&e.to_string()))?;
@@ -388,6 +398,8 @@ mod tests {
     #[derive(Default)]
     struct FakeLauncher {
         sandboxes: Mutex<HashMap<String, SandboxState>>,
+        /// 设置时 bridge 先输出这个文件里的帧，然后保持打开。
+        frames: Mutex<Option<std::path::PathBuf>>,
     }
 
     #[async_trait]
@@ -402,7 +414,12 @@ mod tests {
             Err(DriverError::Failed("not in this test".into()))
         }
         async fn bridge(&self, _i: &str, _r: &str) -> Result<BridgeIo, DriverError> {
-            Err(DriverError::Unavailable("no bridge".into()))
+            let Some(path) = self.frames.lock().unwrap().clone() else {
+                return Err(DriverError::Unavailable("no bridge".into()));
+            };
+            let mut cmd = tokio::process::Command::new("sh");
+            cmd.arg("-c").arg("cat \"$0\"; exec sleep 60").arg(path);
+            BridgeIo::spawn(cmd)
         }
         async fn state(&self, runsc_id: &str) -> SandboxState {
             self.sandboxes
@@ -473,6 +490,109 @@ mod tests {
         assert_eq!(
             fx.count("SELECT COUNT(*) FROM jobs WHERE instance_id=?1 AND state='running'"),
             0
+        );
+    }
+
+    fn frames_file(
+        dir: &std::path::Path,
+        name: &str,
+        msg: crate::protocol::Msg,
+    ) -> std::path::PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, crate::protocol::Frame::new(msg).encode().unwrap()).unwrap();
+        path
+    }
+
+    /// 暂停（runtime.md）：接回的沙箱拒绝握手时实例进入 `paused`，原因含双方协议
+    /// 范围并唤醒管理 Agent；之后握手成功自动恢复为 `waiting`，写一条不唤醒的事件。
+    #[tokio::test]
+    async fn adopt_refused_handshake_pauses_and_resumes() {
+        use crate::protocol::Msg;
+        let fx = fixture();
+        let mgr = fx.manager();
+        let launcher = Arc::new(FakeLauncher::default());
+        launcher
+            .sandboxes
+            .lock()
+            .unwrap()
+            .insert(fx.runsc_id.clone(), SandboxState::Running);
+        let refuse = Msg::HelloErr {
+            reason: "没有共同的协议版本".into(),
+            min: 9,
+            max: 9,
+        };
+        *launcher.frames.lock().unwrap() = Some(frames_file(fx.dir.path(), "refuse", refuse));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let sup = SandboxSupervisor::new(fx.store.clone(), launcher.clone(), Arc::new(NoApi), tx);
+        let lc = Lifecycle::new(fx.store.clone(), sup.clone(), Duration::from_secs(5));
+        lc.reconcile().await.unwrap();
+
+        let inst = fx.store.get_instance(&fx.id).unwrap();
+        assert_eq!(inst.state, "paused");
+        assert_eq!(inst.epoch, fx.epoch, "paused instance was rebooted");
+        let why = inst.last_error.unwrap();
+        assert!(
+            why.starts_with("没有共同的协议版本（daemon 9–9，宿主 "),
+            "{why}"
+        );
+        assert!(sup.is_alive(&fx.id), "link kept for retries");
+        let notes = fx.notices(&mgr);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0]
+                .0
+                .contains(&format!("{} paused: 没有共同的协议版本", fx.id))
+        );
+        assert!(notes[0].1, "pause wakes the manager");
+
+        // daemon 升级后握手成功。
+        let ok = Msg::HelloOk {
+            version: crate::protocol::VERSION_MAX,
+            epoch: fx.epoch,
+        };
+        *launcher.frames.lock().unwrap() = Some(frames_file(fx.dir.path(), "ok", ok));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while fx.store.get_instance(&fx.id).unwrap().state == "paused" {
+            assert!(tokio::time::Instant::now() < deadline, "never resumed");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let inst = fx.store.get_instance(&fx.id).unwrap();
+        assert_eq!(inst.state, "waiting");
+        assert_eq!(inst.last_error, None);
+        let notes = fx.notices(&mgr);
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[1].0.ends_with(&format!("{} resumed", fx.id)));
+        assert!(!notes[1].1, "resume does not wake");
+    }
+
+    /// 只有循环状态能被模型循环暂停；恢复只认 `paused` 和给定代次。
+    #[tokio::test]
+    async fn pause_and_resume_guards() {
+        let fx = fixture();
+        let _mgr = fx.manager();
+        assert!(!fx.store.resume_paused(&fx.id, None).unwrap(), "not paused");
+        assert!(
+            !fx.store.pause_loop(&fx.id, fx.epoch + 1, "x").unwrap(),
+            "old epoch"
+        );
+        assert!(
+            fx.store
+                .pause_loop(&fx.id, fx.epoch, "Codex 核对失败：x")
+                .unwrap()
+        );
+        assert!(
+            !fx.store.pause_loop(&fx.id, fx.epoch, "y").unwrap(),
+            "already paused"
+        );
+        let inst = fx.store.get_instance(&fx.id).unwrap();
+        assert_eq!(inst.last_error.as_deref(), Some("Codex 核对失败：x"));
+        assert!(inst.is_up() && !inst.is_running());
+        assert!(!fx.store.resume_paused(&fx.id, Some(fx.epoch + 1)).unwrap());
+        assert!(fx.store.resume_paused(&fx.id, Some(fx.epoch)).unwrap());
+        fx.store.set_state(&fx.id, "stopped", None).unwrap();
+        assert!(
+            !fx.store.pause_loop(&fx.id, fx.epoch, "z").unwrap(),
+            "stopped"
         );
     }
 }

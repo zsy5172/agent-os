@@ -15,7 +15,11 @@ use super::conn::{self, Link};
 use super::launcher::{Launcher, SandboxState};
 use super::{BootInfo, DriverError, HostApi, StartRequest, Stats, SupEvent, Supervisor};
 
-const READY_TIMEOUT: Duration = Duration::from_secs(30);
+const READY_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_secs(4)
+} else {
+    Duration::from_secs(30)
+};
 
 pub struct SandboxSupervisor {
     store: Arc<Store>,
@@ -273,10 +277,17 @@ impl Supervisor for SandboxSupervisor {
         };
         let link = self.attach(instance, epoch, runsc_id, launched.lan_address);
         if !link.connected(READY_TIMEOUT).await {
-            // 业务服务可能仍在运行。保留连接任务和停机入口，避免并发启动第二个沙箱。
-            return Err(DriverError::Unavailable(
-                "沙箱未完成握手，已暂停派发。请检查 agent.service 和协议版本".into(),
-            ));
+            // 业务服务可能仍在运行。保留连接任务和停机入口，避免并发启动第二个沙箱；
+            // 实例暂停，连接任务之后握手成功时恢复（runtime.md 暂停）。
+            let why = link.refused().unwrap_or_else(|| "沙箱未完成握手".into());
+            self.store
+                .set_state(instance, "paused", Some(&why))
+                .map_err(|e| DriverError::Failed(e.to_string()))?;
+            // 握手可能恰好在上面两步之间完成。
+            if link.is_connected() {
+                let _ = self.store.resume_paused(instance, Some(epoch));
+            }
+            return Err(DriverError::Paused(why));
         }
         tracing::info!(instance, epoch, "已接回运行中的沙箱");
         Ok(true)

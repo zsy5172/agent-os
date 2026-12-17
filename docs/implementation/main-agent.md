@@ -203,12 +203,14 @@ EOF
 | 事件 | 唤醒 | 文本 |
 | --- | --- | --- |
 | 其他实例进入 `error`（包括反复故障后停止自动恢复） | 是 | `[instance 新闻 inst-… error: …]` |
+| 其他实例进入 `paused`（[暂停](runtime.md#暂停)） | 是 | `[instance 新闻 inst-… paused: …]` |
+| 其他实例从 `paused` 恢复 | 否 | `[instance 新闻 inst-… resumed]` |
 | 实例间消息被暂停 | 是 | 见上文 |
 | 其他实例自动恢复 | 否 | `[instance 新闻 inst-… recovered: init_crash]` |
 | 网页管理员新建、修改、启停、重建、归档、恢复归档 | 否 | `[admin started instance 新闻 inst-…]` 等 |
 | 管理权授予或收回 | 否 | 写给获得或失去管理权的实例：`[admin right granted]`、`[admin right revoked]` |
 
-代码里没有 `paused` 实例状态（16 的界面状态尚未实现），所以只覆盖 `error`。事件只写给当前的管理实例，不写给事件涉及的实例本身。管理 Agent 自己的 `agent admin` 操作不产生通知。
+事件只写给当前的管理实例，不写给事件涉及的实例本身。管理 Agent 自己的 `agent admin` 操作不产生通知。
 
 管理实例的系统提示词在末尾附加提案中的四行说明（`prompt::MANAGER_NOTE`），预览可见，收回管理权后下一次请求就不再附加。
 
@@ -314,4 +316,3 @@ x86_64 Linux 容器，Rust 1.97.0。集成测试用 `driver = "sim"` 在临时�
 - 以 76 退出的情形（bridge 在请求发出后中断）没有在测试里真实切断连接，用“同一个键重试”等价验证宿主侧只执行一次。
 - 自动恢复（`recovered`）的系统事件已写入代码，A52 的测试没有制造真实的反复故障来触发它。
 - 仓库没有管理页前端，管理页新增内容只有后端接口。
-- 代码里没有 `paused` 实例状态，管理 Agent 只会收到 `error` 的唤醒事件。

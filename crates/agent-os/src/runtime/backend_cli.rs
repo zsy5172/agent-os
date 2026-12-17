@@ -470,7 +470,7 @@ impl Subs {
             return Step::Done;
         };
         // 主循环换代时可能先把会话标为 `detached`，进行中的回合同样要中断。
-        if s.status == "detached" || inst.epoch != s.epoch || !inst.is_running() {
+        if s.status == "detached" || inst.epoch != s.epoch || !inst.is_up() {
             // 换代或停机：中断进行中的回合，会话脱离，等 `resume`。
             if let Some(b) = bound.as_ref()
                 && let Ok(Some(r)) = self.active(&s).map_err(|_| ())

@@ -122,7 +122,12 @@ impl Manager {
         loops.retain(|_, (_, _, h)| !h.is_finished());
         let codex = self.codex.read().unwrap_or_else(|e| e.into_inner()).clone();
         for inst in list {
-            if !inst.enabled || !is_loop_state(&inst.state) || !self.sup.is_alive(&inst.id) {
+            // Codex 主后端循环在暂停期间继续重试核对（runtime.md 暂停）。
+            let paused_codex = inst.state == "paused" && inst.backend == "codex";
+            if !inst.enabled
+                || !(is_loop_state(&inst.state) || paused_codex)
+                || !self.sup.is_alive(&inst.id)
+            {
                 continue;
             }
             if loops

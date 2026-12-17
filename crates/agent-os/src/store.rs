@@ -117,6 +117,11 @@ impl Instance {
     pub fn is_running(&self) -> bool {
         matches!(self.state.as_str(), "waiting" | "thinking" | "executing")
     }
+
+    /// 运行中或暂停：沙箱和本代仍在，只是暂不派发（runtime.md 暂停）。
+    pub fn is_up(&self) -> bool {
+        self.is_running() || self.state == "paused"
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -466,7 +471,7 @@ impl Store {
     pub fn set_state(&self, id: &str, state: &str, last_error: Option<&str>) -> Result<()> {
         let before: Option<(String, String)> = {
             let conn = self.conn();
-            let before = if state == "error" {
+            let before = if matches!(state, "error" | "paused") {
                 conn.query_row("SELECT state, name FROM instances WHERE id=?1", [id], |r| {
                     Ok((r.get(0)?, r.get(1)?))
                 })
@@ -483,17 +488,71 @@ impl Store {
         self.notify(Notice::State {
             instance: id.into(),
         });
-        // 其他实例进入 error 时唤醒管理 Agent（17）。
+        // 其他实例进入 error 或 paused 时唤醒管理 Agent（17、runtime.md 暂停）。
         if let Some((prev, name)) = before
-            && prev != "error"
+            && prev != state
         {
-            self.manager_notice(
-                Some(id),
-                &format!("instance {name} {id} error: {}", last_error.unwrap_or("")),
-                true,
-            );
+            self.state_notice(id, &name, state, last_error.unwrap_or(""));
         }
         Ok(())
+    }
+
+    fn state_notice(&self, id: &str, name: &str, state: &str, why: &str) {
+        self.manager_notice(
+            Some(id),
+            &format!("instance {name} {id} {state}: {why}"),
+            true,
+        );
+    }
+
+    /// 模型循环发现本代不能派发时暂停实例（runtime.md 暂停）。只从运行中的循环状态
+    /// 进入，不覆盖握手暂停等其他原因。返回是否改变了状态。
+    pub fn pause_loop(&self, id: &str, epoch: i64, why: &str) -> Result<bool> {
+        let name: Option<String> = {
+            let conn = self.conn();
+            let n = conn.execute(
+                "UPDATE instances SET state='paused', last_error=?3, updated_at=?4
+                 WHERE id=?1 AND epoch=?2 AND enabled=1 AND state IN ('waiting','thinking','executing')",
+                params![id, epoch, why, now()],
+            )?;
+            if n == 0 {
+                return Ok(false);
+            }
+            conn.query_row("SELECT name FROM instances WHERE id=?1", [id], |r| r.get(0))
+                .optional()?
+        };
+        self.notify(Notice::State {
+            instance: id.into(),
+        });
+        self.state_notice(id, name.as_deref().unwrap_or(""), "paused", why);
+        Ok(true)
+    }
+
+    /// 暂停的原因消失：改回 `waiting` 并清除最近错误，写一条不唤醒的系统事件。
+    /// `epoch` 给出时只恢复这一代。返回是否改变了状态。
+    pub fn resume_paused(&self, id: &str, epoch: Option<i64>) -> Result<bool> {
+        let name: Option<String> = {
+            let conn = self.conn();
+            let n = conn.execute(
+                "UPDATE instances SET state='waiting', last_error=NULL, updated_at=?3
+                 WHERE id=?1 AND state='paused' AND enabled=1 AND (?2 < 0 OR epoch=?2)",
+                params![id, epoch.unwrap_or(-1), now()],
+            )?;
+            if n == 0 {
+                return Ok(false);
+            }
+            conn.query_row("SELECT name FROM instances WHERE id=?1", [id], |r| r.get(0))
+                .optional()?
+        };
+        self.notify(Notice::State {
+            instance: id.into(),
+        });
+        self.manager_notice(
+            Some(id),
+            &format!("instance {} {id} resumed", name.unwrap_or_default()),
+            false,
+        );
+        Ok(true)
     }
 
     pub fn clear_error(&self, id: &str) -> Result<()> {
