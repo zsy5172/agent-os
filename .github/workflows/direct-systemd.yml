@@ -47,17 +47,20 @@ jobs:
           mkdir -p "$dir/tools/bin"
           install target/debug/agent "$dir/tools/bin"
           install "$(command -v bash-static)" "$dir/tools/bin/bash"
+      - name: Test host and process launcher
+        if: matrix.os == 'ubuntu-24.04'
+        env:
+          CARGO_PROFILE_DEV_DEBUG: 0
+        run: cargo test --locked
       - name: Run real supervisor, bridge, model loop and daemon crash recovery
         run: |
           set -eu
           dir="$RUNNER_TEMP/direct"
           if ! test -x /usr/lib/cni/bridge; then
-            plugin=$(dpkg -L containernetworking-plugins | grep '/bridge target/debug/deps -name 'a45_runsc-*' -executable -type f | head -1)
-          sudo env RUST_LOG=info AGENT_OS_TEST_RUNSC="$dir" AGENT_OS_TEST_RUNSC_BIN="$dir/runsc" timeout 210 "$test_bin" --nocapture
- | head -1)
+            plugin=$(dpkg -L containernetworking-plugins | grep '/bridge$' | head -1)
             sudo install -d /usr/lib/cni
             sudo ln -sf "$plugin" /usr/lib/cni/bridge
             sudo ln -sf "$(dirname "$plugin")/host-local" /usr/lib/cni/host-local
           fi
           test_bin=$(find target/debug/deps -name 'a45_runsc-*' -executable -type f | head -1)
-          sudo env AGENT_OS_TEST_RUNSC="$dir" AGENT_OS_TEST_RUNSC_BIN="$dir/runsc" timeout 210 "$test_bin" --nocapture
+          sudo env RUST_LOG=info AGENT_OS_TEST_RUNSC="$dir" AGENT_OS_TEST_RUNSC_BIN="$dir/runsc" timeout 210 "$test_bin" --nocapture
