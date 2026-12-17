@@ -15,9 +15,8 @@ Message from operator@gateway on inbox at 09:00 ...
 [id=m17]
 汇总工作区里的样本。
 EOF
-root@device:/workspace# agent job start -- ./summarize
-[job j4 started]
-root@device:/workspace# agent wait
+root@device:/workspace# ./summarize
+[moved to background as job j4: 有新来信]
 Message from operator@gateway on inbox at 09:01 ...
 [id=m18]
 先告诉我还有多少文件。
@@ -42,8 +41,8 @@ root@device:/workspace# agent wait
 - **等待中**。网关消息、其他实例的消息、定时器、作业结束或需要处理的系统事件先落盘，再唤醒模型。没有事件时不轮询模型。
 - **生成中**。用户新要求可以取消当前生成，递增本实例的决策代号（见 [04](04-state-and-replay.md)），基于上一次已提交的输入追加新消息。旧代号的迟到结果只能记为已取消。脚本进入已派发状态后按下一条处理。本条和下一条的用户来信指 `console` 和网关入口的来信，其他实例的来信不打断，见 [17](17-main-agent.md)。
 - **执行中**。只有用户来信和前台软超时（首版建议 120 秒）会打断前台脚本。作业结束、定时器、其他实例的来信等事件排队，等脚本结束或被打断时一起交付。脚本运行不足宽限期（首版建议 10 秒）时，来信先等宽限期满。打断时保留脚本进程，把它转为后台作业，切下当前输出游标，报告作业 ID、已有输出和打断原因，在单一前台决策序列中继续。新脚本拥有自己的 Bash，用户来信不会成为原作业的 stdin。
-- **完成与来信同时发生**。以事件入库序号排序，一次取出同一批次。无论先后，每个事件都能按序号查到。长作业的每一行输出不单独触发推理。顶层 Bash 退出后，迟到的输出只推进原作业的输出游标，不能生成第二次完成事件。
-- **停启或重置**。来信按原顺序保留。新一代就绪后，下一次请求包含本次 `system.booted` 通知、启动脚本结果、上一代未完成作业的处理结果和积压来信。启动原因见 [14](14-sandboxes.md)。
+- **完成与来信同时发生**。以事件入库序号排序，一次取出同一批次。无论先后，每个事件都能按序号查到。长作业的每一行输出不单独触发推理。顶层 Bash 退出即作业结束。之后后台进程的输出不保存，也不产生第二次完成事件，见 [01](01-shell-protocol.md#前台什么时候结束)。
+- **停启或重置**。来信按原顺序保留。新一代就绪后，下一次请求包含本次 `system.booted` 通知、上一代未完成作业的处理结果和积压来信。启动原因见 [14](14-sandboxes.md)。
 - **管理服务重启中**。脚本和作业由实例内的 daemon 继续运行。重连后按游标补读输出和终态，缺失块标出起止序号。输出缺失不改变已知退出状态。
 
 ## 实例与路由
@@ -60,17 +59,15 @@ root@device:/workspace# agent wait
 | `agent peers`、`agent send ID` | 列出其他实例；从 stdin 读取文本发给指定实例，返回出站回执 ID，见 [17](17-main-agent.md) |
 | `agent ask --to ID` | 提交问题并返回关联 ID。需要暂停时再调用等待 |
 | `agent wait` | 请求本次脚本结束后暂停，若有待处理事件立即返回调度 |
-| `agent job start -- PROGRAM ARG...` | 创建后台作业，直接传 argv，返回 job ID |
-| `agent job list`、`agent job read ID --after N` | 查状态和增量输出，游标为该作业的输出块序号 |
-| `agent job start --pty -- PROGRAM`、`agent job input ID` | 扩展能力。申请交互终端，从 stdin 显式写入目标。PTY 输出为合并流 |
-| `agent job cancel ID` | 停止本机的一次性作业。重复取消返回当前状态 |
+| `agent job list`、`agent job read ID --after N` | 查看转到后台的脚本的状态和增量输出，游标为该作业的输出块序号 |
+| `agent job cancel ID` | 停止作业的进程组。重复取消返回当前状态 |
 | `agent schedule add --at TIME --message TEXT` | 按带时区的时间创建一次唤醒，将文本作为事件交付 |
 | `agent schedule add --cron EXPR --tz ZONE --message TEXT` | 创建周期唤醒。停机期间错过的时刻，开机后只补发最近一次，事件注明原定时刻和跳过次数 |
 | `agent schedule list`、`agent schedule remove ID` | 查看和删除计划 |
 | `agent reset` | 请求重置本机，无参数。先保存请求，当前脚本应在此结束。重建后由启动事件报告结果 |
 | `agent admin …` | 只在管理实例中可用，管理其他实例，见 [17](17-main-agent.md) |
 
-CLI 只连接本机 daemon。管理服务离线时，本机作业仍可启动、查询或取消，查看输出时仅能读取本机暂存部分。读取历史、回信、等待和重置需要宿主确认。连接中断时区分请求未发出和结果未知，见 [03](03-rust-runtime.md)。
+CLI 只连接本机 daemon。管理服务离线时，作业仍可查询或取消，查看输出时仅能读取本机暂存部分。读取历史、回信、等待和重置需要宿主确认。连接中断时区分请求未发出和结果未知，见 [03](03-rust-runtime.md)。
 
 `agent wait` 通过 IPC 提交等待意向，CLI 随即退出。Runtime 收到顶层 Bash 的退出状态即可决定是否休眠，无需等待继承管道的后台程序。等待检查和消费游标写入使用同一事务，提交后再读一次高水位，避免丢失检查与休眠之间到达的消息。请求等待且退出码为 0 时，脚本输出只追加进终端记录，不触发推理，下次被事件唤醒时和事件一起显示。退出码非 0 或被信号终止时立即交付观察，不进入等待。
 

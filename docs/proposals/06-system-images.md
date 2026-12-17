@@ -21,7 +21,7 @@ status_reviewed: 2026-12-17
 
 ## 一个基础系统，三类目录
 
-Debian 13 镜像包含 systemd、D-Bus、Bash、apt、证书、Git 和 Python。PID 1 是 `/sbin/init`，`agent.service` 随系统启动。宿主只从可信归档建立系统目录，使用固定 OCI 模板和 [05](05-root-and-gateway.md) 的能力集。
+Debian 13 镜像包含 systemd、D-Bus、Bash、apt、证书、Git 和 Python。PID 1 是 `/sbin/init`，`agent.service` 随系统启动，它退出时实例关机，见 [03](03-rust-runtime.md)。宿主只从可信归档建立系统目录，使用固定 OCI 模板和 [05](05-root-and-gateway.md) 的能力集。
 
 | 目录 | 创建与保留 |
 | --- | --- |
@@ -33,13 +33,11 @@ Debian 13 镜像包含 systemd、D-Bus、Bash、apt、证书、Git 和 Python。
 
 OCI 模板为 `/run` 和 `/tmp` 分别挂载实例私有的 tmpfs，根目录权限分别为 `0755` 和 `1777`。两者随每次新启动清空，Runtime 重连时保留。控制 socket、PID 文件和临时输出不进入系统归档或工作区备份。
 
-## 存储与启动脚本
+## 存储与服务
 
 和普通电脑一样，程序直接使用文件系统的可用空间。宿主不按实例分配磁盘额度，也不轮询目录大小来暂停任务。共享磁盘写满可能影响其他实例。程序收到真实写入错误，宿主无法提交记录时按 [04](04-state-and-replay.md) 处理。实例目录的挂载要求见 [05](05-root-and-gateway.md)。
 
-保留可选的 `/workspace/.agent/boot`，用于重建后恢复依赖等一次性准备。每代启动先在私有 `/run` 占位。脚本可执行且管理员没有跳过时运行一次，输出和退出码按作业记录。重连或重启 daemon 不再执行。
-
-常驻程序由 systemd 管理，用 `systemctl enable --now <服务>` 设置开机启动。普通停启保留自定义 unit 和软件包，重建会清除系统目录。需要恢复的 unit 源文件和安装步骤保存在工作区。
+程序在后台运行还是作为服务运行，由 Agent 用普通 Linux 工具自己决定，宿主不提供专门机制，也不运行工作区里的启动脚本。停启保留系统目录，已启用的 unit 随系统启动。重建会清除系统目录，自定义 unit、软件包和 `/root` 一并消失。需要恢复的内容保存在工作区，Agent 收到 `system.booted` 后自行恢复。
 
 ## 联网和资源
 

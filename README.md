@@ -128,7 +128,6 @@ Not built yet, according to the docs:
 
 - Web admin console (the backend API exists; the front end doesn't)
 - Third-party agent backends such as Codex ([proposal 13](docs/proposals/13-agent-backends.md), implementation in progress)
-- Interactive terminal jobs (`--pty`, `agent job input`)
 - Packaging, install and update ([proposal 09](docs/proposals/09-build-and-release.md))
 - Run the x86_64 and ARM64 `runsc` tests in regular CI and test the Anthropic adapter against a real endpoint
 

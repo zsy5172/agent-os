@@ -128,7 +128,6 @@ Agent OS 以文档驱动开发：设计写成提案，已实现的行为另行�
 
 - 管理页面（后端接口已有，前端还没有）
 - Codex 等第三方 Agent 后端（[13 号提案](docs/proposals/13-agent-backends.md)，实现进行中）
-- 交互终端作业（`--pty`、`agent job input`）
 - 打包、安装与更新（[09 号提案](docs/proposals/09-build-and-release.md)）
 - 将 x86_64 和 ARM64 的 `runsc` 测试纳入常规 CI，用真实接口测试 `anthropic` 适配器
 

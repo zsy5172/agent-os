@@ -29,7 +29,7 @@ status_reviewed: 2026-12-17
 
 管理实例里的任何 root 程序都能调用 `agent admin`，包括它安装的软件和运行的服务，所以这个实例应视为整个系统中信任级别最高的实例。如果它在局域网地址上提供的服务会调用 `agent admin`，就等于把管理权交给能访问该服务的所有实例。这一点由管理员和管理 Agent 自己把握，Runtime 不为管理实例另加网络限制。
 
-把已有实例升为管理实例，等于同时信任它已安装的程序、记忆和启动脚本。管理页在开关旁提示这一点，需要时可以新建一个干净的实例再授予。
+把已有实例升为管理实例，等于同时信任它已安装的程序、服务和记忆。管理页在开关旁提示这一点，需要时可以新建一个干净的实例再授予。
 
 ## 能做什么
 
@@ -71,7 +71,7 @@ status_reviewed: 2026-12-17
 | `agent admin config get ID`、`agent admin config set ID --rev N [选项…]` | 读取和修改配置。运行设置按 [14](14-sandboxes.md) 存为待应用 |
 | `agent admin prompt get ID`、`agent admin prompt set ID --rev N < FILE`、`agent admin prompt preview ID` | 系统提示词 |
 | `agent admin start ID`、`agent admin stop ID`、`agent admin restart ID` | 启停 |
-| `agent admin reset ID --confirm ID [--skip-boot]` | 重建系统，原因 `admin_reset` |
+| `agent admin reset ID --confirm ID` | 重建系统，原因 `admin_reset` |
 | `agent admin archive ID --confirm ID` | 归档 |
 | `agent admin operation OP`、`agent admin operation --key KEY` | 查询操作进度和结果 |
 | `agent admin history ID [--after N \| --last N]` | 会话记录。按 `agent history` 的格式渲染，另外显示该实例发出的回复和消息，包括自动回复 |
@@ -178,7 +178,7 @@ EOF
 | 管理员在网页上新建、修改、启停、重建或归档实例 | 否 |
 | 管理权授予或收回 | 否 |
 
-事件显示为一行，例如 `[instance 新闻 inst-n4wd8r2vfc6e paused: 启动脚本连续失败 3 次]`。
+事件显示为一行，例如 `[instance 新闻 inst-n4wd8r2vfc6e error: 沙箱在 30 分钟内意外退出 6 次，已停止自动恢复]`。
 
 实例拥有管理权时，宿主在它的系统提示词末尾附加以下说明，位置与 [15](15-memory.md) 的记忆说明相同，预览下一次请求时可见。
 
