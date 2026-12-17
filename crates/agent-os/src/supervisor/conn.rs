@@ -247,6 +247,9 @@ pub async fn run(
             });
             break;
         }
+        if backoff > Duration::from_secs(1) {
+            launcher.ensure_daemon(&link.runsc_id).await;
+        }
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(BACKOFF_MAX);
     }

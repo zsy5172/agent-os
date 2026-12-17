@@ -159,7 +159,11 @@ async fn runsc_sandbox_runs_model_scripts() {
     exec("kill -KILL $(systemctl show agent -p MainPID --value)");
     *fake.before.lock().unwrap() = String::new();
     eventually_for(Duration::from_secs(30), || async {
-        timeline(&c, &id).await.to_string().contains("unknown")
+        timeline(&c, &id).await["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["type"] == "observation" && item["signal"] == "unknown")
     })
     .await;
     exec(
@@ -170,7 +174,11 @@ async fn runsc_sandbox_runs_model_scripts() {
         "once\n"
     );
     let same = c.get(&format!("/api/instances/{id}")).await.body;
-    assert_eq!(same["epoch"], inst["epoch"]);
+    assert_eq!(same["last_boot"]["boot"]["epoch"].as_i64(), Some(1));
+    exec(
+        "mkdir -p /workspace/.agent; printf '#!/bin/bash\necho boot >> /workspace/boots\n' > /workspace/.agent/boot; chmod +x /workspace/.agent/boot",
+    );
+
     // 驱动报告资源用量。
     eventually_for(Duration::from_secs(15), || async {
         let st = &c.get(&format!("/api/instances/{id}")).await.body["stats"];
@@ -192,6 +200,12 @@ async fn runsc_sandbox_runs_model_scripts() {
         "{inst}"
     );
     assert!(ws.join("dmesg.txt").exists());
+    exec("systemctl restart agent.service; systemctl is-active agent.service");
+    eventually_for(Duration::from_secs(10), || async {
+        exec("if agent version 2>/dev/null; then echo ready; fi").contains("ready")
+    })
+    .await;
+    assert_eq!(std::fs::read_to_string(ws.join("boots")).unwrap(), "boot\n");
 
     // 收尾：强制停止并归档，释放沙箱和网络。
     let op = c

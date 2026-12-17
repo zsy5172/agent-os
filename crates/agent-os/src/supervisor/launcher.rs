@@ -57,11 +57,13 @@ pub trait Launcher: Send + Sync {
     fn name(&self) -> &'static str;
     /// 宿主检查失败的说明。`Some` 时驱动不可用。
     fn problem(&self) -> Option<String>;
-    /// 准备目录、网络与 bundle 并启动沙箱，返回后 daemon 已在运行。
+    /// 准备目录、网络与 bundle 并启动沙箱，返回后仍需等待 daemon 握手。
     async fn launch(&self, req: &StartRequest) -> Result<Launched, DriverError>;
     /// 打开一条到 daemon 的 bridge。
     async fn bridge(&self, instance: &str, runsc_id: &str) -> Result<BridgeIo, DriverError>;
     async fn state(&self, runsc_id: &str) -> SandboxState;
+    /// 连续无法握手时，请实例自己的服务管理器启动 daemon。
+    async fn ensure_daemon(&self, _runsc_id: &str) {}
     /// 请求正常关机或强制终止沙箱。
     async fn kill(&self, runsc_id: &str, force: bool) -> Result<(), DriverError>;
     /// 删除已停止的沙箱并清理本代网络。

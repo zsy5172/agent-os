@@ -7,7 +7,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -123,6 +123,23 @@ impl RunscLauncher {
             .stderr(Stdio::piped())
             .output()
             .await
+    }
+
+    // 命令在实例内运行。只读取退出码，实例输出不能占满宿主内存或拖住停机。
+    async fn systemctl(&self, id: &str, args: &[&str]) -> Result<(), DriverError> {
+        let mut cmd = self.base();
+        cmd.args(["exec", id, "/usr/bin/systemctl", "--no-block"])
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let status = tokio::time::timeout(Duration::from_secs(5), cmd.status())
+            .await
+            .map_err(|_| DriverError::Timeout)?
+            .map_err(fail)?;
+        if !status.success() && self.state(id).await == SandboxState::Running {
+            return Err(fail(format!("实例内 systemctl 失败：{status}")));
+        }
+        Ok(())
     }
 
     async fn state_json(&self, runsc_id: &str) -> Option<Value> {
@@ -255,15 +272,8 @@ impl Launcher for RunscLauncher {
     }
 
     async fn bridge(&self, _instance: &str, runsc_id: &str) -> Result<BridgeIo, DriverError> {
-        let mut c = Command::new(&self.runsc);
-        c.arg("--root")
-            .arg(self.data_dir.join("runsc"))
-            .args([
-                "--platform=systrap",
-                "--overlay2=none",
-                "--in-sandbox-cgroup=v2",
-            ])
-            .arg("exec")
+        let mut c = self.base();
+        c.arg("exec")
             .arg(runsc_id)
             .arg(format!("{TOOLS_MOUNT}/bin/agent"))
             .arg("bridge");
@@ -280,21 +290,19 @@ impl Launcher for RunscLauncher {
         }
     }
 
+    async fn ensure_daemon(&self, runsc_id: &str) {
+        let _ = self.systemctl(runsc_id, &["start", "agent.service"]).await;
+    }
+
     async fn kill(&self, runsc_id: &str, force: bool) -> Result<(), DriverError> {
         // systemd 把 TERM 解释为重新执行自身。正常停机走实例内关机事务。
-        let o = if force {
-            self.output(&["kill", runsc_id, "KILL"]).await
-        } else {
-            self.output(&[
-                "exec",
-                runsc_id,
-                "/usr/bin/systemctl",
-                "--no-block",
-                "poweroff",
-            ])
-            .await
+        if !force {
+            return self.systemctl(runsc_id, &["poweroff"]).await;
         }
-        .map_err(fail)?;
+        let o = self
+            .output(&["kill", runsc_id, "KILL"])
+            .await
+            .map_err(fail)?;
         if !o.status.success() && self.state(runsc_id).await == SandboxState::Running {
             return Err(fail(format!(
                 "停止沙箱失败：{}",

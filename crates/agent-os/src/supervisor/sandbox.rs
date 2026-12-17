@@ -283,35 +283,26 @@ impl Supervisor for SandboxSupervisor {
         link.query(job).await
     }
 
-    async fn adopt(&self, instance: &str, epoch: i64, runsc_id: &str) -> bool {
-        if self.launcher.problem().is_some() {
-            return false;
+    async fn adopt(&self, instance: &str, epoch: i64, runsc_id: &str) -> Result<bool, DriverError> {
+        if let Some(problem) = self.launcher.problem() {
+            return Err(DriverError::Unavailable(problem));
         }
-        match self.launcher.adopt(instance, runsc_id).await {
-            None => {
-                // 不在运行或与记录不符：确保旧沙箱被清理，再由生命周期重新启动。
-                if self.launcher.state(runsc_id).await == SandboxState::Running {
-                    let _ = self.launcher.kill(runsc_id, true).await;
-                    self.wait_stopped(runsc_id, Duration::from_secs(10)).await;
-                }
-                self.launcher.destroy(instance, runsc_id).await;
-                false
+        let Some(launched) = self.launcher.adopt(instance, runsc_id).await else {
+            if self.launcher.state(runsc_id).await == SandboxState::Running {
+                return Err(DriverError::Failed("运行中的沙箱与本地记录不符".into()));
             }
-            Some(launched) => {
-                let link = self.attach(instance, epoch, runsc_id, launched.lan_address);
-                if link.connected(READY_TIMEOUT).await.is_some() {
-                    tracing::info!(instance, epoch, "已接回运行中的沙箱");
-                    true
-                } else {
-                    link.begin_stop();
-                    let _ = self.launcher.kill(runsc_id, true).await;
-                    self.wait_stopped(runsc_id, Duration::from_secs(10)).await;
-                    self.launcher.destroy(instance, runsc_id).await;
-                    self.detach(instance, &link);
-                    false
-                }
-            }
+            self.launcher.destroy(instance, runsc_id).await;
+            return Ok(false);
+        };
+        let link = self.attach(instance, epoch, runsc_id, launched.lan_address);
+        if link.connected(READY_TIMEOUT).await.is_none() {
+            // 业务服务可能仍在运行。保留连接任务和停机入口，避免并发启动第二个沙箱。
+            return Err(DriverError::Unavailable(
+                "沙箱未完成握手，已暂停派发。请检查 agent.service 和协议版本".into(),
+            ));
         }
+        tracing::info!(instance, epoch, "已接回运行中的沙箱");
+        Ok(true)
     }
 
     fn tracks_boot_id(&self) -> bool {

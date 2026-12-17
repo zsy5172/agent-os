@@ -108,6 +108,8 @@ pub fn render(row: &TimelineRow) -> String {
                 ));
             } else if let Some(code) = p.get("exit").and_then(Value::as_i64) {
                 out.push_str(&format!("[exit {code}]\n"));
+            } else if p["signal"] == "unknown" {
+                out.push_str("[result unknown: check effects before retrying]\n");
             } else if let Some(sig) = p.get("signal").and_then(Value::as_str) {
                 out.push_str(&format!("[killed by {}]\n", escape(sig)));
             }
@@ -128,6 +130,8 @@ pub fn render(row: &TimelineRow) -> String {
                 "done" => {
                     if let Some(code) = p.get("exit").and_then(Value::as_i64) {
                         out.push_str(&format!("[job {job} done, exit {code}]\n"));
+                    } else if p["signal"] == "unknown" {
+                        out.push_str(&format!("[job {job} result unknown]\n"));
                     } else if let Some(sig) = p.get("signal").and_then(Value::as_str) {
                         out.push_str(&format!("[job {job} done, killed by {}]\n", escape(sig)));
                     } else {

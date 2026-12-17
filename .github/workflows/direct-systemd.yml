@@ -44,9 +44,9 @@ jobs:
           dir="$RUNNER_TEMP/direct"
           sudo scripts/build-rootfs.sh debian-13 "$dir/images"
           cargo test --locked --test a45_runsc --no-run
-          mkdir -p "$dir/tools/bin"
-          install target/debug/agent "$dir/tools/bin"
-          install "$(command -v bash-static)" "$dir/tools/bin/bash"
+          rustup target add "$(uname -m)-unknown-linux-musl"
+          scripts/build-tools.sh "$dir/tools"
+          file "$dir/tools/bin/agent" | grep -E "statically linked|static-pie"
       - name: Test host and process launcher
         if: matrix.os == 'ubuntu-24.04'
         env:
