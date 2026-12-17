@@ -1,0 +1,110 @@
+name: release
+
+# 维护者推送版本标签时发布（09）。见 docs/implementation/release.md。
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:16@sha256:dd87c419ad69e8562b03fd781b009f1c3c8bc23e01aa3b95621b7397385691f8
+        env:
+          POSTGRES_USER: agent_os
+          POSTGRES_DB: agent_os
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U agent_os"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install toolchain
+        run: rustup toolchain install 1.97.0 --profile minimal --component rustfmt,clippy
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Test on SQLite
+        run: cargo test --locked
+      - name: Test on PostgreSQL
+        env:
+          AGENT_OS_TEST_PG_URL: postgres://agent_os@127.0.0.1:5432/agent_os?sslmode=disable
+        run: cargo test --locked
+
+  build:
+    needs: test
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools bash-static mmdebstrap debian-archive-keyring zstd
+          rustup toolchain install 1.97.0 --profile minimal --target ${{ matrix.arch }}-unknown-linux-musl
+      - name: Build web console
+        if: hashFiles('web/package.json') != ''
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+      - name: Package
+        run: scripts/package.sh "$GITHUB_REF_NAME" dist
+      - name: Check package
+        run: scripts/check-package.sh "dist/agent-os-$GITHUB_REF_NAME-${{ matrix.arch }}.tar.gz"
+      - name: Build base system
+        run: |
+          sudo scripts/build-rootfs.sh debian-13 "$RUNNER_TEMP/images"
+          sudo chown "$(id -u):$(id -g)" "$RUNNER_TEMP/images/debian-13.tar.zst"
+          mv "$RUNNER_TEMP/images/debian-13.tar.zst" "dist/rootfs-debian-13-${{ matrix.arch }}.tar.zst"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+
+  # 只有这个任务能写发布，不检出代码，也不运行构建产物。
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: |
+          rm -f -- *.sha256
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes dist/*

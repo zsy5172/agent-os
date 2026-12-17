@@ -23,7 +23,7 @@ status_reviewed: 2026-12-17
 | [14](../proposals/14-sandboxes.md) | 六种启动原因、`agent reset`、沙箱退出后恢复 |
 | [15](../proposals/15-memory.md) | 窗口开头的记忆快照、压缩前提醒、`memory.changed` 随下一批事件交付 |
 
-不在本篇：[13](../proposals/13-agent-backends.md) 的 L2、L3（`agent backend`）、交互终端作业（`--pty`、`agent job input`）、可选的单一 `bash` 工具通道、Responses 接口的消息阶段、发布流水线。见[限制](#限制)。
+不在本篇：[13](../proposals/13-agent-backends.md) 的 L2、L3（`agent backend`，见[第三方后端](agent-backends.md)）、可选的单一 `bash` 工具通道、Responses 接口的消息阶段、发布流水线。见[限制](#限制)。
 
 ## 代码结构
 
@@ -468,7 +468,7 @@ cni_bin_dir = "/usr/lib/cni"
 
 ## 限制
 
-- [13](../proposals/13-agent-backends.md) 的 L2 和 L3 后端、交互终端作业（`--pty`、`agent job input`）没有实现。13 号已取消本机模型代理，配置里的开关已删除，见[存储](storage.md)的迁移版本 3。
+- [01](../proposals/01-shell-protocol.md) 的可选单一 `bash` 工具和带消息阶段的 Responses 适配器没有实现，模型接口只有 chat completions 和 messages 两种。13 号已取消本机模型代理，配置里的开关已删除，见[存储](storage.md)的迁移版本 3。
 - 主分支常规 CI 跳过 `a45_runsc`，独立验证任务使用 root、runsc 和 CNI 插件。
 - 只用假的 OpenAI 接口测过；`anthropic` 适配器没有对真实接口测试。
 - 宿主进程启动器（`ProcessLauncher`）只供测试，脚本直接在宿主上以当前用户运行，没有隔离，不能用于部署；配置无法选到它。

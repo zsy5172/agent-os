@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# 发行包冒烟检查（09，A17 的可自动部分）：解包、安装到临时根目录、启动、
+# 用同一个包再安装一次（更新）、再启动，确认配置和数据保留。不需要 root。
+# 用法：scripts/check-package.sh dist/agent-os-<版本>-<架构>.tar.gz
+set -euo pipefail
+tarball="$(realpath "${1:?用法：scripts/check-package.sh 发行包}")"
+work="$(mktemp -d)"
+pid=
+cleanup() {
+    if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
+    rm -rf -- "$work"
+}
+trap cleanup EXIT
+
+fail() { echo "检查失败：$*" >&2; [ -f "$work/serve.log" ] && tail -n 20 "$work/serve.log" >&2; exit 1; }
+
+(cd "$(dirname "$tarball")" && sha256sum -c "$(basename "$tarball").sha256" >/dev/null) \
+    || fail "摘要不符"
+tar -C "$work" -xzf "$tarball"
+pkg="$(find "$work" -mindepth 1 -maxdepth 1 -type d -name 'agent-os-*')"
+r="$work/root"
+"$pkg/install.sh" --root "$r" >/dev/null
+
+for f in usr/local/bin/agent-os opt/agent-os/bin/agent opt/agent-os/bin/bash \
+    etc/agent-os/agent-os.toml usr/lib/systemd/system/agent-os.service; do
+    [ -e "$r/$f" ] || fail "缺少 $f"
+done
+[ "$(stat -c %a "$r/etc/agent-os/agent-os.toml")" = 640 ] || fail "配置权限不是 0640"
+"$r/usr/local/bin/agent-os" --version >/dev/null || fail "agent-os 不能运行"
+"$r/opt/agent-os/bin/bash" -c 'exit 0' || fail "静态 Bash 不能运行"
+[ "$(head -c 4 "$r/opt/agent-os/bin/agent" | od -An -c | tr -d ' ')" = '177ELF' ] \
+    || fail "agent 不是可执行文件"
+
+port=$(( 20000 + RANDOM % 20000 ))
+cat > "$r/etc/agent-os/agent-os.toml" <<CONF
+# 检查用配置
+[runtime]
+data_dir = "$r/var/lib/agent-os"
+driver = "sim"
+base_systems = ["debian-13"]
+
+[[model_connections]]
+name = "example"
+models = ["example-model"]
+
+[admin]
+listen = ["127.0.0.1:$port"]
+tls = "off"
+username = "admin"
+password_hash = "\$argon2id\$v=19\$m=19456,t=2,p=1\$ZXhhbXBsZXNhbHQwMDAw\$REPLACE+ME+WITH+YOUR+OWN+HASH+0000000000"
+CONF
+cp "$r/etc/agent-os/agent-os.toml" "$work/config.copy"
+
+serve() {
+    "$r/usr/local/bin/agent-os" --config "$r/etc/agent-os/agent-os.toml" serve >>"$work/serve.log" 2>&1 &
+    pid=$!
+    for _ in $(seq 1 100); do
+        if curl -fsS -o /dev/null "http://127.0.0.1:$port/" 2>/dev/null; then return 0; fi
+        kill -0 "$pid" 2>/dev/null || fail "服务退出"
+        sleep 0.1
+    done
+    fail "服务没有在 10 秒内响应"
+}
+stop() { kill "$pid"; wait "$pid" 2>/dev/null || true; pid=; }
+
+serve
+stop
+[ -s "$r/var/lib/agent-os/agent-os.db" ] || fail "没有生成数据库"
+before="$(sha256sum < "$r/var/lib/agent-os/agent-os.db")"
+
+# 更新：同一个包再装一次。
+"$pkg/install.sh" --root "$r" >/dev/null
+cmp -s "$work/config.copy" "$r/etc/agent-os/agent-os.toml" || fail "更新改动了已有配置"
+[ -x "$r/opt/agent-os.prev/bin/agent" ] || fail "没有保留上一份工具目录"
+[ -e "$r/opt/agent-os.new" ] && fail "残留 agent-os.new"
+[ "$before" = "$(sha256sum < "$r/var/lib/agent-os/agent-os.db")" ] || fail "安装改动了数据库"
+
+serve
+stop
+echo "发行包检查通过：$(basename "$tarball")"

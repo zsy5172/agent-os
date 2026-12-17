@@ -6,7 +6,7 @@
 
 Agent OS 是一个安装在已有 Linux 服务器上的 Rust 服务。它在同一台服务器上运行多个独立的 Agent，每个 Agent 都有一台属于自己的沙箱 Linux 电脑：终端、文件、消息收件箱和自己的工作习惯。你用自然语言交代任务，它用 Bash 操作自己的电脑完成。
 
-> **状态：早期、实验性。** 设计已完整成文，核心部分已实现：[管理端后端](docs/implementation/admin-backend.md)、[Runtime](docs/implementation/runtime.md)（gVisor `runsc` 驱动、沙箱内的 daemon 与 bridge、原生模型循环）、支持 SQLite 和 PostgreSQL 的[存储层](docs/implementation/storage.md)，以及[管理 Agent 与实例间消息](docs/implementation/main-agent.md)。目前还没有可安装的软件包和管理页面，接口仍可能变化。欢迎反馈和参与。
+> **状态：早期、实验性。** 设计已完整成文，核心部分已实现：[管理端后端](docs/implementation/admin-backend.md)、[Runtime](docs/implementation/runtime.md)（gVisor `runsc` 驱动、沙箱内的 daemon 与 bridge、原生模型循环）、支持 SQLite 和 PostgreSQL 的[存储层](docs/implementation/storage.md)，[管理 Agent 与实例间消息](docs/implementation/main-agent.md)、[Codex 后端](docs/implementation/agent-backends.md)以及[发行包](docs/implementation/release.md)。目前还没有发布过版本，也没有管理页面，接口仍可能变化。欢迎反馈和参与。
 
 ## 为什么需要 Agent OS？
 
@@ -56,7 +56,7 @@ Agent OS 是一个安装在已有 Linux 服务器上的 Rust 服务。它在同�
 
 ## 快速开始
 
-> Agent OS 还没有安装包。下面的步骤从源码构建，用于开发和试用。
+> 目前还没有发布过版本。下面的步骤从源码构建，用于开发和试用。自己生成安装包见[生成发行包](#生成发行包)。
 
 ### 环境要求
 
@@ -99,6 +99,18 @@ sudo scripts/build-rootfs.sh    # Debian 13 基础系统 → /var/lib/agent-os/i
 
 然后至少添加一个 `[[model_connections]]`。详见 [Runtime 实现记录](docs/implementation/runtime.md)。
 
+### 生成发行包
+
+```sh
+scripts/package.sh v0.1.0          # dist/agent-os-v0.1.0-<架构>.tar.gz（需要 musl-tools、bash-static）
+scripts/check-package.sh dist/agent-os-v0.1.0-$(uname -m).tar.gz
+tar -xzf dist/agent-os-v0.1.0-$(uname -m).tar.gz && cd agent-os-v0.1.0-$(uname -m)
+sudo ./install.sh                  # 宿主服务、/opt/agent-os 工具目录、缺少时新建配置、systemd unit
+sudo systemctl enable --now agent-os
+```
+
+更新时运行新包的 `install.sh`，再 `systemctl restart agent-os`。运行中的实例不停，服务启动后接回；实例停启后换用新工具。详见[发行包实现记录](docs/implementation/release.md)。
+
 **从旧原型升级**。先停用实例，备份工作区、系统目录和数据库。重新构建工具和 Debian 镜像后，旧实例需要重建系统。重建只保留工作区和宿主记录。工作区启动脚本不再运行，它启动的程序请改为 systemd unit，或由 Agent 在收到 `system.booted` 后自行恢复，并检查已有的自定义提示词。
 
 ## 配置
@@ -120,15 +132,15 @@ Agent OS 以文档驱动开发：设计写成提案，已实现的行为另行�
 
 - [了解 Agent OS](docs/README.md)：管理员和 Agent 分别看到什么、Agent 之间的协作、重启与重置的区别
 - [提案索引](docs/proposals/README.md)：完整设计，从 Bash 协议到沙箱、记忆、管理端和第三方 Agent 后端
-- 实现记录：[管理端后端](docs/implementation/admin-backend.md) · [Runtime](docs/implementation/runtime.md) · [存储](docs/implementation/storage.md) · [管理 Agent 与实例间消息](docs/implementation/main-agent.md) · [Codex 后端（进行中）](docs/implementation/agent-backends.md) · [gVisor 验证记录](docs/implementation/gvisor-systrap.md)
+- 实现记录：[管理端后端](docs/implementation/admin-backend.md) · [Runtime](docs/implementation/runtime.md) · [存储](docs/implementation/storage.md) · [管理 Agent 与实例间消息](docs/implementation/main-agent.md) · [Codex 后端](docs/implementation/agent-backends.md) · [发行包与安装](docs/implementation/release.md) · [gVisor 验证记录](docs/implementation/gvisor-systrap.md)
 
 ## 路线图
 
 按文档记录，以下尚未实现：
 
 - 管理页面（后端接口已有，前端还没有）
-- Codex 等第三方 Agent 后端（[13 号提案](docs/proposals/13-agent-backends.md)，实现进行中）
-- 打包、安装与更新（[09 号提案](docs/proposals/09-build-and-release.md)）
+- 用真实 Codex 和 OpenAI 账号测试 Codex 后端（现有测试用模拟的 app-server）；Claude Code 等其他后端仍在调研
+- 发布第一个版本（[09 号提案](docs/proposals/09-build-and-release.md)）；打包脚本和发布工作流已有
 - 将 x86_64 和 ARM64 的 `runsc` 测试纳入常规 CI，用真实接口测试 `anthropic` 适配器
 
 ## 参与贡献

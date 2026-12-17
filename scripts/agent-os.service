@@ -1,0 +1,16 @@
+[Unit]
+Description=Agent OS host service
+Documentation=https://github.com/zsy5172/agent-os
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/agent-os --config /etc/agent-os/agent-os.toml serve
+# 停止或重启服务时只结束 agent-os 本身，实例和作业继续运行，启动后接回。
+KillMode=process
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

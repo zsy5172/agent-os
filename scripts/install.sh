@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# 安装或更新 agent-os（09）。在解开的发行包目录里以 root 运行，可重复执行。
+# 不启用、不启动、不重启服务，不覆盖已有配置。见 docs/implementation/release.md。
+#
+# 用法：./install.sh [--root DIR] [--rootfs FILE [--rootfs-name NAME]] [--images-dir DIR]
+set -euo pipefail
+src="$(cd "$(dirname "$0")" && pwd)"
+version="$(cat "$src/VERSION")"
+root=/
+rootfs=
+rootfs_name="debian-13-$version"
+images_dir=/var/lib/agent-os/images
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --root) root="$2"; shift 2 ;;
+        --rootfs) rootfs="$2"; shift 2 ;;
+        --rootfs-name) rootfs_name="$2"; shift 2 ;;
+        --images-dir) images_dir="$2"; shift 2 ;;
+        -h|--help) sed -n '2,5p' "$0"; exit 0 ;;
+        *) echo "未知选项：$1" >&2; exit 2 ;;
+    esac
+done
+# 与 agent-os 的规则一致：字母、数字、-、_、.，不以 . 开头。
+case "$rootfs_name" in
+    ''|.*|*[!A-Za-z0-9._-]*) echo "基础系统名称无效：$rootfs_name" >&2; exit 2 ;;
+esac
+if [ "$(id -u)" -ne 0 ] && [ "$root" = / ]; then
+    echo "需要 root 权限" >&2
+    exit 1
+fi
+root="${root%/}"
+
+# 先检查基础系统归档，避免装了一半才失败。
+if [ -n "$rootfs" ]; then
+    [ -f "$rootfs" ] || { echo "找不到 $rootfs" >&2; exit 1; }
+    dest="$root$images_dir/$rootfs_name.tar.zst"
+    if [ -e "$dest" ] && ! cmp -s "$rootfs" "$dest"; then
+        echo "基础系统 $dest 已存在且内容不同，不覆盖。请换一个 --rootfs-name" >&2
+        exit 1
+    fi
+fi
+
+bin="$root/usr/local/bin"
+tools="$root/opt/agent-os"
+etc="$root/etc/agent-os"
+unit_dir="$root/usr/lib/systemd/system"
+
+# 1. 宿主服务：先写新文件再改名，运行中的服务继续用旧文件。
+install -d -m 0755 "$bin"
+install -m 0755 "$src/bin/agent-os" "$bin/agent-os.new"
+mv -f "$bin/agent-os.new" "$bin/agent-os"
+
+# 2. 工具目录：运行中的实例挂载的是旧目录本身，改名不影响它们。
+rm -rf -- "$tools.new"
+install -d -m 0755 "$tools.new/bin"
+install -m 0755 "$src/tools/bin/agent" "$src/tools/bin/bash" "$tools.new/bin/"
+if [ -d "$tools" ]; then
+    rm -rf -- "$tools.prev"
+    mv "$tools" "$tools.prev"
+fi
+mv "$tools.new" "$tools"
+
+# 3. 配置：已有的不动。
+install -d -m 0755 "$etc"
+install -m 0644 "$src/share/agent-os.example.toml" "$etc/agent-os.example.toml"
+config_created=no
+if [ ! -e "$etc/agent-os.toml" ]; then
+    install -m 0640 "$src/share/agent-os.example.toml" "$etc/agent-os.toml"
+    config_created=yes
+fi
+
+# 4. systemd unit。
+install -d -m 0755 "$unit_dir"
+install -m 0644 "$src/share/agent-os.service" "$unit_dir/agent-os.service"
+if [ "$root" = "" ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload || true
+fi
+
+# 5. 基础系统：不覆盖内容不同的已有归档。
+if [ -n "$rootfs" ]; then
+    install -d -m 0755 "$root$images_dir"
+    if [ -e "$dest" ]; then
+        echo "基础系统 $rootfs_name 已安装，内容相同，跳过"
+    else
+        install -m 0644 "$rootfs" "$dest.new"
+        mv "$dest.new" "$dest"
+        echo "基础系统已安装：$dest"
+        echo "把 \"$rootfs_name\" 加入配置的 [runtime] base_systems 后新建或重建实例时可选用"
+    fi
+fi
+
+echo "agent-os $version 已安装到 ${root:-/}"
+echo "  服务：$bin/agent-os"
+echo "  工具目录：$tools"
+if [ "$config_created" = yes ]; then
+    echo "  配置：$etc/agent-os.toml（从示例新建，请修改后再启动）"
+    echo "下一步：编辑配置，然后 systemctl enable --now agent-os"
+else
+    echo "  配置：$etc/agent-os.toml（保留原文件）"
+    echo "下一步：systemctl restart agent-os"
+fi

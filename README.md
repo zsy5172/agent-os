@@ -6,7 +6,7 @@ English · [简体中文](README.zh-CN.md)
 
 Agent OS is a Rust service you install on an existing Linux server. It runs many independent agents side by side and gives each one its own sandboxed Linux machine: a terminal, a filesystem, a message inbox and its own working habits. You describe the job in plain language, and the agent gets it done with Bash on its own computer.
 
-> **Status: early and experimental.** The design is written up in full, and a working core exists: the [admin backend](docs/implementation/admin-backend.md), the [runtime](docs/implementation/runtime.md) (gVisor `runsc` driver, in-sandbox daemon and bridge, native model loop), [storage](docs/implementation/storage.md) on SQLite or PostgreSQL, and [admin agents with instance-to-instance messaging](docs/implementation/main-agent.md). There is no installable package and no web UI yet, so expect rough edges and breaking changes. Feedback and contributions are very welcome.
+> **Status: early and experimental.** The design is written up in full, and a working core exists: the [admin backend](docs/implementation/admin-backend.md), the [runtime](docs/implementation/runtime.md) (gVisor `runsc` driver, in-sandbox daemon and bridge, native model loop), [storage](docs/implementation/storage.md) on SQLite or PostgreSQL, [admin agents with instance-to-instance messaging](docs/implementation/main-agent.md), the [Codex backend](docs/implementation/agent-backends.md), and [release packaging](docs/implementation/release.md). No release has been published and there is no web UI yet, so expect rough edges and breaking changes. Feedback and contributions are very welcome.
 
 ## Why Agent OS?
 
@@ -56,7 +56,7 @@ The host service calls gVisor's `runsc` directly on the Systrap platform, so **n
 
 ## Quick start
 
-> Agent OS isn't packaged yet. These steps build it from source for development and experimentation.
+> No release has been published yet. These steps build from source for development and experimentation. To build an installable package yourself, see [Build a package](#build-a-package).
 
 ### Requirements
 
@@ -99,6 +99,18 @@ sudo scripts/build-rootfs.sh    # Debian 13 base system → /var/lib/agent-os/im
 
 Then add at least one `[[model_connections]]` entry. The [runtime notes](docs/implementation/runtime.md) have the details.
 
+### Build a package
+
+```sh
+scripts/package.sh v0.1.0          # dist/agent-os-v0.1.0-<arch>.tar.gz (musl-tools, bash-static)
+scripts/check-package.sh dist/agent-os-v0.1.0-$(uname -m).tar.gz
+tar -xzf dist/agent-os-v0.1.0-$(uname -m).tar.gz && cd agent-os-v0.1.0-$(uname -m)
+sudo ./install.sh                  # binary, /opt/agent-os tools, config if missing, systemd unit
+sudo systemctl enable --now agent-os
+```
+
+To update, run the new package's `install.sh` and `systemctl restart agent-os`. Running instances keep going and are reconnected; they pick up the new tools when restarted. See [release](docs/implementation/release.md).
+
 **Upgrading from the previous prototype?** Stop instances and back up their workspaces, system directories and database first. Rebuild the tools and Debian image, then rebuild each instance’s system. Only the workspace and host records survive a system rebuild. Workspace boot scripts no longer run, so move anything they started into systemd units or have the agent restore it after `system.booted`, and review existing custom prompts.
 
 ## Configuration
@@ -120,15 +132,15 @@ Agent OS is developed docs-first: designs are written as proposals, and what has
 
 - [Overview](docs/README.md): what admins and agents see, collaboration, restart vs. reset
 - [Proposals](docs/proposals/README.md): the full design, from the Bash protocol to sandboxes, memory, the admin console and third-party agent backends
-- Implementation records: [admin backend](docs/implementation/admin-backend.md) · [runtime](docs/implementation/runtime.md) · [storage](docs/implementation/storage.md) · [admin agent and messaging](docs/implementation/main-agent.md) · [Codex backend (in progress)](docs/implementation/agent-backends.md) · [gVisor validation](docs/implementation/gvisor-systrap.md)
+- Implementation records: [admin backend](docs/implementation/admin-backend.md) · [runtime](docs/implementation/runtime.md) · [storage](docs/implementation/storage.md) · [admin agent and messaging](docs/implementation/main-agent.md) · [Codex backend](docs/implementation/agent-backends.md) · [release and install](docs/implementation/release.md) · [gVisor validation](docs/implementation/gvisor-systrap.md)
 
 ## Roadmap
 
 Not built yet, according to the docs:
 
 - Web admin console (the backend API exists; the front end doesn't)
-- Third-party agent backends such as Codex ([proposal 13](docs/proposals/13-agent-backends.md), implementation in progress)
-- Packaging, install and update ([proposal 09](docs/proposals/09-build-and-release.md))
+- Testing the Codex backend against a real Codex and OpenAI account (the implementation is tested with a simulated app-server); Claude Code and other backends are still being researched
+- Publishing the first release ([proposal 09](docs/proposals/09-build-and-release.md)); the packaging and release workflow exist
 - Run the x86_64 and ARM64 `runsc` tests in regular CI and test the Anthropic adapter against a real endpoint
 
 ## Contributing
