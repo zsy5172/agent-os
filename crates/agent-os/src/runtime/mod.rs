@@ -2,6 +2,7 @@
 
 pub mod admin_cli;
 pub mod agent_loop;
+pub mod codex_loop;
 pub mod context;
 pub mod host_api;
 pub mod provider;
@@ -20,6 +21,9 @@ use crate::store::Store;
 use crate::supervisor::Supervisor;
 
 use agent_loop::{AgentLoop, is_loop_state};
+use codex_loop::CodexLoop;
+
+use crate::backend::codex::Hub;
 use provider::Client;
 
 /// 模型循环共用的设置。模型连接可随 `SIGHUP` 更新。
@@ -29,13 +33,19 @@ pub struct Settings {
     pub message_grace: Duration,
 }
 
+/// 一个实例的循环：（代次，主后端，任务）。
+type LoopTask = (i64, String, tokio::task::JoinHandle<()>);
+
 /// 为每个运行中且驱动报告存活的实例保持一个模型循环（按实例与代次）。
 pub struct Manager {
     store: Arc<Store>,
     sup: Arc<dyn Supervisor>,
     client: Arc<Client>,
     pub settings: Arc<Settings>,
-    loops: Mutex<HashMap<String, (i64, tokio::task::JoinHandle<()>)>>,
+    /// 每个实例的循环：（代次，主后端，任务）。
+    loops: Mutex<HashMap<String, LoopTask>>,
+    /// Codex 主后端（13）：Hub 与实例间消息每小时上限。未配置 `[codex]` 时为空。
+    codex: RwLock<Option<(Arc<Hub>, i64)>>,
 }
 
 impl Manager {
@@ -50,6 +60,7 @@ impl Manager {
             client: Arc::new(Client::new()?),
             settings: Arc::new(settings),
             loops: Mutex::new(HashMap::new()),
+            codex: RwLock::new(None),
         }))
     }
 
@@ -61,9 +72,25 @@ impl Manager {
             .unwrap_or_else(|e| e.into_inner()) = models;
     }
 
+    /// 启用 Codex 主后端。
+    pub fn set_codex(&self, hub: Arc<Hub>, peer_limit: i64) {
+        *self.codex.write().unwrap_or_else(|e| e.into_inner()) = Some((hub, peer_limit));
+    }
+
+    pub fn codex(&self) -> Option<Arc<Hub>> {
+        self.codex
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(h, _)| h.clone())
+    }
+
     /// 启动管理任务和提醒计时器。只在支持派发的驱动上运行模型循环。
     pub fn spawn(self: &Arc<Self>) {
         schedule::spawn(self.store.clone());
+        if let Some(hub) = self.codex() {
+            hub.start_all();
+        }
         if !self.sup.supports_dispatch() {
             tracing::info!("当前驱动不执行脚本，模型循环不启动");
             return;
@@ -91,26 +118,46 @@ impl Manager {
             return;
         };
         let mut loops = self.loops.lock().unwrap_or_else(|e| e.into_inner());
-        loops.retain(|_, (_, h)| !h.is_finished());
+        loops.retain(|_, (_, _, h)| !h.is_finished());
+        let codex = self.codex.read().unwrap_or_else(|e| e.into_inner()).clone();
         for inst in list {
             if !inst.enabled || !is_loop_state(&inst.state) || !self.sup.is_alive(&inst.id) {
                 continue;
             }
-            if loops.get(&inst.id).is_some_and(|(e, _)| *e == inst.epoch) {
+            if loops
+                .get(&inst.id)
+                .is_some_and(|(e, b, _)| *e == inst.epoch && *b == inst.backend)
+            {
                 continue;
             }
-            if let Some((_, old)) = loops.remove(&inst.id) {
+            if let Some((_, _, old)) = loops.remove(&inst.id) {
                 old.abort();
             }
-            let l = AgentLoop {
-                id: inst.id.clone(),
-                epoch: inst.epoch,
-                store: self.store.clone(),
-                sup: self.sup.clone(),
-                client: self.client.clone(),
-                settings: self.settings.clone(),
+            let task = if inst.backend == "codex" {
+                // 没有配置 `[codex]` 时不启动任何循环；交接预检会拒绝这种配置。
+                let Some((hub, peer_limit)) = &codex else {
+                    continue;
+                };
+                let l = CodexLoop {
+                    id: inst.id.clone(),
+                    epoch: inst.epoch,
+                    store: self.store.clone(),
+                    hub: hub.clone(),
+                    peer_limit: *peer_limit,
+                };
+                tokio::spawn(l.run())
+            } else {
+                let l = AgentLoop {
+                    id: inst.id.clone(),
+                    epoch: inst.epoch,
+                    store: self.store.clone(),
+                    sup: self.sup.clone(),
+                    client: self.client.clone(),
+                    settings: self.settings.clone(),
+                };
+                tokio::spawn(l.run())
             };
-            loops.insert(inst.id.clone(), (inst.epoch, tokio::spawn(l.run())));
+            loops.insert(inst.id.clone(), (inst.epoch, inst.backend.clone(), task));
         }
     }
 }

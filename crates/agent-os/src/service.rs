@@ -12,6 +12,8 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::admin::{self, AppState};
+use crate::backend::codex::account::{ProcessSpawner, Spawner};
+use crate::backend::codex::{Backoff, Hub};
 use crate::config::{Config, Driver, TlsMode};
 use crate::db;
 use crate::lifecycle::Lifecycle;
@@ -58,6 +60,8 @@ pub struct Runtime {
     /// 管理端与宿主接口共用的管理代码（17）。
     pub ctl: Arc<Control>,
     pub api: Arc<Api>,
+    /// Codex 账号进程与执行环境（13）。没有 `[codex]` 时为空。
+    pub hub: Option<Arc<Hub>>,
 }
 
 /// 打开数据库并建立驱动与生命周期。须在 Tokio 运行时内调用。
@@ -72,6 +76,20 @@ pub fn open_runtime(cfg: &Config) -> Result<Runtime> {
 /// 同 [`open_runtime`]，沙箱驱动使用给定的启动器（测试用进程启动器）。
 /// `None` 表示模拟驱动。
 pub fn open_runtime_with(cfg: &Config, launcher: Option<Arc<dyn Launcher>>) -> Result<Runtime> {
+    let spawner = cfg
+        .codex
+        .clone()
+        .map(|c| Arc::new(ProcessSpawner::new(c)) as Arc<dyn Spawner>);
+    open_runtime_codex(cfg, launcher, spawner)
+}
+
+/// 同 [`open_runtime_with`]，Codex 账号进程用给定的启动方式（测试用模拟 app-server）。
+/// 没有 `[codex]` 时忽略 `spawner`。
+pub fn open_runtime_codex(
+    cfg: &Config,
+    launcher: Option<Arc<dyn Launcher>>,
+    spawner: Option<Arc<dyn Spawner>>,
+) -> Result<Runtime> {
     let data = &cfg.runtime.data_dir;
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -114,6 +132,24 @@ pub fn open_runtime_with(cfg: &Config, launcher: Option<Arc<dyn Launcher>>) -> R
             message_grace: Duration::from_secs(cfg.runtime.message_grace_secs),
         },
     )?;
+    let hub = match (&cfg.codex, spawner) {
+        (Some(c), Some(sp)) => {
+            let hub = Hub::new(
+                store.clone(),
+                sup.clone(),
+                c.clone(),
+                sp,
+                Backoff::default(),
+            );
+            if let Some(p) = hub.unavailable() {
+                tracing::error!("Codex 后端不可用：{p}");
+            }
+            let peer_limit = i64::try_from(cfg.messages.peer_per_hour).unwrap_or(i64::MAX);
+            manager.set_codex(hub.clone(), peer_limit);
+            Some(hub)
+        }
+        _ => None,
+    };
     Ok(Runtime {
         store,
         life,
@@ -122,6 +158,7 @@ pub fn open_runtime_with(cfg: &Config, launcher: Option<Arc<dyn Launcher>>) -> R
         manager,
         ctl,
         api,
+        hub,
     })
 }
 
@@ -224,6 +261,9 @@ pub async fn run(config_path: &Path) -> Result<()> {
         }
     }
     tracing::info!("正在停止服务");
+    if let Some(hub) = &rt.hub {
+        hub.shutdown().await;
+    }
     for h in handles {
         h.graceful_shutdown(Some(Duration::from_secs(10)));
     }

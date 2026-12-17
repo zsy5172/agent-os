@@ -1,0 +1,822 @@
+//! L3 主后端循环（13）：实例主后端为 `codex` 时代替原生模型循环。
+//!
+//! 每个实例代次一个任务：确保主会话与线程绑定，按批派发来信，回合进行中按条件追加，
+//! 收到终态后结算（自动回复与抑制在 [`Store::settle`]），连接或代次变化后对账。
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::json;
+use tokio::sync::broadcast;
+
+use crate::backend::codex::account::Conn;
+use crate::backend::codex::binding::{self, BindError, Env};
+use crate::backend::codex::proto::{self, Messages, TurnInfo};
+use crate::backend::codex::{Hub, WORKSPACE, instructions};
+use crate::backend::jsonrpc::{Notification, RpcError};
+use crate::store::{Notice, Store, StoreError};
+
+use super::agent_loop::is_loop_state;
+use super::store_backend::{
+    BackendRequest, NewSession, QueueSteer, QueueTurn, Settle, TurnBatch, steerable,
+};
+
+/// 派发回执的等待时间（自定）。
+const DISPATCH_TIMEOUT: Duration = Duration::from_secs(60);
+/// 没有事件时重新检查的间隔。
+const TICK: Duration = Duration::from_secs(5);
+/// 绑定前等账号进程就绪的时间（自定）。
+const CONN_WAIT: Duration = Duration::from_secs(2);
+/// 停机时等待被中断回合终态的时间（自定）。
+const STOP_WAIT: Duration = Duration::from_secs(5);
+
+pub struct CodexLoop {
+    pub id: String,
+    pub epoch: i64,
+    pub store: Arc<Store>,
+    pub hub: Arc<Hub>,
+    /// 实例间消息每小时上限（`[messages] peer_per_hour`）。
+    pub peer_limit: i64,
+}
+
+/// 进行中的回合。
+struct Active {
+    req: BackendRequest,
+    turn: Option<String>,
+    msgs: Messages,
+    disconnected: bool,
+    /// 自动回复目标的来源与发送方（追加的条件）。
+    target: Option<(String, String)>,
+    /// 已尝试追加的最后一条记录。
+    steered_upto: i64,
+}
+
+/// 绑定好的主线程。
+struct Bound {
+    conn: Arc<Conn>,
+    env: Env,
+    session: i64,
+    thread: String,
+    notes: broadcast::Receiver<Notification>,
+}
+
+/// 本轮不能继续的原因。
+enum Hold {
+    /// 实例已停止、换代或改回原生后端。
+    Stop,
+    /// 暂时不能派发，说明原因，稍后再试。
+    Wait(String),
+}
+
+impl From<StoreError> for Hold {
+    fn from(e: StoreError) -> Self {
+        Hold::Wait(format!("数据库错误：{e}"))
+    }
+}
+
+/// 渲染一批记录：第一行是自动回复目标，空一行，然后按 02 逐条渲染。
+pub fn render_input(batch: &TurnBatch) -> String {
+    let head = match &batch.target {
+        Some((seq, _)) => format!("自动回复目标：m{seq}"),
+        None => "自动回复目标：none".to_string(),
+    };
+    let body: Vec<String> = batch.rows.iter().map(crate::render::render).collect();
+    format!("{head}\n\n{}", body.join(""))
+}
+
+/// 目标来信的来源与发送方。
+fn target_of(batch: &TurnBatch) -> Option<(String, String)> {
+    let (seq, _) = batch.target.as_ref()?;
+    let row = batch
+        .rows
+        .iter()
+        .find(|r| r.payload["event_seq"].as_i64() == Some(*seq))?;
+    Some((
+        row.payload["source"].as_str()?.to_string(),
+        row.payload["from"].as_str()?.to_string(),
+    ))
+}
+
+impl CodexLoop {
+    fn current(&self) -> bool {
+        self.store
+            .loop_state(&self.id)
+            .is_ok_and(|s| s.epoch == self.epoch && s.enabled && is_loop_state(&s.state))
+            && self
+                .store
+                .get_instance(&self.id)
+                .is_ok_and(|i| i.backend == "codex")
+    }
+
+    pub async fn run(self) {
+        tracing::info!(instance = %self.id, epoch = self.epoch, "Codex 主后端循环开始");
+        let mut rx = self.store.subscribe();
+        let mut bound: Option<Bound> = None;
+        let mut active: Option<Active> = None;
+        let mut noted: Option<String> = None;
+        loop {
+            if !self.current() {
+                break;
+            }
+            match self.prepare(&mut bound, &mut active).await {
+                Ok(()) => noted = None,
+                Err(Hold::Stop) => break,
+                Err(Hold::Wait(why)) => {
+                    if noted.as_deref() != Some(why.as_str()) {
+                        tracing::warn!(instance = %self.id, "Codex 主后端暂停：{why}");
+                        let _ = self.store.record_system(
+                            &self.id,
+                            json!({"kind": "backend", "text": format!("Codex 主后端暂停：{why}")}),
+                            false,
+                            false,
+                        );
+                        noted = Some(why);
+                    }
+                    bound = None;
+                    let _ = self.store.set_loop_state(&self.id, self.epoch, "waiting");
+                    // 等本实例的通知、账号进程重启，或定时重试。
+                    let watch = self
+                        .store
+                        .get_instance(&self.id)
+                        .ok()
+                        .and_then(|i| i.codex_account)
+                        .and_then(|a| self.hub.watch_conn(&a));
+                    tokio::select! {
+                        _ = self.next_notice(&mut rx, TICK) => {}
+                        _ = async {
+                            match watch {
+                                Some(mut w) => { let _ = w.changed().await; }
+                                None => std::future::pending().await,
+                            }
+                        } => {}
+                    }
+                    continue;
+                }
+            }
+            let Some(b) = bound.as_mut() else { continue };
+            if active.is_none() {
+                match self.dispatch(b).await {
+                    Ok(Some(a)) => {
+                        active = Some(a);
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(why) => {
+                        tracing::warn!(instance = %self.id, "派发失败：{why}");
+                        bound = None;
+                        continue;
+                    }
+                }
+            }
+            let state = if active.is_some() {
+                "thinking"
+            } else {
+                "waiting"
+            };
+            let _ = self.store.set_loop_state(&self.id, self.epoch, state);
+            self.wait(b, &mut active, &mut rx).await;
+            if b.conn.rpc.is_closed() {
+                bound = None;
+            }
+        }
+        // 停止、换代或改回原生：中断进行中的回合，稍等它的终态；等不到时留给下一代对账。
+        if let (Some(b), Some(a)) = (bound.as_mut(), active.take()) {
+            self.stop_turn(b, a).await;
+        }
+        self.hub.revoke_epoch(&self.id, self.epoch).await;
+        if self
+            .store
+            .get_instance(&self.id)
+            .is_ok_and(|i| i.epoch != self.epoch || !i.is_running())
+        {
+            let _ = self.store.detach_sub_sessions(&self.id);
+        }
+        tracing::info!(instance = %self.id, epoch = self.epoch, "Codex 主后端循环结束");
+    }
+
+    /// 中断回合并在几秒内等它的终态结算。
+    async fn stop_turn(&self, b: &mut Bound, a: Active) {
+        let Some(turn) = a.turn.clone() else { return };
+        let _ = b
+            .conn
+            .request(
+                "turn/interrupt",
+                json!({"threadId": b.thread, "turnId": turn}),
+            )
+            .await;
+        let mut slot = Some(a);
+        let deadline = tokio::time::Instant::now() + STOP_WAIT;
+        while slot.is_some() {
+            match tokio::time::timeout_at(deadline, b.notes.recv()).await {
+                Ok(Ok(n)) => self.on_note(b, &mut slot, n).await,
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
+                _ => break,
+            }
+        }
+    }
+
+    /// 等到本实例的一条通知（取消安全）。
+    async fn own_notice(&self, rx: &mut broadcast::Receiver<Notice>) -> Option<Notice> {
+        loop {
+            match rx.recv().await {
+                Ok(n) => {
+                    let inst = match &n {
+                        Notice::Item { instance, .. }
+                        | Notice::Update { instance, .. }
+                        | Notice::State { instance } => instance,
+                    };
+                    if inst == &self.id {
+                        return Some(n);
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => return None,
+                Err(broadcast::error::RecvError::Closed) => std::future::pending().await,
+            }
+        }
+    }
+
+    async fn next_notice(&self, rx: &mut broadcast::Receiver<Notice>, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Err(_) => return,
+                Ok(Ok(n)) => {
+                    let inst = match &n {
+                        Notice::Item { instance, .. }
+                        | Notice::Update { instance, .. }
+                        | Notice::State { instance } => instance,
+                    };
+                    if inst == &self.id {
+                        return;
+                    }
+                }
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => return,
+                Ok(Err(broadcast::error::RecvError::Closed)) => {
+                    tokio::time::sleep_until(deadline).await;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// 确保账号就绪、主会话存在、线程已绑定且对账完成。需要时交接。
+    async fn prepare(
+        &self,
+        bound: &mut Option<Bound>,
+        active: &mut Option<Active>,
+    ) -> Result<(), Hold> {
+        let inst = self.store.get_instance(&self.id)?;
+        if inst.backend != "codex" {
+            return Err(Hold::Stop);
+        }
+        let account = inst
+            .codex_account
+            .clone()
+            .ok_or_else(|| Hold::Wait("实例没有设置 Codex 账号".into()))?;
+        let acct = self
+            .store
+            .codex_account(&account)
+            .map_err(|_| Hold::Wait(format!("Codex 账号 {account} 不存在")))?;
+        let instr = instructions::developer_instructions(&inst, "main");
+        let sha = instructions::digest(&instr);
+        let mut current = self.store.main_backend_session(&self.id)?;
+        let mut summary = None;
+        if let Some(s) = &current
+            && active.is_none()
+        {
+            let reason = if s.account.as_deref() != Some(account.as_str()) {
+                Some("account_changed")
+            } else if let (Some(a), Some(b)) = (&s.account_identity, &acct.identity)
+                && !proto::same_identity(a, b)
+            {
+                Some("identity_changed")
+            } else if s.instructions_sha.as_deref().is_some_and(|x| x != sha) {
+                Some("instructions_changed")
+            } else {
+                None
+            };
+            if let Some(r) = reason {
+                match self.store.handoff_main(&self.id, "codex", r, None) {
+                    Ok(text) => {
+                        tracing::info!(instance = %self.id, "主会话交接：{r}");
+                        summary = Some(text);
+                        current = None;
+                        *bound = None;
+                    }
+                    // 还有未结算的请求：先结算，下一轮再交接。
+                    Err(StoreError::Conflict(_)) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        let session = match current {
+            Some(s) => s,
+            None => {
+                if acct.status != "ready" {
+                    return Err(Hold::Wait(format!(
+                        "Codex 账号 {account} 未就绪（{}）",
+                        acct.status
+                    )));
+                }
+                let summary =
+                    summary.or_else(|| self.store.last_handoff_summary(&self.id).ok().flatten());
+                self.store.create_backend_session(&NewSession {
+                    instance: &self.id,
+                    role: "main",
+                    parent: None,
+                    backend: "codex",
+                    version: self.hub.version(),
+                    account: Some(&account),
+                    identity: acct.identity.as_ref(),
+                    cwd: WORKSPACE,
+                    epoch: self.epoch,
+                    instructions_sha: Some(&sha),
+                    handoff_summary: summary.as_deref(),
+                })?
+            }
+        };
+        if acct.status != "ready" {
+            *bound = None;
+            return Err(Hold::Wait(format!(
+                "Codex 账号 {account} 未就绪（{}）",
+                acct.status
+            )));
+        }
+        if let Some(b) = bound.as_ref()
+            && b.session == session.id
+            && !b.conn.rpc.is_closed()
+            && session.status != "blocked"
+        {
+            return Ok(());
+        }
+        // 绑定：注册本代环境，新建或恢复线程，核对。账号进程正在重启时稍等。
+        let _ = self.hub.wait_conn(&account, CONN_WAIT).await;
+        let (envb, conn) = self
+            .hub
+            .env(&self.id, self.epoch, &account)
+            .await
+            .map_err(|e| {
+                let _ = self.store.set_backend_session_status(session.id, "blocked");
+                Hold::Wait(e)
+            })?;
+        let notes = conn.rpc.subscribe();
+        let thread = match binding::bind_thread(
+            &conn,
+            &envb.env,
+            session.thread_id.as_deref(),
+            &instr,
+        )
+        .await
+        {
+            Ok(sel) => sel.thread().to_string(),
+            // 线程还有进行中的回合（多半是本会话的请求）：先对账，等它结束。
+            Err(BindError::Busy) => session.thread_id.clone().unwrap_or_default(),
+            Err(BindError::Failed(e)) => {
+                let _ = self.store.set_backend_session_status(session.id, "blocked");
+                return Err(Hold::Wait(e));
+            }
+        };
+        self.store.bind_backend_session(
+            session.id,
+            &thread,
+            self.epoch,
+            acct.identity.as_ref(),
+            if session.thread_id.is_none() {
+                Some(&sha)
+            } else {
+                None
+            },
+        )?;
+        if matches!(session.status.as_str(), "blocked" | "detached") {
+            self.store.set_backend_session_status(session.id, "idle")?;
+        }
+        let mut b = Bound {
+            conn,
+            env: envb.env.clone(),
+            session: session.id,
+            thread,
+            notes,
+        };
+        *active = self.reconcile(&mut b).await;
+        *bound = Some(b);
+        Ok(())
+    }
+
+    /// 对账（见实现文档“对账”）。返回仍在进行的本代回合。
+    async fn reconcile(&self, b: &mut Bound) -> Option<Active> {
+        let open = self.store.open_backend_requests(b.session).ok()?;
+        if open.is_empty() {
+            return None;
+        }
+        let thread = binding::read_thread(&b.conn, &b.thread, true).await;
+        let turns = thread.as_ref().map(proto::turns).unwrap_or_default();
+        let mut keep = None;
+        for req in open {
+            let found = turns.iter().find(|t| t.has_client_message(&req.client_id));
+            match (found, &thread) {
+                (Some(t), _) if t.terminal() => {
+                    let mut msgs = Messages::default();
+                    msgs.add_all(&t.items);
+                    self.settle(&req, t, &msgs, false);
+                }
+                (Some(t), _) if req.epoch == self.epoch && keep.is_none() => {
+                    let mut msgs = Messages::default();
+                    msgs.add_all(&t.items);
+                    let _ = self
+                        .store
+                        .mark_backend_request(req.id, "running", Some(&t.id));
+                    keep = Some(Active {
+                        target: None,
+                        steered_upto: 0,
+                        req,
+                        turn: Some(t.id.clone()),
+                        msgs,
+                        disconnected: false,
+                    });
+                }
+                (Some(t), _) => {
+                    let _ = b
+                        .conn
+                        .request(
+                            "turn/interrupt",
+                            json!({"threadId": b.thread, "turnId": t.id}),
+                        )
+                        .await;
+                    self.unknown(&req, "实例已换代，回合被中断");
+                }
+                (None, Ok(_)) if req.phase == "pending" && req.epoch == self.epoch => {
+                    // 没有提交过：现在派发。
+                    if let Some(a) = self.start_turn(b, req, None).await {
+                        keep = Some(a);
+                    }
+                }
+                (None, _) => self.unknown(&req, "找不到对应的回合"),
+            }
+        }
+        keep
+    }
+
+    fn unknown(&self, req: &BackendRequest, why: &str) {
+        let _ = self.store.settle(&Settle {
+            request_id: req.id,
+            phase: "unknown".into(),
+            diagnostic: Some(why.into()),
+            peer_limit: self.peer_limit,
+            ..Default::default()
+        });
+    }
+
+    fn settle(&self, req: &BackendRequest, turn: &TurnInfo, msgs: &Messages, disconnected: bool) {
+        let r = self.store.settle(&Settle {
+            request_id: req.id,
+            phase: turn.phase().to_string(),
+            turn_id: Some(turn.id.clone()),
+            final_answers: msgs.final_answers(),
+            diagnostic: turn.error.clone(),
+            disconnected,
+            peer_limit: self.peer_limit,
+        });
+        if let Err(e) = r {
+            tracing::warn!(instance = %self.id, "结算失败：{e}");
+        }
+    }
+
+    /// 取下一批并派发。没有可派发的内容时返回 `Ok(None)`。
+    async fn dispatch(&self, b: &mut Bound) -> Result<Option<Active>, String> {
+        let st = self.store.loop_state(&self.id).map_err(|e| e.to_string())?;
+        let Some(batch) = self
+            .store
+            .next_turn_batch(&self.id, st.delivered_seq)
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
+        let input = render_input(&batch);
+        let Some(req) = self
+            .store
+            .queue_turn(&QueueTurn {
+                instance: &self.id,
+                session: b.session,
+                epoch: self.epoch,
+                decision: st.decision,
+                batch: &batch,
+                input: &input,
+            })
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
+        Ok(self.start_turn(b, req, target_of(&batch)).await)
+    }
+
+    /// `turn/start`。回执错误时结算为 `failed`；回执丢失时记 `submitted`，交给对账。
+    async fn start_turn(
+        &self,
+        b: &mut Bound,
+        req: BackendRequest,
+        target: Option<(String, String)>,
+    ) -> Option<Active> {
+        let input = req.input.clone().unwrap_or_default();
+        let params = proto::turn_start(&b.thread, &req.client_id, &input, &b.env.id, &b.env.cwd);
+        match b
+            .conn
+            .rpc
+            .request("turn/start", params, DISPATCH_TIMEOUT)
+            .await
+        {
+            Ok(v) => {
+                let turn = v["turn"]["id"].as_str().map(str::to_string);
+                let _ = self
+                    .store
+                    .mark_backend_request(req.id, "running", turn.as_deref());
+                Some(Active {
+                    steered_upto: req.upto.unwrap_or(0),
+                    req,
+                    turn,
+                    msgs: Messages::default(),
+                    disconnected: false,
+                    target,
+                })
+            }
+            Err(RpcError::Remote { message, .. }) => {
+                let why = format!("turn/start 被拒绝：{message}");
+                let _ = self.store.settle(&Settle {
+                    request_id: req.id,
+                    phase: "failed".into(),
+                    diagnostic: Some(why.clone()),
+                    peer_limit: self.peer_limit,
+                    ..Default::default()
+                });
+                let _ = self.store.record_system(
+                    &self.id,
+                    json!({"kind": "backend", "text": format!("请求 r{} 失败：{why}", req.id)}),
+                    false,
+                    false,
+                );
+                None
+            }
+            Err(_) => {
+                let _ = self.store.mark_backend_request(req.id, "submitted", None);
+                // 回执丢失：保持进行中，等通知或对账。
+                Some(Active {
+                    steered_upto: req.upto.unwrap_or(0),
+                    req,
+                    turn: None,
+                    msgs: Messages::default(),
+                    disconnected: false,
+                    target,
+                })
+            }
+        }
+    }
+
+    /// 等待通知、新来信或定时检查，处理一件事后返回。
+    async fn wait(
+        &self,
+        b: &mut Bound,
+        active: &mut Option<Active>,
+        rx: &mut broadcast::Receiver<Notice>,
+    ) {
+        tokio::select! {
+            n = b.notes.recv() => match n {
+                Ok(n) => self.on_note(b, active, n).await,
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    // 落后时按线程对账。
+                    if active.is_some() {
+                        *active = self.reconcile(b).await;
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => {}
+            },
+            n = self.own_notice(rx) => {
+                if matches!(n, Some(Notice::Item { .. }) | None) {
+                    self.try_steer(b, active).await;
+                }
+            }
+            _ = b.conn.rpc.closed() => {}
+            _ = tokio::time::sleep(TICK) => {
+                // 回执丢失的请求：按客户端消息 ID 找回合。
+                if active.as_ref().is_some_and(|a| a.turn.is_none()) {
+                    *active = self.reconcile(b).await;
+                }
+            }
+        }
+    }
+
+    async fn on_note(&self, b: &mut Bound, active: &mut Option<Active>, n: Notification) {
+        let p = &n.params;
+        if p["threadId"].as_str() != Some(b.thread.as_str()) {
+            return;
+        }
+        match n.method.as_str() {
+            "turn/started" => {
+                if let Some(a) = active.as_mut() {
+                    let id = p["turn"]["id"].as_str().map(str::to_string);
+                    if a.turn.is_none() {
+                        a.turn = id.clone();
+                    }
+                    if a.turn == id {
+                        let _ = self.store.append_backend_event(
+                            b.session,
+                            Some(a.req.id),
+                            "started",
+                            id.as_deref(),
+                            None,
+                            &json!({}),
+                        );
+                    }
+                }
+            }
+            "item/completed" => {
+                let item = &p["item"];
+                if item["type"] == "userMessage" {
+                    return;
+                }
+                let turn = p["turnId"].as_str();
+                let req = active
+                    .as_ref()
+                    .filter(|a| a.turn.as_deref() == turn)
+                    .map(|a| a.req.id);
+                if let Some(a) = active.as_mut().filter(|a| a.turn.as_deref() == turn) {
+                    a.msgs.add(item);
+                }
+                let (kind, content) = proto::item_event(item);
+                let _ = self.store.append_backend_event(
+                    b.session,
+                    req,
+                    kind,
+                    turn,
+                    item["id"].as_str(),
+                    &content,
+                );
+            }
+            "thread/environment/disconnected" => {
+                if p["environmentId"].as_str() == Some(b.env.id.as_str())
+                    && let Some(a) = active.as_mut()
+                {
+                    a.disconnected = true;
+                }
+            }
+            "turn/completed" => {
+                let Some(turn) = TurnInfo::parse(&p["turn"]) else {
+                    return;
+                };
+                let mine = active.as_ref().is_some_and(|a| {
+                    a.turn.as_deref() == Some(turn.id.as_str())
+                        || turn.has_client_message(&a.req.client_id)
+                });
+                if mine {
+                    let a = active.take().expect("checked");
+                    self.finish(b, a, turn).await;
+                } else {
+                    // 迟到的终态：找到对应的未结算请求就结算，否则只归档。
+                    self.late(b, &turn);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    async fn finish(&self, b: &Bound, mut a: Active, turn: TurnInfo) {
+        a.msgs.add_all(&turn.items);
+        // 通知里的项可能不全：再读一次线程，按项 ID 合并。
+        if let Ok(t) = binding::read_thread(&b.conn, &b.thread, true).await
+            && let Some(full) = proto::turns(&t).into_iter().find(|x| x.id == turn.id)
+        {
+            a.msgs.add_all(&full.items);
+        }
+        self.settle(&a.req, &turn, &a.msgs, a.disconnected);
+        if turn.status == "interrupted" {
+            let _ = b
+                .conn
+                .request(
+                    "thread/backgroundTerminals/clean",
+                    json!({"threadId": b.thread}),
+                )
+                .await;
+        }
+    }
+
+    fn late(&self, b: &Bound, turn: &TurnInfo) {
+        let Ok(open) = self.store.open_backend_requests(b.session) else {
+            return;
+        };
+        for req in open {
+            if turn.has_client_message(&req.client_id) {
+                let mut msgs = Messages::default();
+                msgs.add_all(&turn.items);
+                self.settle(&req, turn, &msgs, false);
+                return;
+            }
+        }
+        let _ = self.store.append_backend_event(
+            b.session,
+            None,
+            turn.phase(),
+            Some(&turn.id),
+            None,
+            &json!({"late": true}),
+        );
+    }
+
+    /// 回合进行中到达新来信：满足条件时 `turn/steer`。
+    async fn try_steer(&self, b: &mut Bound, active: &mut Option<Active>) {
+        let Some(a) = active.as_mut() else { return };
+        let (Some(turn), Some((source, from))) = (a.turn.clone(), a.target.clone()) else {
+            return;
+        };
+        let Ok(st) = self.store.loop_state(&self.id) else {
+            return;
+        };
+        let Ok(Some(batch)) = self.store.next_turn_batch(&self.id, st.delivered_seq) else {
+            return;
+        };
+        let Some(row) = batch.rows.first() else {
+            return;
+        };
+        if row.seq <= a.steered_upto {
+            return;
+        }
+        a.steered_upto = row.seq;
+        if !steerable(row, &source, &from) {
+            return;
+        }
+        let Some(event_seq) = row.payload["event_seq"].as_i64() else {
+            return;
+        };
+        let input = crate::render::render(row);
+        let Ok(Some(req)) = self.store.record_steer(&QueueSteer {
+            instance: &self.id,
+            session: b.session,
+            epoch: self.epoch,
+            decision: st.decision,
+            from: st.delivered_seq,
+            row,
+            event_seq,
+            route: &source,
+            input: &input,
+        }) else {
+            return;
+        };
+        let params = proto::turn_steer(&b.thread, &req.client_id, &input, &turn);
+        match b
+            .conn
+            .rpc
+            .request("turn/steer", params, DISPATCH_TIMEOUT)
+            .await
+        {
+            Ok(v) if v["turnId"].as_str() == Some(turn.as_str()) => {
+                let _ = self.store.merge_steer(req.id, a.req.id, &turn);
+            }
+            Ok(_) => {
+                let _ = self.store.fail_steer(req.id, "追加并入了别的回合");
+            }
+            Err(RpcError::Remote { message, .. }) => {
+                let _ = self.store.fail_steer(req.id, &message);
+            }
+            Err(_) => {
+                // 回执丢失：看当前回合里有没有这条追加。
+                let merged = binding::read_thread(&b.conn, &b.thread, true)
+                    .await
+                    .ok()
+                    .map(|t| proto::turns(&t))
+                    .and_then(|ts| ts.into_iter().find(|t| t.id == turn))
+                    .is_some_and(|t| t.has_client_message(&req.client_id));
+                if merged {
+                    let _ = self.store.merge_steer(req.id, a.req.id, &turn);
+                } else {
+                    let _ = self.store.fail_steer(req.id, "追加的回执丢失");
+                }
+            }
+        }
+    }
+}
+
+/// 中断实例主线程的当前回合（管理端）。没有进行中的回合时返回 `Ok(false)`。
+pub async fn interrupt_main(store: &Store, hub: &Hub, instance: &str) -> Result<bool, String> {
+    let Some(s) = store
+        .main_backend_session(instance)
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(false);
+    };
+    let open = store
+        .open_backend_requests(s.id)
+        .map_err(|e| e.to_string())?;
+    let Some(turn) = open.iter().find_map(|r| r.turn_id.clone()) else {
+        return Ok(false);
+    };
+    let (Some(account), Some(thread)) = (s.account.as_deref(), s.thread_id.as_deref()) else {
+        return Ok(false);
+    };
+    let conn = hub.conn(account)?;
+    conn.request(
+        "turn/interrupt",
+        json!({"threadId": thread, "turnId": turn}),
+    )
+    .await?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests;

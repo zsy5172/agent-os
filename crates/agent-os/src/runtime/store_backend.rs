@@ -705,6 +705,144 @@ impl Store {
         Ok(ids)
     }
 
+    /// 交接（见实现文档“交接”第 3 步）：当前主会话改为 `handed_off`，清空主会话，
+    /// 递增决策代号，写一条交给模型的系统事件 `handoff`（正文是交接摘要）。当前主会话
+    /// 有未结算的请求时返回 `Conflict("handoff_pending")`。`close_account` 给出时，实例
+    /// 用该账号的 L2 会话改为 `closed`。返回交接摘要。
+    pub fn handoff_main(
+        &self,
+        instance: &str,
+        from_backend: &str,
+        reason: &str,
+        close_account: Option<&str>,
+    ) -> Result<String> {
+        let mut notify = Vec::new();
+        let summary = {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            let main: Option<i64> = tx
+                .query_row(
+                    "SELECT main_session FROM instances WHERE id=?1",
+                    [instance],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or(StoreError::NotFound)?;
+            let old = match main {
+                Some(id) => Some(load_session(&tx, id)?),
+                None => None,
+            };
+            if let Some(o) = &old {
+                let open: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM backend_requests WHERE session_id=?1
+                       AND phase IN ('pending','submitted','running')",
+                    [o.id],
+                    |r| r.get(0),
+                )?;
+                if open > 0 {
+                    return Err(StoreError::Conflict("handoff_pending".into()));
+                }
+            }
+            let mut lines = vec![match &old {
+                Some(o) => format!(
+                    "handoff ({reason}): previous backend {from_backend}, session {}, thread {}",
+                    o.label(),
+                    o.thread_id.as_deref().unwrap_or("none")
+                ),
+                None => format!("handoff ({reason}): previous backend {from_backend}"),
+            }];
+            let recent: Vec<(String, String)> = tx
+                .prepare(
+                    "SELECT type, payload FROM timeline WHERE instance_id=?1
+                       AND type IN ('message.in','message.out') ORDER BY seq DESC LIMIT 10",
+                )?
+                .query_map([instance], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<db::Result<_>>()?;
+            if !recent.is_empty() {
+                lines.push("recent messages:".into());
+                for (kind, payload) in recent.iter().rev() {
+                    let p: Value = serde_json::from_str(payload).unwrap_or(Value::Null);
+                    let body = first_line(p["body"].as_str().unwrap_or(""));
+                    lines.push(if kind == "message.in" {
+                        format!(
+                            "- in {} from {}@{}: {body}",
+                            p["message_id"].as_str().unwrap_or(""),
+                            p["from"].as_str().unwrap_or(""),
+                            p["source"].as_str().unwrap_or("")
+                        )
+                    } else {
+                        format!(
+                            "- out {} {} {}: {body}",
+                            p["out_id"].as_str().unwrap_or(""),
+                            p["kind"].as_str().unwrap_or(""),
+                            p["reply_to"].as_str().unwrap_or("")
+                        )
+                    });
+                }
+            }
+            if let Some(o) = &old {
+                let unknown: Vec<i64> = tx
+                    .prepare(
+                        "SELECT id FROM backend_requests WHERE session_id=?1 AND phase='unknown'
+                           AND kind='turn' ORDER BY id",
+                    )?
+                    .query_map([o.id], |r| r.get(0))?
+                    .collect::<db::Result<_>>()?;
+                if !unknown.is_empty() {
+                    let ids: Vec<String> = unknown.iter().map(|i| format!("r{i}")).collect();
+                    lines.push(format!("requests with unknown outcome: {}", ids.join(", ")));
+                }
+                tx.execute(
+                    "UPDATE backend_sessions SET status='handed_off', updated_at=?2 WHERE id=?1",
+                    params![o.id, now()],
+                )?;
+            }
+            if let Some(acct) = close_account {
+                tx.execute(
+                    "UPDATE backend_sessions SET status='closed', updated_at=?3
+                     WHERE instance_id=?1 AND role='sub' AND account=?2
+                       AND status NOT IN ('closed','handed_off')",
+                    params![instance, acct, now()],
+                )?;
+            }
+            tx.execute(
+                "UPDATE instances SET main_session=NULL, decision=decision+1 WHERE id=?1",
+                [instance],
+            )?;
+            let summary = lines.join("\n");
+            let seq = insert_system(
+                &tx,
+                instance,
+                &json!({"kind": "handoff", "text": summary}),
+                true,
+                true,
+            )?;
+            notify.push((instance.to_string(), seq));
+            tx.commit()?;
+            summary
+        };
+        self.items(&notify);
+        Ok(summary)
+    }
+
+    /// 最近一次交接写下的摘要（新主会话保存，供管理端查看）。
+    pub fn last_handoff_summary(&self, instance: &str) -> Result<Option<String>> {
+        let rows: Vec<String> = self
+            .conn()
+            .prepare(
+                "SELECT payload FROM timeline WHERE instance_id=?1 AND type='system'
+                   ORDER BY seq DESC LIMIT 200",
+            )?
+            .query_map([instance], |r| r.get(0))?
+            .collect::<db::Result<_>>()?;
+        Ok(rows.iter().find_map(|p| {
+            let v: Value = serde_json::from_str(p).ok()?;
+            (v["kind"] == "handoff")
+                .then(|| v["text"].as_str().map(str::to_string))
+                .flatten()
+        }))
+    }
+
     // ---- 请求 ----
 
     pub fn backend_request(&self, id: i64) -> Result<BackendRequest> {
@@ -1482,6 +1620,57 @@ mod tests {
             .unwrap();
         assert!(!fx.store.set_backend_session_status(sub.id, "idle").unwrap());
         assert_eq!(fx.store.backend_session(sub.id).unwrap().status, "closed");
+    }
+
+    #[test]
+    fn handoff_waits_for_open_requests_then_switches() {
+        let fx = fixture();
+        let s = session(&fx, "main", None).unwrap();
+        let sub = session(&fx, "sub", Some(s.id)).unwrap();
+        fx.store
+            .conn()
+            .execute(
+                "UPDATE backend_sessions SET account='a' WHERE id=?1",
+                [sub.id],
+            )
+            .unwrap();
+        fx.message("e1", "第一行\n第二行");
+        let (_, req) = queue(&fx, &s);
+        assert!(matches!(
+            fx.store.handoff_main(&fx.id, "codex", "account_changed", Some("a")),
+            Err(StoreError::Conflict(c)) if c == "handoff_pending"
+        ));
+        fx.store
+            .settle(&Settle {
+                request_id: req.id,
+                phase: "unknown".into(),
+                peer_limit: 100,
+                ..Default::default()
+            })
+            .unwrap();
+        let d = decision(&fx);
+        let text = fx
+            .store
+            .handoff_main(&fx.id, "codex", "account_changed", Some("a"))
+            .unwrap();
+        assert!(text.starts_with("handoff (account_changed): previous backend codex, session s"));
+        assert!(text.contains("- in m"));
+        assert!(text.contains("第一行"));
+        assert!(!text.contains("第二行"));
+        assert!(text.contains(&format!("requests with unknown outcome: r{}", req.id)));
+        assert_eq!(decision(&fx), d + 1);
+        assert!(fx.store.main_backend_session(&fx.id).unwrap().is_none());
+        assert_eq!(fx.store.backend_session(s.id).unwrap().status, "handed_off");
+        assert_eq!(fx.store.backend_session(sub.id).unwrap().status, "closed");
+        assert_eq!(
+            fx.store.last_handoff_summary(&fx.id).unwrap().as_deref(),
+            Some(text.as_str())
+        );
+        // 交接摘要交给模型并唤醒。
+        assert_eq!(
+            fx.count("SELECT COUNT(*) FROM events WHERE instance_id=?1 AND source='system.handoff' AND wake=1"),
+            1
+        );
     }
 
     #[test]

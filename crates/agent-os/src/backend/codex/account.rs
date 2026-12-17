@@ -226,6 +226,8 @@ impl Spawner for ProcessSpawner {
 pub struct Conn {
     pub rpc: RpcClient,
     pub version: String,
+    /// 进程内唯一的连接编号：判断执行环境是否注册在这条连接上（指针会被复用）。
+    pub serial: u64,
     child: tokio::sync::Mutex<Option<Child>>,
 }
 
@@ -240,6 +242,10 @@ impl Conn {
         let conn = Self {
             rpc: RpcClient::spawn(io.reader, io.writer),
             version: String::new(),
+            serial: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
             child: tokio::sync::Mutex::new(io.child),
         };
         match conn.handshake(version).await {

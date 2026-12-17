@@ -69,7 +69,7 @@ pub struct EnvBinding {
     pub env: Env,
     relay: Relay,
     /// 已在哪个连接上注册（连接重启后要重新注册）。
-    registered: Mutex<Option<usize>>,
+    registered: Mutex<Option<u64>>,
 }
 
 impl EnvBinding {
@@ -424,7 +424,7 @@ impl Hub {
             }
         };
         drop(envs);
-        let key = Arc::as_ptr(&conn) as usize;
+        let key = conn.serial;
         if *lock(&b.registered) != Some(key) {
             conn.request(
                 "environment/add",
@@ -445,6 +445,16 @@ impl Hub {
     /// 撤销实例的执行环境（停止、重建、归档、换代）。
     pub async fn revoke(&self, instance: &str) {
         if let Some(b) = self.envs.lock().await.remove(instance) {
+            b.relay.revoke();
+        }
+    }
+
+    /// 撤销某实例某代次的执行环境（代次之后的绑定不受影响）。
+    pub async fn revoke_epoch(&self, instance: &str, epoch: i64) {
+        let mut envs = self.envs.lock().await;
+        if envs.get(instance).is_some_and(|b| b.epoch == epoch)
+            && let Some(b) = envs.remove(instance)
+        {
             b.relay.revoke();
         }
     }

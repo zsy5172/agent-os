@@ -1,0 +1,345 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::Value;
+
+use super::*;
+use crate::backend::codex::fake::{FakeCodex, Reply};
+use crate::backend::codex::{Backoff, Hub};
+use crate::config::CodexConfig;
+use crate::testutil::{FakeSup, Fixture, fixture};
+
+const V: &str = "0.178.0";
+
+struct T {
+    fx: Fixture,
+    fake: Arc<FakeCodex>,
+    hub: Arc<Hub>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for T {
+    fn drop(&mut self) {
+        if let Some(t) = self.task.take() {
+            t.abort();
+        }
+    }
+}
+
+async fn until(what: &str, mut f: impl FnMut() -> bool) {
+    for _ in 0..400 {
+        if f() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("条件没有满足：{what}");
+}
+
+/// 账号已登录、实例主后端为 `codex`、循环已启动。
+async fn setup() -> T {
+    let fx = fixture();
+    fx.store
+        .create_codex_account("a1", "A", "chatgpt", None, 64000)
+        .unwrap();
+    fx.store
+        .conn()
+        .execute(
+            "UPDATE instances SET backend='codex', codex_account='a1' WHERE id=?1",
+            [&fx.id],
+        )
+        .unwrap();
+    let fake = FakeCodex::new(V);
+    fake.log_in("eric@example.com");
+    let hub = Hub::new(
+        fx.store.clone(),
+        Arc::new(FakeSup::default()),
+        CodexConfig::default(),
+        fake.spawner(),
+        Backoff {
+            first: Duration::from_millis(20),
+            max: Duration::from_millis(80),
+        },
+    );
+    hub.start_all();
+    let store = fx.store.clone();
+    until("账号就绪", || {
+        store.codex_account("a1").unwrap().status == "ready"
+    })
+    .await;
+    let mut t = T {
+        fx,
+        fake,
+        hub,
+        task: None,
+    };
+    start(&mut t);
+    t
+}
+
+fn start(t: &mut T) {
+    let l = CodexLoop {
+        id: t.fx.id.clone(),
+        epoch: t.fx.store.get_instance(&t.fx.id).unwrap().epoch,
+        store: t.fx.store.clone(),
+        hub: t.hub.clone(),
+        peer_limit: 100,
+    };
+    t.task = Some(tokio::spawn(l.run()));
+}
+
+fn outbox(t: &T) -> Vec<(i64, String)> {
+    t.fx.store
+        .conn()
+        .prepare("SELECT reply_to, body FROM outbox WHERE instance_id=?1 ORDER BY id")
+        .unwrap()
+        .query_map([&t.fx.id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<crate::db::Result<_>>()
+        .unwrap()
+}
+
+fn phases(t: &T) -> Vec<(String, String)> {
+    t.fx.store
+        .conn()
+        .prepare("SELECT kind, phase FROM backend_requests WHERE instance_id=?1 ORDER BY id")
+        .unwrap()
+        .query_map([&t.fx.id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<crate::db::Result<_>>()
+        .unwrap()
+}
+
+fn starts(t: &T) -> Vec<Value> {
+    t.fake.calls("turn/start")
+}
+
+fn main_thread(t: &T) -> String {
+    t.fx.store
+        .main_backend_session(&t.fx.id)
+        .unwrap()
+        .unwrap()
+        .thread_id
+        .unwrap()
+}
+
+fn input_text(call: &Value) -> String {
+    call["input"][0]["text"].as_str().unwrap_or("").to_string()
+}
+
+#[test]
+fn input_has_target_header_then_rows() {
+    let fx = fixture();
+    let m = fx.message("e1", "你好");
+    let batch = fx.store.next_turn_batch(&fx.id, 0).unwrap().unwrap();
+    let text = render_input(&batch);
+    let (head, rest) = text.split_once("\n\n").unwrap();
+    assert_eq!(head, format!("自动回复目标：m{}", m.event_seq));
+    assert!(rest.contains("你好"));
+    assert_eq!(
+        target_of(&batch),
+        Some(("console".to_string(), "admin".to_string()))
+    );
+}
+
+#[tokio::test]
+async fn dispatches_batch_and_replies_once() {
+    let t = setup().await;
+    let m = t.fx.message("e1", "现在几点");
+    until("自动回复", || outbox(&t).len() == 1).await;
+    assert_eq!(outbox(&t)[0], (m.event_seq, "好的".to_string()));
+    let call = &starts(&t)[0];
+    assert!(input_text(call).starts_with(&format!("自动回复目标：m{}\n\n", m.event_seq)));
+    assert!(input_text(call).contains("现在几点"));
+    let s = t.fx.store.main_backend_session(&t.fx.id).unwrap().unwrap();
+    assert_eq!(
+        call["clientUserMessageId"].as_str().unwrap(),
+        format!("{}:r1", t.fx.id)
+    );
+    assert_eq!(s.account.as_deref(), Some("a1"));
+    assert_eq!(
+        t.fake.thread_memory_mode(&main_thread(&t)).as_deref(),
+        Some("disabled")
+    );
+    until("请求结算", || {
+        phases(&t) == vec![("turn".into(), "completed".into())]
+    })
+    .await;
+    // 下一条来信新开一个回合，线程不变。
+    t.fx.message("e2", "再问一次");
+    until("第二次回复", || outbox(&t).len() == 2).await;
+    assert_eq!(starts(&t).len(), 2);
+    assert_eq!(t.fake.threads().len(), 1);
+}
+
+#[tokio::test]
+async fn same_sender_is_steered_into_the_running_turn() {
+    let t = setup().await;
+    t.fake.push_reply(Reply::Hold);
+    t.fx.message("e1", "第一句");
+    until("回合开始", || starts(&t).len() == 1).await;
+    until("请求进行中", || {
+        phases(&t) == vec![("turn".into(), "running".into())]
+    })
+    .await;
+    t.fx.message("e2", "补充一句");
+    until("追加", || t.fake.calls("turn/steer").len() == 1).await;
+    until("追加并入", || {
+        phases(&t)
+            .iter()
+            .any(|(k, p)| k == "steer" && p != "submitted")
+    })
+    .await;
+    assert!(
+        t.fake
+            .finish(&main_thread(&t), Reply::Answer("两句都收到".into()))
+    );
+    until("自动回复", || outbox(&t).len() == 1).await;
+    assert_eq!(outbox(&t)[0].1, "两句都收到");
+    // 追加并入原请求，不再单独派发。
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(starts(&t).len(), 1);
+    assert_eq!(outbox(&t).len(), 1);
+}
+
+#[tokio::test]
+async fn failed_turn_writes_no_reply() {
+    let t = setup().await;
+    t.fake.push_reply(Reply::Fail("模型出错".into()));
+    t.fake.push_reply(Reply::Commentary("想一想".into()));
+    t.fx.message("e1", "一");
+    until("失败", || {
+        phases(&t) == vec![("turn".into(), "failed".into())]
+    })
+    .await;
+    t.fx.message("e2", "二");
+    until("只有说明的回合结束", || {
+        phases(&t).len() == 2 && phases(&t)[1].1 == "completed"
+    })
+    .await;
+    assert!(outbox(&t).is_empty());
+}
+
+#[tokio::test]
+async fn app_server_crash_reconciles_the_open_request() {
+    let t = setup().await;
+    t.fake.push_reply(Reply::Hold);
+    t.fx.message("e1", "长任务");
+    until("请求进行中", || {
+        phases(&t) == vec![("turn".into(), "running".into())]
+    })
+    .await;
+    let thread = main_thread(&t);
+    t.fake.crash();
+    // 重启后对账：模拟 app-server 把崩溃时的回合记为中断。
+    until("对账结算", || {
+        phases(&t) == vec![("turn".into(), "interrupted".into())]
+    })
+    .await;
+    assert!(outbox(&t).is_empty());
+    // 线程被恢复，新来信照常派发。
+    t.fx.message("e2", "还在吗");
+    until("恢复后回复", || outbox(&t).len() == 1).await;
+    assert_eq!(main_thread(&t), thread);
+    assert!(!t.fake.calls("thread/resume").is_empty());
+}
+
+#[tokio::test]
+async fn disconnect_during_turn_settles_unknown() {
+    let t = setup().await;
+    t.fake.push_reply(Reply::Hold);
+    t.fx.message("e1", "跑命令");
+    until("请求进行中", || {
+        phases(&t) == vec![("turn".into(), "running".into())]
+    })
+    .await;
+    let env = crate::backend::codex::env_id(&t.fx.id, t.fx.epoch);
+    t.fake.disconnect_env(&env);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        t.fake
+            .finish(&main_thread(&t), Reply::Answer("完成".into()))
+    );
+    until("结果未知", || {
+        phases(&t).first() == Some(&("turn".to_string(), "unknown".to_string()))
+    })
+    .await;
+    // 结果未知写一条唤醒的系统事件，模型下一回合会看到；它没有自动回复目标。
+    until("系统事件回合结束", || {
+        phases(&t).len() == 2 && phases(&t)[1].1 == "completed"
+    })
+    .await;
+    assert!(input_text(&starts(&t)[1]).starts_with("自动回复目标：none"));
+    assert!(outbox(&t).is_empty());
+}
+
+#[tokio::test]
+async fn epoch_change_interrupts_and_stops() {
+    let mut t = setup().await;
+    t.fake.push_reply(Reply::Hold);
+    t.fx.message("e1", "慢慢来");
+    until("请求进行中", || {
+        phases(&t) == vec![("turn".into(), "running".into())]
+    })
+    .await;
+    t.fx.store
+        .conn()
+        .execute("UPDATE instances SET epoch=epoch+1 WHERE id=?1", [&t.fx.id])
+        .unwrap();
+    t.fx.store
+        .record_system(&t.fx.id, serde_json::json!({"kind": "x"}), false, false)
+        .unwrap();
+    let task = t.task.take().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("循环结束")
+        .unwrap();
+    assert_eq!(t.fake.calls("turn/interrupt").len(), 1);
+    assert_eq!(phases(&t), vec![("turn".into(), "interrupted".into())]);
+    assert!(!t.fake.calls("thread/backgroundTerminals/clean").is_empty());
+}
+
+#[tokio::test]
+async fn instructions_change_hands_off_to_a_new_thread() {
+    let t = setup().await;
+    t.fx.message("e1", "一");
+    until("第一次回复", || outbox(&t).len() == 1).await;
+    let old = t.fx.store.main_backend_session(&t.fx.id).unwrap().unwrap();
+    // 授予管理权改变开发者说明：下一回合前交接。
+    t.fx.store
+        .conn()
+        .execute("UPDATE instances SET can_manage=1 WHERE id=?1", [&t.fx.id])
+        .unwrap();
+    t.fx.message("e2", "二");
+    until("第二次回复", || outbox(&t).len() == 2).await;
+    let new = t.fx.store.main_backend_session(&t.fx.id).unwrap().unwrap();
+    assert_ne!(new.id, old.id);
+    assert_eq!(
+        t.fx.store.backend_session(old.id).unwrap().status,
+        "handed_off"
+    );
+    assert_ne!(new.thread_id, old.thread_id);
+    let summary = new.handoff_summary.unwrap();
+    assert!(summary.starts_with("handoff (instructions_changed)"));
+    // 交接摘要作为系统事件随新线程的第一回合交付。
+    let last = starts(&t).last().cloned().unwrap();
+    assert!(input_text(&last).contains("instructions_changed"));
+}
+
+#[tokio::test]
+async fn interrupt_main_stops_the_running_turn() {
+    let t = setup().await;
+    assert!(!interrupt_main(&t.fx.store, &t.hub, &t.fx.id).await.unwrap());
+    t.fake.push_reply(Reply::Hold);
+    t.fx.message("e1", "停下");
+    until("请求进行中", || {
+        phases(&t) == vec![("turn".into(), "running".into())]
+    })
+    .await;
+    assert!(interrupt_main(&t.fx.store, &t.hub, &t.fx.id).await.unwrap());
+    until("中断结算", || {
+        phases(&t) == vec![("turn".into(), "interrupted".into())]
+    })
+    .await;
+    assert!(!t.fake.calls("thread/backgroundTerminals/clean").is_empty());
+}
