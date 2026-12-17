@@ -484,12 +484,24 @@ impl Store {
         Ok(())
     }
 
-    pub fn job_run_exit(&self, id: &str, job: &str, run: u32) -> Result<()> {
-        self.conn().execute(
-            "UPDATE jobs SET restarts=CASE WHEN restarts > ?3 THEN restarts ELSE ?3 END
-             WHERE instance_id=?1 AND job_id=?2",
-            params![id, job, run],
-        )?;
+    /// 握手后只核对这一代尚未结算的作业。daemon 不认识它时，结果未知。
+    pub fn reconcile_jobs(&self, id: &str, epoch: i64, active: &[String]) -> Result<()> {
+        let pending = self
+            .conn()
+            .prepare(
+                "SELECT job_id FROM jobs WHERE instance_id=?1 AND epoch=?2 AND state='running'",
+            )?
+            .query_map(params![id, epoch], |r| r.get::<String>(0))?
+            .collect::<db::Result<Vec<_>>>()?;
+        let known: std::collections::HashSet<_> = active.iter().collect();
+        for job in pending {
+            if !known.contains(&job) {
+                let last:i64=self.conn().query_row(
+                    "SELECT COALESCE(MAX(block),0) FROM job_output WHERE instance_id=?1 AND job_id=?2",
+                    params![id,job],|r|r.get(0))?;
+                self.job_top_exit(id, &job, None, Some("unknown"), last)?;
+            }
+        }
         Ok(())
     }
 
@@ -533,7 +545,7 @@ impl Store {
                 )
                 .optional()?;
             tx.execute(
-                "UPDATE jobs SET state=CASE WHEN state='running' THEN 'done' ELSE state END,
+                "UPDATE jobs SET state=CASE WHEN state='running' AND ?5='unknown' THEN 'interrupted' WHEN state='running' THEN 'done' ELSE state END,
                    ended_at=COALESCE(ended_at, ?3), exit_code=COALESCE(exit_code, ?4),
                    signal=COALESCE(signal, ?5), cursor=?6, foreground=0
                  WHERE instance_id=?1 AND job_id=?2",

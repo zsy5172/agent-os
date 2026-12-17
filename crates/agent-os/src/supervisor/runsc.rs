@@ -106,7 +106,11 @@ impl RunscLauncher {
         let mut c = Command::new(&self.runsc);
         c.arg("--root")
             .arg(self.data_dir.join("runsc"))
-            .args(["--platform=systrap", "--overlay2=none"])
+            .args([
+                "--platform=systrap",
+                "--overlay2=none",
+                "--in-sandbox-cgroup=v2",
+            ])
             .stdin(Stdio::null())
             .kill_on_drop(true);
         c
@@ -254,7 +258,11 @@ impl Launcher for RunscLauncher {
         let mut c = Command::new(&self.runsc);
         c.arg("--root")
             .arg(self.data_dir.join("runsc"))
-            .args(["--platform=systrap", "--overlay2=none"])
+            .args([
+                "--platform=systrap",
+                "--overlay2=none",
+                "--in-sandbox-cgroup=v2",
+            ])
             .arg("exec")
             .arg(runsc_id)
             .arg(format!("{TOOLS_MOUNT}/bin/agent"))
@@ -273,11 +281,23 @@ impl Launcher for RunscLauncher {
     }
 
     async fn kill(&self, runsc_id: &str, force: bool) -> Result<(), DriverError> {
-        let sig = if force { "KILL" } else { "TERM" };
-        let o = self.output(&["kill", runsc_id, sig]).await.map_err(fail)?;
+        // systemd 把 TERM 解释为重新执行自身。正常停机走实例内关机事务。
+        let o = if force {
+            self.output(&["kill", runsc_id, "KILL"]).await
+        } else {
+            self.output(&[
+                "exec",
+                runsc_id,
+                "/usr/bin/systemctl",
+                "--no-block",
+                "poweroff",
+            ])
+            .await
+        }
+        .map_err(fail)?;
         if !o.status.success() && self.state(runsc_id).await == SandboxState::Running {
             return Err(fail(format!(
-                "runsc kill 失败：{}",
+                "停止沙箱失败：{}",
                 String::from_utf8_lossy(&o.stderr).trim()
             )));
         }

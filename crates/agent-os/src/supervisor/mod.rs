@@ -25,7 +25,7 @@ pub use sim::SimSupervisor;
 /// 驱动向生命周期报告的事件。
 #[derive(Debug, Clone)]
 pub enum SupEvent {
-    /// 沙箱不是因宿主要求而停止（init 退出）。
+    /// 沙箱不是因宿主要求而停止（PID 1 退出）。
     Exited { instance: String, epoch: i64 },
 }
 
@@ -131,7 +131,7 @@ pub trait Supervisor: Send + Sync {
         let _ = (instance, epoch, job, decision, script);
         Err(DriverError::Unavailable("驱动不支持派发".into()))
     }
-    /// 查询 init 记录的作业状态。`Ok(None)` 表示 init 不知道这个作业。
+    /// 查询 daemon 记录的作业状态。`Ok(None)` 表示 daemon 不知道这个作业。
     async fn query_job(
         &self,
         instance: &str,

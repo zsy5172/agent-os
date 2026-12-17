@@ -1,6 +1,6 @@
-//! 作业表：进程组、输出块、未确认事件的暂存与重发、常驻作业的退避重启。
+//! 作业表：进程组、输出块、未确认事件的暂存与重发。
 //!
-//! 所有状态在一把短锁里。读输出、等子进程退出、退避都是单独的任务，
+//! 所有状态在一把短锁里。读输出、等子进程退出都是单独的任务，
 //! 拿到结果后加锁更新状态，再唤醒发送任务。
 
 use std::collections::{BTreeMap, VecDeque};
@@ -25,10 +25,6 @@ pub const UNACKED_LIMIT: usize = 1024;
 const DRAIN: Duration = Duration::from_millis(50);
 /// 取消与停止时 `SIGTERM` 到 `SIGKILL` 的间隔。
 pub const KILL_GRACE: Duration = Duration::from_secs(5);
-const BACKOFF_MIN: Duration = Duration::from_secs(1);
-const BACKOFF_MAX: Duration = Duration::from_secs(60);
-const BACKOFF_RESET: Duration = Duration::from_secs(60);
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     /// 宿主派发的脚本。
@@ -53,8 +49,6 @@ impl Kind {
 enum Phase {
     /// 进程在运行（或正在做语法检查）。
     Running,
-    /// 常驻作业等待重启。
-    Backoff,
     /// 顶层已退出，管道可能仍有写端。
     Exited,
     /// 所有写端已关闭。
@@ -65,7 +59,6 @@ impl Phase {
     fn as_str(self) -> &'static str {
         match self {
             Phase::Running => "running",
-            Phase::Backoff => "backoff",
             Phase::Exited => "exited",
             Phase::Done => "done",
         }
@@ -85,21 +78,16 @@ pub struct Job {
     pub id: String,
     pub kind: Kind,
     pub command: String,
-    restart: bool,
     digest: Option<[u8; 32]>,
     phase: Phase,
-    stopping: bool,
-    run: u32,
     pgid: Option<i32>,
     exit: Option<Exit>,
-    /// 当前打开的输出管道数（各次运行合计）。
+    /// 当前打开的输出管道数。
     open: u32,
     next_block: u64,
     next_n: u64,
     acked: u64,
     events: VecDeque<Event>,
-    backoff: Duration,
-    run_started: Instant,
 }
 
 impl Job {
@@ -109,7 +97,6 @@ impl Job {
             kind: self.kind.as_str().into(),
             command: self.command.clone(),
             state: self.phase.as_str().into(),
-            run: self.run,
             exit: self.exit.and_then(|e| e.code),
             signal: self.exit.and_then(|e| e.signal_name()),
             next_block: self.next_block,
@@ -134,7 +121,6 @@ pub struct Env {
 pub struct State {
     pub jobs: BTreeMap<String, Job>,
     pub epoch: i64,
-    pub next_cli: u64,
     pub boot: BootState,
     spool: usize,
     order: u64,
@@ -152,13 +138,23 @@ pub struct Jobs {
     pub env: Arc<Env>,
 }
 
+impl State {
+    // 未确认的终态也属于可恢复作业，握手后仍须重发。
+    pub fn active(&self) -> Vec<String> {
+        self.jobs
+            .values()
+            .filter(|j| j.phase == Phase::Running || j.terminal_unacked())
+            .map(|j| j.id.clone())
+            .collect()
+    }
+}
+
 impl Jobs {
     pub fn new(epoch: i64, reaper: Reaper, env: Env) -> Self {
         Self {
             st: Arc::new(Mutex::new(State {
                 jobs: BTreeMap::new(),
                 epoch,
-                next_cli: 0,
                 boot: BootState::None,
                 spool: 0,
                 order: 0,
@@ -340,7 +336,6 @@ impl Jobs {
         id: &str,
         kind: Kind,
         command: String,
-        restart: bool,
         digest: Option<[u8; 32]>,
     ) {
         st.jobs.insert(
@@ -349,11 +344,8 @@ impl Jobs {
                 id: id.to_string(),
                 kind,
                 command,
-                restart,
                 digest,
                 phase: Phase::Running,
-                stopping: false,
-                run: 0,
                 pgid: None,
                 exit: None,
                 open: 0,
@@ -361,8 +353,6 @@ impl Jobs {
                 next_n: 0,
                 acked: 0,
                 events: VecDeque::new(),
-                backoff: BACKOFF_MIN,
-                run_started: Instant::now(),
             },
         );
     }
@@ -381,7 +371,7 @@ impl Jobs {
             return Err("busy".into());
         }
         let command = first_line(&script);
-        self.insert(&mut st, id, Kind::Script, command, false, Some(digest));
+        self.insert(&mut st, id, Kind::Script, command, Some(digest));
         let info = st.jobs[id].info();
         drop(st);
         let this = self.clone();
@@ -391,20 +381,15 @@ impl Jobs {
     }
 
     /// `agent job start`。
-    pub fn start_command(
-        &self,
-        argv: Vec<String>,
-        restart: bool,
-        cwd: Option<PathBuf>,
-    ) -> Result<String, String> {
+    pub fn start_command(&self, argv: Vec<String>, cwd: Option<PathBuf>) -> Result<String, String> {
         let mut st = self.lock();
         if Self::unacked_terminal(&st) >= UNACKED_LIMIT {
             return Err("未确认的作业终态过多，暂不能创建作业".into());
         }
-        st.next_cli += 1;
-        let id = format!("c{}.{}", st.epoch, st.next_cli);
+        // daemon 单独重启不改变 epoch。CLI 作业 ID 不依赖内存计数器。
+        let id = crate::util::random_id(&format!("c{}.", st.epoch));
         let command = shell_words(&argv);
-        self.insert(&mut st, &id, Kind::Command, command.clone(), restart, None);
+        self.insert(&mut st, &id, Kind::Command, command.clone(), None);
         self.push(
             &mut st,
             &id,
@@ -413,14 +398,15 @@ impl Jobs {
                 n,
                 kind: Kind::Command.as_str().into(),
                 command,
-                restart,
             },
             Vec::new(),
         );
         drop(st);
         let cwd = cwd.unwrap_or_else(|| self.env.workspace.clone());
-        self.start_run(&id, argv, cwd, None)
-            .map_err(|e| format!("无法启动：{e}"))?;
+        if let Err(e) = self.start_run(&id, argv, cwd, None) {
+            self.fail_before_run(&id, format!("无法启动：{e}\n"));
+            return Err(format!("无法启动：{e}"));
+        }
         Ok(id)
     }
 
@@ -429,7 +415,7 @@ impl Jobs {
         let mut st = self.lock();
         let id = format!("b{}", st.epoch);
         let command = program.display().to_string();
-        self.insert(&mut st, &id, Kind::Boot, command.clone(), false, None);
+        self.insert(&mut st, &id, Kind::Boot, command.clone(), None);
         self.push(
             &mut st,
             &id,
@@ -438,7 +424,6 @@ impl Jobs {
                 n,
                 kind: Kind::Boot.as_str().into(),
                 command,
-                restart: false,
             },
             Vec::new(),
         );
@@ -446,7 +431,7 @@ impl Jobs {
         drop(st);
         let ws = self.env.workspace.clone();
         if let Err(e) = self.start_run(&id, vec![program.display().to_string()], ws, None) {
-            eprintln!("agent init: 启动脚本无法运行：{e}");
+            self.fail_before_run(&id, format!("启动脚本无法运行：{e}\n"));
         }
     }
 
@@ -464,7 +449,7 @@ impl Jobs {
             f.sync_all()
         })();
         if let Err(e) = written {
-            self.fail_before_run(&id, format!("agent init: 无法保存脚本：{e}\n"));
+            self.fail_before_run(&id, format!("agent daemon: 无法保存脚本：{e}\n"));
             return;
         }
         let bash = self.env.bash.display().to_string();
@@ -490,7 +475,7 @@ impl Jobs {
             }
             Ok(_) => {}
             Err(e) => {
-                self.fail_before_run(&id, format!("agent init: 无法运行 Bash：{e}\n"));
+                self.fail_before_run(&id, format!("agent daemon: 无法运行 Bash：{e}\n"));
                 return;
             }
         }
@@ -502,7 +487,7 @@ impl Jobs {
         ];
         let ws = self.env.workspace.clone();
         if let Err(e) = self.start_run(&id, argv, ws, Some(&path)) {
-            self.fail_before_run(&id, format!("agent init: 无法运行 Bash：{e}\n"));
+            self.fail_before_run(&id, format!("agent daemon: 无法运行 Bash：{e}\n"));
         }
     }
 
@@ -541,16 +526,12 @@ impl Jobs {
     ) -> std::io::Result<()> {
         let (pid, out, err) = spawn(&argv, &cwd, &self.env.vars, Some(id), fd3)?;
         let waiter = self.reaper.wait(pid);
-        let run = {
+        {
             let mut st = self.lock();
             let j = st.jobs.get_mut(id).expect("job");
-            j.run += 1;
             j.pgid = Some(pid);
-            j.phase = Phase::Running;
-            j.open += 2;
-            j.run_started = Instant::now();
-            j.run
-        };
+            j.open = 2;
+        }
         for (fd, stream) in [(out, Stream::Stdout), (err, Stream::Stderr)] {
             let this = self.clone();
             let id = id.to_string();
@@ -563,7 +544,7 @@ impl Jobs {
                 code: None,
                 signal: Some(9),
             });
-            this.run_exited(id, run, argv, cwd, exit).await;
+            this.run_exited(id, exit).await;
         });
         Ok(())
     }
@@ -621,7 +602,7 @@ impl Jobs {
         }
     }
 
-    async fn run_exited(&self, id: String, run: u32, argv: Vec<String>, cwd: PathBuf, exit: Exit) {
+    async fn run_exited(&self, id: String, exit: Exit) {
         // 补读：等管道关闭，最多 50 毫秒。
         let deadline = Instant::now() + DRAIN;
         while Instant::now() < deadline {
@@ -636,50 +617,6 @@ impl Jobs {
         };
         j.exit = Some(exit);
         j.pgid = None;
-        if j.restart && !j.stopping {
-            j.phase = Phase::Backoff;
-            if j.run_started.elapsed() >= BACKOFF_RESET {
-                j.backoff = BACKOFF_MIN;
-            }
-            let delay = j.backoff;
-            j.backoff = (j.backoff * 2).min(BACKOFF_MAX);
-            let code = exit.code;
-            let signal = exit.signal_name();
-            self.push(
-                &mut st,
-                &id,
-                |n| Msg::RunExit {
-                    job: id.clone(),
-                    n,
-                    run,
-                    exit: code,
-                    signal,
-                },
-                Vec::new(),
-            );
-            drop(st);
-            let this = self.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(delay).await;
-                // 重启前核对期望状态：取消后不再拉起（A24）。
-                let go = this
-                    .lock()
-                    .jobs
-                    .get(&id)
-                    .is_some_and(|j| j.phase == Phase::Backoff && !j.stopping);
-                if go && let Err(e) = this.start_run(&id, argv, cwd, None) {
-                    let mut st = this.lock();
-                    this.output(
-                        &mut st,
-                        &id,
-                        Stream::Stderr,
-                        format!("agent init: 无法重启：{e}\n").into_bytes(),
-                    );
-                    this.top_exit(&mut st, &id, false);
-                }
-            });
-            return;
-        }
         self.top_exit(&mut st, &id, false);
     }
 
@@ -746,28 +683,30 @@ impl Jobs {
         );
     }
 
-    /// 取消作业：先置为停止、撤销重启，再停止进程组。重复取消返回当前状态。
+    /// 取消一次性作业。不要向已经结束的进程组补发信号。
     pub fn cancel(&self, id: &str) -> Option<JobInfo> {
-        let mut st = self.lock();
-        let j = st.jobs.get_mut(id)?;
-        j.stopping = true;
-        match (j.phase, j.pgid) {
-            (Phase::Backoff, _) => {
-                self.top_exit(&mut st, id, false);
-            }
-            (Phase::Running, Some(pg)) => {
-                kill_group(pg, rustix::process::Signal::TERM);
-                tokio::spawn(async move {
-                    tokio::time::sleep(KILL_GRACE).await;
+        let st = self.lock();
+        let j = st.jobs.get(id)?;
+        if let Some(pg) = j.pgid {
+            kill_group(pg, rustix::process::Signal::TERM);
+            let jobs = self.clone();
+            let id = id.to_owned();
+            tokio::spawn(async move {
+                tokio::time::sleep(KILL_GRACE).await;
+                if jobs
+                    .lock()
+                    .jobs
+                    .get(&id)
+                    .is_some_and(|j| j.pgid == Some(pg))
+                {
                     kill_group(pg, rustix::process::Signal::KILL);
-                });
-            }
-            _ => {}
+                }
+            });
         }
-        st.jobs.get(id).map(Job::info)
+        Some(j.info())
     }
 
-    /// 停止所有作业（init 收到 `SIGTERM`），等它们退出，最多等 `KILL_GRACE` 再强杀。
+    /// 停止所有作业（daemon 收到 `SIGTERM`），等它们退出，最多等 `KILL_GRACE` 再强杀。
     pub async fn stop_all(&self) {
         let ids: Vec<String> = self.lock().jobs.keys().cloned().collect();
         for id in &ids {
@@ -854,7 +793,7 @@ fn spawn(
     let out: OwnedFd = child.stdout.take().expect("stdout").into();
     let err: OwnedFd = child.stderr.take().expect("stderr").into();
     drop(file);
-    // 不调用 wait：由 init 的收尸循环回收。
+    // 不调用 wait：由 daemon 的收尸循环回收。
     drop(child);
     Ok((pid, out, err))
 }

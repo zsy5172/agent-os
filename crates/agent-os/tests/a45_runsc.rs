@@ -2,7 +2,7 @@
 //!
 //! ```sh
 //! scripts/build-tools.sh "$DIR/tools"
-//! scripts/build-test-rootfs.sh mini "$DIR/images"
+//! scripts/build-rootfs.sh debian-13 "$DIR/images"
 //! AGENT_OS_TEST_RUNSC="$DIR" AGENT_OS_TEST_RUNSC_BIN=/usr/local/bin/runsc cargo test --test a45_runsc
 //! ```
 //!
@@ -37,7 +37,7 @@ async fn harness(e: &Env, base: &str, network_subnet: &str) -> Harness {
     Harness::with(Opts {
         driver: "runsc",
         sim_echo: false,
-        base_systems: r#"["mini"]"#,
+        base_systems: r#"["debian-13"]"#,
         runtime_extra: format!(
             "runsc = \"{}\"\ntools_dir = \"{}\"\nimages_dir = \"{}\"\n\n[runtime.network]\nbridge = \"aostest0\"\nsubnet = \"{network_subnet}\"\n",
             e.runsc,
@@ -68,7 +68,7 @@ async fn runsc_sandbox_runs_model_scripts() {
     };
     let (fake, base) = fake_model().await;
     *fake.before.lock().unwrap() =
-        "dmesg > /workspace/dmesg.txt\nid -u > /workspace/uid.txt\n".into();
+        "cat /proc/1/comm > /workspace/pid1\nsystemctl is-active agent > /workspace/agent-state\nsystemctl --failed --no-legend > /workspace/failed\ndmesg > /workspace/dmesg.txt\nid -u > /workspace/uid.txt\n".into();
     let h = harness(&e, &base, "10.89.0.0/24").await;
     let c = h.admin().await;
     let v = c
@@ -110,6 +110,67 @@ async fn runsc_sandbox_runs_model_scripts() {
         std::fs::read_to_string(ws.join("uid.txt")).unwrap().trim(),
         "0"
     );
+    assert_eq!(
+        std::fs::read_to_string(ws.join("pid1")).unwrap().trim(),
+        "systemd"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.join("agent-state"))
+            .unwrap()
+            .trim(),
+        "active"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.join("failed")).unwrap().trim(),
+        ""
+    );
+    // 同代重启 agent.service 不应再次执行已发出的命令或干扰独立服务。
+    let exec = |command: &str| {
+        let root = h.dir.path().join("runsc");
+        let out = std::process::Command::new(&e.runsc)
+            .arg("--root")
+            .arg(&root)
+            .args(["list", "-quiet"])
+            .output()
+            .unwrap();
+        let sandbox = String::from_utf8(out.stdout).unwrap();
+        let out = std::process::Command::new(&e.runsc)
+            .arg("--root")
+            .arg(root)
+            .args(["exec", sandbox.trim(), "/bin/bash", "-ec", command])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    exec("systemd-run --unit=ordinary /bin/sleep infinity");
+    *fake.before.lock().unwrap() = "echo once >> /workspace/effect\nsleep 90\n".into();
+    let r = c
+        .post(
+            &format!("/api/instances/{id}/messages"),
+            json!({"client_msg_id":"crash-test","body":"一次性作业"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    eventually_for(Duration::from_secs(25), || async {
+        ws.join("effect").exists()
+    })
+    .await;
+    exec("kill -KILL $(systemctl show agent -p MainPID --value)");
+    *fake.before.lock().unwrap() = String::new();
+    eventually_for(Duration::from_secs(30), || async {
+        timeline(&c, &id).await.to_string().contains("unknown")
+    })
+    .await;
+    exec(
+        "systemctl is-active --quiet ordinary && systemctl is-active --quiet agent && agent version",
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.join("effect")).unwrap(),
+        "once\n"
+    );
+    let same = c.get(&format!("/api/instances/{id}")).await.body;
+    assert_eq!(same["epoch"], inst["epoch"]);
     // 驱动报告资源用量。
     eventually_for(Duration::from_secs(15), || async {
         let st = &c.get(&format!("/api/instances/{id}")).await.body["stats"];
@@ -121,13 +182,7 @@ async fn runsc_sandbox_runs_model_scripts() {
     *fake.before.lock().unwrap() = String::new();
     let op = c.operate(&id, "stop-1", json!({"kind": "stop"})).await;
     let done = c.wait_op(op.body["id"].as_str().unwrap()).await;
-    if done["phase"] != "succeeded" {
-        let op = c
-            .operate(&id, "stop-2", json!({"kind": "stop", "force": true}))
-            .await;
-        let done = c.wait_op(op.body["id"].as_str().unwrap()).await;
-        assert_eq!(done["phase"], "succeeded", "{done}");
-    }
+    assert_eq!(done["phase"], "succeeded", "{done}");
     let op = c.operate(&id, "start-1", json!({"kind": "start"})).await;
     let done = c.wait_op(op.body["id"].as_str().unwrap()).await;
     assert_eq!(done["phase"], "succeeded", "{done}");

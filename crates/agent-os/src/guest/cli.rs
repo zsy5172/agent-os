@@ -16,11 +16,11 @@ pub const HELP: &str = "agent：本机与 Agent OS 宿主之间的接口
   agent wait                    本次脚本结束后等待新事件
   agent inbox                   最近的来信
   agent history --after N       序号大于 N 的会话记录
-  agent job start [--restart] -- PROGRAM ARG...
-                                启动后台作业；--restart 退出后自动重启
-  agent job list                本次启动的作业
+  agent job start -- PROGRAM ARG...
+                                启动一次性后台作业。常驻服务用 systemctl 管理
+  agent job list                当前 daemon 的作业
   agent job read ID [--after N] 作业输出，N 为输出块序号
-  agent job cancel ID           停止作业并取消自动重启
+  agent job cancel ID           停止作业
   agent schedule add --at TIME --message TEXT
   agent schedule add --cron EXPR --tz ZONE --message TEXT
   agent schedule list
@@ -151,11 +151,11 @@ pub fn main(args: Vec<String>) -> i32 {
             code
         }
         Ok(_) => {
-            eprintln!("agent: init 没有回应");
+            eprintln!("agent: daemon 没有回应");
             1
         }
         Err(e) => {
-            eprintln!("agent: 无法连接本机 init：{e}");
+            eprintln!("agent: 无法连接本机 daemon：{e}");
             1
         }
     }

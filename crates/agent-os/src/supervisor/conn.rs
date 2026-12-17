@@ -1,6 +1,6 @@
-//! 宿主侧的 init 连接（03）。每个运行中的实例一条：打开 bridge、握手、
+//! 宿主侧的 daemon 连接（03）。每个运行中的实例一条：打开 bridge、握手、
 //! 读取作业事件并在写入数据库后确认、转发派发与查询、处理实例内 CLI 的请求。
-//! 连接中断后按退避重建；沙箱已经停止且不是宿主要求的，报告 init 退出。
+//! 连接中断后按退避重建；沙箱已经停止且不是宿主要求的，报告 PID 1 退出。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -26,6 +26,7 @@ pub struct Link {
     pub instance: String,
     pub epoch: i64,
     pub runsc_id: String,
+    store: Arc<Store>,
     out: Mutex<Option<mpsc::UnboundedSender<Frame>>>,
     pending: Mutex<HashMap<u64, oneshot::Sender<Msg>>>,
     next_req: AtomicU64,
@@ -36,11 +37,12 @@ pub struct Link {
 }
 
 impl Link {
-    pub fn new(instance: &str, epoch: i64, runsc_id: &str) -> Arc<Self> {
+    pub fn new(instance: &str, epoch: i64, runsc_id: &str, store: Arc<Store>) -> Arc<Self> {
         Arc::new(Self {
             instance: instance.into(),
             epoch,
             runsc_id: runsc_id.into(),
+            store,
             out: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
             next_req: AtomicU64::new(0),
@@ -54,7 +56,7 @@ impl Link {
         self.alive.load(Ordering::SeqCst)
     }
 
-    /// 宿主要求停止：之后沙箱停止不算 init 退出，连接不再重建。
+    /// 宿主要求停止：之后沙箱停止不算 PID 1 退出，连接不再重建。
     pub fn begin_stop(&self) {
         self.stopping.store(true, Ordering::SeqCst);
     }
@@ -75,11 +77,25 @@ impl Link {
             .clear();
     }
 
-    fn send(&self, f: Frame) -> bool {
-        match &*self.out.lock().unwrap_or_else(|e| e.into_inner()) {
-            Some(tx) => tx.send(f).is_ok(),
-            None => false,
+    fn send(&self, f: Frame) -> Result<(), DriverError> {
+        // 先固定本次连接，再检查派发是否仍有效。不能跨重连把旧请求投给新进程。
+        let tx = self
+            .out
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or(DriverError::Unavailable("实例连接不可用".into()))?;
+        if let Msg::Dispatch { job, .. } = &f.msg {
+            let current = self
+                .store
+                .get_job(&self.instance, job)
+                .map_err(|e| DriverError::Unavailable(e.to_string()))?;
+            if current.epoch != self.epoch || current.state != "running" {
+                return Err(DriverError::Unavailable("作业已结算".into()));
+            }
         }
+        tx.send(f)
+            .map_err(|_| DriverError::Unavailable("连接中断".into()))
     }
 
     /// 等待握手完成，返回启动脚本状态。
@@ -109,12 +125,12 @@ impl Link {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(req, tx);
-        if !self.send(Frame::with(make(req), payload.to_vec())) {
+        if let Err(e) = self.send(Frame::with(make(req), payload.to_vec())) {
             self.pending
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&req);
-            return Err(DriverError::Unavailable("实例连接不可用".into()));
+            return Err(e);
         }
         match tokio::time::timeout(REQUEST_TIMEOUT, rx).await {
             Ok(Ok(m)) => Ok(m),
@@ -129,45 +145,34 @@ impl Link {
         }
     }
 
-    /// 派发脚本。连接中断时在重连后重发，init 按作业号与内容去重（04）。
-    /// 返回 `Err(Failed("epoch"|"conflict"|"busy"))` 表示 init 拒绝。
+    /// 不重放结果不明的脚本。断线后通过握手中的作业表和未确认事件结算。
     pub async fn dispatch(
         &self,
         job: &str,
         decision: i64,
         script: &[u8],
     ) -> Result<JobInfo, DriverError> {
-        loop {
-            let res = self
-                .request(
-                    |req| Msg::Dispatch {
-                        req,
-                        job: job.into(),
-                        epoch: self.epoch,
-                        decision,
-                    },
-                    script,
-                )
-                .await;
-            match res {
-                Ok(Msg::Dispatched {
-                    error: None,
-                    info: Some(info),
-                    ..
-                }) => return Ok(info),
-                Ok(Msg::Dispatched { error, .. }) => {
-                    return Err(DriverError::Failed(
-                        error.unwrap_or_else(|| "rejected".into()),
-                    ));
-                }
-                Ok(other) => return Err(DriverError::Failed(format!("意外的回应 {other:?}"))),
-                Err(e) => {
-                    if self.stopping.load(Ordering::SeqCst) || !self.is_alive() {
-                        return Err(e);
-                    }
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                }
-            }
+        match self
+            .request(
+                |req| Msg::Dispatch {
+                    req,
+                    job: job.into(),
+                    epoch: self.epoch,
+                    decision,
+                },
+                script,
+            )
+            .await?
+        {
+            Msg::Dispatched {
+                error: None,
+                info: Some(info),
+                ..
+            } => Ok(info),
+            Msg::Dispatched { error, .. } => Err(DriverError::Failed(
+                error.unwrap_or_else(|| "rejected".into()),
+            )),
+            other => Err(DriverError::Failed(format!("意外的回应 {other:?}"))),
         }
     }
 
@@ -234,7 +239,7 @@ pub async fn run(
             break;
         }
         if launcher.state(&link.runsc_id).await != SandboxState::Running {
-            tracing::warn!(instance = %link.instance, epoch = link.epoch, "init 已退出");
+            tracing::warn!(instance = %link.instance, epoch = link.epoch, "PID 1 已退出");
             link.mark_dead();
             let _ = events.send(SupEvent::Exited {
                 instance: link.instance.clone(),
@@ -274,11 +279,17 @@ async fn session(
         let _ = child.kill().await;
         return false;
     }
-    let boot = match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame(&mut r)).await {
+    let (boot, active) = match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame(&mut r)).await {
         Ok(Ok(Some(Frame {
-            msg: Msg::HelloOk { boot, epoch, .. },
+            msg:
+                Msg::HelloOk {
+                    boot,
+                    epoch,
+                    active,
+                    ..
+                },
             ..
-        }))) if epoch == link.epoch => boot,
+        }))) if epoch == link.epoch => (boot, active),
         Ok(Ok(Some(Frame {
             msg: Msg::HelloErr { reason, .. },
             ..
@@ -292,10 +303,15 @@ async fn session(
             return false;
         }
     };
+    if let Err(e) = store.reconcile_jobs(&link.instance, link.epoch, &active) {
+        tracing::warn!(instance = %link.instance, "作业核对失败：{e}");
+        let _ = child.kill().await;
+        return false;
+    }
     let (tx, mut rx) = mpsc::unbounded_channel::<Frame>();
     *link.out.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx.clone());
     link.state.send_replace(Some(boot));
-    tracing::info!(instance = %link.instance, epoch = link.epoch, conn = conn_no, "已连接 init");
+    tracing::info!(instance = %link.instance, epoch = link.epoch, conn = conn_no, "已连接 daemon");
 
     let writer = tokio::spawn(async move {
         while let Some(f) = rx.recv().await {
@@ -358,7 +374,7 @@ async fn session(
             }
             Msg::Pong { .. } => {}
             Msg::Error { message } => {
-                tracing::warn!(instance = %link.instance, "init 报告：{message}");
+                tracing::warn!(instance = %link.instance, "daemon 报告：{message}");
             }
             msg => match apply_event(store, &link.instance, msg, &f.payload) {
                 Ok(Some((job, n))) => {
@@ -367,8 +383,8 @@ async fn session(
                 Ok(None) => {}
                 Err(e) => {
                     // 不确认，也不再处理本连接上的后续事件：确认是按作业累计的，
-                    // 确认后面的事件会让 init 一并释放这条没写进去的。断开后按退避
-                    // 重连，init 在新连接上重发所有未确认事件。
+                    // 确认后面的事件会让 daemon 一并释放这条没写进去的。断开后按退避
+                    // 重连，daemon 在新连接上重发所有未确认事件。
                     tracing::warn!(instance = %link.instance, "作业事件写入失败，不确认并断开连接：{e}");
                     store_failed = true;
                     break;
@@ -413,10 +429,6 @@ fn apply_event(
         }
         Msg::Gap { job, n, from, to } => {
             let r = store.job_gap(instance, &job, from as i64, to as i64);
-            (job, n, r)
-        }
-        Msg::RunExit { job, n, run, .. } => {
-            let r = store.job_run_exit(instance, &job, run);
             (job, n, r)
         }
         Msg::TopExit {
@@ -465,7 +477,7 @@ mod tests {
         }
     }
 
-    /// 审查 P1：输出写入回滚时不能确认，否则 init 会释放没有持久化的块。
+    /// 审查 P1：输出写入回滚时不能确认，否则 daemon 会释放没有持久化的块。
     #[test]
     fn failed_write_is_not_acked() {
         let fx = fixture();
@@ -479,7 +491,7 @@ mod tests {
             fx.count("SELECT COUNT(*) FROM job_output WHERE instance_id=?1"),
             0
         );
-        // 存储恢复后 init 在新连接上重发，写入成功才确认；再次重发同一事件仍确认。
+        // 存储恢复后 daemon 在新连接上重发，写入成功才确认；再次重发同一事件仍确认。
         fx.heal("job_output");
         let r = apply_event(&fx.store, &fx.id, output(7, 0), b"synthetic\n").unwrap();
         assert_eq!(r, Some(("j1".to_string(), 7)));
@@ -491,7 +503,7 @@ mod tests {
         );
     }
 
-    /// 顶层退出写入失败时同样不确认，作业不会被 init 当作已交付而丢失终态。
+    /// 顶层退出写入失败时同样不确认，作业不会被 daemon 当作已交付而丢失终态。
     #[test]
     fn failed_top_exit_is_not_acked() {
         let fx = fixture();

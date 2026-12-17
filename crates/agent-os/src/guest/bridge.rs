@@ -29,7 +29,7 @@ pub fn main(args: &[String]) -> i32 {
     };
     let code = rt.block_on(async move {
         let path = dir.join("bridge.sock");
-        // init 刚启动时 socket 可能还不存在：每 100 毫秒重试，最多 10 秒。
+        // daemon 刚启动时 socket 可能还不存在：每 100 毫秒重试，最多 10 秒。
         let deadline = Instant::now() + Duration::from_secs(10);
         let stream = loop {
             match UnixStream::connect(&path).await {

@@ -1,4 +1,4 @@
-//! init 的收尸：收到 `SIGCHLD` 后循环 `waitpid(-1, WNOHANG)`（rustix 的 `wait`）。等待某个子进程的
+//! daemon 的收尸：收到 `SIGCHLD` 后循环 `waitpid(-1, WNOHANG)`（rustix 的 `wait`）。等待某个子进程的
 //! 调用方登记后取得结果；登记前就退出的子进程先放进待领表。孤儿直接回收。
 
 use std::collections::HashMap;

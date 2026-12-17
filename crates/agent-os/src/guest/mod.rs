@@ -1,9 +1,9 @@
-//! 实例内程序 `agent` 的实现：`agent init`（PID 1）、`agent bridge` 和用户命令。
+//! 实例内程序 `agent` 的实现：`agent daemon`（systemd 服务）、`agent bridge` 和用户命令。
 //! 见 `docs/implementation/runtime.md` 的“实例内：agent”。
 
 pub mod bridge;
 pub mod cli;
-pub mod init;
+pub mod daemon;
 mod jobs;
 mod reaper;
 

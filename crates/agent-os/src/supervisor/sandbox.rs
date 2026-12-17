@@ -1,4 +1,4 @@
-//! 真实驱动：启动器负责沙箱本身（生产为 runsc），这里负责每代一条 init 连接、
+//! 真实驱动：启动器负责沙箱本身（生产为 runsc），这里负责每代一条 daemon 连接、
 //! 启动脚本的等待、停止、派发与接回。
 
 use std::collections::HashMap;
@@ -75,7 +75,7 @@ impl SandboxSupervisor {
     }
 
     fn attach(&self, instance: &str, epoch: i64, runsc_id: &str, lan: Option<String>) -> Arc<Link> {
-        let link = Link::new(instance, epoch, runsc_id);
+        let link = Link::new(instance, epoch, runsc_id, self.store.clone());
         let old = self
             .links
             .lock()
@@ -185,7 +185,9 @@ impl Supervisor for SandboxSupervisor {
                 .await;
             self.launcher.destroy(&req.instance, &req.runsc_id).await;
             self.detach(&req.instance, &link);
-            return Err(DriverError::Failed("init 没有在 30 秒内就绪".into()));
+            return Err(DriverError::Failed(
+                "agent.service 未就绪，请检查 systemd 镜像和工具版本".into(),
+            ));
         };
         if self.tracks_boot_id() {
             let _ = self

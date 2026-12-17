@@ -127,7 +127,7 @@ pub fn config_text(data_dir: &std::path::Path, o: &Opts) -> String {
 data_dir = "{dir}"
 driver = "{driver}"
 sim_echo = {echo}
-stop_timeout_secs = 1
+stop_timeout_secs = {stop_timeout}
 message_grace_secs = 1
 base_systems = {bases}
 {rt_extra}
@@ -147,6 +147,7 @@ tls = "{tls}"
 {creds}{extra}
 "#,
         database = test_database(),
+        stop_timeout = if o.driver == "runsc" { 20 } else { 1 },
         dir = data_dir.display(),
         echo = o.sim_echo,
         tls = o.tls,
