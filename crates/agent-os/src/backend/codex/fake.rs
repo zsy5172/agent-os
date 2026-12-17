@@ -527,6 +527,44 @@ fn send(st: &State, v: Value) {
     }
 }
 
+/// 每个账号一个模拟 app-server（集成测试用）：各自的登录状态、线程和环境，
+/// 与真实部署里每账号一个进程一致。
+pub struct FakeAccounts {
+    version: String,
+    fakes: Mutex<HashMap<String, Arc<FakeCodex>>>,
+}
+
+impl FakeAccounts {
+    pub fn new(version: &str) -> Arc<Self> {
+        Arc::new(Self {
+            version: version.to_string(),
+            fakes: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// 账号的模拟 app-server，没有时新建（未登录）。
+    pub fn get(&self, account: &str) -> Arc<FakeCodex> {
+        self.fakes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(account.to_string())
+            .or_insert_with(|| FakeCodex::new(&self.version))
+            .clone()
+    }
+
+    pub fn spawner(self: &Arc<Self>) -> Arc<dyn Spawner> {
+        Arc::new(AccountsSpawner(self.clone()))
+    }
+}
+
+struct AccountsSpawner(Arc<FakeAccounts>);
+
+impl Spawner for AccountsSpawner {
+    fn spawn(&self, account: &CodexAccount) -> BoxFuture<'static, Result<AppServerIo, String>> {
+        FakeSpawner(self.0.get(&account.id)).spawn(account)
+    }
+}
+
 struct FakeSpawner(Arc<FakeCodex>);
 
 impl Spawner for FakeSpawner {

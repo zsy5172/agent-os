@@ -19,6 +19,7 @@ use crate::store::{Store, StoreError};
 mod assets;
 mod audit;
 mod auth;
+mod codex;
 mod guard;
 mod instances;
 mod memory_api;
@@ -134,6 +135,22 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/instances/{id}/memory/versions", get(memory_api::versions))
         .route("/peer-pauses", get(instances::peer_pauses))
         .route("/peer-pauses/resume", post(instances::resume_peers))
+        .route(
+            "/codex/accounts",
+            get(codex::list_accounts).post(codex::create_account),
+        )
+        .route(
+            "/codex/accounts/{id}",
+            get(codex::account).delete(codex::delete_account),
+        )
+        .route("/codex/accounts/{id}/login", post(codex::login))
+        .route("/codex/accounts/{id}/logout", post(codex::logout))
+        .route("/instances/{id}/backend", get(codex::backend))
+        .route(
+            "/instances/{id}/backend/sessions/{sid}/events",
+            get(codex::events),
+        )
+        .route("/instances/{id}/backend/interrupt", post(codex::interrupt))
         .fallback(|| async { ApiError::not_found() });
     Router::new()
         .nest("/api", api)

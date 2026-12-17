@@ -441,10 +441,29 @@ impl Subs {
         let Ok(s) = self.store.backend_session(sid) else {
             return Step::Done;
         };
-        if matches!(
-            s.status.as_str(),
-            "closed" | "handed_off" | "detached" | "blocked"
-        ) {
+        if matches!(s.status.as_str(), "closed" | "handed_off") {
+            // 交接时随旧账号关闭：中断进行中的回合，未结算的请求结算为 `interrupted`。
+            for r in self.store.open_backend_requests(sid).unwrap_or_default() {
+                if let (Some(b), Some(turn)) = (bound.as_ref(), &r.turn_id) {
+                    let _ = b
+                        .conn
+                        .request(
+                            "turn/interrupt",
+                            json!({"threadId": b.thread, "turnId": turn}),
+                        )
+                        .await;
+                }
+                let _ = self.store.settle(&super::store_backend::Settle {
+                    request_id: r.id,
+                    phase: "interrupted".into(),
+                    diagnostic: Some("会话已关闭".into()),
+                    peer_limit: self.peer_limit,
+                    ..Default::default()
+                });
+            }
+            return Step::Done;
+        }
+        if matches!(s.status.as_str(), "detached" | "blocked") {
             return Step::Done;
         }
         let Ok(inst) = self.store.get_instance(&s.instance_id) else {

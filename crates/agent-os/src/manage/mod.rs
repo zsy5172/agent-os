@@ -2,7 +2,7 @@
 //! HTTP 处理函数与 `agent admin` 只负责解析请求和格式化结果。
 
 use std::future::Future;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
@@ -14,6 +14,7 @@ use crate::lifecycle::Lifecycle;
 use crate::store::{self, Instance, NewOp, Operation, Store};
 use crate::util::now;
 
+pub mod codex;
 pub mod events;
 pub mod instances;
 pub mod memory;
@@ -26,6 +27,11 @@ pub struct Control {
     pub life: Arc<Lifecycle>,
     config: RwLock<Arc<Config>>,
     pub mem_locks: crate::memory::Locks,
+    /// 配置了 `[codex]` 时的账号进程与子会话驱动（13）。
+    codex: OnceLock<(
+        Arc<crate::backend::codex::Hub>,
+        Arc<crate::runtime::backend_cli::Subs>,
+    )>,
 }
 
 impl Control {
@@ -35,7 +41,24 @@ impl Control {
             life,
             config: RwLock::new(Arc::new(config)),
             mem_locks: crate::memory::Locks::default(),
+            codex: OnceLock::new(),
         })
+    }
+
+    pub fn set_codex(
+        &self,
+        hub: Arc<crate::backend::codex::Hub>,
+        subs: Arc<crate::runtime::backend_cli::Subs>,
+    ) {
+        let _ = self.codex.set((hub, subs));
+    }
+
+    pub fn hub(&self) -> Option<&Arc<crate::backend::codex::Hub>> {
+        self.codex.get().map(|(h, _)| h)
+    }
+
+    pub fn subs(&self) -> Option<&Arc<crate::runtime::backend_cli::Subs>> {
+        self.codex.get().map(|(_, s)| s)
     }
 
     pub fn config(&self) -> Arc<Config> {

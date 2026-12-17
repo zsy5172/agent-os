@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use agent_os::admin::{self, AppState};
+use agent_os::backend::codex::fake::{FakeAccounts, FakeCodex};
 use agent_os::config::Config;
 use agent_os::service;
 use agent_os::supervisor::SimSupervisor;
@@ -50,6 +51,8 @@ pub struct Opts {
     /// 追加到 `[runtime]` 的内容。
     pub runtime_extra: String,
     pub base_systems: &'static str,
+    /// 加上 `[codex]`，账号进程用进程内的模拟 app-server（13）。
+    pub codex: bool,
 }
 
 impl Default for Opts {
@@ -64,6 +67,7 @@ impl Default for Opts {
             driver: "sim",
             runtime_extra: String::new(),
             base_systems: r#"["debian-13", "alpine-3"]"#,
+            codex: false,
         }
     }
 }
@@ -141,6 +145,7 @@ name = "other"
 models = []
 
 {more}
+{codex}
 [admin]
 listen = "127.0.0.1:0"
 tls = "{tls}"
@@ -156,8 +161,19 @@ tls = "{tls}"
         driver = o.driver,
         bases = o.base_systems,
         rt_extra = o.runtime_extra,
+        codex = if o.codex {
+            format!(
+                "[codex]\nversion = \"{CODEX_VERSION}\"\naccounts_dir = \"{}\"\n",
+                data_dir.join("codex").display()
+            )
+        } else {
+            String::new()
+        },
     )
 }
+
+/// 测试用的 Codex 版本。
+pub const CODEX_VERSION: &str = "0.178.0";
 
 pub struct Harness {
     pub dir: Arc<tempfile::TempDir>,
@@ -172,6 +188,8 @@ pub struct Harness {
     pub cert_pem: Option<String>,
     /// 实例内 CLI 经 bridge 调用的宿主接口（17 的测试直接调用）。
     pub api: Arc<agent_os::runtime::host_api::Api>,
+    /// `Opts::codex` 时每个账号的模拟 app-server。重启沿用同一组。
+    pub fakes: Option<Arc<FakeAccounts>>,
 }
 
 impl Harness {
@@ -182,7 +200,8 @@ impl Harness {
     pub async fn with(o: Opts) -> Self {
         let dir = Arc::new(tempfile::tempdir().expect("tempdir"));
         let text = config_text(dir.path(), &o);
-        Self::boot(dir, text, o.process).await
+        let fakes = o.codex.then(|| FakeAccounts::new(CODEX_VERSION));
+        Self::boot(dir, text, o.process, fakes).await
     }
 
     /// 模拟服务重启：停掉当前监听，用同一个数据目录和配置重新启动。
@@ -192,12 +211,18 @@ impl Harness {
             dir,
             opts_text,
             process,
+            fakes,
             ..
         } = self;
-        Self::boot(dir, opts_text, process).await
+        Self::boot(dir, opts_text, process, fakes).await
     }
 
-    async fn boot(dir: Arc<tempfile::TempDir>, text: String, process: bool) -> Self {
+    async fn boot(
+        dir: Arc<tempfile::TempDir>,
+        text: String,
+        process: bool,
+        fakes: Option<Arc<FakeAccounts>>,
+    ) -> Self {
         install_provider();
         let cfg = Config::parse(&text).expect("config");
         assert!(
@@ -211,13 +236,25 @@ impl Harness {
                 std::path::Path::new("/bin/bash"),
                 dir.path(),
             );
-            let rt = service::open_runtime_with(&cfg, Some(Arc::new(l))).expect("runtime");
+            let rt = service::open_runtime_codex(
+                &cfg,
+                Some(Arc::new(l)),
+                fakes.as_ref().map(|f| f.spawner()),
+            )
+            .expect("runtime");
             rt.manager.spawn();
+            if let Some(s) = &rt.subs {
+                s.start_all();
+            }
             rt
         } else {
-            let rt = service::open_runtime(&cfg).expect("runtime");
+            let rt = service::open_runtime_codex(&cfg, None, fakes.as_ref().map(|f| f.spawner()))
+                .expect("runtime");
             if rt.sim.is_none() {
                 rt.manager.spawn();
+            } else if let Some(h) = &rt.hub {
+                // 模拟驱动不启动循环，账号进程照常启动。
+                h.start_all();
             }
             rt
         };
@@ -248,6 +285,7 @@ impl Harness {
             origin,
             handle,
             cert_pem,
+            fakes,
         }
     }
 
@@ -272,6 +310,11 @@ impl Harness {
         let r = c.login(USER, PASSWORD).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.body);
         c
+    }
+
+    /// 账号的模拟 app-server。
+    pub fn fake(&self, account: &str) -> Arc<FakeCodex> {
+        self.fakes.as_ref().expect("codex").get(account)
     }
 
     pub fn sim_alive(&self, id: &str) -> bool {
@@ -388,6 +431,16 @@ impl Client {
             rb = rb.header(k, v);
         }
         self.send(rb).await
+    }
+
+    /// 按修订号修改实例配置。
+    pub async fn patch(&self, id: &str, rev: i64, body: Value) -> Resp {
+        self.send(
+            self.req(Method::PATCH, &format!("/api/instances/{id}"))
+                .header("if-match", rev.to_string())
+                .json(&body),
+        )
+        .await
     }
 
     pub async fn login(&self, user: &str, password: &str) -> Resp {

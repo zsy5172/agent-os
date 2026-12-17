@@ -23,7 +23,7 @@ status_reviewed: 2026-12-17
 | 审计与恢复 | 审计操作者、配置修订历史与恢复、记忆旧版本、恢复归档 |
 | 管理页 | 只有后端接口，见[管理端接口](#管理端接口)。仓库里还没有前端 |
 
-不在本篇：[13](../proposals/13-agent-backends.md) 的 Codex 主后端尚未实现，因此“第三方 Agent 担任管理 Agent”和 A53 的自动回复只实现了判断规则，见[限制](#限制)。
+[13](../proposals/13-agent-backends.md) 的 Codex 主后端后来在 [Codex 后端实现](agent-backends.md) 中完成：Codex 主会话的开发者说明附加管理说明，自动回复按 13 修订后的 L3 规则执行。
 
 ## 结构
 
@@ -124,7 +124,7 @@ CLI 在发送前做三件事：
 | `list` | `GET /api/instances` | ID、名称、状态、简介、管理权 |
 | `show ID` | `GET /api/instances/{id}` | 不含密钥。模型连接只显示名称 |
 | `models` | `GET /api/meta` 的 `model_connections` | 连接名、类型、模型列表，不含地址和密钥来源 |
-| `create --name N --connection C --model M [--description T] [--prompt-file P] [--start]` | `POST /api/instances` | 未归档实例达到 `[manager] max_instances` 时 422，网页不受限。`--backend codex --account A` 返回 2（主后端未实现） |
+| `create --name N --connection C --model M [--description T] [--prompt-file P] [--start]` | `POST /api/instances` | 未归档实例达到 `[manager] max_instances` 时 422，网页不受限。`--backend codex --account A` 新建 Codex 主后端实例，与网页同一校验，`--prompt-file` 的内容作为 Codex 补充要求 |
 | `config get ID` / `config set ID --rev N [...]` | `GET` / `PATCH /api/instances/{id}` | `set` 可改 `--name`、`--description`、`--connection`、`--model`、`--auto-memory on\|off`、`--cpu`、`--memory-mb`、`--pids`、`--network lan\|offline`、`--base-system`。运行设置存为待应用 |
 | `prompt get ID` / `prompt set ID --rev N` / `prompt preview ID` | 同上与 `prompt-preview` | |
 | `start`、`stop`、`restart ID` | `POST .../operations` | `--force`、`--wait` |
@@ -310,7 +310,7 @@ x86_64 Linux 容器，Rust 1.97.0。集成测试用 `driver = "sim"` 在临时�
 
 ## 限制
 
-- 13 的 Codex 主后端未实现，A53 只验证了自动回复规则，没有端到端测试；Codex 线程的开发者说明也就无处附加。13 修订后的 L3 规则（一回合至多一个目标、已有显式回复或提问时不再自动回复）和 A63–A66 留给该后端实现。
+- 13 的 Codex 主后端、A53 的端到端测试与 A63–A66 见 [Codex 后端实现](agent-backends.md)。
 - 以 76 退出的情形（bridge 在请求发出后中断）没有在测试里真实切断连接，用“同一个键重试”等价验证宿主侧只执行一次。
 - 自动恢复（`recovered`）的系统事件已写入代码，A52 的测试没有制造真实的反复故障来触发它。
 - 仓库没有管理页前端，管理页新增内容只有后端接口。

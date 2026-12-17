@@ -151,6 +151,7 @@ pub fn open_runtime_codex(
             manager.set_codex(hub.clone(), peer_limit);
             let subs = Subs::new(store.clone(), hub.clone(), peer_limit);
             api.set_backends(&subs);
+            ctl.set_codex(hub.clone(), subs.clone());
             (Some(hub), Some(subs))
         }
         _ => (None, None),

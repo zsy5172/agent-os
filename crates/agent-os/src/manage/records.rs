@@ -89,7 +89,8 @@ impl Store {
         let conn = self.conn();
         let v = conn
             .prepare(
-                "SELECT rev, prompt, backend, model_connection, model, auto_memory, created_at
+                "SELECT rev, prompt, backend, model_connection, model, auto_memory, created_at,
+                   codex_account, codex_prompt
                  FROM instance_configs WHERE instance_id=?1 ORDER BY rev DESC",
             )?
             .query_map([id], |r| {
@@ -101,6 +102,8 @@ impl Store {
                     "model": r.get::<String>(4)?,
                     "auto_memory": r.get::<bool>(5)?,
                     "created_at": r.get::<String>(6)?,
+                    "codex_account": r.get::<Option<String>>(7)?,
+                    "codex_prompt": r.get::<String>(8)?,
                 }))
             })?
             .collect::<db::Result<_>>()?;

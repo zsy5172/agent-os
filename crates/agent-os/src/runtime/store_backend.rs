@@ -408,7 +408,7 @@ fn first_line(s: &str) -> String {
 }
 
 impl Store {
-    fn items(&self, seqs: &[(String, i64)]) {
+    pub(crate) fn notify_items(&self, seqs: &[(String, i64)]) {
         for (instance, seq) in seqs {
             self.notify(Notice::Item {
                 instance: instance.clone(),
@@ -705,10 +705,7 @@ impl Store {
         Ok(ids)
     }
 
-    /// 交接（见实现文档“交接”第 3 步）：当前主会话改为 `handed_off`，清空主会话，
-    /// 递增决策代号，写一条交给模型的系统事件 `handoff`（正文是交接摘要）。当前主会话
-    /// 有未结算的请求时返回 `Conflict("handoff_pending")`。`close_account` 给出时，实例
-    /// 用该账号的 L2 会话改为 `closed`。返回交接摘要。
+    /// 交接（见实现文档“交接”第 3 步），在自己的事务里执行 [`handoff_tx`]。返回交接摘要。
     pub fn handoff_main(
         &self,
         instance: &str,
@@ -716,122 +713,29 @@ impl Store {
         reason: &str,
         close_account: Option<&str>,
     ) -> Result<String> {
-        let mut notify = Vec::new();
-        let summary = {
+        let h = {
             let mut conn = self.conn();
             let tx = conn.transaction()?;
-            let main: Option<i64> = tx
-                .query_row(
-                    "SELECT main_session FROM instances WHERE id=?1",
-                    [instance],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .ok_or(StoreError::NotFound)?;
-            let old = match main {
-                Some(id) => Some(load_session(&tx, id)?),
-                None => None,
-            };
-            if let Some(o) = &old {
-                let open: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM backend_requests WHERE session_id=?1
-                       AND phase IN ('pending','submitted','running')",
-                    [o.id],
-                    |r| r.get(0),
-                )?;
-                if open > 0 {
-                    return Err(StoreError::Conflict("handoff_pending".into()));
-                }
-            }
-            let mut lines = vec![match &old {
-                Some(o) => format!(
-                    "handoff ({reason}): previous backend {from_backend}, session {}, thread {}",
-                    o.label(),
-                    o.thread_id.as_deref().unwrap_or("none")
-                ),
-                None => format!("handoff ({reason}): previous backend {from_backend}"),
-            }];
-            let recent: Vec<(String, String)> = tx
-                .prepare(
-                    "SELECT type, payload FROM timeline WHERE instance_id=?1
-                       AND type IN ('message.in','message.out') ORDER BY seq DESC LIMIT 10",
-                )?
-                .query_map([instance], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<db::Result<_>>()?;
-            if !recent.is_empty() {
-                lines.push("recent messages:".into());
-                for (kind, payload) in recent.iter().rev() {
-                    let p: Value = serde_json::from_str(payload).unwrap_or(Value::Null);
-                    let body = first_line(p["body"].as_str().unwrap_or(""));
-                    lines.push(if kind == "message.in" {
-                        format!(
-                            "- in {} from {}@{}: {body}",
-                            p["message_id"].as_str().unwrap_or(""),
-                            p["from"].as_str().unwrap_or(""),
-                            p["source"].as_str().unwrap_or("")
-                        )
-                    } else {
-                        format!(
-                            "- out {} {} {}: {body}",
-                            p["out_id"].as_str().unwrap_or(""),
-                            p["kind"].as_str().unwrap_or(""),
-                            p["reply_to"].as_str().unwrap_or("")
-                        )
-                    });
-                }
-            }
-            if let Some(o) = &old {
-                let unknown: Vec<i64> = tx
-                    .prepare(
-                        "SELECT id FROM backend_requests WHERE session_id=?1 AND phase='unknown'
-                           AND kind='turn' ORDER BY id",
-                    )?
-                    .query_map([o.id], |r| r.get(0))?
-                    .collect::<db::Result<_>>()?;
-                if !unknown.is_empty() {
-                    let ids: Vec<String> = unknown.iter().map(|i| format!("r{i}")).collect();
-                    lines.push(format!("requests with unknown outcome: {}", ids.join(", ")));
-                }
-                tx.execute(
-                    "UPDATE backend_sessions SET status='handed_off', updated_at=?2 WHERE id=?1",
-                    params![o.id, now()],
-                )?;
-            }
-            if let Some(acct) = close_account {
-                tx.execute(
-                    "UPDATE backend_sessions SET status='closed', updated_at=?3
-                     WHERE instance_id=?1 AND role='sub' AND account=?2
-                       AND status NOT IN ('closed','handed_off')",
-                    params![instance, acct, now()],
-                )?;
-            }
-            tx.execute(
-                "UPDATE instances SET main_session=NULL, decision=decision+1 WHERE id=?1",
-                [instance],
-            )?;
-            let summary = lines.join("\n");
-            let seq = insert_system(
-                &tx,
-                instance,
-                &json!({"kind": "handoff", "text": summary}),
-                true,
-                true,
-            )?;
-            notify.push((instance.to_string(), seq));
+            let h = handoff_tx(&tx, instance, from_backend, reason, close_account)?;
             tx.commit()?;
-            summary
+            h
         };
-        self.items(&notify);
-        Ok(summary)
+        self.notify_items(&[(instance.to_string(), h.seq)]);
+        Ok(h.summary)
     }
 
-    /// 未结束的子会话（服务启动时为它们启动驱动）。
+    /// 需要驱动的子会话（服务启动时为它们启动驱动）：未结束的，以及已关闭但还有
+    /// 未结算请求的（交接时关闭）。
     pub fn live_sub_sessions(&self) -> Result<Vec<i64>> {
         Ok(self
             .conn()
             .prepare(
-                "SELECT id FROM backend_sessions WHERE role='sub'
-                   AND status IN ('idle','running','closing') ORDER BY id",
+                "SELECT id FROM backend_sessions s WHERE role='sub'
+                   AND (status IN ('idle','running','closing')
+                     OR (status IN ('closed','handed_off') AND EXISTS (
+                       SELECT 1 FROM backend_requests r WHERE r.session_id=s.id
+                         AND r.kind='turn' AND r.phase IN ('pending','submitted','running'))))
+                 ORDER BY id",
             )?
             .query_map((), |r| r.get(0))?
             .collect::<db::Result<_>>()?)
@@ -1353,7 +1257,7 @@ impl Store {
                 reason,
             }
         };
-        self.items(&notify);
+        self.notify_items(&notify);
         if let Some((from, target, w)) = &peer {
             after_deliver(self, from, target, w);
         }
@@ -1509,6 +1413,145 @@ impl Store {
             }
         }
     }
+}
+
+/// [`handoff_tx`] 的结果。
+pub(crate) struct Handoff {
+    pub summary: String,
+    /// 交接系统事件的记录序号，事务提交后用来通知。
+    pub seq: i64,
+    /// 改为 `closed` 的 L2 会话。
+    pub closed: Vec<i64>,
+}
+
+/// 交接（见实现文档“交接”第 3 步），在调用方的事务里执行：当前主会话改为
+/// `handed_off`，清空主会话，递增决策代号，写一条交给模型、唤醒的系统事件 `handoff`
+/// （正文是交接摘要）。当前主会话有未结算的请求时返回 `Conflict("handoff_pending")`。
+/// `close_account` 给出时，实例用该账号的 L2 会话改为 `closed`。
+pub(crate) fn handoff_tx(
+    tx: &Conn,
+    instance: &str,
+    from_backend: &str,
+    reason: &str,
+    close_account: Option<&str>,
+) -> Result<Handoff> {
+    let main: Option<i64> = tx
+        .query_row(
+            "SELECT main_session FROM instances WHERE id=?1",
+            [instance],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(StoreError::NotFound)?;
+    let old = match main {
+        Some(id) => Some(load_session(tx, id)?),
+        None => None,
+    };
+    if let Some(o) = &old {
+        let open: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM backend_requests WHERE session_id=?1
+               AND phase IN ('pending','submitted','running')",
+            [o.id],
+            |r| r.get(0),
+        )?;
+        if open > 0 {
+            return Err(StoreError::Conflict("handoff_pending".into()));
+        }
+    }
+    let mut lines = vec![match &old {
+        Some(o) => format!(
+            "handoff ({reason}): previous backend {from_backend}, session {}, thread {}",
+            o.label(),
+            o.thread_id.as_deref().unwrap_or("none")
+        ),
+        None => format!("handoff ({reason}): previous backend {from_backend}"),
+    }];
+    let recent: Vec<(String, String)> = tx
+        .prepare(
+            "SELECT type, payload FROM timeline WHERE instance_id=?1
+               AND type IN ('message.in','message.out') ORDER BY seq DESC LIMIT 10",
+        )?
+        .query_map([instance], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<db::Result<_>>()?;
+    if !recent.is_empty() {
+        lines.push("recent messages:".into());
+        for (kind, payload) in recent.iter().rev() {
+            let p: Value = serde_json::from_str(payload).unwrap_or(Value::Null);
+            let body = first_line(p["body"].as_str().unwrap_or(""));
+            lines.push(if kind == "message.in" {
+                format!(
+                    "- in {} from {}@{}: {body}",
+                    p["message_id"].as_str().unwrap_or(""),
+                    p["from"].as_str().unwrap_or(""),
+                    p["source"].as_str().unwrap_or("")
+                )
+            } else {
+                format!(
+                    "- out {} {} {}: {body}",
+                    p["out_id"].as_str().unwrap_or(""),
+                    p["kind"].as_str().unwrap_or(""),
+                    p["reply_to"].as_str().unwrap_or("")
+                )
+            });
+        }
+    }
+    if let Some(o) = &old {
+        let unknown: Vec<i64> = tx
+            .prepare(
+                "SELECT id FROM backend_requests WHERE session_id=?1 AND phase='unknown'
+                   AND kind='turn' ORDER BY id",
+            )?
+            .query_map([o.id], |r| r.get(0))?
+            .collect::<db::Result<_>>()?;
+        if !unknown.is_empty() {
+            let ids: Vec<String> = unknown.iter().map(|i| format!("r{i}")).collect();
+            lines.push(format!("requests with unknown outcome: {}", ids.join(", ")));
+        }
+        tx.execute(
+            "UPDATE backend_sessions SET status='handed_off', updated_at=?2 WHERE id=?1",
+            params![o.id, now()],
+        )?;
+    }
+    let closed = match close_account {
+        Some(acct) => close_account_subs_tx(tx, instance, acct)?,
+        None => Vec::new(),
+    };
+    tx.execute(
+        "UPDATE instances SET main_session=NULL, decision=decision+1 WHERE id=?1",
+        [instance],
+    )?;
+    let summary = lines.join("\n");
+    let seq = insert_system(
+        tx,
+        instance,
+        &json!({"kind": "handoff", "text": summary}),
+        true,
+        true,
+    )?;
+    Ok(Handoff {
+        summary,
+        seq,
+        closed,
+    })
+}
+
+/// 实例用该账号、尚未结束的 L2 会话改为 `closed`（不跨账号恢复）。返回改动的会话；
+/// 其中未结算的请求由子会话驱动中断并结算。
+pub(crate) fn close_account_subs_tx(tx: &Conn, instance: &str, account: &str) -> Result<Vec<i64>> {
+    let ids: Vec<i64> = tx
+        .prepare(
+            "SELECT id FROM backend_sessions WHERE instance_id=?1 AND role='sub' AND account=?2
+               AND status NOT IN ('closed','handed_off')",
+        )?
+        .query_map(params![instance, account], |r| r.get(0))?
+        .collect::<db::Result<_>>()?;
+    for id in &ids {
+        tx.execute(
+            "UPDATE backend_sessions SET status='closed', updated_at=?2 WHERE id=?1",
+            params![id, now()],
+        )?;
+    }
+    Ok(ids)
 }
 
 #[cfg(test)]

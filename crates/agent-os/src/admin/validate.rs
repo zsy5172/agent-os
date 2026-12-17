@@ -8,7 +8,9 @@ use crate::store::{CONSOLE, Network, RuntimeSettings};
 
 pub const MAX_PROMPT: usize = 64 * 1024;
 pub const MAX_ROUTES: usize = 16;
-pub const BACKENDS: &[&str] = &["native"];
+pub const BACKENDS: &[&str] = &["native", "codex"];
+/// 管理员为 Codex 写的补充要求的长度上限（字符，自定）。
+pub const MAX_CODEX_PROMPT: usize = 20_000;
 
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -91,7 +93,36 @@ pub fn description(s: &str) -> Result<String, ApiError> {
 
 pub fn backend(s: &str) -> Result<String, ApiError> {
     if !BACKENDS.contains(&s) {
-        return Err(invalid("backend", "目前只支持 native 主后端"));
+        return Err(invalid("backend", "主后端只能是 native 或 codex"));
+    }
+    Ok(s.to_string())
+}
+
+/// Codex 补充要求：0 到 20000 个字符，不含换行和制表符以外的控制字符。
+pub fn codex_prompt(s: &str) -> Result<String, ApiError> {
+    if s.chars().count() > MAX_CODEX_PROMPT
+        || s.chars().any(|c| c.is_control() && c != '\n' && c != '\t')
+    {
+        return Err(invalid(
+            "codex_prompt",
+            "Codex 补充要求不超过 20000 个字符，不含控制字符",
+        ));
+    }
+    Ok(s.to_string())
+}
+
+/// Codex 账号 ID：1 到 32 个小写字母、数字或连字符，以字母或数字开头（自定）。
+pub fn account_id(s: &str) -> Result<String, ApiError> {
+    let ok = !s.is_empty()
+        && s.len() <= 32
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !s.starts_with('-');
+    if !ok {
+        return Err(invalid(
+            "id",
+            "账号 ID 须为 1 到 32 个小写字母、数字或连字符，不以连字符开头",
+        ));
     }
     Ok(s.to_string())
 }

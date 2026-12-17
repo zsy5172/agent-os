@@ -331,9 +331,9 @@ pass_env = []                              # 例如 ["HTTPS_PROXY", "SSL_CERT_FI
 | A60 | 配置核对、记忆关闭、两实例各自的线程与环境（模拟）；真实 Codex 下读各自的 `AGENTS.md`（`tests/codex_real.rs`，设置 `AGENT_OS_TEST_CODEX` 时运行） |
 | A61、A62 | `tests/a61_rebind.rs`：重连、换代、撤销、app-server 与 Runtime 重启、`unknown` 不重放 |
 | A63、A64、A65 | `runtime/codex_loop` 的单元测试与 `tests/a63_auto_reply.rs` |
-| A66 | `tests/a66_handoff.rs` |
+| A66 | `tests/a66_handoff.rs`：预览、预检失败保留原会话、进行中的请求返回 409、交接摘要、换账号关闭子会话、恢复修订、管理 Agent 新建 Codex 实例；旧线程迟到事件只归档见 `runtime/codex_loop` 的单元测试 |
 | A67 | 中继的分帧、超长消息、断流在 `backend/codex/relay` 的单元测试；arm64 与替代方案对照未做 |
-| A68 | `tests/a68_accounts.rs`：模拟 app-server 的设备码与密钥登录、自定义地址在读密钥前拒绝、账号目录与身份隔离、L2 越权 |
+| A68 | `tests/a68_accounts.rs`：模拟 app-server 的设备码与密钥登录、自定义地址在读密钥前拒绝、退出、两账号互不影响、删除仍被引用的账号；L2 越权见 `runtime/backend_cli` 的单元测试 |
 
 ## 实现记录
 
@@ -360,9 +360,20 @@ L2 子会话（第五批，`runtime/backend_cli.rs`）：
 - `resume`：账号已更换或身份变化时拒绝；否则会话改到当前代次、状态 `idle`，驱动重新走绑定四步并按主会话的规则对账。
 - 输出格式（自定）：`start` 输出 `s4`；`send` 输出 `r5 queued` 或 `r4 steered`；`interrupt` 输出 `r4 <终态>` 或 `r4 unknown`；`events` 每条一行 `[序号] 类型 r<请求> …`，日志被截断时先输出 `[事件 A 到 B 已截断]`。
 
+管理端交接与接口（第六批，`manage/codex.rs`、`admin/codex.rs`）：
+
+- 交接在修改配置的同一事务里完成：`PATCH /api/instances/{id}` 改变主后端，或主后端为 `codex` 时改变账号，就在写新配置修订的事务里调用 `store_backend::handoff_tx`（与主循环的 `handoff_main` 共用）。主后端为 `native` 时只改账号不交接，只关闭旧账号的子会话。恢复配置修订走同一路径，修订里的 `codex_account`、`codex_prompt` 一起恢复。
+- 预检的错误码（自定）：`[codex]` 未配置或账号进程不能启动为 `codex_unavailable`，账号不存在为 `account_missing`，账号不是 `ready` 为 `account_not_ready`，改回原生时模型连接无效为 `model_invalid`，均为 422。主后端为 `codex` 却没有账号为 400 `codex_account_required`。新建实例时只要求账号存在，不要求已登录。
+- `PATCH` 里 `codex_account` 为空字符串表示清除。
+- 交接关闭的子会话如果还有未结算的请求，由子会话驱动中断进行中的回合，并把这些请求结算为 `interrupted`，父会话照常收到一次终态通知。服务启动时也为这类会话启动驱动。
+- 账号 ID 为 1 到 32 个小写字母、数字或连字符，不以连字符开头；显示名默认等于 ID。`api_key` 账号在新建时就检查密钥引用的连接，自定义地址此时即被拒绝。登录方式必须与账号方式一致。登录或退出前等账号进程就绪最多 10 秒。删除账号同时停止它的 app-server，账号目录保留。
+- 接口返回的字段：账号详情另带 `users`（使用它的未归档实例）和 `process`（`running`、`starting`、`unavailable`）；`GET .../backend` 返回 `main_session`、最近 5 个已交接的主会话 `previous_main_sessions`、最近 50 个子会话和主会话最近 20 个请求；`events` 返回 `items`、`first_seq` 和 `truncated`，会话 ID 可写 `s4` 或 `4`；`interrupt` 返回 `{"interrupted": bool}`，没有进行中的回合时为 `false`，审计结果为 `noop`。`prompt-preview` 增加 `backend` 和 `codex`（开发者说明与摘要）。`/api/meta` 增加 `codex`（是否配置、版本、不可用原因）和 `limits.codex_prompt_chars`。
+- `agent admin create --backend codex --account A` 中 `--prompt-file` 的内容作为 Codex 补充要求，原生提示词用默认值；`show` 增加 `codex_account`。
+- 集成测试的模拟 app-server 按账号分开（`fake::FakeAccounts`），各账号的登录状态、线程与环境互不相通。
+
 ## 限制
 
 - 没有在 x86_64 以外的架构上测试，没有对照 `stdio-mux` 和 `environments.toml` 的 `program` 方式（A67 的后半部分）。
 - 云端开发环境连不上 OpenAI，没有用真实账号做设备码登录、真实限流和真实模型的 `phase` 字段。这些只用模拟服务和模拟 app-server 验证。
 - 发行包里还没有放 `codex` 二进制，管理员需要自己把同一版本放到宿主路径和工具目录。
-- 仓库没有管理页前端，新增内容只有后端接口。
+- 仓库没有管理页前端，新增内容只有后端接口。前端按 [16](../proposals/16-admin-console.md) 另做。

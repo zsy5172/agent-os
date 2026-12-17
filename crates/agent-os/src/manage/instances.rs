@@ -28,6 +28,10 @@ pub struct CreateReq {
     pub auto_memory: Option<bool>,
     pub routes: Option<Vec<String>>,
     pub runtime: Option<RuntimeInput>,
+    /// Codex 账号（13）。主后端为 `codex` 时必填。
+    pub codex_account: Option<String>,
+    /// 管理员为 Codex 写的补充要求（13），0 到 20000 个字符。
+    pub codex_prompt: Option<String>,
     /// 创建后立即启用。
     pub start: Option<bool>,
 }
@@ -44,6 +48,9 @@ pub struct PatchReq {
     pub auto_memory: Option<bool>,
     pub routes: Option<Vec<String>>,
     pub runtime: Option<RuntimeInput>,
+    /// Codex 账号（13），空字符串表示清除。
+    pub codex_account: Option<String>,
+    pub codex_prompt: Option<String>,
 }
 
 impl PatchReq {
@@ -57,6 +64,8 @@ impl PatchReq {
             && self.auto_memory.is_none()
             && self.routes.is_none()
             && self.runtime.is_none()
+            && self.codex_account.is_none()
+            && self.codex_prompt.is_none()
     }
 }
 
@@ -74,6 +83,10 @@ pub fn store_err(e: StoreError) -> ApiError {
             format!("消息入口已被其他实例使用: {}", &m[6..]),
         ),
         StoreError::Conflict(m) if m == "archived" => ApiError::conflict("archived", "实例已归档"),
+        StoreError::Conflict(m) if m == "handoff_pending" => ApiError::conflict(
+            "handoff_pending",
+            "主会话还有进行中的请求，先中断或等它结束再切换",
+        ),
         StoreError::Conflict(m) if m == "operation_in_flight" => ApiError::conflict(
             "operation_in_flight",
             "该实例有未完成的停止、重建或归档操作，结束后再授予",
@@ -116,6 +129,11 @@ impl Control {
             "model_connections": cfg.model_connections,
             "base_systems": cfg.runtime.base_systems,
             "backends": validate::BACKENDS,
+            "codex": {
+                "configured": cfg.codex.is_some(),
+                "version": cfg.codex.as_ref().map(|c| c.version.clone()),
+                "problem": self.hub().and_then(|h| h.unavailable()),
+            },
             "default_runtime": validate::default_runtime(&cfg),
             "driver": self.life.sup.name(),
             "limits": {
@@ -126,6 +144,7 @@ impl Control {
                 "index_snapshot_lines": crate::memory::INDEX_LINE_LIMIT,
                 "index_snapshot_bytes": crate::memory::INDEX_BYTE_LIMIT,
                 "description_chars": 500,
+                "codex_prompt_chars": validate::MAX_CODEX_PROMPT,
             },
             "max_instances": cfg.manager.max_instances,
         })
@@ -161,6 +180,9 @@ impl Control {
             "prompt": i.prompt,
             "prompt_is_default": i.prompt == prompt::default_prompt(),
             "routes": i.routes,
+            "codex_account": i.codex_account,
+            "codex_prompt": i.codex_prompt,
+            "main_session": i.main_session,
             "console_route": store::CONSOLE,
             "runtime": i.runtime_applied,
             "runtime_pending": i.runtime_pending,
@@ -242,6 +264,20 @@ impl Control {
         let name = validate::name(&req.name)?;
         let description = validate::description(req.description.as_deref().unwrap_or(""))?;
         let backend = validate::backend(req.backend.as_deref().unwrap_or("native"))?;
+        let codex_account = req.codex_account.clone().filter(|a| !a.is_empty());
+        if backend == "codex" {
+            self.codex_ready()?;
+            if codex_account.is_none() {
+                return Err(ApiError::bad_request(
+                    "codex_account_required",
+                    "主后端为 Codex 时必须选择账号",
+                ));
+            }
+        }
+        if let Some(a) = &codex_account {
+            self.existing_account(a)?;
+        }
+        let codex_prompt = validate::codex_prompt(req.codex_prompt.as_deref().unwrap_or(""))?;
         let conn_name = match &req.model_connection {
             Some(c) => c.clone(),
             None => cfg
@@ -280,8 +316,8 @@ impl Control {
             routes,
             runtime,
             description,
-            codex_account: None,
-            codex_prompt: String::new(),
+            codex_account,
+            codex_prompt,
         };
         let params = json!({"kind": "create"});
         let record = |tx: &crate::db::Conn, id: &str| -> store::Result<()> {
@@ -452,8 +488,69 @@ impl Control {
                 r.clone(),
             )?);
         }
+        if let Some(t) = &req.codex_prompt {
+            p.codex_prompt = Some(validate::codex_prompt(t)?);
+        }
+        // 主后端与账号（13 交接）。
+        let backend = p.backend.clone().unwrap_or(cur.backend.clone());
+        let account = match &req.codex_account {
+            Some(a) if a.is_empty() => None,
+            Some(a) => Some(a.clone()),
+            None => cur.codex_account.clone(),
+        };
+        if req.codex_account.is_some() {
+            p.codex_account = Some(account.clone());
+        }
+        if backend == "codex" && account.is_none() {
+            return Err(ApiError::bad_request(
+                "codex_account_required",
+                "主后端为 Codex 时必须选择账号",
+            ));
+        }
+        let account_changed = account != cur.codex_account;
+        if account_changed && let Some(a) = &account {
+            self.existing_account(a)?;
+        }
+        let handoff = backend != cur.backend || (backend == "codex" && account_changed);
+        if handoff {
+            let c = p
+                .model_connection
+                .clone()
+                .unwrap_or(cur.model_connection.clone());
+            let m = p.model.clone().unwrap_or(cur.model.clone());
+            self.handoff_preflight(&backend, account.as_deref(), &c, &m)?;
+        }
+        let close = if account_changed {
+            cur.codex_account.clone()
+        } else {
+            None
+        };
+        let reason = if backend != cur.backend {
+            format!("backend {} -> {backend}", cur.backend)
+        } else {
+            format!(
+                "account {} -> {}",
+                cur.codex_account.as_deref().unwrap_or("none"),
+                account.as_deref().unwrap_or("none")
+            )
+        };
+        // 事务提交后要通知的记录序号与要驱动的已关闭子会话。
+        let effects: std::cell::RefCell<(Option<i64>, Vec<i64>)> = Default::default();
         let empty = json!({});
         let record = |tx: &crate::db::Conn, new_rev: i64| -> store::Result<()> {
+            if handoff {
+                let h = crate::runtime::store_backend::handoff_tx(
+                    tx,
+                    id,
+                    &cur.backend,
+                    &reason,
+                    close.as_deref(),
+                )?;
+                *effects.borrow_mut() = (Some(h.seq), h.closed);
+            } else if let Some(a) = &close {
+                effects.borrow_mut().1 =
+                    crate::runtime::store_backend::close_account_subs_tx(tx, id, a)?;
+            }
             if let (Some(k), Some(d)) = (key, &digest) {
                 store::insert_operation(
                     tx,
@@ -473,12 +570,21 @@ impl Control {
         };
         match self.store.update_instance_with(id, rev, p, Some(&record)) {
             Ok(inst) => {
+                let (seq, closed) = effects.take();
+                if let Some(seq) = seq {
+                    self.store.notify_items(&[(id.to_string(), seq)]);
+                }
+                if let Some(subs) = self.subs() {
+                    for sid in closed {
+                        subs.kick(sid);
+                    }
+                }
                 self.audit(
                     actor,
                     "instance.update",
                     Some(id),
                     "success",
-                    json!({"config_rev": inst.config_rev, "key": key}),
+                    json!({"config_rev": inst.config_rev, "key": key, "handoff": seq.is_some()}),
                 );
                 if !actor.is_agent() && !req.is_empty() {
                     self.store.notice_admin_op("updated", &inst);
@@ -645,6 +751,8 @@ impl Control {
             model_connection: Some(s("model_connection")),
             model: Some(s("model")),
             auto_memory: old["auto_memory"].as_bool(),
+            codex_account: Some(s("codex_account")),
+            codex_prompt: Some(s("codex_prompt")),
             ..Default::default()
         };
         let mut v = self.update(actor, id, current, req, None)?;
@@ -700,12 +808,22 @@ impl Control {
                 }
             }
         };
+        let codex = (inst.backend == "codex").then(|| {
+            let text = crate::backend::codex::instructions::developer_instructions(&inst, "main");
+            json!({
+                "developer_instructions": text,
+                "digest": crate::backend::codex::instructions::digest(&text),
+                "account": inst.codex_account,
+            })
+        });
         Ok(json!({
             "config_rev": inst.config_rev,
+            "backend": inst.backend,
             "model_connection": inst.model_connection,
             "model": inst.model,
             "system_prompt": system_prompt,
             "memory_snapshot": snapshot,
+            "codex": codex,
         }))
     }
 

@@ -558,6 +558,7 @@ const DETAIL_KEYS: &[&str] = &[
     "can_manage",
     "config_rev",
     "backend",
+    "codex_account",
     "model_connection",
     "model",
     "auto_memory",
@@ -623,34 +624,43 @@ fn create(ctl: &Control, actor: &Actor, a: &Args, stdin: &[u8]) -> R {
     if a.pos.len() != 1 {
         return Err(usage("create 不接受位置参数"));
     }
-    match a.get("--backend") {
+    let backend = match a.get("--backend") {
         None | Some("native") => {
             if a.has("--account") {
                 return Err(usage("--account 只用于 Codex 主后端"));
             }
+            None
         }
         Some("codex") => {
-            return Err(CallReply::err(
-                2,
-                "agent: Codex 主后端尚未实现，只能新建 native 实例\n",
-            ));
+            if a.get("--account").is_none() {
+                return Err(usage("Codex 主后端需要 --account"));
+            }
+            Some("codex".to_string())
         }
         Some(b) => return Err(usage(&format!("未知的主后端 {b}"))),
-    }
+    };
     let Some(name) = a.get("--name") else {
         return Err(usage("需要 --name"));
     };
-    let prompt = a.has("--prompt-stdin").then(|| body_text(stdin));
+    let text = a.has("--prompt-stdin").then(|| body_text(stdin));
+    // Codex 主后端的提示词只是 13 的补充要求（17）。
+    let (prompt, codex_prompt) = if backend.is_some() {
+        (None, text)
+    } else {
+        (text, None)
+    };
     let req = CreateReq {
         name: name.to_string(),
         description: a.get("--description").map(str::to_string),
-        backend: None,
+        backend,
         model_connection: a.get("--connection").map(str::to_string),
         model: a.get("--model").map(str::to_string),
         prompt,
         auto_memory: None,
         routes: None,
         runtime: None,
+        codex_account: a.get("--account").map(str::to_string),
+        codex_prompt,
         start: a.has("--start").then_some(true),
     };
     let (v, _) = api(ctl.create(actor, req, a.key()))?;
