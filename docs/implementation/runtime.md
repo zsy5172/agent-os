@@ -449,6 +449,7 @@ cni_bin_dir = "/usr/lib/cni"
 - `runsc kill <ID> 38` 与 `runsc kill <ID> SIGRTMIN+4` 都返回“unknown signal”，`runsc kill` 只接受 1 到 31 的传统信号。因此正常停机保留 `runsc exec <ID> /usr/bin/systemctl --no-block poweroff`。
 - 在实例内向 PID 1 发 `SIGRTMIN+4`，systemd 按顺序停止服务（服务的 `ExecStop` 执行了），沙箱约 2 秒内停止。`systemctl --no-block poweroff` 结果相同。
 - 按上面的 unit 设置，用 `SIGKILL` 杀掉服务主进程（`FailureAction`）和用 `SIGTERM` 让它正常退出（`SuccessAction`），沙箱都在约 2 秒内停止。
+- 用同一根目录按 `build-rootfs.sh` 的步骤装入 `agent.service` 打包成镜像，`a45_runsc` 通过：强杀 daemon 后实例关机，宿主以 `init_crash` 启动第 2 代，被打断的脚本记为中断，工作区只有一次写入；正常停启和归档照常完成。
 
 ## 限制
 

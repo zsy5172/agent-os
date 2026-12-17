@@ -165,6 +165,11 @@ async fn runsc_sandbox_runs_model_scripts() {
     })
     .await;
     let inst = c.get(&format!("/api/instances/{id}")).await.body;
+    // 新一代有自己的网络命名空间，地址可能不同。
+    let lan = inst["last_boot"]["boot"]["lan_address"]
+        .as_str()
+        .expect("LAN 地址")
+        .to_string();
     assert!(
         inst["last_boot"]["boot"]["interrupted_jobs"]
             .as_array()
