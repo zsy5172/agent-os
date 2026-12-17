@@ -468,6 +468,30 @@ mod tests {
     use crate::protocol::Stream;
     use crate::testutil::fixture;
 
+    #[test]
+    fn reconnect_keeps_known_jobs_and_settles_only_missing_jobs_once() {
+        let fx = fixture();
+        let s = &fx.store;
+        let id = &fx.id;
+        for j in ["j1", "j2"] {
+            s.job_started(id, j, "command", "sleep").unwrap();
+        }
+        let epoch = s.get_job(id, "j1").unwrap().epoch;
+        s.reconcile_jobs(id, epoch + 1, &[]).unwrap();
+        assert_eq!(s.get_job(id, "j1").unwrap().state, "running");
+        for _ in 0..2 {
+            s.reconcile_jobs(id, epoch, &["j2".into()]).unwrap();
+        }
+        let lost = s.get_job(id, "j1").unwrap();
+        assert_eq!(lost.state, "interrupted");
+        assert_eq!(lost.signal.as_deref(), Some("unknown"));
+        assert_eq!(s.get_job(id, "j2").unwrap().state, "running");
+        assert_eq!(
+            fx.count("SELECT COUNT(*) FROM timeline WHERE instance_id=?1 AND type='job'"),
+            1
+        );
+    }
+
     fn output(n: u64, block: u64) -> Msg {
         Msg::Output {
             job: "j1".into(),

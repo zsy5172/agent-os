@@ -33,6 +33,9 @@ jobs:
           tar --zstd -xf gvisor.tar.zstd
           ./runsc --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-on-failure: true
+          cache-targets: true
       - name: Build binaries and Debian systemd rootfs
         env:
           CARGO_PROFILE_DEV_DEBUG: 0
@@ -48,5 +51,13 @@ jobs:
         run: |
           set -eu
           dir="$RUNNER_TEMP/direct"
+          if ! test -x /usr/lib/cni/bridge; then
+            plugin=$(dpkg -L containernetworking-plugins | grep '/bridge target/debug/deps -name 'a45_runsc-*' -executable -type f | head -1)
+          sudo env RUST_LOG=info AGENT_OS_TEST_RUNSC="$dir" AGENT_OS_TEST_RUNSC_BIN="$dir/runsc" timeout 210 "$test_bin" --nocapture
+ | head -1)
+            sudo install -d /usr/lib/cni
+            sudo ln -sf "$plugin" /usr/lib/cni/bridge
+            sudo ln -sf "$(dirname "$plugin")/host-local" /usr/lib/cni/host-local
+          fi
           test_bin=$(find target/debug/deps -name 'a45_runsc-*' -executable -type f | head -1)
           sudo env AGENT_OS_TEST_RUNSC="$dir" AGENT_OS_TEST_RUNSC_BIN="$dir/runsc" timeout 210 "$test_bin" --nocapture

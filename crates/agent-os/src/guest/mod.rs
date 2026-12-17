@@ -5,7 +5,6 @@ pub mod bridge;
 pub mod cli;
 pub mod daemon;
 mod jobs;
-mod reaper;
 
 use std::path::PathBuf;
 

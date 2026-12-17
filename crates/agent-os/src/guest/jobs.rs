@@ -5,16 +5,36 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::os::fd::OwnedFd;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+use tokio::process::{Child, Command};
 
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 use tokio::sync::Notify;
 
-use super::reaper::{Exit, Reaper};
+#[derive(Clone, Copy)]
+struct Exit {
+    code: Option<i32>,
+    signal: Option<i32>,
+}
+
+impl From<std::process::ExitStatus> for Exit {
+    fn from(s: std::process::ExitStatus) -> Self {
+        Self {
+            code: s.code(),
+            signal: s.signal(),
+        }
+    }
+}
+impl Exit {
+    fn signal_name(&self) -> Option<String> {
+        self.signal.map(super::signal_name)
+    }
+}
 use crate::protocol::{BootState, CHUNK, Frame, JobInfo, Msg, Stream};
 
 /// 未确认输出的总上限。
@@ -134,7 +154,6 @@ pub struct State {
 pub struct Jobs {
     st: Arc<Mutex<State>>,
     pub notify: Arc<Notify>,
-    reaper: Reaper,
     pub env: Arc<Env>,
 }
 
@@ -150,7 +169,7 @@ impl State {
 }
 
 impl Jobs {
-    pub fn new(epoch: i64, reaper: Reaper, env: Env) -> Self {
+    pub fn new(epoch: i64, env: Env) -> Self {
         Self {
             st: Arc::new(Mutex::new(State {
                 jobs: BTreeMap::new(),
@@ -162,7 +181,6 @@ impl Jobs {
                 sent: BTreeMap::new(),
             })),
             notify: Arc::new(Notify::new()),
-            reaper,
             env: Arc::new(env),
         }
     }
@@ -509,11 +527,10 @@ impl Jobs {
         argv: &[String],
         fd3: &Path,
     ) -> std::io::Result<(Exit, Vec<u8>, Vec<u8>)> {
-        let (pid, out, err) = spawn(argv, &self.env.workspace, &self.env.vars, None, Some(fd3))?;
-        let waiter = self.reaper.wait(pid);
-        let (a, b) = tokio::join!(read_all(out), read_all(err));
-        let exit = waiter.await.map_err(|_| std::io::Error::other("reaper"))?;
-        Ok((exit, a, b))
+        let output = spawn(argv, &self.env.workspace, &self.env.vars, None, Some(fd3))?
+            .wait_with_output()
+            .await?;
+        Ok((output.status.into(), output.stdout, output.stderr))
     }
 
     /// 启动一次运行：进程组首进程，stdin 接空设备，两条输出管道。
@@ -524,36 +541,36 @@ impl Jobs {
         cwd: PathBuf,
         fd3: Option<&Path>,
     ) -> std::io::Result<()> {
-        let (pid, out, err) = spawn(&argv, &cwd, &self.env.vars, Some(id), fd3)?;
-        let waiter = self.reaper.wait(pid);
+        let mut child = spawn(&argv, &cwd, &self.env.vars, Some(id), fd3)?;
+        let pid = child.id().expect("just spawned") as i32;
         {
             let mut st = self.lock();
             let j = st.jobs.get_mut(id).expect("job");
             j.pgid = Some(pid);
             j.open = 2;
         }
-        for (fd, stream) in [(out, Stream::Stdout), (err, Stream::Stderr)] {
-            let this = self.clone();
-            let id = id.to_string();
-            tokio::spawn(async move { this.pump(id, fd, stream).await });
-        }
+        // 顶层进程退出与两条管道 EOF 分开处理，后台后代由 systemd 收养。
+        tokio::spawn(
+            self.clone()
+                .pump(id.into(), child.stdout.take().unwrap(), Stream::Stdout),
+        );
+        tokio::spawn(
+            self.clone()
+                .pump(id.into(), child.stderr.take().unwrap(), Stream::Stderr),
+        );
         let this = self.clone();
         let id = id.to_string();
         tokio::spawn(async move {
-            let exit = waiter.await.unwrap_or(Exit {
+            let exit = child.wait().await.map(Exit::from).unwrap_or(Exit {
                 code: None,
-                signal: Some(9),
+                signal: None,
             });
             this.run_exited(id, exit).await;
         });
         Ok(())
     }
 
-    async fn pump(&self, id: String, fd: OwnedFd, stream: Stream) {
-        let Ok(mut rx) = tokio::net::unix::pipe::Receiver::from_owned_fd(fd) else {
-            self.stream_closed(&id);
-            return;
-        };
+    async fn pump(self, id: String, mut rx: impl tokio::io::AsyncRead + Unpin, stream: Stream) {
         let mut buf = vec![0u8; CHUNK];
         loop {
             match rx.read(&mut buf).await {
@@ -729,24 +746,15 @@ fn kill_group(pg: i32, sig: rustix::process::Signal) {
     }
 }
 
-async fn read_all(fd: OwnedFd) -> Vec<u8> {
-    let mut out = Vec::new();
-    if let Ok(mut rx) = tokio::net::unix::pipe::Receiver::from_owned_fd(fd) {
-        let _ = rx.read_to_end(&mut out).await;
-    }
-    out
-}
-
 /// fork/exec 一个进程：新会话、stdin 接空设备、两条管道、固定环境。`fd3` 以只读
-/// 方式重新打开后作为描述符 3。返回进程号和两条管道的读端。
+/// 方式重新打开后作为描述符 3。由调用方等待直接子进程。
 fn spawn(
     argv: &[String],
     cwd: &Path,
     vars: &[(String, String)],
     job: Option<&str>,
     fd3: Option<&Path>,
-) -> std::io::Result<(i32, OwnedFd, OwnedFd)> {
-    use std::os::unix::process::CommandExt;
+) -> std::io::Result<Child> {
     let (prog, args) = argv
         .split_first()
         .ok_or_else(|| std::io::Error::other("缺少程序"))?;
@@ -788,14 +796,7 @@ fn spawn(
             Ok(())
         });
     }
-    let mut child = cmd.spawn()?;
-    let pid = child.id() as i32;
-    let out: OwnedFd = child.stdout.take().expect("stdout").into();
-    let err: OwnedFd = child.stderr.take().expect("stderr").into();
-    drop(file);
-    // 不调用 wait：由 daemon 的收尸循环回收。
-    drop(child);
-    Ok((pid, out, err))
+    cmd.spawn()
 }
 
 fn first_line(script: &[u8]) -> String {

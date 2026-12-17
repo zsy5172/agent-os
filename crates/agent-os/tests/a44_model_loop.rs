@@ -1,4 +1,4 @@
-//! 原生模型循环端到端（02、04）：真实的 init、bridge 和 bash（进程启动器，不隔离），
+//! 原生模型循环端到端（02、04）：真实的 daemon、bridge 和 bash（进程启动器，不隔离），
 //! 模型是本机回环地址上的假 OpenAI 兼容服务。只用合成数据。
 
 mod common;
@@ -172,7 +172,7 @@ async fn init_exit_is_recovered_as_init_crash() {
     let h = harness(&base).await;
     let c = h.admin().await;
     let id = start(&c).await;
-    // 脚本的父进程就是 init：杀掉它，模拟 init 意外退出。
+    // 进程启动器以 daemon 代表整个测试实例。真实 systemd 重启服务见 A45。
     *fake.before.lock().unwrap() = "kill -9 $PPID\nsleep 5\n".into();
     let r = c
         .post(

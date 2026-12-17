@@ -13,7 +13,6 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use super::jobs::{Env, Jobs};
-use super::reaper::Reaper;
 use crate::protocol::{
     self, BootState, EXIT_UNAVAILABLE, EXIT_UNKNOWN, Frame, Msg, Stream, read_frame, write_frame,
 };
@@ -110,10 +109,6 @@ struct Daemon {
 }
 
 pub async fn run(args: DaemonArgs) -> std::io::Result<()> {
-    // 仅回收自己启动的作业和后代。
-    let _ = rustix::process::set_child_subreaper(Some(rustix::process::getpid()));
-    let reaper = Reaper::default();
-    reaper.start()?;
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
 
@@ -149,11 +144,11 @@ pub async fn run(args: DaemonArgs) -> std::io::Result<()> {
         scripts,
         vars,
     };
-    let jobs = Jobs::new(args.epoch, reaper, env);
+    let jobs = Jobs::new(args.epoch, env);
     let boot = args.workspace.join(".agent/boot");
     if args.skip_boot_script {
         jobs.lock().boot = BootState::Skipped;
-    } else if is_executable(&boot) && claim_boot(&args.run_dir)? {
+    } else if claim_boot(&args.run_dir)? && is_executable(&boot) {
         jobs.start_boot(&boot);
     }
     let daemon = Arc::new(Daemon {

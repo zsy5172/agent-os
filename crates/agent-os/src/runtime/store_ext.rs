@@ -36,7 +36,6 @@ pub struct Foreground {
     pub script_id: String,
     pub job_id: String,
     pub at: String,
-    pub body: String,
 }
 
 #[derive(Debug, Clone)]
@@ -357,20 +356,18 @@ impl Store {
         Ok(self
             .conn()
             .query_row(
-                "SELECT s.id, s.job_id, s.at, s.body,
+                "SELECT s.id, s.job_id, s.at,
                    (SELECT t.seq FROM timeline t WHERE t.instance_id=s.instance_id AND t.type='script'
                       AND json_extract(t.payload,'$.script_id')=s.id)
                  FROM scripts s WHERE s.instance_id=?1 AND s.epoch=?2
                    AND s.phase='dispatching' AND s.job_id IS NOT NULL ORDER BY s.at DESC LIMIT 1",
                 params![id, epoch],
                 |r| {
-                    let body: Vec<u8> = r.get(3)?;
                     Ok(Foreground {
-                        seq: r.get::<Option<i64>>(4)?.unwrap_or(0),
+                        seq: r.get::<Option<i64>>(3)?.unwrap_or(0),
                         script_id: r.get(0)?,
                         job_id: r.get(1)?,
                         at: r.get(2)?,
-                        body: String::from_utf8_lossy(&body).into_owned(),
                     })
                 },
             )
