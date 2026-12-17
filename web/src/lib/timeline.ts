@@ -1,0 +1,164 @@
+// 会话记录的合并与对话视图的分组（见 admin-frontend.md 的“对话视图”）。纯函数，单独测试。
+
+import type {
+  GenerationItem,
+  JobItem,
+  MessageInItem,
+  MessageOutItem,
+  ObservationItem,
+  ScriptItem,
+  SystemItem,
+  TimelineItem,
+} from '@/api/types'
+
+/** 按 seq 合并两组记录：去重、升序。已有的项以新到的为准。 */
+export function mergeItems(existing: TimelineItem[], incoming: TimelineItem[]): TimelineItem[] {
+  if (incoming.length === 0) return existing
+  const map = new Map<number, TimelineItem>()
+  for (const it of existing) map.set(it.seq, it)
+  for (const it of incoming) map.set(it.seq, it)
+  return [...map.values()].sort((a, b) => a.seq - b.seq)
+}
+
+/** 终端视图：各项的 terminal 字段按 seq 依次拼接。 */
+export function terminalText(items: TimelineItem[]): string {
+  let out = ''
+  for (const it of items) out += it.terminal ?? ''
+  return out
+}
+
+export interface ScriptStep {
+  script: ScriptItem | null
+  observations: ObservationItem[]
+}
+
+export type Block =
+  | { kind: 'in'; key: string; item: MessageInItem }
+  | { kind: 'out'; key: string; item: MessageOutItem }
+  | { kind: 'system'; key: string; item: SystemItem }
+  | { kind: 'generation'; key: string; item: GenerationItem }
+  | {
+      kind: 'exec'
+      key: string
+      steps: ScriptStep[]
+      jobs: JobItem[]
+      scriptCount: number
+      lastExit: number | null
+      lastSignal: string | null
+      at: string
+    }
+
+function lastResult(steps: ScriptStep[]): { exit: number | null; signal: string | null } {
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const obs = steps[i].observations
+    if (obs.length > 0) {
+      const o = obs[obs.length - 1]
+      return { exit: o.exit, signal: o.background ? 'background' : o.signal }
+    }
+  }
+  return { exit: null, signal: null }
+}
+
+/**
+ * 两次来信或回复之间的脚本、观察和作业合并为一个“执行过程”块。
+ * 观察按 script_id 挂到对应脚本下，找不到脚本的单独成一步。
+ */
+export function groupBlocks(items: TimelineItem[]): Block[] {
+  const blocks: Block[] = []
+  let exec: Extract<Block, { kind: 'exec' }> | null = null
+
+  const flush = () => {
+    if (!exec) return
+    const r = lastResult(exec.steps)
+    exec.lastExit = r.exit
+    exec.lastSignal = r.signal
+    exec.scriptCount = exec.steps.filter((s) => s.script).length
+    blocks.push(exec)
+    exec = null
+  }
+  const ensure = (it: TimelineItem) => {
+    if (!exec) {
+      exec = {
+        kind: 'exec',
+        key: `exec-${it.seq}`,
+        steps: [],
+        jobs: [],
+        scriptCount: 0,
+        lastExit: null,
+        lastSignal: null,
+        at: it.at,
+      }
+    }
+    return exec
+  }
+
+  for (const it of items) {
+    switch (it.type) {
+      case 'script': {
+        ensure(it).steps.push({ script: it, observations: [] })
+        break
+      }
+      case 'observation': {
+        const e = ensure(it)
+        const step = [...e.steps].reverse().find((s) => s.script?.script_id === it.script_id)
+        if (step) step.observations.push(it)
+        else e.steps.push({ script: null, observations: [it] })
+        break
+      }
+      case 'job': {
+        ensure(it).jobs.push(it)
+        break
+      }
+      case 'message.in':
+        flush()
+        blocks.push({ kind: 'in', key: `in-${it.seq}`, item: it })
+        break
+      case 'message.out':
+        flush()
+        blocks.push({ kind: 'out', key: `out-${it.seq}`, item: it })
+        break
+      case 'generation':
+        flush()
+        blocks.push({ kind: 'generation', key: `gen-${it.seq}`, item: it })
+        break
+      case 'system':
+        flush()
+        blocks.push({ kind: 'system', key: `sys-${it.seq}`, item: it })
+        break
+      default:
+        break
+    }
+  }
+  flush()
+  return blocks
+}
+
+/** 系统事件的单行文字：终端渲染结果去掉外层方括号。 */
+export function systemText(item: SystemItem): string {
+  const t = (item.terminal ?? '').trim()
+  if (t.startsWith('[') && t.endsWith(']') && !t.includes('\n')) return t.slice(1, -1)
+  return t || item.text || item.kind
+}
+
+export function isPromptLine(line: string): boolean {
+  return line.startsWith('root@device:')
+}
+
+/** 终端文字按行拆分，标出提示符行。 */
+export function terminalLines(text: string): { text: string; prompt: boolean }[] {
+  const lines = text.split('\n')
+  if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop()
+  return lines.map((l) => ({ text: l, prompt: isPromptLine(l) }))
+}
+
+export const OUT_KIND_LABEL: Record<string, string> = {
+  reply: '回复',
+  progress: '进度',
+  ask: '提问',
+}
+
+export const DELIVERY_LABEL: Record<string, string> = {
+  queued: '排队中',
+  delivered: '已送达',
+  unknown: '结果未知',
+}

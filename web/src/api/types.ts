@@ -1,0 +1,460 @@
+// 接口的响应结构，取自后端实际返回的 JSON（见 admin-backend.md）。
+
+export type InstanceState =
+  | 'stopped'
+  | 'starting'
+  | 'waiting'
+  | 'thinking'
+  | 'executing'
+  | 'stopping'
+  | 'resetting'
+  | 'paused'
+  | 'error'
+
+export interface SessionInfo {
+  configured: boolean
+  authenticated: boolean
+  problem?: string | null
+  username?: string
+  csrf_token?: string
+  expires_at?: string
+  idle_timeout_minutes?: number
+}
+
+export interface RuntimeSettings {
+  base_system: string
+  cpu: number
+  memory_mb: number
+  pids: number
+  network: string
+}
+
+export interface ModelConnection {
+  name: string
+  kind?: string
+  models: string[]
+  context_tokens?: number
+  max_output_tokens?: number
+}
+
+export interface Meta {
+  backends: string[]
+  base_systems: string[]
+  codex: { configured: boolean; problem: string | null; version: string | null }
+  default_prompt: string
+  default_runtime: RuntimeSettings
+  driver: string
+  limits: {
+    agents_snapshot_bytes: number
+    codex_prompt_chars: number
+    description_chars: number
+    index_snapshot_bytes: number
+    index_snapshot_lines: number
+    memory_file_bytes: number
+    message_bytes: number
+    prompt_bytes: number
+  }
+  max_instances: number
+  model_connections: ModelConnection[]
+}
+
+export interface Operation {
+  id: string
+  instance_id: string | null
+  actor: string
+  kind: string
+  params: Record<string, unknown>
+  phase: string
+  result: string | null
+  error: string | null
+  started_at: string
+  finished_at: string | null
+}
+
+export function operationDone(op: Operation): boolean {
+  return op.phase === 'succeeded' || op.phase === 'failed'
+}
+
+export interface InstanceSummary {
+  id: string
+  name: string
+  description: string
+  enabled: boolean
+  archived: boolean
+  state: InstanceState
+  can_manage: boolean
+  last_activity_at: string | null
+  last_error: string | null
+  operation: Operation | null
+  pending_runtime: boolean
+}
+
+export interface PeerPause {
+  id: number
+  a: string
+  a_name: string
+  b: string
+  b_name: string
+  paused_at: string
+}
+
+export interface InstanceList {
+  counts: { enabled: number; running: number; total: number }
+  items: InstanceSummary[]
+  peer_pauses: PeerPause[]
+}
+
+export interface RuntimeDiff {
+  field: keyof RuntimeSettings | string
+  applied: unknown
+  pending: unknown
+}
+
+export interface Stats {
+  cpu_percent: number | null
+  memory_bytes: number | null
+  pids: number | null
+  lan_address: string | null
+}
+
+export interface InstanceDetail extends InstanceSummary {
+  archived_at: string | null
+  auto_memory: boolean
+  backend: string
+  codex_account: string | null
+  codex_prompt: string
+  config_rev: number
+  console_route: string
+  created_at: string
+  updated_at: string
+  started_at: string | null
+  decision: number
+  epoch: number
+  jobs_running: number
+  last_boot: { seq: number; at: string; boot: Record<string, unknown> } | null
+  main_session: number | null
+  model: string
+  model_connection: string
+  prompt: string
+  prompt_is_default: boolean
+  recent_operations: Operation[]
+  routes: string[]
+  runtime: RuntimeSettings
+  runtime_pending: RuntimeSettings
+  runtime_diff: RuntimeDiff[]
+  stats: Stats | null
+}
+
+export interface InstanceInput {
+  name?: string
+  description?: string
+  backend?: string
+  model_connection?: string
+  model?: string
+  prompt?: string
+  auto_memory?: boolean
+  routes?: string[]
+  runtime?: Partial<RuntimeSettings>
+  codex_account?: string
+  codex_prompt?: string
+  start?: boolean
+}
+
+export interface ConfigRevision {
+  rev: number
+  auto_memory: boolean
+  backend: string
+  codex_account: string | null
+  codex_prompt: string
+  created_at: string
+  model: string
+  model_connection: string
+  prompt: string
+}
+
+export interface PromptPreview {
+  backend: string
+  config_rev: number
+  model: string
+  model_connection: string
+  system_prompt: string
+  codex: unknown
+  memory_snapshot: { text?: string; digest?: string; agents_truncated?: boolean; index_truncated?: boolean } | null
+}
+
+// ---- 会话记录 ----
+
+interface ItemBase {
+  seq: number
+  at: string
+  terminal: string
+}
+
+export interface MessageInItem extends ItemBase {
+  type: 'message.in'
+  body: string
+  from: string
+  source: string
+  message_id: string
+  event_seq?: number
+  sent_at?: string
+  sender_instance?: string
+  reply_ref?: string
+  kind?: string
+}
+
+export interface MessageOutItem extends ItemBase {
+  type: 'message.out'
+  body: string
+  kind: 'reply' | 'progress' | 'ask' | string
+  out_id: string
+  reply_to: string | null
+  route: string | null
+  status: 'queued' | 'delivered' | 'unknown' | string
+  to_instance?: string
+}
+
+export interface ScriptItem extends ItemBase {
+  type: 'script'
+  body: string
+  script_id: string
+  epoch: number
+  decision: number
+  job_id: string | null
+  phase: string
+}
+
+export interface ObservationItem extends ItemBase {
+  type: 'observation'
+  script_id: string
+  job_id: string | null
+  stdout: string
+  stderr: string
+  stdout_tail?: string
+  stderr_tail?: string
+  stdout_total?: number
+  stderr_total?: number
+  display_truncated?: boolean
+  exit: number | null
+  signal: string | null
+  background: string | null
+  truncated: boolean
+  truncated_total: number | null
+  notes?: string[]
+}
+
+export interface JobItem extends ItemBase {
+  type: 'job'
+  job_id: string
+  event: 'started' | 'done' | 'cancelled' | string
+  command?: string
+  exit?: number | null
+  signal?: string | null
+}
+
+export interface GenerationItem extends ItemBase {
+  type: 'generation'
+  status: string
+  reason?: string
+  model?: string
+  connection?: string
+  error?: string
+}
+
+export interface SystemItem extends ItemBase {
+  type: 'system'
+  kind: string
+  text?: string
+  reason?: string
+  epoch?: number
+}
+
+export type TimelineItem =
+  | MessageInItem
+  | MessageOutItem
+  | ScriptItem
+  | ObservationItem
+  | JobItem
+  | GenerationItem
+  | SystemItem
+
+export interface TimelinePage {
+  items: TimelineItem[]
+  has_more: boolean
+  latest_seq: number
+}
+
+export interface SendResult {
+  message_id: string
+  seq: number
+  duplicate: boolean
+  delivery: string
+  state: string
+}
+
+// ---- 作业 ----
+
+export interface Job {
+  job_id: string
+  epoch: number
+  command: string
+  state: string
+  started_at: string
+  ended_at: string | null
+  exit_code: number | null
+  signal: string | null
+  restarts: number
+  cancelled_by_admin: boolean
+}
+
+export interface JobOutput {
+  job: Job
+  blocks: { block: number; stream: string; data: string; terminal: string }[]
+  gaps: { from: number; to: number }[]
+  next_after: number | null
+}
+
+// ---- 记忆 ----
+
+export type MemoryFileName = 'agents' | 'index' | `entries/${string}`
+
+export interface MemoryFileInfo {
+  file: MemoryFileName
+  path: string
+  exists: boolean
+  size: number | null
+  modified_at: string | null
+  problem: string | null
+  snapshot_truncated: boolean
+}
+
+export interface MemoryEntryInfo {
+  file: MemoryFileName
+  name: string
+  filename: string
+  description: string | null
+  type: string | null
+  size: number | null
+  modified_at: string | null
+  problem: string | null
+  editable: boolean
+}
+
+export interface MemoryListing {
+  agents: MemoryFileInfo
+  index: MemoryFileInfo
+  entries: MemoryEntryInfo[]
+  auto_memory: boolean
+  config_rev: number
+  directory_problem: string | null
+  limits: {
+    agents_snapshot_bytes: number
+    file_bytes: number
+    index_snapshot_bytes: number
+    index_snapshot_lines: number
+  }
+  window_snapshot: unknown
+}
+
+export interface MemoryFile {
+  file: MemoryFileName
+  path: string
+  content: string
+  sha256: string
+  size: number
+  modified_at: string | null
+  lossy: boolean
+}
+
+export interface MemoryWriteResult extends MemoryFile {
+  created?: boolean
+  index_updated?: boolean
+  snapshot_warning: string | null
+}
+
+export interface SnapshotText {
+  text: string
+  digest: string
+  agents_truncated: boolean
+  index_truncated: boolean
+}
+
+export interface MemorySnapshot {
+  disk: SnapshotText
+  window: (SnapshotText & { at?: string }) | null
+}
+
+export interface MemoryVersion {
+  id: number
+  file: string
+  content: string
+  sha256: string
+  actor: string
+  created_at: string
+}
+
+// ---- Codex ----
+
+export interface CodexAccount {
+  id: string
+  name: string
+  method: 'chatgpt' | 'api_key' | string
+  api_key_connection: string | null
+  status: string
+  identity: Record<string, unknown> | null
+  diagnostic: string | null
+  created_at: string
+  updated_at: string
+  users: unknown[]
+  process: 'running' | 'starting' | 'unavailable' | string
+}
+
+export interface CodexLogin {
+  verification_url?: string
+  user_code?: string
+  [k: string]: unknown
+}
+
+export interface BackendSession {
+  id: number
+  role: string
+  status: string
+  backend_version: string
+  account: string | null
+  thread_id: string | null
+  epoch: number
+  handoff_summary: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface BackendView {
+  backend: string
+  codex_account: string | null
+  main_session: BackendSession | null
+  previous_main_sessions: BackendSession[]
+  sub_sessions: BackendSession[]
+  recent_requests: {
+    id: number
+    kind: string
+    phase: string
+    final_answer: string | null
+    diagnostic: string | null
+    created_at: string
+    updated_at: string
+  }[]
+}
+
+// ---- 审计 ----
+
+export interface AuditEntry {
+  id: number
+  at: string
+  actor: string
+  action: string
+  instance_id: string | null
+  result: string
+  source_addr: string | null
+  session: string | null
+  detail: Record<string, unknown> | null
+}

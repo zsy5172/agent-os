@@ -1,0 +1,356 @@
+/* 颜色全部用 CSS 变量（16 的视觉规范）。主题跟随系统，也可手动切换。 */
+
+:root {
+  --font-ui: system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB',
+    'Microsoft YaHei', 'Noto Sans CJK SC', 'Source Han Sans SC', sans-serif;
+  --font-mono: ui-monospace, 'SFMono-Regular', 'Cascadia Mono', 'JetBrains Mono', Menlo, Consolas,
+    'Liberation Mono', monospace;
+
+  --bg: #ffffff;
+  --bg-soft: #f5f6f8;
+  --bg-sunken: #eceef2;
+  --surface: #ffffff;
+  --border: #d4d8df;
+  --border-strong: #a9b0bc;
+  --text: #1b1f24;
+  --text-soft: #4f5763;
+  --text-faint: #6b7380;
+  --accent: #1f5fc9;
+  --accent-text: #ffffff;
+  --focus: #1f5fc9;
+
+  --bubble-me: #dfeaff;
+  --bubble-agent: #f1f2f4;
+  --bubble-progress: #f7f8fa;
+
+  --term-bg: #15181d;
+  --term-text: #dde1e6;
+  --term-prompt: #8fc6ff;
+
+  /* 状态色：文字色满足 AA，点与标签底色配合文字使用。 */
+  --tone-gray: #5d6570;
+  --tone-gray-bg: #eceef1;
+  --tone-blue: #1d56b8;
+  --tone-blue-bg: #e1ebfb;
+  --tone-green: #1a7340;
+  --tone-green-bg: #ddf3e5;
+  --tone-yellow: #7a5a00;
+  --tone-yellow-bg: #fbf0cc;
+  --tone-orange: #a14a00;
+  --tone-orange-bg: #fde6d2;
+  --tone-red: #b3261e;
+  --tone-red-bg: #fbe1df;
+
+  --warn-bg: #fff4cc;
+  --warn-border: #e5c55b;
+  --danger: #b3261e;
+  --danger-bg: #fbe1df;
+  --mark-truncated: rgba(229, 197, 91, 0.25);
+
+  --radius: 6px;
+  --shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
+  color-scheme: light;
+}
+
+:root[data-theme='dark'] {
+  --bg: #121418;
+  --bg-soft: #191c21;
+  --bg-sunken: #0d0f12;
+  --surface: #1c2026;
+  --border: #323843;
+  --border-strong: #4d5563;
+  --text: #e6e9ee;
+  --text-soft: #b3bac5;
+  --text-faint: #8f98a5;
+  --accent: #6ea8ff;
+  --accent-text: #0b1220;
+  --focus: #8ab8ff;
+
+  --bubble-me: #1f3355;
+  --bubble-agent: #23272e;
+  --bubble-progress: #1d2127;
+
+  --term-bg: #0b0d10;
+
+  --tone-gray: #b3bac5;
+  --tone-gray-bg: #2a2f37;
+  --tone-blue: #8ab8ff;
+  --tone-blue-bg: #1d2c47;
+  --tone-green: #6fd49a;
+  --tone-green-bg: #173323;
+  --tone-yellow: #f0cf63;
+  --tone-yellow-bg: #3a3214;
+  --tone-orange: #ffad66;
+  --tone-orange-bg: #3d2614;
+  --tone-red: #ff8a80;
+  --tone-red-bg: #401c1a;
+
+  --warn-bg: #3a3214;
+  --warn-border: #8a7322;
+  --danger: #ff8a80;
+  --danger-bg: #401c1a;
+  --mark-truncated: rgba(240, 207, 99, 0.18);
+  --shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
+  color-scheme: dark;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  font-family: var(--font-ui);
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--text);
+  background: var(--bg);
+}
+
+a {
+  color: var(--accent);
+}
+
+code,
+pre,
+kbd {
+  font-family: var(--font-mono);
+  font-size: 13px;
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+h1,
+h2,
+h3 {
+  margin: 0;
+  font-weight: 600;
+}
+h1 {
+  font-size: 18px;
+}
+h2 {
+  font-size: 16px;
+}
+h3 {
+  font-size: 14px;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+/* 按钮 */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.btn:hover:not(:disabled) {
+  background: var(--bg-soft);
+}
+.btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-text);
+}
+.btn.primary:hover:not(:disabled) {
+  filter: brightness(1.08);
+  background: var(--accent);
+}
+.btn.danger {
+  color: var(--danger);
+  border-color: var(--danger);
+}
+.btn.danger.solid {
+  background: var(--danger);
+  color: #fff;
+}
+.btn.small {
+  height: 26px;
+  padding: 0 8px;
+  font-size: 13px;
+}
+.btn.link {
+  border: none;
+  background: none;
+  color: var(--accent);
+  padding: 0 4px;
+  height: auto;
+}
+
+/* 表单 */
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 12px;
+}
+.field > label,
+.field > .label {
+  font-weight: 500;
+  color: var(--text-soft);
+}
+.field .hint {
+  font-size: 12px;
+  color: var(--text-faint);
+}
+.field .error {
+  font-size: 12px;
+  color: var(--danger);
+}
+input[type='text'],
+input[type='password'],
+input[type='number'],
+select,
+textarea {
+  font: inherit;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  padding: 6px 8px;
+  min-height: 32px;
+}
+textarea {
+  resize: vertical;
+}
+input[aria-invalid='true'] {
+  border-color: var(--danger);
+}
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 16px;
+}
+
+.banner {
+  padding: 8px 12px;
+  border-radius: var(--radius);
+  border: 1px solid var(--warn-border);
+  background: var(--warn-bg);
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.banner.error {
+  border-color: var(--danger);
+  background: var(--danger-bg);
+}
+
+.muted {
+  color: var(--text-faint);
+}
+.mono {
+  font-family: var(--font-mono);
+}
+
+table.data {
+  width: 100%;
+  border-collapse: collapse;
+}
+table.data th,
+table.data td {
+  text-align: left;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+table.data th {
+  font-weight: 500;
+  color: var(--text-soft);
+}
+table.data tr.clickable {
+  cursor: pointer;
+}
+table.data tr.clickable:hover,
+table.data tr.selected {
+  background: var(--bg-soft);
+}
+
+.tag {
+  display: inline-block;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-size: 12px;
+  line-height: 18px;
+  background: var(--tone-gray-bg);
+  color: var(--tone-gray);
+}
+.tag.red {
+  background: var(--tone-red-bg);
+  color: var(--tone-red);
+}
+.tag.green {
+  background: var(--tone-green-bg);
+  color: var(--tone-green);
+}
+.tag.orange {
+  background: var(--tone-orange-bg);
+  color: var(--tone-orange);
+}
+.tag.blue {
+  background: var(--tone-blue-bg);
+  color: var(--tone-blue);
+}
+.tag.yellow {
+  background: var(--tone-yellow-bg);
+  color: var(--tone-yellow);
+}
+
+.page {
+  padding: 16px 24px;
+  overflow: auto;
+  height: 100%;
+}
+.row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.spacer {
+  flex: 1;
+}
+.stack > * + * {
+  margin-top: 12px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation: none !important;
+    transition: none !important;
+  }
+}

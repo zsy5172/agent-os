@@ -251,7 +251,7 @@ L3 主后端按 [13](13-agent-backends.md) 运行时，会话视图显示来信�
 - **服务端渲染加 htmx**。依赖最少，但会话视图的增量渲染、折叠状态和编辑器冲突合并写起来更绕。
 - **Rust WebAssembly 框架（Leptos、Yew）**。前后端同一种语言，但编辑器等组件仍要接 JavaScript，产物更大，贡献者门槛更高。
 
-仓库新增 `web/` 目录。`cargo xtask build-web` 执行 `pnpm install --frozen-lockfile` 和 `pnpm build`，输出 `web/dist`。发布构建要求该目录存在。开发时 Vite 开发服务器把 `/api` 代理到本机的 `agent-os`。CI 在 [09](09-build-and-release.md) 的检查中加入前端类型检查、单元测试和构建。
+仓库新增 `web/` 目录。`scripts/build-web.sh` 执行 `pnpm install --frozen-lockfile` 和 `pnpm build`，输出 `web/dist`。发布构建要求该目录存在。开发时 Vite 开发服务器把 `/api` 代理到本机的 `agent-os`。CI 在 [09](09-build-and-release.md) 的检查中加入前端类型检查、单元测试和构建。
 
 使用正式证书（`tls = "files"`）时响应带 `Strict-Transport-Security: max-age=31536000`。自签名证书不发送该头，以免更换证书后浏览器无法访问。页面的内容安全策略为 `default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'`，不使用内联脚本，不加载外部字体或 CDN 资源。
 
@@ -357,12 +357,11 @@ L3 主后端按 [13](13-agent-backends.md) 运行时，会话视图显示来信�
 
 ## 待确认
 
-以下做法已按默认写入本篇，需要维护者确认。管理端默认远程可访问已于 2026-12-15 确认，写入上文。
+以下做法已按默认写入本篇，需要维护者确认。管理端默认远程可访问已于 2026-12-15 确认，前端技术选型已于 2026-12-17 确认，均写入上文。
 
 1. 配置文件只接受密码哈希，不接受明文密码。
 2. 首版只有一个管理员账号，不分角色。
 3. 管理页作为每个实例固定的 `console` 消息入口，不占用可配置的消息路由。
-4. 前端使用 Vue 3、TypeScript 和 Vite，构建产物嵌入二进制。
 
 ## 验收
 
