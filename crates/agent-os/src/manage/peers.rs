@@ -75,10 +75,10 @@ fn too_large() -> ApiError {
     )
 }
 
-struct Written {
-    seqs: Vec<(String, i64)>,
-    paused: Option<i64>,
-    delivered: Delivered,
+pub(crate) struct Written {
+    pub seqs: Vec<(String, i64)>,
+    pub paused: Option<i64>,
+    pub delivered: Delivered,
 }
 
 /// 未恢复的暂停。
@@ -192,167 +192,205 @@ fn deliver_in(tx: &Conn, out_id: i64) -> store::Result<(String, i64, i64)> {
     Ok((target, seq, event_seq))
 }
 
+/// 在调用方的事务里写一条实例间消息（17）：发送方出站记录、对方入站事件（未暂停时）。
+/// `request_id` 为自动回复对应的本地请求（13）。提交后调用 [`after_deliver`]。
+pub(crate) fn deliver_tx(
+    tx: &Conn,
+    m: &Outgoing<'_>,
+    limit: i64,
+    request_id: Option<i64>,
+) -> ApiResult<Written> {
+    if !matches!(m.kind, "send" | "reply" | "progress" | "ask") {
+        return Err(ApiError::bad_request("invalid_field", "未知的消息类型"));
+    }
+    let digest = store::request_digest(&json!({
+        "target": m.target, "kind": m.kind, "reply_to": m.reply_to, "body": m.body,
+    }));
+    // 1. 同一发送实例同一键：返回原结果，或冲突。
+    let prev: Option<PrevOut> = tx
+        .query_row(
+            "SELECT id, status, COALESCE(target_instance,''), digest, target_seq
+             FROM outbox WHERE instance_id=?1 AND idem_key=?2",
+            params![m.from, m.key],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    if let Some((id, status, target, d, tseq)) = prev {
+        if d.as_deref() != Some(digest.as_str()) {
+            return Err(ApiError::conflict(
+                "idempotency_conflict",
+                "同一个幂等键已用于另一条消息，请换一个键",
+            )
+            .with(json!({"out_id": format!("r{id}")})));
+        }
+        return Ok(Written {
+            seqs: vec![],
+            paused: None,
+            delivered: Delivered {
+                out_id: format!("r{id}"),
+                status,
+                target,
+                message_id: tseq.map(|s| format!("m{s}")),
+                duplicate: true,
+            },
+        });
+    }
+    // 2. 目标与正文。
+    let target: Option<(bool, String)> = tx
+        .query_row(
+            "SELECT archived, name FROM instances WHERE id=?1",
+            [m.target],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    match target {
+        None => {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("实例 {} 不存在", m.target),
+            ));
+        }
+        Some((true, _)) => {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                "archived",
+                format!("实例 {} 已归档", m.target),
+            ));
+        }
+        _ => {}
+    }
+    if m.target == m.from {
+        return Err(ApiError::bad_request("self_message", "不能给自己发消息"));
+    }
+    if m.body.trim().is_empty() {
+        return Err(ApiError::bad_request("empty", "消息正文为空"));
+    }
+    if m.body.len() > MAX_MESSAGE {
+        return Err(too_large());
+    }
+    // 3. 暂停。
+    let mut paused = None;
+    let mut held = active_pause(tx, m.from, m.target)?.is_some();
+    if !held && limit > 0 && m.kind != "progress" {
+        let n = recent_count(tx, m.from, m.target)?;
+        if n >= limit {
+            let (a, b) = pair(m.from, m.target);
+            tx.execute(
+                "INSERT INTO peer_pauses (instance_a, instance_b, paused_at)
+                 VALUES (?1, ?2, ?3)",
+                params![a, b, now()],
+            )?;
+            held = true;
+            paused = Some(n);
+        }
+    }
+    // 4. 发送方的出站记录。
+    let ts = now();
+    let route = format!("agent:{}", m.target);
+    let status = if held { "held" } else { "queued" };
+    let id: i64 = tx.query_row(
+        "INSERT INTO outbox (instance_id, kind, reply_to, route, body, status, at,
+           target_instance, idem_key, digest, request_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) RETURNING id",
+        params![
+            m.from, m.kind, m.reply_to, route, m.body, status, ts, m.target, m.key, digest,
+            request_id
+        ],
+        |r| r.get(0),
+    )?;
+    let out_id = format!("r{id}");
+    let mut payload = json!({
+        "out_id": out_id,
+        "kind": m.kind,
+        "reply_to": m.reply_to.map(|s| format!("m{s}")),
+        "route": route,
+        "target_instance": m.target,
+        "body": m.body,
+        "held": held,
+    });
+    if let Some(r) = request_id {
+        payload["auto"] = json!(true);
+        payload["request_id"] = json!(r);
+    }
+    let out_seq = insert_timeline(tx, m.from, "message.out", &ts, &payload)?;
+    tx.execute(
+        "UPDATE outbox SET timeline_seq=?2 WHERE id=?1",
+        params![id, out_seq],
+    )?;
+    let mut seqs = vec![(m.from.to_string(), out_seq)];
+    // 5. 接收方的入站事件。
+    let mut message_id = None;
+    if !held {
+        let (t, seq, ev) = deliver_in(tx, id)?;
+        seqs.push((t, seq));
+        message_id = Some(format!("m{ev}"));
+    }
+    Ok(Written {
+        seqs,
+        paused,
+        delivered: Delivered {
+            out_id,
+            status: if held { "held" } else { "delivered" }.into(),
+            target: m.target.to_string(),
+            message_id,
+            duplicate: false,
+        },
+    })
+}
+
+/// 提交后：通知双方，达到上限时写暂停通知。
+pub(crate) fn after_deliver(store: &store::Store, from: &str, target: &str, w: &Written) {
+    for (instance, seq) in &w.seqs {
+        store.notify(Notice::Item {
+            instance: instance.clone(),
+            seq: *seq,
+        });
+    }
+    if let Some(n) = w.paused {
+        pause_notices(store, from, target, n);
+    }
+}
+
+fn label_of(store: &store::Store, id: &str) -> String {
+    store
+        .get_instance(id)
+        .map(|i| super::events::label(&i))
+        .unwrap_or_else(|_| id.to_string())
+}
+
+fn pause_notices(store: &store::Store, a: &str, b: &str, n: i64) {
+    let (x, y) = pair(a, b);
+    let text = format!(
+        "messages between {} and {} paused: {n} messages in the last hour",
+        label_of(store, x),
+        label_of(store, y)
+    );
+    store.notice_to(x, None, &text, true);
+    store.notice_to(y, None, &text, true);
+    if let Ok(Some(mgr)) = store.manager_instance()
+        && mgr != x
+        && mgr != y
+    {
+        store.notice_to(&mgr, None, &text, true);
+    }
+}
+
 impl Control {
     /// 发出一条实例间消息。
     pub fn deliver(&self, m: &Outgoing<'_>) -> ApiResult<Delivered> {
-        if !matches!(m.kind, "send" | "reply" | "progress" | "ask") {
-            return Err(ApiError::bad_request("invalid_field", "未知的消息类型"));
-        }
-        let digest = store::request_digest(&json!({
-            "target": m.target, "kind": m.kind, "reply_to": m.reply_to, "body": m.body,
-        }));
         let limit = self.config().messages.peer_per_hour as i64;
         let w = {
             let mut conn = self.store.conn();
             let tx = conn.transaction()?;
-            // 1. 同一发送实例同一键：返回原结果，或冲突。
-            let prev: Option<PrevOut> = tx
-                .query_row(
-                    "SELECT id, status, COALESCE(target_instance,''), digest, target_seq
-                     FROM outbox WHERE instance_id=?1 AND idem_key=?2",
-                    params![m.from, m.key],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-                )
-                .optional()?;
-            if let Some((id, status, target, d, tseq)) = prev {
-                if d.as_deref() != Some(digest.as_str()) {
-                    return Err(ApiError::conflict(
-                        "idempotency_conflict",
-                        "同一个幂等键已用于另一条消息，请换一个键",
-                    )
-                    .with(json!({"out_id": format!("r{id}")})));
-                }
-                return Ok(Delivered {
-                    out_id: format!("r{id}"),
-                    status,
-                    target,
-                    message_id: tseq.map(|s| format!("m{s}")),
-                    duplicate: true,
-                });
+            let w = deliver_tx(&tx, m, limit, None)?;
+            if !w.delivered.duplicate {
+                tx.commit()?;
             }
-            // 2. 目标与正文。
-            let target: Option<(bool, String)> = tx
-                .query_row(
-                    "SELECT archived, name FROM instances WHERE id=?1",
-                    [m.target],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            match target {
-                None => {
-                    return Err(ApiError::new(
-                        StatusCode::NOT_FOUND,
-                        "not_found",
-                        format!("实例 {} 不存在", m.target),
-                    ));
-                }
-                Some((true, _)) => {
-                    return Err(ApiError::new(
-                        StatusCode::NOT_FOUND,
-                        "archived",
-                        format!("实例 {} 已归档", m.target),
-                    ));
-                }
-                _ => {}
-            }
-            if m.target == m.from {
-                return Err(ApiError::bad_request("self_message", "不能给自己发消息"));
-            }
-            if m.body.trim().is_empty() {
-                return Err(ApiError::bad_request("empty", "消息正文为空"));
-            }
-            if m.body.len() > MAX_MESSAGE {
-                return Err(too_large());
-            }
-            // 3. 暂停。
-            let mut paused = None;
-            let mut held = active_pause(&tx, m.from, m.target)?.is_some();
-            if !held && limit > 0 && m.kind != "progress" {
-                let n = recent_count(&tx, m.from, m.target)?;
-                if n >= limit {
-                    let (a, b) = pair(m.from, m.target);
-                    tx.execute(
-                        "INSERT INTO peer_pauses (instance_a, instance_b, paused_at)
-                         VALUES (?1, ?2, ?3)",
-                        params![a, b, now()],
-                    )?;
-                    held = true;
-                    paused = Some(n);
-                }
-            }
-            // 4. 发送方的出站记录。
-            let ts = now();
-            let route = format!("agent:{}", m.target);
-            let status = if held { "held" } else { "queued" };
-            let id: i64 = tx.query_row(
-                "INSERT INTO outbox (instance_id, kind, reply_to, route, body, status, at,
-                   target_instance, idem_key, digest)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) RETURNING id",
-                params![
-                    m.from, m.kind, m.reply_to, route, m.body, status, ts, m.target, m.key, digest
-                ],
-                |r| r.get(0),
-            )?;
-            let out_id = format!("r{id}");
-            let payload = json!({
-                "out_id": out_id,
-                "kind": m.kind,
-                "reply_to": m.reply_to.map(|s| format!("m{s}")),
-                "route": route,
-                "target_instance": m.target,
-                "body": m.body,
-                "held": held,
-            });
-            let out_seq = insert_timeline(&tx, m.from, "message.out", &ts, &payload)?;
-            tx.execute(
-                "UPDATE outbox SET timeline_seq=?2 WHERE id=?1",
-                params![id, out_seq],
-            )?;
-            let mut seqs = vec![(m.from.to_string(), out_seq)];
-            // 5. 接收方的入站事件。
-            let mut message_id = None;
-            if !held {
-                let (t, seq, ev) = deliver_in(&tx, id)?;
-                seqs.push((t, seq));
-                message_id = Some(format!("m{ev}"));
-            }
-            tx.commit()?;
-            Written {
-                seqs,
-                paused,
-                delivered: Delivered {
-                    out_id,
-                    status: if held { "held" } else { "delivered" }.into(),
-                    target: m.target.to_string(),
-                    message_id,
-                    duplicate: false,
-                },
-            }
+            w
         };
-        for (instance, seq) in w.seqs {
-            self.store.notify(Notice::Item { instance, seq });
-        }
-        if let Some(n) = w.paused {
-            self.pause_notices(m.from, m.target, n);
-        }
+        after_deliver(&self.store, m.from, m.target, &w);
         Ok(w.delivered)
-    }
-
-    fn pause_notices(&self, a: &str, b: &str, n: i64) {
-        let (x, y) = pair(a, b);
-        let text = format!(
-            "messages between {} and {} paused: {n} messages in the last hour",
-            self.label_of(x),
-            self.label_of(y)
-        );
-        self.store.notice_to(x, None, &text, true);
-        self.store.notice_to(y, None, &text, true);
-        if let Ok(Some(mgr)) = self.store.manager_instance()
-            && mgr != x
-            && mgr != y
-        {
-            self.store.notice_to(&mgr, None, &text, true);
-        }
     }
 
     /// `agent send`：发给其他实例。

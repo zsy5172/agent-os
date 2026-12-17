@@ -68,6 +68,8 @@ pub fn fixture() -> Fixture {
                 pids: 256,
                 network: Network::Offline,
             },
+            codex_account: None,
+            codex_prompt: String::new(),
         })
         .unwrap();
     let (epoch, runsc_id) = store.begin_boot(&inst.id).unwrap();

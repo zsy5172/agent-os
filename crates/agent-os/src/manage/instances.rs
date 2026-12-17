@@ -280,6 +280,8 @@ impl Control {
             routes,
             runtime,
             description,
+            codex_account: None,
+            codex_prompt: String::new(),
         };
         let params = json!({"kind": "create"});
         let record = |tx: &crate::db::Conn, id: &str| -> store::Result<()> {

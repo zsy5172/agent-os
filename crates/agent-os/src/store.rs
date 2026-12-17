@@ -105,6 +105,12 @@ pub struct Instance {
     pub can_manage: bool,
     /// 简介，`agent peers` 显示（17）。
     pub description: String,
+    /// Codex 账号（13）。主后端为 `codex` 或使用 L2 时需要。
+    pub codex_account: Option<String>,
+    /// 管理员为 Codex 写的补充要求（13）。
+    pub codex_prompt: String,
+    /// 当前 L3 主会话（13）。
+    pub main_session: Option<i64>,
 }
 
 impl Instance {
@@ -124,6 +130,8 @@ pub struct NewInstance {
     pub routes: Vec<String>,
     pub runtime: RuntimeSettings,
     pub description: String,
+    pub codex_account: Option<String>,
+    pub codex_prompt: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -137,6 +145,9 @@ pub struct InstancePatch {
     pub auto_memory: Option<bool>,
     pub routes: Option<Vec<String>>,
     pub runtime: Option<RuntimeSettings>,
+    /// `Some(None)` 清除账号。
+    pub codex_account: Option<Option<String>>,
+    pub codex_prompt: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -282,8 +293,9 @@ impl Store {
             tx.execute(
                 "INSERT INTO instances (id, state, workspace_id, prompt, config_rev, name, backend,
                    model_connection, model, auto_memory, runtime_applied, runtime_pending,
-                   created_at, updated_at, description)
-                 VALUES (?1, 'stopped', ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10, ?10, ?11)",
+                   created_at, updated_at, description, codex_account, codex_prompt)
+                 VALUES (?1, 'stopped', ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10, ?10, ?11,
+                   ?12, ?13)",
                 params![
                     id,
                     workspace_id,
@@ -295,7 +307,9 @@ impl Store {
                     new.auto_memory,
                     runtime,
                     ts,
-                    new.description
+                    new.description,
+                    new.codex_account,
+                    new.codex_prompt
                 ],
             )?;
             insert_config_rev(&tx, &id, 1)?;
@@ -383,6 +397,12 @@ impl Store {
             if let Some(v) = patch.runtime {
                 next.runtime_pending = v;
             }
+            if let Some(v) = patch.codex_account {
+                next.codex_account = v;
+            }
+            if let Some(v) = patch.codex_prompt {
+                next.codex_prompt = v;
+            }
             let routes_changed = match &patch.routes {
                 Some(r) => {
                     let mut a = r.clone();
@@ -399,7 +419,9 @@ impl Store {
                 || next.model != cur.model
                 || next.prompt != cur.prompt
                 || next.auto_memory != cur.auto_memory
-                || next.runtime_pending != cur.runtime_pending;
+                || next.runtime_pending != cur.runtime_pending
+                || next.codex_account != cur.codex_account
+                || next.codex_prompt != cur.codex_prompt;
             if !changed {
                 return Ok(cur);
             }
@@ -407,7 +429,8 @@ impl Store {
             tx.execute(
                 "UPDATE instances SET name=?2, backend=?3, model_connection=?4, model=?5,
                    prompt=?6, auto_memory=?7, runtime_pending=?8,
-                   config_rev=?9, updated_at=?10, description=?11 WHERE id=?1",
+                   config_rev=?9, updated_at=?10, description=?11, codex_account=?12,
+                   codex_prompt=?13 WHERE id=?1",
                 params![
                     id,
                     next.name,
@@ -419,7 +442,9 @@ impl Store {
                     serde_json::to_string(&next.runtime_pending)?,
                     rev,
                     now(),
-                    next.description
+                    next.description,
+                    next.codex_account,
+                    next.codex_prompt
                 ],
             )?;
             insert_config_rev(&tx, id, rev)?;
@@ -747,51 +772,21 @@ impl Store {
                     return Ok((format!("r{id}"), seq.unwrap_or(0), true));
                 }
             }
-            let route: String = tx
-                .query_row(
-                    "SELECT source FROM events WHERE seq=?1 AND instance_id=?2",
-                    params![event_seq, instance],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .ok_or(StoreError::NotFound)?;
-            let status = if route == CONSOLE {
-                "delivered"
-            } else {
-                "queued"
-            };
-            let id: i64 = tx.query_row(
-                "INSERT INTO outbox (instance_id, kind, reply_to, route, body, status, at,
-                   idem_key, digest)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) RETURNING id",
-                params![
+            let (id, seq) = insert_outbound(
+                &tx,
+                &OutboundRow {
                     instance,
                     kind,
                     event_seq,
-                    route,
                     body,
-                    status,
-                    ts,
                     key,
-                    key.map(|_| digest.clone())
-                ],
-                |r| r.get(0),
-            )?;
-            let out_id = format!("r{id}");
-            let payload = json!({
-                "out_id": out_id,
-                "kind": kind,
-                "reply_to": reply_to,
-                "route": route,
-                "body": body,
-            });
-            let seq = insert_timeline(&tx, instance, "message.out", &ts, &payload)?;
-            tx.execute(
-                "UPDATE outbox SET timeline_seq=?2 WHERE id=?1",
-                params![id, seq],
+                    digest: key.map(|_| digest.as_str()),
+                    request_id: None,
+                    at: &ts,
+                },
             )?;
             tx.commit()?;
-            (out_id, seq)
+            (format!("r{id}"), seq)
         };
         self.notify(Notice::Item {
             instance: instance.into(),
@@ -842,30 +837,10 @@ impl Store {
         to_model: bool,
         wake: bool,
     ) -> Result<i64> {
-        let ts = now();
         let seq = {
             let mut conn = self.conn();
             let tx = conn.transaction()?;
-            if to_model {
-                let kind = payload["kind"].as_str().unwrap_or("event");
-                tx.execute(
-                    "INSERT INTO events (instance_id, source, external_id, body, sender, at, wake)
-                     VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6)",
-                    params![
-                        instance,
-                        format!("system.{kind}"),
-                        random_id("x"),
-                        serde_json::to_string(&payload)?,
-                        ts,
-                        wake
-                    ],
-                )?;
-            }
-            let seq = insert_timeline(&tx, instance, "system", &ts, &payload)?;
-            tx.execute(
-                "UPDATE timeline SET wake=?2 WHERE seq=?1",
-                params![seq, to_model && wake],
-            )?;
+            let seq = insert_system(&tx, instance, &payload, to_model, wake)?;
             tx.commit()?;
             seq
         };
@@ -1509,11 +1484,110 @@ pub(crate) fn insert_timeline(
     Ok(seq)
 }
 
+/// 一条系统事件（见 [`Store::record_system`]），在调用方的事务里写入。
+pub(crate) fn insert_system(
+    tx: &Conn,
+    instance: &str,
+    payload: &Value,
+    to_model: bool,
+    wake: bool,
+) -> Result<i64> {
+    let ts = now();
+    if to_model {
+        let kind = payload["kind"].as_str().unwrap_or("event");
+        tx.execute(
+            "INSERT INTO events (instance_id, source, external_id, body, sender, at, wake)
+             VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6)",
+            params![
+                instance,
+                format!("system.{kind}"),
+                random_id("x"),
+                serde_json::to_string(payload)?,
+                ts,
+                wake
+            ],
+        )?;
+    }
+    let seq = insert_timeline(tx, instance, "system", &ts, payload)?;
+    tx.execute(
+        "UPDATE timeline SET wake=?2 WHERE seq=?1",
+        params![seq, to_model && wake],
+    )?;
+    Ok(seq)
+}
+
+/// 回复来信的一条出站记录（按原消息的入口路由，`console` 提交即送达）。
+pub(crate) struct OutboundRow<'a> {
+    pub instance: &'a str,
+    pub kind: &'a str,
+    /// 回复的入站事件序号。
+    pub event_seq: i64,
+    pub body: &'a str,
+    pub key: Option<&'a str>,
+    pub digest: Option<&'a str>,
+    /// 自动回复对应的本地请求（13）。
+    pub request_id: Option<i64>,
+    pub at: &'a str,
+}
+
+/// 写出站记录和会话记录，返回 (出站编号, 会话序号)。来信不存在时返回 `NotFound`。
+pub(crate) fn insert_outbound(tx: &Conn, o: &OutboundRow<'_>) -> Result<(i64, i64)> {
+    let route: String = tx
+        .query_row(
+            "SELECT source FROM events WHERE seq=?1 AND instance_id=?2",
+            params![o.event_seq, o.instance],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(StoreError::NotFound)?;
+    let status = if route == CONSOLE {
+        "delivered"
+    } else {
+        "queued"
+    };
+    let id: i64 = tx.query_row(
+        "INSERT INTO outbox (instance_id, kind, reply_to, route, body, status, at,
+           idem_key, digest, request_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) RETURNING id",
+        params![
+            o.instance,
+            o.kind,
+            o.event_seq,
+            route,
+            o.body,
+            status,
+            o.at,
+            o.key,
+            o.digest,
+            o.request_id
+        ],
+        |r| r.get(0),
+    )?;
+    let mut payload = json!({
+        "out_id": format!("r{id}"),
+        "kind": o.kind,
+        "reply_to": format!("m{}", o.event_seq),
+        "route": route,
+        "body": o.body,
+    });
+    if let Some(r) = o.request_id {
+        payload["auto"] = json!(true);
+        payload["request_id"] = json!(r);
+    }
+    let seq = insert_timeline(tx, o.instance, "message.out", o.at, &payload)?;
+    tx.execute(
+        "UPDATE outbox SET timeline_seq=?2 WHERE id=?1",
+        params![id, seq],
+    )?;
+    Ok((id, seq))
+}
+
 fn insert_config_rev(tx: &Conn, id: &str, rev: i64) -> Result<()> {
     tx.execute(
         "INSERT INTO instance_configs (instance_id, rev, prompt, backend, model_connection, model,
-           auto_memory, created_at)
-         SELECT id, ?2, prompt, backend, model_connection, model, auto_memory, ?3
+           auto_memory, created_at, codex_account, codex_prompt)
+         SELECT id, ?2, prompt, backend, model_connection, model, auto_memory, ?3, codex_account,
+           codex_prompt
          FROM instances WHERE id=?1",
         params![id, rev, now()],
     )?;
@@ -1546,7 +1620,8 @@ fn load_instance(conn: &Conn, id: &str) -> Result<Option<Instance>> {
             "SELECT id, name, enabled, archived, state, epoch, decision, runsc_id, workspace_id,
                config_rev, prompt, backend, model_connection, model, auto_memory,
                runtime_applied, runtime_pending, last_error, created_at, updated_at, started_at,
-               last_activity_at, archived_at, can_manage, description
+               last_activity_at, archived_at, can_manage, description, codex_account,
+               codex_prompt, main_session
              FROM instances WHERE id=?1",
             [id],
             |r| {
@@ -1578,6 +1653,9 @@ fn load_instance(conn: &Conn, id: &str) -> Result<Option<Instance>> {
                         archived_at: r.get(22)?,
                         can_manage: r.get(23)?,
                         description: r.get(24)?,
+                        codex_account: r.get(25)?,
+                        codex_prompt: r.get(26)?,
+                        main_session: r.get(27)?,
                     },
                     r.get::<String>(15)?,
                     r.get::<String>(16)?,

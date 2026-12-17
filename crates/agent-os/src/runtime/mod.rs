@@ -6,6 +6,7 @@ pub mod context;
 pub mod host_api;
 pub mod provider;
 pub mod schedule;
+pub mod store_backend;
 pub mod store_ext;
 
 use std::collections::HashMap;
