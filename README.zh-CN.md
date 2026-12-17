@@ -6,7 +6,7 @@
 
 Agent OS 是一个安装在已有 Linux 服务器上的 Rust 服务。它在同一台服务器上运行多个独立的 Agent，每个 Agent 都有一台属于自己的沙箱 Linux 电脑：终端、文件、消息收件箱和自己的工作习惯。你用自然语言交代任务，它用 Bash 操作自己的电脑完成。
 
-> **状态：早期、实验性。** 设计已完整成文，核心部分已实现：[管理端后端](docs/implementation/admin-backend.md)、[Runtime](docs/implementation/runtime.md)（gVisor `runsc` 驱动、沙箱内的 init 与 bridge、原生模型循环）、支持 SQLite 和 PostgreSQL 的[存储层](docs/implementation/storage.md)，以及[管理 Agent 与实例间消息](docs/implementation/main-agent.md)。目前还没有可安装的软件包和管理页面，接口仍可能变化。欢迎反馈和参与。
+> **状态：早期、实验性。** 设计已完整成文，核心部分已实现：[管理端后端](docs/implementation/admin-backend.md)、[Runtime](docs/implementation/runtime.md)（gVisor `runsc` 驱动、沙箱内的 daemon 与 bridge、原生模型循环）、支持 SQLite 和 PostgreSQL 的[存储层](docs/implementation/storage.md)，以及[管理 Agent 与实例间消息](docs/implementation/main-agent.md)。目前还没有可安装的软件包和管理页面，接口仍可能变化。欢迎反馈和参与。
 
 ## 为什么需要 Agent OS？
 
@@ -45,14 +45,14 @@ Agent OS 是一个安装在已有 Linux 服务器上的 Rust 服务。它在同�
  │        │                                       │
  │   ┌────┴───────────┐   ┌────────────────┐      │
  │   │ gVisor 沙箱    │   │ gVisor 沙箱    │ ...  │
- │   │  agent init    │   │  agent init    │      │
+ │   │  agent daemon  │   │  agent daemon  │      │
  │   │  bash、apt …   │   │  bash、apt …   │      │
  │   │  /workspace    │   │  /workspace    │      │
  │   └────────────────┘   └────────────────┘      │
  └────────────────────────────────────────────────┘
 ```
 
-宿主服务以 Systrap 平台直接调用 gVisor 的 `runsc`，**无需 KVM**。每个沙箱内，`agent init` 作为 PID 1 运行，通过帧协议与宿主通信；基础系统是 Debian 13 镜像。依赖内核模块或特殊设备的软件可能无法运行。已验证的范围见 [gVisor 验证记录](docs/implementation/gvisor-systrap.md)。
+宿主服务以 Systrap 平台直接调用 gVisor 的 `runsc`，**无需 KVM**。每个 Debian 13 沙箱由 systemd 启动。用 `systemctl` 管理服务，`journalctl` 查看日志，`agent job` 运行一次性后台任务。实例内的 `agent.service` 运行 `agent daemon`，经 bridge 与宿主通信。依赖内核模块或特殊设备的软件可能无法运行。已验证的范围见 [gVisor 验证记录](docs/implementation/gvisor-systrap.md)。
 
 ## 快速开始
 
@@ -91,11 +91,15 @@ sudo ./target/release/agent-os                      # 等同于 `agent-os serve`
 把 `[runtime] driver` 改为 `"runsc"`，再构建沙箱需要的文件：
 
 ```sh
-scripts/build-tools.sh          # 静态 `agent` 和 `bash` → /opt/agent-os（需要 musl 目标、musl-tools、bash-static）
-sudo scripts/build-rootfs.sh    # Debian 13 基础系统 → /var/lib/agent-os/images（需要 mmdebstrap、zstd）
+rustup target add "$(uname -m)-unknown-linux-musl"
+scripts/build-tools.sh target/tools   # musl-tools, bash-static
+sudo install -D -m 0755 -t /opt/agent-os/bin target/tools/bin/agent target/tools/bin/bash
+sudo scripts/build-rootfs.sh    # Debian 13 基础系统 → /var/lib/agent-os/images（需要 mmdebstrap、debian-archive-keyring、zstd）
 ```
 
 然后至少添加一个 `[[model_connections]]`。详见 [Runtime 实现记录](docs/implementation/runtime.md)。
+
+**从旧原型升级**。先停用实例，备份工作区、系统目录和数据库。重新构建工具和 Debian 镜像后，旧实例需要重建系统。重建只保留工作区和宿主记录。请先把自定义服务迁到 systemd，并检查已有提示词和启动脚本。
 
 ## 配置
 
@@ -126,7 +130,7 @@ Agent OS 以文档驱动开发：设计写成提案，已实现的行为另行�
 - Codex 等第三方 Agent 后端（[13 号提案](docs/proposals/13-agent-backends.md)，实现进行中）
 - 交互终端作业（`--pty`、`agent job input`）
 - 打包、安装与更新（[09 号提案](docs/proposals/09-build-and-release.md)）
-- 更多测试：Runtime 在 ARM64 上的测试、CI 中的 `runsc` 任务、`anthropic` 适配器对真实接口的测试
+- 将 x86_64 和 ARM64 的 `runsc` 测试纳入常规 CI，用真实接口测试 `anthropic` 适配器
 
 ## 参与贡献
 

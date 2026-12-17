@@ -1,5 +1,5 @@
-//! 沙箱启动器：创建、核对、停止沙箱，并为宿主打开一条到 init 的 bridge。
-//! 生产只用 runsc（`runsc.rs`）。[`ProcessLauncher`] 把 `agent init` 直接作为宿主
+//! 沙箱启动器：创建、核对、停止沙箱，并为宿主打开一条到 daemon 的 bridge。
+//! 生产只用 runsc（`runsc.rs`）。[`ProcessLauncher`] 把 `agent daemon` 直接作为宿主
 //! 子进程运行，没有隔离，只供测试使用，配置文件不能选择它（A01）。
 
 use std::collections::HashMap;
@@ -57,12 +57,14 @@ pub trait Launcher: Send + Sync {
     fn name(&self) -> &'static str;
     /// 宿主检查失败的说明。`Some` 时驱动不可用。
     fn problem(&self) -> Option<String>;
-    /// 准备目录、网络与 bundle 并启动沙箱，返回后 init 已在运行。
+    /// 准备目录、网络与 bundle 并启动沙箱，返回后仍需等待 daemon 握手。
     async fn launch(&self, req: &StartRequest) -> Result<Launched, DriverError>;
-    /// 打开一条到 init 的 bridge。
+    /// 打开一条到 daemon 的 bridge。
     async fn bridge(&self, instance: &str, runsc_id: &str) -> Result<BridgeIo, DriverError>;
     async fn state(&self, runsc_id: &str) -> SandboxState;
-    /// 向 init 发信号：`force` 为假时 `TERM`，为真时 `KILL`。
+    /// 连续无法握手时，请实例自己的服务管理器启动 daemon。
+    async fn ensure_daemon(&self, _runsc_id: &str) {}
+    /// 请求正常关机或强制终止沙箱。
     async fn kill(&self, runsc_id: &str, force: bool) -> Result<(), DriverError>;
     /// 删除已停止的沙箱并清理本代网络。
     async fn destroy(&self, instance: &str, runsc_id: &str);
@@ -74,7 +76,7 @@ pub trait Launcher: Send + Sync {
     }
 }
 
-/// 只供测试：在宿主上直接运行 `agent init`。工作区与运行目录在数据目录里，
+/// 只供测试：在宿主上直接运行 `agent daemon`。工作区与运行目录在数据目录里，
 /// Bash 用宿主的 `/bin/bash`。
 pub struct ProcessLauncher {
     agent: PathBuf,
@@ -135,7 +137,7 @@ impl Launcher for ProcessLauncher {
             .unwrap_or_default();
         let path = format!("{bin_dir}:/usr/local/bin:/usr/bin:/bin");
         let mut cmd = Command::new(&self.agent);
-        cmd.arg("init")
+        cmd.arg("daemon")
             .args(["--instance", &req.instance])
             .args(["--epoch", &req.epoch.to_string()])
             .arg("--run-dir")
@@ -154,7 +156,7 @@ impl Launcher for ProcessLauncher {
             .kill_on_drop(true);
         let child = cmd
             .spawn()
-            .map_err(|e| DriverError::Failed(format!("无法启动 init：{e}")))?;
+            .map_err(|e| DriverError::Failed(format!("无法启动 daemon：{e}")))?;
         self.lock().insert(req.runsc_id.clone(), child);
         Ok(Launched::default())
     }

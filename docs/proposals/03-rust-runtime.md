@@ -1,7 +1,7 @@
 ---
 doc_status: proposal
 doc_owner: agent-os
-status_reviewed: 2026-12-15
+status_reviewed: 2026-12-17
 ---
 
 # 03 · 一个 Rust 服务管理多个独立实例
@@ -10,18 +10,17 @@ status_reviewed: 2026-12-15
 
 宿主只运行一个自研服务 `agent-os`，内嵌管理页、数据库访问、模型适配和实例调度。数据库默认是数据目录里的一份本地 SQLite，也可以在配置里改用远端 PostgreSQL，见 [04](04-state-and-replay.md)。每个启用的实例对应一个 Tokio 任务，独立处理来信、决策和作业。等待模型时不持有数据库事务或全局锁。
 
-每台电脑内只有一个项目提供的程序 `agent`。它随宿主软件包发布，只读挂到 `/opt/agent-os`。实例启动时它以 `agent init` 作为 PID 1 托管脚本和作业，模型调用它时它是 CLI。每个实例由单独的 gVisor Sentry 隔离。宿主通过 Rust 进程 API 调用本机 `runsc`，固定可执行文件和参数格式。
+每个 gVisor 实例启动 Debian 13，systemd 是唯一的 PID 1。它管理系统服务和日志，收养孤儿进程。`agent.service` 运行只读工具目录中的 `agent daemon`，负责原生脚本、一次性作业和本机 CLI。宿主通过固定参数调用 `runsc`。
 
 ```mermaid
 flowchart TD
   M[管理员浏览器] --> R[Rust Runtime]
   R --> DB[(本地 SQLite 或远端 PostgreSQL)]
   R --> P[模型接口]
-  R <-->|bridge A| A[实例 A 的 init]
-  R <-->|bridge B| B[实例 B 的 init]
-  A --> X[A 的作业与服务]
-  B --> Y[B 的作业与服务]
-  X <-->|局域网| Y
+  R <-->|bridge A| A[实例 A 的 daemon]
+  R <-->|bridge B| B[实例 B 的 daemon]
+  A --> X[A 的脚本和作业]
+  B --> Y[B 的脚本和作业]
 ```
 
 ## 最小生命周期
@@ -30,20 +29,20 @@ flowchart TD
 
 | 目的 | 宿主调用及约束 |
 | --- | --- |
-| 启动 | 按固定 [OCI 模板](https://gvisor.dev/docs/user_guide/quick_start/oci/) 生成独立 bundle，以 `/opt/agent-os/bin/agent init` 为 PID 1。先记录启动意图，再执行 `runsc run --detach --bundle <绝对路径> <ID>` |
+| 启动 | 记录启动意图，用 [OCI 模板](https://gvisor.dev/docs/user_guide/quick_start/oci/) 指定 `/sbin/init`，执行 `runsc run --detach --bundle <绝对路径> <ID>` |
 | 核对 | 用 `runsc state <ID>` 比对运行状态、完整 ID、bundle 路径和本地记录。查询失败时暂停该实例，不另开写入者 |
-| 连接 | 宿主启动 `runsc exec <ID> /opt/agent-os/bin/agent bridge`，以非 TTY 标准流和 init 双向通信，握手成功后才派发 |
-| 停止 | 先记录停机意图、停止派发，再用 `runsc kill <ID> TERM` 通知 init 停止作业并退出。超时再强制停止，确认退出后调用 `runsc delete <ID>` |
+| 连接 | 宿主启动 `runsc exec <ID> /opt/agent-os/bin/agent bridge`，以非 TTY 标准流和 daemon 双向通信，握手成功后才派发 |
+| 停止 | 先记录停机意图并停止派发，再用 `runsc exec <ID> /usr/bin/systemctl --no-block poweroff` 请求关机。强制停止用 `runsc kill <ID> KILL`。确认退出后清理沙箱 |
 
-表中省略全局参数。宿主使用私有 `--root` 和 `--platform=systrap`，按参数数组调用 runsc，隔离启动进程的日志与控制通道。模型正文不进入宿主 Shell。
+宿主使用私有 `--root`、`--platform=systrap` 和 `--in-sandbox-cgroup=v2`，以参数数组调用 runsc。模型正文不进入宿主 Shell。
 
 ## 每个实例一条双向连接
 
-`agent init` 在实例内监听 Unix socket。CLI 和 bridge 通过各自的本机 socket 连接 init，权限见 [05](05-root-and-gateway.md)。bridge 在专用 socket 与标准流之间转发帧，诊断写入 stderr。宿主无需挂入 socket 目录。每个实例独立建立连接，协作服务走普通网络，不能通过网络访问控制协议。
+`agent daemon` 在实例内监听 Unix socket。CLI 和 bridge 通过各自的本机 socket 连接 daemon，权限见 [05](05-root-and-gateway.md)。bridge 在专用 socket 与标准流之间转发帧，诊断写入 stderr。宿主无需挂入 socket 目录。每个实例独立建立连接，协作服务走普通网络，不能通过网络访问控制协议。
 
 - **身份**。Runtime 按自己启动的 bridge 绑定实例 ID、完整 runsc ID 和代次。握手核对代次及协议版本。每次重连使用新的连接标识，只保留新连接，拒绝旧连接迟到的控制请求。实例自报的标识不能冒充其他实例。只有被授予管理权的实例能在管理命令里指定其他实例，见 [17](17-main-agent.md)。
 - **传输**。帧带类型、请求 ID 和受限的字节长度。脚本、输出和 CLI 回执共用连接。Codex 后端的执行通道另用 `runsc exec` 建立，见 [13](13-agent-backends.md)。脚本未收齐就断开时丢弃残片。普通作业输出永远只作数据。
-- **可用性**。init 在本机处理作业启停、状态和暂存输出。查看已归档的输出时向宿主补读，按序号合并。断线时明确标出暂不可读的范围。依赖宿主的操作经 bridge 发送，宿主持久化后才确认。未发出时返回暂时不可用，已发出但未收到回执时用原请求 ID 查询，无法确认则报 `unknown`。
+- **可用性**。daemon 在本机处理作业启停、状态和暂存输出。查看已归档的输出时向宿主补读，按序号合并。断线时明确标出暂不可读的范围。依赖宿主的操作经 bridge 发送，宿主持久化后才确认。未发出时返回暂时不可用，已发出但未收到回执时用原请求 ID 查询，无法确认则报 `unknown`。
 
 ### 避免慢消费者拖住作业控制
 
@@ -53,26 +52,26 @@ flowchart TD
 
 ## 实例内的作业
 
-init 负责检查和执行脚本、管理进程组、收集输出并回收孤儿进程。连接断开不影响作业存活。宿主脚本和本地 CLI 创建的作业使用不同的 ID 前缀，避免离线时撞号。
+daemon 检查并执行脚本、管理作业进程组和输出。宿主脚本与本机作业使用不同的 ID 前缀。长期服务使用 systemd unit，日志由 journald 收集。
 
-- **派发**。Runtime 发送作业 ID、代次、决策代号和脚本原文。init 按 [01](01-shell-protocol.md) 在 `/workspace` 执行。重复的作业 ID 返回已知状态，内容不同则报冲突。恢复时只查询已派发作业，不重做。
-- **常驻**。`--restart` 监视直接启动的进程，程序应保持前台运行。自行派生守护进程后退出会触发重复拉起。沿用作业号，逐次记录运行序号与退出原因。取消时先置为停止、撤销定时器，再终止进程组。重启回调也要核对期望状态。关闭实例时对所有作业执行同样的停止顺序。
-- **退出与输出**。每个作业的 stdout 和 stderr 共用递增块序号，进程重启不归零。顶层进程退出时记录退出状态和观察游标，输出仍可继续。init 收养并回收孤儿进程，持续排空管道，直到所有写端关闭才记录最终输出序号。若实例提前停止，保留已知退出状态并标记未读尾部。
-- **断线暂存**。未确认块暂存在有界 tmpfs 中。满时丢弃最早的块并记录缺失范围。退出状态、观察游标和流结束记录独立保留到各自确认。启动时为终态预留记录。未确认记录达到上限时拒绝新作业，继续排空现有进程的输出。
+- **派发**。Runtime 发送作业 ID、代次、决策代号和脚本原文。daemon 按 [01](01-shell-protocol.md) 在 `/workspace` 执行。重复的作业 ID 返回已知状态，内容不同则报冲突。恢复时只查询已派发作业，不重做。
+- **退出与输出**。daemon 等待直接子进程，顶层退出后立即结算观察。stdout 和 stderr 共用递增块序号，直到两个写端都关闭后才标记流结束。后台子进程不阻塞前台返回。
+- **断线暂存**。未确认块暂存在 daemon 内存中。超过上限时丢弃最早的块并记录缺失范围。退出和流结束记录单独保留至确认。
 
 ## 断线、重启与恢复
 
-同一数据目录只允许一个 Runtime 持有进程锁。使用 PostgreSQL 时，Runtime 还在数据库中持有咨询锁，同一数据库的同一 schema 只允许一个 Runtime 写入。每个沙箱及其辅助进程放在独立于 Runtime 服务的 cgroup 中。停止服务时允许 bridge 退出，保留 init 和作业。
+同一数据目录只允许一个 Runtime 持有进程锁。使用 PostgreSQL 时，Runtime 还在数据库中持有咨询锁，同一数据库的同一 schema 只允许一个 Runtime 写入。每个沙箱及其辅助进程放在独立于 Runtime 服务的 cgroup 中。停止服务时允许 bridge 退出，保留 daemon 和作业。
 
-1. **仅连接中断**。Runtime 退避重建 bridge。核对实例和协议后，查询已派发作业及 init 在断线期间接收的本地作业，从已提交游标继续读取。只重连时不改变代次，不重复执行启动脚本。
+1. **仅连接中断**。Runtime 退避重建 bridge。核对实例和协议后，查询已派发作业及 daemon 在断线期间接收的本地作业，从已提交游标继续读取。只重连时不改变代次，不重复执行启动脚本。
 2. **Runtime 重启**。先按本地记录核对各实例，再走同一重连流程。按 [04](04-state-and-replay.md) 提交输出、缺口和终态后确认。`runsc state` 只能说明实例状态，不能证明脚本成功。
-3. **init 退出**。先核对停机和重置意图，确认旧沙箱停止后按 [14](14-sandboxes.md) 结算旧作业。只有实例仍启用且没有其他操作在途时，才按实际原因用原系统目录启动新一代。反复失败时退避并暂停。
+3. **daemon 重启**。systemd 单独恢复 `agent.service`。握手时核对仍在运行或有未确认终态的作业，缺失的在途作业按结果未知结算，不重发脚本。实例代次不变，不再执行启动脚本。
+4. **PID 1 退出**。确认旧沙箱停止并核对停机意图后，按 [14](14-sandboxes.md) 结算旧作业。仍启用且无在途操作时，用原系统目录启动新一代。
 
-init 的报告属于实例自己的信任范围。本机 root 可以干预本机作业与暂存内容。宿主始终按绑定实例限制请求范围。
+daemon 的报告属于实例自己的信任范围。本机 root 可以干预本机作业与暂存内容。宿主始终按绑定实例限制请求范围。
 
 ## 工具目录的版本
 
-宿主按版本保存工具目录。每次启动绑定当时的版本，引用中的目录不能删除。bridge 与 init 使用同一目录。Runtime 与 init 独立声明支持的 IPC 协议版本范围，选择双方共同支持的最高版本。即使软件相隔多个发行版，只要协议兼容就能接回。无交集时保留实例和作业，暂停新派发，管理页提示管理员安排停启，见 [09](09-build-and-release.md)。
+宿主按版本保存工具目录。每次启动绑定当时的版本，引用中的目录不能删除。bridge 与 daemon 使用同一目录。Runtime 与 daemon 独立声明支持的 IPC 协议版本范围，选择双方共同支持的最高版本。即使软件相隔多个发行版，只要协议兼容就能接回。无交集时保留实例和作业，暂停新派发，管理页提示管理员安排停启，见 [09](09-build-and-release.md)。
 
 ---
 

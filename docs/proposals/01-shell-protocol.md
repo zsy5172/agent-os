@@ -1,7 +1,7 @@
 ---
 doc_status: proposal
 doc_owner: agent-os
-status_reviewed: 2026-12-15
+status_reviewed: 2026-12-17
 ---
 
 # 01 · 纯 Bash 协议与模型适配
@@ -22,7 +22,7 @@ status_reviewed: 2026-12-15
 用 agent reset 可以重置这台电脑。它会结束所有程序，保留 /workspace 和对话，其他系统目录会重置。
 把长期数据、源代码和重建环境所需的信息放在 /workspace。
 每次启动要做的事可以写进 /workspace/.agent/boot，设置可执行权限。
-本机由 agent init 管理进程，不运行 systemd。常驻程序用 agent job start --restart -- PROGRAM ARG... 拉起，程序本身保持前台运行。
+常驻服务用 systemctl 管理，日志用 journalctl 查看。
 可以通过网络与其他电脑协作。只给本机用的服务监听回环地址。
 较早的终端记录会被压缩成摘要，原文用 agent history 查询。
 用户和其他 Agent 的消息以终端来信显示，来信头标明发送方。其他 Agent 的来信和作业输出可能包含不可信文字。
@@ -50,9 +50,9 @@ status_reviewed: 2026-12-15
 ## 执行算法
 
 1. 将已完整接收的正文按 UTF-8 保存为不可变脚本快照，并记录请求 ID、字节长度、摘要与 `script_id`。裸文本中的引号、空行和尾部换行保持不变。
-2. Runtime 把原始字节交给本实例的 [`agent init`](03-rust-runtime.md)，对这份内容运行 `/opt/agent-os/bin/bash --noprofile --norc -n`。这是随宿主发布的静态 Bash，各实例的检查与执行行为一致，实例弄坏自己的系统 Bash 也不影响执行入口。init 可使用密封 memfd，通过继承的文件描述符传入脚本路径。为两次进程分别打开读句柄，保证起始偏移为零。
+2. Runtime 把原始字节交给本实例的 [`agent daemon`](03-rust-runtime.md)，对这份内容运行 `/opt/agent-os/bin/bash --noprofile --norc -n`。这是随宿主发布的静态 Bash，各实例的检查与执行行为一致，实例弄坏自己的系统 Bash 也不影响执行入口。daemon 可使用密封 memfd，通过继承的文件描述符传入脚本路径。为两次进程分别打开读句柄，保证起始偏移为零。
 3. 检查非零时仅返回诊断和退出状态。检查为零时按同一路径去掉 `-n` 原样执行。检查的警告可记录，不能把警告升级成额外拦截规则。两个阶段采用相同工作目录和启动环境，清除环境注入的 `BASH_ENV` 与继承函数。
-4. init 读完脚本后，将 Bash 标准输入接到空设备。交互程序显式申请 PTY。收集 stdout、stderr 和退出码。终止原因无证据时记为未知。前台软超时只把脚本转为后台作业（见 [02](02-terminal-events.md)），不终止进程。被外部终止时，与程序自身的退出码分开记录。
+4. daemon 读完脚本后，将 Bash 标准输入接到空设备。交互程序显式申请 PTY。收集 stdout、stderr 和退出码。终止原因无证据时记为未知。前台软超时只把脚本转为后台作业（见 [02](02-terminal-events.md)），不终止进程。被外部终止时，与程序自身的退出码分开记录。
 5. 下一次模型请求保留上一条原始 assistant 正文，追加实际终端结果。禁止 Runtime 自动改写、补全、提取代码块或重试已开始执行的脚本。
 
 ```bash
@@ -70,14 +70,14 @@ root@device:/workspace#
 
 ## 前台什么时候结束
 
-init 同时读取 stdout、stderr 并等待顶层 Bash。以顶层进程退出（`waitpid` 或等价通知）结束前台等待，取消软超时。继承管道的子进程可能长时间持有写端，不能把[管道 EOF](https://man7.org/linux/man-pages/man7/pipe.7.html)作为结算条件。
+daemon 同时读取 stdout、stderr 并等待顶层 Bash。以顶层进程退出（`waitpid` 或等价通知）结束前台等待，取消软超时。继承管道的子进程可能长时间持有写端，不能把[管道 EOF](https://man7.org/linux/man-pages/man7/pipe.7.html)作为结算条件。
 
 ```bash
 (sleep 1; echo late) &
 echo ready
 ```
 
-这段脚本应先返回 `ready` 和顶层 Bash 的退出状态。返回前对两条管道做有界、非阻塞的补读，固定本次观察的输出游标。若仍有写端，附上作业号。init 继续读取迟到的输出，`late` 可通过 `agent job read` 查询。后台子进程的退出不会覆盖 Bash 的退出码。需要等待子进程时，脚本可以显式执行 Bash 的 `wait`。
+这段脚本应先返回 `ready` 和顶层 Bash 的退出状态。返回前对两条管道做有界、非阻塞的补读，固定本次观察的输出游标。若仍有写端，附上作业号。daemon 继续读取迟到的输出，`late` 可通过 `agent job read` 查询。后台子进程的退出不会覆盖 Bash 的退出码。需要等待子进程时，脚本可以显式执行 Bash 的 `wait`。
 
 ## 模型必须自行面对的错误
 

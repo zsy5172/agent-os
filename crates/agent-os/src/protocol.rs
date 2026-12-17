@@ -1,4 +1,4 @@
-//! 宿主与实例内 init 之间的帧协议（03），以及 CLI 与 init 之间的请求。
+//! 宿主与实例内 daemon 之间的帧协议（03），以及 CLI 与 daemon 之间的请求。
 //! 见 `docs/implementation/runtime.md` 的“帧协议”。
 //!
 //! 帧：`u32 总长度 | u32 头长度 | 头（JSON） | 负载（原始字节）`，大端。
@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// 本实现支持的协议版本范围。
-pub const VERSION_MIN: u32 = 1;
-pub const VERSION_MAX: u32 = 1;
+pub const VERSION_MIN: u32 = 2;
+pub const VERSION_MAX: u32 = 2;
 /// 帧总长度上限（不含长度字段本身）。
 pub const MAX_FRAME: usize = 1 << 20;
 /// 输出块的最大字节数。
@@ -51,15 +51,14 @@ pub enum BootState {
     },
 }
 
-/// init 报告的作业状态。
+/// daemon 报告的作业状态。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobInfo {
     pub job: String,
     pub kind: String,
     pub command: String,
-    /// `running`、`backoff`、`exited`（顶层已退出、输出可能仍在继续）、`done`。
+    /// `running`、`exited`（顶层已退出、输出可能仍在继续）、`done`。
     pub state: String,
-    pub run: u32,
     pub exit: Option<i32>,
     pub signal: Option<String>,
     pub next_block: u64,
@@ -81,6 +80,7 @@ pub enum Msg {
         version: u32,
         epoch: i64,
         boot: BootState,
+        active: Vec<String>,
     },
     HelloErr {
         reason: String,
@@ -117,14 +117,13 @@ pub enum Msg {
         info: Option<JobInfo>,
     },
 
-    // ---- 作业事件（init → 宿主，有序，直到确认） ----
+    // ---- 作业事件（daemon → 宿主，有序，直到确认） ----
     // `n` 是作业内的事件序号，从 1 递增；`ack` 按它累计确认。
     JobStarted {
         job: String,
         n: u64,
         kind: String,
         command: String,
-        restart: bool,
     },
     /// 负载为输出数据。
     Output {
@@ -148,13 +147,6 @@ pub enum Msg {
         /// 脚本未通过 `bash -n`，没有执行。
         syntax: bool,
     },
-    RunExit {
-        job: String,
-        n: u64,
-        run: u32,
-        exit: Option<i32>,
-        signal: Option<String>,
-    },
     JobEnd {
         job: String,
         n: u64,
@@ -173,7 +165,7 @@ pub enum Msg {
         job: Option<String>,
         args: Vec<String>,
     },
-    /// 负载为 stdout。`meta` 供 init 合并结果（例如 `job read` 的最后块号）。
+    /// 负载为 stdout。`meta` 供 daemon 合并结果（例如 `job read` 的最后块号）。
     CallResult {
         req: u64,
         code: i32,
@@ -181,7 +173,7 @@ pub enum Msg {
         meta: Option<serde_json::Value>,
     },
 
-    // ---- CLI 与 init 之间 ----
+    // ---- CLI 与 daemon 之间 ----
     /// 负载为 stdin。
     Cli {
         args: Vec<String>,
@@ -215,7 +207,6 @@ impl Msg {
                 | Msg::Output { .. }
                 | Msg::Gap { .. }
                 | Msg::TopExit { .. }
-                | Msg::RunExit { .. }
                 | Msg::JobEnd { .. }
         )
     }
@@ -335,7 +326,7 @@ mod tests {
 
     #[test]
     fn negotiation() {
-        assert_eq!(negotiate(1, 5), Some(1));
-        assert_eq!(negotiate(2, 5), None);
+        assert_eq!(negotiate(1, 5), Some(2));
+        assert_eq!(negotiate(1, 1), None);
     }
 }

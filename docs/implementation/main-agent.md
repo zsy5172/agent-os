@@ -1,7 +1,7 @@
 ---
 doc_status: implemented
 doc_owner: agent-os
-status_reviewed: 2026-12-16
+status_reviewed: 2026-12-17
 ---
 
 # 管理 Agent 与实例间消息的实现
@@ -64,7 +64,7 @@ crates/agent-os/src/
 | 409、412 | 3（冲突，stderr 给出当前修订号或版本） |
 | 其他（404、422、500 等） | 1 |
 
-75 和 76 由 init 决定，与 [Runtime](runtime.md) 相同。新建实例达到上限返回 422 `instance_limit`，所以以 1 退出。
+75 和 76 由 daemon 决定，与 [Runtime](runtime.md) 相同。新建实例达到上限返回 422 `instance_limit`，所以以 1 退出。
 
 ## 数据表
 
@@ -105,7 +105,7 @@ SQLite 不能修改约束，`outbox` 和 `operations` 按“建新表、复制�
 
 ### 路径
 
-CLI 运行在实例里，经 init 和 bridge 把参数和 stdin 发给宿主，宿主 `Api::call` 交给 `runtime/admin_cli.rs` 解析，再调用 `Control`。不新增网络服务。
+CLI 运行在实例里，经 daemon 和 bridge 把参数和 stdin 发给宿主，宿主 `Api::call` 交给 `runtime/admin_cli.rs` 解析，再调用 `Control`。不新增网络服务。
 
 CLI 在发送前做三件事：
 
@@ -113,7 +113,7 @@ CLI 在发送前做三件事：
 2. **stdin**。`send`、`prompt set`、`memory write` 读取 stdin。
 3. **文件**。`create --prompt-file PATH` 在实例里读取文件，把内容作为 stdin 发送，参数改写为 `--prompt-stdin`（自定）。
 
-`agent help` 改为先问宿主：宿主返回原帮助，管理实例另加 `agent admin` 一行。宿主不可达时 init 打印原帮助。`agent admin help` 只对管理实例可用。
+`agent help` 改为先问宿主：宿主返回原帮助，管理实例另加 `agent admin` 一行。宿主不可达时 daemon 打印原帮助。`agent admin help` 只对管理实例可用。
 
 ### 子命令
 

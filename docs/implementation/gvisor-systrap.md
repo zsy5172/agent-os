@@ -1,10 +1,18 @@
 ---
 doc_status: reference
 doc_owner: agent-os
-status_reviewed: 2026-12-15
+status_reviewed: 2026-12-17
 ---
 
 # gVisor Systrap 验证记录
+
+## Runtime 直接启动 systemd
+
+2026-12-17 在 x86_64 和 ARM64 上用项目的 Rust Runtime 直接启动 Debian 13。OCI 入口为 `/sbin/init`，runsc 使用 Systrap 和实例内的 cgroup v2，无需 Docker 或 KVM。沿用原有 14 项 capability。为 `/run/lock` 提供私有 tmpfs，屏蔽 `systemd-sysctl.service` 后，启动检查未发现失败单元。
+
+[直接启动探针](https://github.com/zsy5172/agent-os/actions/runs/49968167880) · [调试构建](https://github.com/zsy5172/agent-os/actions/runs/49969459446) · [静态工具和恢复测试](runtime.md#systemd-版验收)
+
+## 早期独立实验
 
 2026-12-15 在 Linux 测试环境运行独立探针。目标是验证一个进程能否管理多个沙箱，以及沙箱内的 Docker 能否真正构建和运行子容器。测试程序与工作流保留在独立实验分支，以下链接固定到对应提交。第一项验证直接调用 runsc 的方式。后两项仅记录独立兼容性实验。
 

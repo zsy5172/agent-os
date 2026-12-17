@@ -1,12 +1,12 @@
 ---
 doc_status: implemented
 doc_owner: agent-os
-status_reviewed: 2026-12-16
+status_reviewed: 2026-12-17
 ---
 
-# Runtime 实现：init、bridge、runsc 驱动与模型循环
+# Runtime 实现 · systemd、Agent 服务、runsc 驱动与模型循环
 
-本篇记录 [12](../proposals/12-implementation-plan.md) 中 P0 到 P2 的 Runtime 部分如何实现：实例内的 `agent`（init、bridge 与 CLI）、宿主与 init 之间的帧协议、gVisor runsc 驱动、联网、原生模型循环和提醒。它替换 [管理端后端](admin-backend.md) 中的两个替身：未实现的 runsc 驱动和缺失的模型循环。提交、测试环境、结果和限制记在文末。
+本篇记录 [12](../proposals/12-implementation-plan.md) 中 P0 到 P2 的 Runtime 部分如何实现：实例内的 `agent`（daemon、bridge 与 CLI）、宿主与 daemon 之间的帧协议、gVisor runsc 驱动、联网、原生模型循环和提醒。它替换 [管理端后端](admin-backend.md) 中的两个替身：未实现的 runsc 驱动和缺失的模型循环。提交、测试环境、结果和限制记在文末。
 
 提案没有规定、由本实现自定的细节都标了“自定”，汇总在[自定的默认值](#自定的默认值)。
 
@@ -16,11 +16,11 @@ status_reviewed: 2026-12-16
 | --- | --- |
 | [01](../proposals/01-shell-protocol.md) | 回答正文即脚本，只做 `bash -n` 检查，静态 Bash 执行，stdin 接空设备，顶层退出即结算前台 |
 | [02](../proposals/02-terminal-events.md) | 收件箱、等待、打断与转后台、作业、提醒、回执，`agent` CLI 的非扩展命令 |
-| [03](../proposals/03-rust-runtime.md) | `agent init` 作为 PID 1、`agent bridge`、帧协议与版本协商、分级队列、断线暂存与续读、重连 |
+| [03](../proposals/03-rust-runtime.md) | systemd 作为 PID 1，`agent daemon`、`agent bridge`、帧协议、断线暂存与续读 |
 | [04](../proposals/04-state-and-replay.md) | 生成记录、派发条件、输出确认、启动通知去重、上下文构造、压缩、请求失败处理、轮数上限 |
 | [05](../proposals/05-root-and-gateway.md) | 本机控制 socket 与 `SO_PEERCRED`、runsc 参数、实例网络与宿主访问边界 |
 | [06](../proposals/06-system-images.md) | 宿主检查、基础系统归档解包、三类目录、OCI 模板、启动脚本、CNI 联网、cgroup 限额 |
-| [14](../proposals/14-sandboxes.md) | 六种启动原因、`agent reset`、init 退出后恢复 |
+| [14](../proposals/14-sandboxes.md) | 六种启动原因、`agent reset`、沙箱退出后恢复 |
 | [15](../proposals/15-memory.md) | 窗口开头的记忆快照、压缩前提醒、`memory.changed` 随下一批事件交付 |
 
 不在本篇：[13](../proposals/13-agent-backends.md) 的 L2、L3（`agent backend`）、交互终端作业（`--pty`、`agent job input`）、可选的单一 `bash` 工具通道、Responses 接口的消息阶段、发布流水线。见[限制](#限制)。
@@ -29,23 +29,22 @@ status_reviewed: 2026-12-16
 
 ```text
 crates/agent-os/
-  src/bin/agent.rs            实例内程序 agent：init、bridge 与 CLI 的入口
-  src/protocol.rs             宿主与 init 之间的帧和消息
+  src/bin/agent.rs            实例内程序 agent：daemon、bridge 与 CLI 的入口
+  src/protocol.rs             宿主与 daemon 之间的帧和消息
   src/guest/                  实例内的实现
-    init.rs                   PID 1：socket、连接、派发、信号、启动脚本
-    jobs.rs                   作业：脚本检查与执行、进程组、输出块、暂存、常驻作业的退避重启
-    reaper.rs                 收尸：SIGCHLD 后 waitpid，待领表
+    daemon.rs                 agent.service 的主进程，负责本机 socket、派发与启动脚本
+    jobs.rs                   脚本检查与执行、进程组、输出块和暂存
     bridge.rs                 agent bridge：标准流与 bridge socket 之间转发字节
     cli.rs                    agent 的用户命令
   src/supervisor/
     mod.rs                    驱动接口
-    conn.rs                   宿主侧的 init 连接：握手、读写任务、确认、CLI 调用
+    conn.rs                   宿主侧的 daemon 连接：握手、读写任务、确认、CLI 调用
     runsc.rs                  runsc 驱动
     oci.rs                    OCI 模板
     rootfs.rs                 基础系统归档与系统目录
     network.rs                网络命名空间、CNI 与宿主访问边界
     launcher.rs               沙箱启动器：runsc，以及只供测试的宿主进程启动器
-    sandbox.rs                真实驱动：启动、接回、停止、用量、init 退出事件
+    sandbox.rs                真实驱动，负责启动、接回、停止、用量和沙箱退出事件
     sim.rs                    进程内模拟驱动（开发和前端联调）
   src/runtime/
     mod.rs                    每实例一个循环任务的管理
@@ -58,14 +57,14 @@ crates/agent-os/
 scripts/
   build-tools.sh              构建工具目录（静态 agent 与静态 Bash）
   build-rootfs.sh             用 mmdebstrap 构建 Debian 13 基础系统归档
-  build-test-rootfs.sh        用 busybox 构建测试用的最小基础系统归档
+  agent.service               Debian 沙箱内的 systemd unit
 ```
 
 `agent` 与宿主服务在同一个包里，是第二个二进制（自定）。两者共用协议代码，集成测试可以直接取得 `agent` 的路径。发布时 `agent` 以 musl 静态链接构建，见[工具目录](#工具目录与基础系统)。
 
 ## 帧协议
 
-bridge 连接是一条字节流，init 与宿主在上面交换帧（[03](../proposals/03-rust-runtime.md)）。
+bridge 连接是一条字节流，daemon 与宿主在上面交换帧（[03](../proposals/03-rust-runtime.md)）。
 
 ```text
 u32 总长度（大端，不含自身） | u32 头长度 | 头：JSON | 负载：原始字节
@@ -73,24 +72,23 @@ u32 总长度（大端，不含自身） | u32 头长度 | 头：JSON | 负载�
 
 - 总长度上限 1 MiB（自定）。超长或无法解析的帧视为协议错误，关闭连接，不跳过。
 - 头是带 `t` 字段的 JSON 对象，`t` 是消息类型。请求带 `req`，作业相关消息带 `job`。脚本原文和输出数据放在负载里，不经 JSON 转义。
-- 协议版本是整数，当前为 1。握手时宿主发送自己支持的范围，init 选择双方共同的最高版本；无交集时 init 回复错误并说明自己的范围，宿主暂停该实例的新派发，管理页显示原因。
+- 当前协议为 v2。旧原型的 v1 工具和基础镜像不能混用。升级前停用旧实例，备份系统、工作区和数据库，再构建新工具和镜像并重建实例系统。已有自定义提示词和启动脚本需要手动迁移常驻服务。
 
 | 方向 | 消息 | 用途 |
 | --- | --- | --- |
-| 宿主 → init | `hello` | 实例 ID、代次、完整 runsc ID、连接编号、协议范围 |
-| init → 宿主 | `hello_ok`、`hello_err` | 选定版本、init 的代次、启动脚本状态 |
-| 宿主 → init | `dispatch` | 作业 ID、代次、决策代号，负载为脚本原文 |
-| init → 宿主 | `dispatched` | 已接收或已知作业的当前状态，内容不同时报冲突 |
-| init → 宿主 | `job_started` | 本机 CLI 或启动脚本创建的作业 |
-| init → 宿主 | `output` | 作业 ID、块序号、流，负载为数据 |
-| init → 宿主 | `gap` | 暂存满时丢弃的块区间 |
-| init → 宿主 | `top_exit` | 顶层进程退出：退出码或信号、观察游标 |
-| init → 宿主 | `run_exit` | 常驻作业某一次运行退出及运行序号 |
-| init → 宿主 | `job_end` | 所有写端关闭，最终块序号 |
-| 宿主 → init | `ack` | 某作业已提交到某块序号；或已提交顶层退出、流结束 |
-| 宿主 → init | `cancel`、`query` | 取消作业、查询作业状态 |
-| init → 宿主 | `call` | 实例内 CLI 需要宿主处理的命令 |
-| 宿主 → init | `result` | `call` 的结果 |
+| 宿主 → daemon | `hello` | 实例 ID、代次、完整 runsc ID、连接编号、协议范围 |
+| daemon → 宿主 | `hello_ok`、`hello_err` | 协议版本、实例代次、启动脚本状态、存活或终态尚未确认的作业 ID |
+| 宿主 → daemon | `dispatch` | 作业 ID、代次、决策代号，负载为脚本原文 |
+| daemon → 宿主 | `dispatched` | 已接收或已知作业的当前状态，内容不同时报冲突 |
+| daemon → 宿主 | `job_started` | 本机 CLI 或启动脚本创建的作业 |
+| daemon → 宿主 | `output` | 作业 ID、块序号、流，负载为数据 |
+| daemon → 宿主 | `gap` | 暂存满时丢弃的块区间 |
+| daemon → 宿主 | `top_exit` | 顶层进程退出：退出码或信号、观察游标 |
+| daemon → 宿主 | `job_end` | 所有写端关闭，最终块序号 |
+| 宿主 → daemon | `ack` | 某作业已提交到某块序号；或已提交顶层退出、流结束 |
+| 宿主 → daemon | `cancel`、`query` | 取消作业、查询作业状态 |
+| daemon → 宿主 | `call` | 实例内 CLI 需要宿主处理的命令 |
+| 宿主 → daemon | `result` | `call` 的结果 |
 | 双向 | `ping`、`pong` | 心跳 |
 
 ### 队列与优先级
@@ -99,14 +97,14 @@ u32 总长度（大端，不含自身） | u32 头长度 | 头：JSON | 负载�
 
 ## 实例内：agent
 
-`agent` 按调用方式区分角色：`agent init` 是 PID 1，`agent bridge` 是宿主经 `runsc exec` 启动的转发器，其余子命令是 CLI。
+systemd 作为 PID 1 启动 [agent.service](../../scripts/agent.service)。`agent daemon` 运行一次性作业。`agent bridge` 由宿主经 `runsc exec` 启动，其他子命令是 CLI。
 
-### init
+### daemon
 
 - **目录与 socket**。在新的 `/run` 下创建 `/run/agent-os/`（`0700`），监听 `bridge.sock` 和 `cli.sock`（均 `0600`）。接受连接后用 `SO_PEERCRED` 核对 UID 0，无法确认时拒绝。两个 socket 分开：CLI 入口只接受 CLI 请求，宿主派发帧只从 bridge 入口接受（[05](../proposals/05-root-and-gateway.md)、A32）。监听描述符和连接都带 `CLOEXEC`，子进程不继承。
-- **收尸**。init 自己用 `fork`/`exec` 启动所有子进程，不用 Tokio 的子进程管理，收到 `SIGCHLD` 后循环 `waitpid(-1, WNOHANG)`。属于作业的进程把状态交给作业，其余是被收养的孤儿，直接回收。子进程在登记前就退出时，状态先存入待领表，登记时取回。
-- **停止**。收到 `SIGTERM`（`runsc kill <ID> TERM`）后，对所有作业按取消顺序停止：置为停止、撤销重启定时器、向进程组发 `SIGTERM`，5 秒后发 `SIGKILL`（自定），全部退出后 init 退出。
-- **连接**。一个时刻只有一条有效的宿主连接。新连接握手成功后，旧连接被关闭，旧连接迟到的请求不再处理。握手时核对宿主声明的代次与 init 启动参数中的代次，不一致时拒绝。
+- **进程**。daemon 用 Tokio 等待直接子进程，两个任务分别收集 stdout 和 stderr。孤儿进程由 systemd 收养。
+- **停止**。关机由 systemd 协调。daemon 收到 `SIGTERM` 后取消当前作业，由 unit 的控制组负责最终清理。
+- **连接**。一个时刻只有一条有效的宿主连接。新连接握手成功后，旧连接被关闭，旧连接迟到的请求不再处理。握手时核对宿主声明的代次与 daemon 启动参数中的代次，不一致时拒绝。
 
 ### 脚本执行
 
@@ -114,24 +112,23 @@ u32 总长度（大端，不含自身） | u32 头长度 | 头：JSON | 负载�
 
 1. 脚本原文写入 `/run/agent-os/scripts/<作业 ID>`（`0400`，tmpfs，随代次清空）。检查和执行时各自重新打开这个文件，作为描述符 3 交给 Bash，参数是 `/dev/fd/3`，因此两次读取都从头开始（提案允许 memfd 或继承的描述符，本实现用 tmpfs 文件加描述符，自定）。
 2. 检查：`/opt/agent-os/bin/bash --noprofile --norc -n /dev/fd/3`。非零时只返回检查的输出和退出码，不执行。
-3. 执行：同一路径去掉 `-n`。工作目录 `/workspace`，环境只有固定的几项：`PATH`、`HOME=/root`、`LANG=C.UTF-8`、`TERM=dumb`、`USER=root`、`AGENT_JOB=<作业 ID>`。不继承 init 的环境，因此没有 `BASH_ENV` 和导出的函数。stdin 接 `/dev/null`。进程以 `setsid` 成为新的会话和进程组首进程。
-4. stdout 和 stderr 各一条管道。init 持续读取，按到达顺序编块，两条流共用递增的块序号。
+3. 执行：同一路径去掉 `-n`。工作目录 `/workspace`，环境只有固定的几项：`PATH`、`HOME=/root`、`LANG=C.UTF-8`、`TERM=dumb`、`USER=root`、`AGENT_JOB=<作业 ID>`。不继承 daemon 的环境，因此没有 `BASH_ENV` 和导出的函数。stdin 接 `/dev/null`。进程以 `setsid` 成为新的会话和进程组首进程。
+4. stdout 和 stderr 各一条管道。daemon 持续读取，按到达顺序编块，两条流共用递增的块序号。
 5. 顶层 Bash 退出时（`waitpid` 收到），对两条管道做最多 50 毫秒的非阻塞补读（自定），以最后一块的序号作为观察游标，发送 `top_exit`。继续读取，直到两条管道都到 EOF，发送 `job_end`。后台子进程的退出不影响顶层退出码。
 
 `AGENT_JOB` 让 CLI 知道自己由哪一个作业调用，`agent wait` 用它把等待意向关联到当前脚本。本机 root 可以伪造这个变量，影响只在本实例内。
 
 ### 作业与输出暂存
 
-- **作业号**。宿主派发的脚本用 `j<N>`，`N` 在实例内递增，由宿主分配。本机 CLI 创建的作业用 `c<代次>.<n>`，启动脚本用 `b<代次>`（自定）。前缀不同，断线时本机创建也不会撞号（[03](../proposals/03-rust-runtime.md)）。
-- **重复派发**。同一作业 ID、同样的脚本返回已知状态；脚本不同返回冲突。init 只记得本代的作业，宿主据此在恢复时只查询不重做。
-- **暂存**。未确认的输出块保存在 init 内存中（init 位于 `/run` 所在的 tmpfs 之外，内存同样受实例的内存上限约束），总上限 16 MiB（自定）。超出时丢弃最早的未确认块，记录缺失区间。退出状态、观察游标和流结束单独保留，直到宿主确认。未确认的作业终态超过 1024 个时拒绝新作业（自定），已有进程的输出照常排空。
-- **确认**。宿主在同一事务中写入块或缺失区间并推进游标，提交后发送 `ack`，init 释放这些块。写入失败时不确认，并立即断开这条连接、按重连退避重建：确认按作业累计，如果继续确认同一作业后面的事件，init 会连同没写进去的那条一起释放。新连接握手后，init 按作业重发所有未确认的块、区间和终态，宿主按 `(实例, 作业, 块序号)` 去重；重复事件写入是幂等的，确认已经持久化后再次确认。
-- **常驻作业**。`agent job start --restart` 的进程退出后，init 等待退避时间再拉起，从 1 秒起翻倍，上限 60 秒，运行超过 60 秒后退避复位（自定）。沿用作业号和输出块序号，运行序号加一。取消时先置为停止、撤销定时器，再停止进程组；重启回调先核对期望状态（A24）。
+- **作业号**。宿主脚本用实例内递增的 `j<N>`，本机 CLI 用 `c<代次>.<随机串>`，启动脚本用 `b<代次>`。同代重启 daemon 不复用本机作业号。
+- **派发**。同一 daemon 识别同号脚本并校验内容。宿主恢复不重发脚本。握手时核对这一代的未结作业，daemon 不再持有的记为中断（`signal=unknown`），保留已落盘输出并结算前台观察。
+- **暂存**。未确认的输出块保存在 daemon 内存中（daemon 位于 `/run` 所在的 tmpfs 之外，内存同样受实例的内存上限约束），总上限 16 MiB（自定）。超出时丢弃最早的未确认块，记录缺失区间。退出状态、观察游标和流结束单独保留，直到宿主确认。未确认的作业终态超过 1024 个时拒绝新作业（自定），已有进程的输出照常排空。
+- **确认**。宿主在同一事务中写入块或缺失区间并推进游标，提交后发送 `ack`，daemon 释放这些块。写入失败时不确认，并立即断开这条连接、按重连退避重建：确认按作业累计，如果继续确认同一作业后面的事件，daemon 会连同没写进去的那条一起释放。新连接握手后，daemon 按作业重发所有未确认的块、区间和终态，宿主按 `(实例, 作业, 块序号)` 去重；重复事件写入是幂等的，确认已经持久化后再次确认。
 - **取消**。向进程组发 `SIGTERM`，5 秒后 `SIGKILL`。重复取消返回当前状态。
 
 ### 启动脚本
 
-init 启动时，若 `/workspace/.agent/boot` 存在且可执行，且启动参数没有 `--skip-boot-script`，就以作业 `b<代次>` 运行一次。它按普通作业执行，不经过 `bash -n`（它是可执行文件，不一定是 Bash）。init 记住结果。重连握手时 `hello_ok` 带回启动脚本状态：`none`、`skipped`、`running`、或退出码与信号，因此重复的启动请求和重连都不会再次运行它（[06](../proposals/06-system-images.md)）。
+每代首次启动在 `/run/agent-os` 原子创建 `boot.claimed`。如果没有指定跳过且 `/workspace/.agent/boot` 可执行，就以作业 `b<代次>` 运行。先占位后执行，服务重启不重复触发。遇到崩溃时可能无法确认脚本是否执行完毕。
 
 ### bridge
 
@@ -139,12 +136,12 @@ init 启动时，若 `/workspace/.agent/boot` 存在且可执行，且启动参�
 
 ### CLI
 
-CLI 连接 `/run/agent-os/cli.sock`，发送一帧请求，读取一帧结果，把结果的 stdout 和 stderr 原样写出，以结果的退出码退出。init 本地处理作业命令，其余命令经 bridge 交给宿主（`call`）。
+CLI 连接 `/run/agent-os/cli.sock`，发送一帧请求，读取一帧结果，把结果的 stdout 和 stderr 原样写出，以结果的退出码退出。daemon 本地处理作业命令，其余命令经 bridge 交给宿主（`call`）。
 
 | 命令 | 处理 |
 | --- | --- |
 | `agent help`、`agent version` | 本地。`version` 显示 CLI 版本和支持的协议范围 |
-| `agent job start [--restart] -- PROGRAM ARG...` | 本地。直接用 argv 启动，不经 Shell，返回 `[job c3.1 started]` |
+| `agent job start -- PROGRAM ARG...` | 本机按 argv 启动一次性作业，返回作业号。长期服务用 systemd 管理 |
 | `agent job list` | 本地，列出本代作业 |
 | `agent job read ID [--after N]` | 宿主已确认的块从宿主补读，未确认的块从暂存读取，按序号合并。断线时只显示暂存部分，并注明暂不可读的范围 |
 | `agent job cancel ID` | 本地 |
@@ -171,7 +168,7 @@ CLI 连接 `/run/agent-os/cli.sock`，发送一帧请求，读取一帧结果，
   workspaces/<workspace_id>/      工作区，挂到 /workspace
   instances/<id>/system/          实例系统目录，挂为根目录
   instances/<id>/bundles/<runsc_id>/config.json
-  instances/<id>/logs/            runsc 与 init 的诊断输出
+  instances/<id>/logs/            runsc 的诊断输出，实例服务日志见 journalctl
   netns/                          每代实例的网络命名空间挂载点
 ```
 
@@ -183,23 +180,23 @@ CLI 连接 `/run/agent-os/cli.sock`，发送一帧请求，读取一帧结果，
 
 宿主按固定模板生成 `config.json`，管理页的任何输入都不能直接进入其中。
 
-- 进程：`/opt/agent-os/bin/agent init --instance <ID> --epoch <N>`，按需加 `--skip-boot-script`，UID 0，工作目录 `/`，`noNewPrivileges` 为假。
+- 进程为 `/sbin/init`，环境变量 `container=agent-os`。unit 接收实例 ID、代次和可选的跳过启动脚本标记，启动工具目录中的 `agent daemon`。
 - 能力集：Docker 默认的 14 项能力（自定，提案只要求默认关闭原始套接字）。
 - 根目录：系统目录，可写。
 - 挂载：`/proc`、`/dev`、`/dev/pts`、`/dev/shm`、`/sys`（只读）；`/run` 为 tmpfs（`0755`）；`/tmp` 为 tmpfs（`1777`）；`/workspace` 绑定工作区（`nosuid,nodev`）；`/opt/agent-os` 只读绑定工具目录（`nosuid,nodev`）。
-- 命名空间：pid、ipc、uts、mount、network。联网实例的 network 指向本代的命名空间文件。
+- 命名空间包括 pid、ipc、uts、mount、network、cgroup。联网实例的 network 指向本代的命名空间文件。runsc 提供实例私有的可写 cgroup v2，`/run/lock` 单独挂 tmpfs。
 - 资源：`cgroupsPath` 为 `/agent-os/<runsc ID>`，CPU 配额按核数乘 100 毫秒周期，内存上限，进程数上限。
 
 ### runsc 调用
 
-全局参数固定为：`--root <data_dir>/runsc --platform=systrap --overlay2=none --network=none|sandbox`，加上 `--net-raw=false`。所有调用都用参数数组，不经 Shell。
+使用私有 `--root`、`--platform=systrap --overlay2=none --in-sandbox-cgroup=v2`。启动时选 `--network=none|sandbox` 并设置 `--net-raw=false`。所有调用使用参数数组。
 
 | 目的 | 调用 |
 | --- | --- |
 | 启动 | 先记录启动意图（`begin_boot`），准备系统目录、网络和 bundle，再 `runsc run --detach --bundle <绝对路径> <ID>`，标准流接到日志文件 |
 | 核对 | `runsc state <ID>`，比对状态、完整 ID 和 bundle 路径 |
 | 连接 | `runsc exec <ID> /opt/agent-os/bin/agent bridge`，非 TTY 标准流 |
-| 停止 | `runsc kill <ID> TERM`，在停止超时内轮询状态；强制时 `runsc kill <ID> KILL`。确认停止后 `runsc delete --force <ID>`，再清理本代网络 |
+| 停止 | `runsc exec <ID> /usr/bin/systemctl --no-block poweroff`，强制时 `runsc kill <ID> KILL`。确认停止后删除沙箱并清理本代网络 |
 | 用量 | `runsc events --stats <ID>`，取 CPU、内存和进程数 |
 
 启动成功后等待握手，然后等待启动脚本：在前台软超时内退出则记录退出码，否则记为“转为后台作业 b<N>”，启动操作照常完成。
@@ -226,7 +223,7 @@ CLI 连接 `/run/agent-os/cli.sock`，发送一帧请求，读取一帧结果，
   | 启用 | 已停止或不存在 | 结算作业，重新启动 |
   | 停用 | 运行中 | 强制停止并删除，结算作业 |
   | 停用 | 已停止或不存在 | 删除残留（不存在时不动），结算作业 |
-- **init 退出**。连接中断且 `runsc state` 显示已停止，又没有停机、重置意图和在途操作时，删除旧沙箱、结算旧作业，以 `init_crash` 启动新一代。30 分钟内连续 5 次（自定）后不再自动恢复，实例进入 `error`。
+- **服务与沙箱分别恢复**。systemd 单独重启 daemon，其他 unit 继续运行，实例代次不变。只有确认整个沙箱意外停止，才由宿主按 `init_crash` 处理。30 分钟内超过 5 次时暂停。
 - **启动原因**。`host_reboot` 与 `init_crash` 按宿主的 `/proc/sys/kernel/random/boot_id` 区分：上一代启动时记录了 boot id，与当前不同就是宿主重启。
 
 ## 宿主：模型循环
@@ -319,7 +316,7 @@ agent schedule add --cron "0 9 * * *" --tz Asia/Shanghai --message "生成日报
 ## 工具目录与基础系统
 
 - `scripts/build-tools.sh` 以 `x86_64-unknown-linux-musl` 或 `aarch64-unknown-linux-musl` 构建静态 `agent`，与 Debian `bash-static` 软件包中的静态 Bash 一起放进 `<输出>/bin/`。宿主配置 `tools_dir` 指向这个目录，默认 `/opt/agent-os`。
-- `scripts/build-rootfs.sh` 用 mmdebstrap 构建 Debian 13 根目录，包含 Bash、apt、证书、Git、Python 和常用工具，写入 `/usr/sbin/policy-rc.d`（返回 101）和 `/usr/bin/agent -> /opt/agent-os/bin/agent`，打包为 `debian-13.tar.zst`（[09](../proposals/09-build-and-release.md)）。
+- `scripts/build-rootfs.sh` 用 mmdebstrap 构建 Debian 13 和 systemd，启用 `agent.service`。镜像不保留构建时的 `policy-rc.d`，屏蔽对沙箱内核参数的批量写入（`systemd-sysctl.service`）。
 
 ## 配置
 
@@ -342,6 +339,8 @@ subnet = "10.88.0.0/16"
 cni_bin_dir = "/usr/lib/cni"
 ```
 
+将 `cni_bin_dir` 设为宿主上实际安装 `bridge` 和 `host-local` 的目录。Debian 或 Ubuntu 可用 `dpkg -L containernetworking-plugins` 查询。
+
 ## 数据表
 
 迁移版本 2 在 [管理端后端](admin-backend.md) 的表上增加：
@@ -352,7 +351,7 @@ cni_bin_dir = "/usr/lib/cni"
 | `instances.delivered_seq` | 已交付给模型的会话序号上界 |
 | `instances.window_start`、`instances.window_snapshot`、`instances.window_summary` | 当前窗口的起点、记忆快照和压缩摘要 |
 | `instances.next_job`、`instances.boot_id`、`instances.compact_warn` | 作业号计数、上一代启动时的宿主 boot id、本窗口是否已提醒 |
-| `instances.rounds`、`instances.crashes` | 连续未等待的轮数；最近 init 意外退出的时间（JSON 数组） |
+| `instances.rounds`、`instances.crashes` | 连续未等待的轮数和最近沙箱意外退出的时间 |
 | `jobs.kind`、`jobs.foreground`、`jobs.final_block`、`jobs.cursor` | 作业来源、是否仍在前台、最终块序号与观察游标 |
 | `scripts.wait` | 该脚本调用过 `agent wait` |
 | `schedules` | 提醒 |
@@ -363,13 +362,12 @@ cni_bin_dir = "/usr/lib/cni"
 | --- | --- |
 | 帧总长度上限 | 1 MiB |
 | 输出块大小 | 最多 64 KiB |
-| init 暂存上限 | 16 MiB 未确认输出，1024 个未确认终态 |
+| daemon 暂存上限 | 16 MiB 未确认输出，1024 个未确认终态 |
 | 顶层退出后的补读 | 50 毫秒 |
 | 取消与停止 | `SIGTERM` 后 5 秒 `SIGKILL` |
-| 常驻作业退避 | 1 秒起翻倍，上限 60 秒，运行超过 60 秒复位 |
 | bridge 等待 socket | 每 100 毫秒重试，最多 10 秒 |
 | 重建 bridge | 1 秒起翻倍，上限 30 秒 |
-| init 自动恢复上限 | 30 分钟内 5 次 |
+| 沙箱自动恢复上限 | 30 分钟内 5 次 |
 | 作业号 | 宿主脚本 `j<N>`，本机 `c<代次>.<n>`，启动脚本 `b<代次>` |
 | CLI 退出码 | 暂时不可用 75，结果未知 76 |
 | 观察中的输出 | 每条流超过 16 KiB 时保留首尾各 8 KiB，注明总字节数和 `agent job read` |
@@ -383,6 +381,8 @@ cni_bin_dir = "/usr/lib/cni"
 | 压缩的确定性截断 | 上一份摘要超过 16 KiB 时保留首尾各 8 KiB；最近 10 条来信加最多 20 条尚未回复的来信 |
 
 ## 实现记录
+
+以下记录对应原型 v1，保留当时的提交、命令和验证结果。systemd 版见下文的验收记录。
 
 ### 提交
 
@@ -433,15 +433,21 @@ cni_bin_dir = "/usr/lib/cni"
 | `offline` 实例 | 只有 `lo`，外连报网络不可达 |
 | 局域网实例访问宿主端口 | 被 `AOS-INPUT` 丢弃，连接超时 |
 
+## systemd 版验收
+
+[双架构测试](https://github.com/zsy5172/agent-os/actions/runs/49970091676) 使用 Ubuntu 24.04 x86_64 和 ARM64 runner、runsc `release-20261207.4`、Debian 13 和静态 musl 工具。复现方法见 [a45_runsc.rs](../../crates/agent-os/tests/a45_runsc.rs) 和[测试工作流](https://github.com/zsy5172/agent-os/blob/ca4994e3e9885aac6a1c34b2a06f64de707a0278/.github/workflows/direct-systemd.yml)。
+
+- 两种架构均通过。宿主直接调用 runsc，沙箱内 PID 1 为 systemd，`agent.service` 处于 active，检查时无失败单元。模型由本地模拟服务代替。
+- 脚本写入工作区后强杀 daemon。独立 unit 继续运行，daemon 恢复后仍为同一代实例。宿主记录结果未知，工作区只有一次写入。
+- 正常停启实例后，工作区保留。再次重启 `agent.service` 没有触发第二次启动脚本。归档后沙箱与网络命名空间清理完毕。
+
 ## 限制
 
 - [13](../proposals/13-agent-backends.md) 的 L2 和 L3 后端、交互终端作业（`--pty`、`agent job input`）没有实现。13 号已取消本机模型代理，配置里的开关已删除，见[存储](storage.md)的迁移版本 3。
-- `scripts/build-rootfs.sh`（Debian 13）没有在本环境跑通：测试环境无法访问 Debian 镜像源。真实测试用的是 busybox 归档。
-- 只在 x86_64 上测过，没有测 ARM64。
-- CI 没有 runsc 任务，`a45_runsc` 在 CI 中跳过；真实沙箱需要 root、runsc 和 CNI 插件。
+- 主分支常规 CI 跳过 `a45_runsc`，独立验证任务使用 root、runsc 和 CNI 插件。
 - 只用假的 OpenAI 接口测过；`anthropic` 适配器没有对真实接口测试。
 - 宿主进程启动器（`ProcessLauncher`）只供测试，脚本直接在宿主上以当前用户运行，没有隔离，不能用于部署；配置无法选到它。
-- init 意外退出时提交的恢复操作在实例已有在途操作时会被跳过，由该操作结束后的核对处理。
+- 沙箱意外退出时若已有操作在途，由该操作结束后的核对处理。
 
 ---
 

@@ -1,5 +1,5 @@
 //! `agent admin`、`agent send`、`agent peers`、`agent help` 与跨实例的 `reply`、`progress`、
-//! `ask`（17）。CLI 经 init 和 bridge 把参数和 stdin 发到宿主，这里解析参数、调用
+//! `ask`（17）。CLI 经 daemon 和 bridge 把参数和 stdin 发到宿主，这里解析参数、调用
 //! `Control`，把结果写成给模型读的文本或 `--json`。
 
 use std::collections::HashMap;

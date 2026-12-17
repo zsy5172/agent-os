@@ -1,7 +1,7 @@
 ---
 doc_status: proposal
 doc_owner: agent-os
-status_reviewed: 2026-12-15
+status_reviewed: 2026-12-17
 ---
 
 # 06 · 最低系统要求与基础系统归档
@@ -21,7 +21,7 @@ status_reviewed: 2026-12-15
 
 ## 一个基础系统，三类目录
 
-每个架构发布一份 Debian 13 根文件系统归档，包含 Bash、包管理器、证书、Git 和 Python，`/usr/bin/agent` 是指向工具目录的链接。宿主根据固定模板生成 OCI bundle，实例启动时由 `agent init` 担任 PID 1，沙箱内的能力集见 [05](05-root-and-gateway.md)。只从已安装的可信归档初始化新的系统目录，不提供任意镜像导入。
+Debian 13 镜像包含 systemd、D-Bus、Bash、apt、证书、Git 和 Python。PID 1 是 `/sbin/init`，`agent.service` 随系统启动。宿主只从可信归档建立系统目录，使用固定 OCI 模板和 [05](05-root-and-gateway.md) 的能力集。
 
 | 目录 | 创建与保留 |
 | --- | --- |
@@ -37,15 +37,15 @@ OCI 模板为 `/run` 和 `/tmp` 分别挂载实例私有的 tmpfs，根目录权
 
 和普通电脑一样，程序直接使用文件系统的可用空间。宿主不按实例分配磁盘额度，也不轮询目录大小来暂停任务。共享磁盘写满可能影响其他实例。程序收到真实写入错误，宿主无法提交记录时按 [04](04-state-and-replay.md) 处理。实例目录的挂载要求见 [05](05-root-and-gateway.md)。
 
-每次新启动时，若 `/workspace/.agent/boot` 存在且可执行，init 就在实例内运行一次。每个启动代次只触发一次，启动命令与结果查询分开。重复收到同代启动请求时返回原作业号，不再次拉起常驻程序。只重连时跳过，管理员也可跳过故障启动项。
+保留可选的 `/workspace/.agent/boot`，用于重建后恢复依赖等一次性准备。每代启动先在私有 `/run` 占位。脚本可执行且管理员没有跳过时运行一次，输出和退出码按作业记录。重连或重启 daemon 不再执行。
 
-记录启动脚本输出与退出码，超时转后台。失败时仍可操作终端。常驻服务通过 `agent job start --restart -- PROGRAM ARG...` 启动，指定程序自己的前台运行选项，避免自行转为守护进程。`agent job cancel` 取消本次运行和重试。若下次开机也不想再启动，需同时修改启动脚本。
+常驻程序由 systemd 管理，用 `systemctl enable --now <服务>` 设置开机启动。普通停启保留自定义 unit 和软件包，重建会清除系统目录。需要恢复的 unit 源文件和安装步骤保存在工作区。
 
 ## 联网和资源
 
 联网实例各有独立网络命名空间及局域网地址。宿主可用[现有 CNI 插件](https://gvisor.dev/docs/tutorials/cni/)将它们接入同一网桥，写入 OCI 网络配置，使用 `--network=sandbox`。支持实例间直接通信，默认可达范围见 [05](05-root-and-gateway.md)。每次建立网络时只为本项目的网桥配置转发与访问边界，保留已有宿主网络规则。停止后清理该代网络，初始化失败时不借用宿主网络。离线实例用 `--network=none`，仍可通过 bridge 使用本机 CLI。
 
-每代实例独立设置 cgroup，核对限制和所属进程。早期[实验](../implementation/gvisor-systrap.md)使用只读根、关闭网络并跳过 cgroup。完整的可写系统、网络和限额仍需实测。
+宿主 cgroup 约束整个实例。沙箱内单独使用 runsc 提供的可写 cgroup v2，禁止绑定宿主 cgroup 目录。
 
 ---
 

@@ -1,7 +1,7 @@
 ---
 doc_status: proposal
 doc_owner: agent-os
-status_reviewed: 2026-12-16
+status_reviewed: 2026-12-17
 ---
 
 # 05 · 沙箱 root、管理权限与外部授权
@@ -22,7 +22,7 @@ status_reviewed: 2026-12-16
 
 - 宿主服务拥有创建沙箱和配置挂载所需的权限，首版以 root 运行。管理页仅接受已定义的设置，不接受原始 OCI 配置、任意 runsc 参数、宿主路径或命令。管理接口校验管理员登录、请求来源和防跨站请求令牌，登录方式见 [16](16-admin-console.md)。按明确配置的主机名和端口校验 `Host` 或 HTTP/2 的 `:authority`，拒绝未知、重复或冲突的值。只接受已配置反向代理转交的外部地址信息。
 - 每个实例只挂入自己的系统目录、工作区和只读工具目录。runsc 状态目录、数据库与其他实例目录均不可见。使用远端 PostgreSQL 时，数据库凭据只在宿主，数据库服务器不能从实例网络访问，由数据库的访问规则和防火墙只放行宿主地址。宿主可按实例限制 CPU、内存和进程数。输出缓冲和日志有独立的留存上限。
-- 实例内 root 可以管理自己的系统。可用能力由 OCI 配置、runsc 开关和 Sentry 实现共同决定。普通 TCP、UDP 协作不要求原始发包权限。默认保持 `--net-raw=false` 和 `--allow-packet-socket-write=false`。单独核对 init 子进程与 `runsc exec` 启动的 bridge 的实际能力，bridge 不额外申请网络权限。见[测试版本的参数定义](https://github.com/gvisor/gvisor/blob/release-20261207.4/runsc/config/flags.go#L181-L182)。
+- 实例内 root 可以管理自己的系统。可用能力由 OCI 配置、runsc 开关和 Sentry 实现共同决定。普通 TCP、UDP 协作不要求原始发包权限。默认保持 `--net-raw=false` 和 `--allow-packet-socket-write=false`。单独核对 daemon 子进程与 `runsc exec` 启动的 bridge 的实际能力，bridge 不额外申请网络权限。见[测试版本的参数定义](https://github.com/gvisor/gvisor/blob/release-20261207.4/runsc/config/flags.go#L181-L182)。
 - 实例内 root 写入的文件在宿主上可能属于 uid 0，带 setuid 位或包含符号链接。实例目录的宿主挂载使用 `nosuid,nodev`，上层目录只允许宿主服务访问。清理、核对和备份从已验证的目录句柄出发，逐层使用 [openat2](https://man7.org/linux/man-pages/man2/openat2.2.html) 的 `RESOLVE_BENEATH`、`RESOLVE_NO_SYMLINKS` 和 `RESOLVE_NO_XDEV`，不跟随链接、不跨挂载点。分别打开系统目录与工作区作为遍历起点。
 - 联网实例默认加入同一 CNI 网桥，允许双向访问彼此开放的服务。实例可使用 HTTP、SSH 或其他协议协作，由服务提供者决定认证和共享范围。只供本机使用的服务监听回环地址。管理页默认对外监听并启用 TLS，见 [16](16-admin-console.md)。无论监听哪个地址，宿主网络规则默认阻止实例访问宿主管理服务和云元数据，保留网关转发、必要的网络基础服务与实例互访。其他外部访问由部署网络和上游网关管理。
 - 宿主只接受 [03](03-rust-runtime.md) 中与目标实例绑定的 bridge 请求。局域网服务和本机控制协议分开。`agent reset` 只作用于发出请求的实例。实例间消息和管理命令同样经 bridge 到达宿主，宿主按绑定连接确定发送方和管理权。管理实例内的 root 程序都能使用管理权，应视为信任级别最高的实例，见 [17](17-main-agent.md)。
@@ -31,7 +31,7 @@ status_reviewed: 2026-12-16
 
 ## 本机控制权限
 
-init 在新建的 `/run` 下创建 root 所有的 `/run/agent-os/`（`0700`）。CLI 和 bridge 使用不同的 Unix socket，均由 root 持有，权限 `0600`。init 接收连接时通过 `SO_PEERCRED` 核对本机 UID 0，身份无法确认时拒绝。CLI 入口只接受用户命令，不能发送宿主派发帧。服务子进程不得继承控制连接。
+daemon 在新建的 `/run` 下创建 root 所有的 `/run/agent-os/`（`0700`）。CLI 和 bridge 使用不同的 Unix socket，均由 root 持有，权限 `0600`。daemon 接收连接时通过 `SO_PEERCRED` 核对本机 UID 0，身份无法确认时拒绝。CLI 入口只接受用户命令，不能发送宿主派发帧。服务子进程不得继承控制连接。
 
 这套权限用于隔开普通服务账户。本机 root 本来就能控制本机作业和数据，握手不能向宿主证明实例内容可信。
 

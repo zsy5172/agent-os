@@ -1,7 +1,7 @@
 ---
 doc_status: proposal
 doc_owner: agent-os
-status_reviewed: 2026-12-16
+status_reviewed: 2026-12-17
 ---
 
 # 13 · 第三方 Agent 后端
@@ -134,7 +134,7 @@ use_memories = false
 | Runtime 或 app-server 重启 | 核对仍存活的沙箱，重建账号连接和环境登记。逐线程核对已提交的事件与终态，补记缺口。仅 Runtime 重启不增加沙箱代次 |
 | 归档与恢复 | 归档时撤销执行通道并归档线程。恢复时先核对账号、路由和线程归属，再解除线程归档并按新代次绑定 |
 
-`thread/environment/disconnected` 是断线通知，不能当作命令的退出回执。普通 [stdio 服务](https://github.com/openai/codex/blob/45b87b451a4770c15f586c16b14eadedf3765913/codex-rs/exec-server/src/server/transport.rs#L156-L175) 结束时会关闭处理器。即使线程历史恢复，执行会话和命令也可能已丢失。无法确认回合结果时记录 `unknown`，保留输入关联并暂停相关派发，后续对账只补记证据，不能自动重发。需要再次执行时使用新请求。长期服务由 `agent job start` 交给 init 管理，跨代重启见 [14](14-sandboxes.md)。
+`thread/environment/disconnected` 是断线通知，不能当作命令的退出回执。普通 [stdio 服务](https://github.com/openai/codex/blob/45b87b451a4770c15f586c16b14eadedf3765913/codex-rs/exec-server/src/server/transport.rs#L156-L175) 结束时会关闭处理器。即使线程历史恢复，执行会话和命令也可能已丢失。无法确认回合结果时记录 `unknown`，保留输入关联并暂停相关派发，后续对账只补记证据，不能自动重发。需要再次执行时使用新请求。长期服务交给 systemd 管理，跨代重启见 [14](14-sandboxes.md)。
 
 ### 实例说明
 
@@ -144,7 +144,7 @@ use_memories = false
 这是一台 Linux 电脑，你是 root。工作目录是 /workspace，重建系统会还原 /workspace 以外的系统目录，对话保留。
 来信标明发送方、来源和消息 ID。回合中标有自动回复目标时，最终回答会发给该目标。
 没有自动回复目标时，最终回答仅留在记录里。需要单独回复或提问时，使用 agent reply 或 agent ask。
-运行 agent help 查看本机命令。长期服务用 agent job start 启动。
+运行 agent help 查看本机命令。常驻服务用 systemctl 管理，日志用 journalctl 查看。
 ```
 
 提示词或管理权变化后，下一回合开始前刷新开发者说明，预览显示待使用的文本。已加载线程无法可靠更新时先按交接流程更换线程。宿主按每个请求的实际权限判断，收回管理权立即生效，见 [17](17-main-agent.md)。

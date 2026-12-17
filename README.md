@@ -6,7 +6,7 @@ English · [简体中文](README.zh-CN.md)
 
 Agent OS is a Rust service you install on an existing Linux server. It runs many independent agents side by side and gives each one its own sandboxed Linux machine: a terminal, a filesystem, a message inbox and its own working habits. You describe the job in plain language, and the agent gets it done with Bash on its own computer.
 
-> **Status: early and experimental.** The design is written up in full, and a working core exists: the [admin backend](docs/implementation/admin-backend.md), the [runtime](docs/implementation/runtime.md) (gVisor `runsc` driver, in-sandbox init and bridge, native model loop), [storage](docs/implementation/storage.md) on SQLite or PostgreSQL, and [admin agents with instance-to-instance messaging](docs/implementation/main-agent.md). There is no installable package and no web UI yet, so expect rough edges and breaking changes. Feedback and contributions are very welcome.
+> **Status: early and experimental.** The design is written up in full, and a working core exists: the [admin backend](docs/implementation/admin-backend.md), the [runtime](docs/implementation/runtime.md) (gVisor `runsc` driver, in-sandbox daemon and bridge, native model loop), [storage](docs/implementation/storage.md) on SQLite or PostgreSQL, and [admin agents with instance-to-instance messaging](docs/implementation/main-agent.md). There is no installable package and no web UI yet, so expect rough edges and breaking changes. Feedback and contributions are very welcome.
 
 ## Why Agent OS?
 
@@ -45,14 +45,14 @@ While a job runs in the background you can still message the agent and ask how i
  │        │                                       │
  │   ┌────┴───────────┐   ┌────────────────┐      │
  │   │ gVisor sandbox │   │ gVisor sandbox │ ...  │
- │   │  agent init    │   │  agent init    │      │
+ │   │  agent daemon  │   │  agent daemon  │      │
  │   │  bash, apt, …  │   │  bash, apt, …  │      │
  │   │  /workspace    │   │  /workspace    │      │
  │   └────────────────┘   └────────────────┘      │
  └────────────────────────────────────────────────┘
 ```
 
-The host service calls gVisor's `runsc` directly on the Systrap platform, so **no KVM is needed**. Inside each sandbox, `agent init` runs as PID 1 and talks to the host over a framed protocol; the base system is a Debian 13 image. Software that depends on kernel modules or special devices may not work. See the [gVisor validation notes](docs/implementation/gvisor-systrap.md) for what has been tested.
+The host service calls gVisor's `runsc` directly on the Systrap platform, so **no KVM is needed**. Each Debian 13 sandbox boots systemd as PID 1. Use `systemctl` for services, `journalctl` for their logs and `agent job` for one-off tasks. The guest service `agent.service` runs `agent daemon` and connects to the host over the bridge. Software that depends on kernel modules or special devices may not work. See the [gVisor validation notes](docs/implementation/gvisor-systrap.md) for what has been tested.
 
 ## Quick start
 
@@ -91,11 +91,15 @@ The admin API listens on port 7700 with a self-signed certificate; `agent-os adm
 Set `[runtime] driver = "runsc"` and build what the sandboxes need:
 
 ```sh
-scripts/build-tools.sh          # static `agent` and `bash` → /opt/agent-os (needs a musl target, musl-tools, bash-static)
-sudo scripts/build-rootfs.sh    # Debian 13 base system → /var/lib/agent-os/images (needs mmdebstrap, zstd)
+rustup target add "$(uname -m)-unknown-linux-musl"
+scripts/build-tools.sh target/tools   # musl-tools, bash-static
+sudo install -D -m 0755 -t /opt/agent-os/bin target/tools/bin/agent target/tools/bin/bash
+sudo scripts/build-rootfs.sh    # Debian 13 base system → /var/lib/agent-os/images (needs mmdebstrap, debian-archive-keyring, zstd)
 ```
 
 Then add at least one `[[model_connections]]` entry. The [runtime notes](docs/implementation/runtime.md) have the details.
+
+**Upgrading from the previous prototype?** Stop instances and back up their workspaces, system directories and database first. Rebuild the tools and Debian image, then rebuild each instance’s system. Only the workspace and host records survive a system rebuild. Migrate persistent services to systemd and review existing prompts and boot scripts.
 
 ## Configuration
 
@@ -126,7 +130,7 @@ Not built yet, according to the docs:
 - Third-party agent backends such as Codex ([proposal 13](docs/proposals/13-agent-backends.md), implementation in progress)
 - Interactive terminal jobs (`--pty`, `agent job input`)
 - Packaging, install and update ([proposal 09](docs/proposals/09-build-and-release.md))
-- Wider testing: the runtime on ARM64, `runsc` in CI, the Anthropic adapter against a real endpoint
+- Run the x86_64 and ARM64 `runsc` tests in regular CI and test the Anthropic adapter against a real endpoint
 
 ## Contributing
 

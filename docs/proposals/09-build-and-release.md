@@ -1,7 +1,7 @@
 ---
 doc_status: proposal
 doc_owner: agent-os
-status_reviewed: 2026-12-15
+status_reviewed: 2026-12-17
 ---
 
 # 09 · 常规构建、安装与更新
@@ -10,9 +10,7 @@ status_reviewed: 2026-12-15
 
 一个源码仓库，两个 Rust 二进制，每种架构一份基础系统归档。宿主发行包内含 `agent-os`、实例工具目录（`agent` 与静态 Bash）、静态管理页、示例配置和可选的 systemd unit。CI 用固定的软件包清单构建 Debian 根目录，把 `/usr/bin/agent` 设为指向 `/opt/agent-os/bin/agent` 的链接，保留文件权限和属主，打包为 `rootfs-<arch>.tar.zst`。归档不含 `agent` 本身。打包前移除构建凭据、缓存和机器身份。
 
-实例的 PID 1 是 `agent init`，不提供 systemd 系统服务管理。制作归档时配置 Debian 的 `/usr/sbin/policy-rc.d`，保留在实例内，对包维护脚本请求的常规自动启动或重启动作返回策略拒绝（101）。服务由 Agent 显式启动，安装成功不表示服务已运行。
-
-该策略只覆盖遵循 [invoke-rc.d](https://manpages.debian.org/trixie/init-system-helpers/invoke-rc.d.8.en.html) 或 [deb-systemd-invoke](https://manpages.debian.org/trixie/init-system-helpers/deb-systemd-invoke.1p.en.html) 等约定的安装脚本。依赖运行中 systemd 的软件包仍可能失败，应保留实际诊断。宿主的 systemd unit 仅管理宿主服务。
+[构建脚本](../../scripts/build-rootfs.sh) 安装 systemd 并启用实例内的 [agent.service](../../scripts/agent.service)。移除构建期的 `policy-rc.d`，软件包按 Debian 的默认策略管理服务。宿主上的 systemd 只管理宿主服务。
 
 ## GitHub Actions
 
@@ -34,7 +32,9 @@ systemctl status agent-os
 journalctl -u agent-os
 ```
 
-更新使用发行包的常规流程。管理员备份本地数据（使用远端 PostgreSQL 时同时备份该数据库），替换软件包并重启服务。启动时检查数据库格式，按 [03](03-rust-runtime.md) 与每个运行中的 init 协商 IPC 协议版本。协议兼容时恢复连接，继续读取作业结果。协议无交集时只暂停受影响实例的新派发，显示双方支持的范围，保留作业供管理员安排停启。实例停启时换用新工具目录并保留已安装的软件。
+更新使用发行包的常规流程。管理员备份本地数据（使用远端 PostgreSQL 时同时备份该数据库），替换软件包并重启服务。启动时检查数据库格式，按 [03](03-rust-runtime.md) 与每个运行中的 daemon 协商 IPC 协议版本。协议兼容时恢复连接，继续读取作业结果。协议无交集时只暂停受影响实例的新派发，显示双方支持的范围，保留作业供管理员安排停启。实例停启时换用新工具目录并保留已安装的软件。
+
+从直接运行 `agent init` 的原型迁移到 systemd 需要重建系统。先用旧版停用实例，备份数据库、工作区和系统目录。将常驻任务的 unit 和安装步骤放在工作区，移除提示词及启动脚本里的 `agent job start --restart`。更新宿主、工具和 Debian 归档后，重建实例系统并恢复服务。旧系统目录缺少 systemd 和 `agent.service`，仅替换二进制或重启无法完成迁移。
 
 新归档供新建实例使用。既有实例继续使用已绑定的版本，管理员明确应用新版本并重建系统后才切换。仍被实例引用的归档应保留，供其自行重置。Runtime 不检查远端版本，不下载或替换自身。
 

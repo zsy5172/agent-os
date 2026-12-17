@@ -103,7 +103,6 @@ impl AgentLoop {
 
     pub async fn run(self) {
         let mut rx = self.store.subscribe();
-        let mut redispatched = false;
         let mut limit_noted = false;
         let mut backoff = RETRY_MIN;
         tracing::info!(instance = %self.id, epoch = self.epoch, "模型循环开始");
@@ -116,16 +115,10 @@ impl AgentLoop {
             }
             // 执行中：前台脚本尚未结束。
             if let Ok(Some(fg)) = self.store.foreground_script(&self.id, self.epoch) {
-                if !redispatched {
-                    // 循环刚开始（例如服务重启后接回）：重发派发，init 按内容去重。
-                    redispatched = true;
-                    self.redispatch(&fg, st.decision).await;
-                }
                 let _ = self.store.set_loop_state(&self.id, self.epoch, "executing");
                 self.execute(&fg, &mut rx).await;
                 continue;
             }
-            redispatched = true;
             let has_wake = self
                 .store
                 .has_wake_after(&self.id, st.delivered_seq)
@@ -161,26 +154,6 @@ impl AgentLoop {
             }
         }
         tracing::info!(instance = %self.id, epoch = self.epoch, "模型循环结束");
-    }
-
-    async fn redispatch(&self, fg: &Foreground, decision: i64) {
-        match self
-            .sup
-            .dispatch(
-                &self.id,
-                self.epoch,
-                &fg.job_id,
-                decision,
-                fg.body.as_bytes(),
-            )
-            .await
-        {
-            Ok(()) => {}
-            Err(DriverError::Failed(reason)) => {
-                let _ = self.store.cancel_dispatch(&self.id, &fg.job_id, &reason);
-            }
-            Err(e) => tracing::debug!(instance = %self.id, "重发派发：{e}"),
-        }
     }
 
     /// 前台脚本运行期间：来信到达且已运行满宽限期，或运行满前台软超时，就转为后台。

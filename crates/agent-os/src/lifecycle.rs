@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use crate::store::{Instance, Notice, OpConflict, Operation, Store, StoreError};
 use crate::supervisor::{DriverError, StartRequest, SupEvent, Supervisor};
 
-/// 30 分钟内 init 意外退出超过这么多次后不再自动恢复。
+/// 30 分钟内 沙箱意外退出超过这么多次后不再自动恢复。
 const CRASH_LIMIT: usize = 5;
 const CRASH_WINDOW_SECS: i64 = 30 * 60;
 
@@ -125,7 +125,7 @@ impl Lifecycle {
                 Ok("reset".into())
             }
             "recover" => {
-                // init 意外退出（14）：只在实例仍启用、代次未变且驱动报告不存活时恢复。
+                // 沙箱意外退出（14）：只在实例仍启用、代次未变且驱动报告不存活时恢复。
                 let epoch = op.params.get("epoch").and_then(Value::as_i64);
                 if !inst.enabled || Some(inst.epoch) != epoch || self.sup.is_alive(&inst.id) {
                     return Ok("skipped".into());
@@ -136,7 +136,7 @@ impl Lifecycle {
                 self.store.settle_jobs(&inst.id)?;
                 let n = self.store.record_crash(&inst.id, CRASH_WINDOW_SECS)?;
                 if n > CRASH_LIMIT {
-                    let msg = format!("init 在 30 分钟内意外退出 {n} 次，已停止自动恢复");
+                    let msg = format!("沙箱在 30 分钟内意外退出 {n} 次，已停止自动恢复");
                     self.store.set_state(&inst.id, "error", Some(&msg))?;
                     return Err(OpError::Failed(msg));
                 }
@@ -263,12 +263,21 @@ impl Lifecycle {
             if inst.enabled {
                 if let Some(rid) = inst.runsc_id.as_deref()
                     && inst.epoch > 0
-                    && self.sup.adopt(&inst.id, inst.epoch, rid).await
                 {
-                    if !inst.is_running() {
-                        self.store.set_state(&inst.id, "waiting", None)?;
+                    match self.sup.adopt(&inst.id, inst.epoch, rid).await {
+                        Ok(true) => {
+                            if !inst.is_running() {
+                                self.store.set_state(&inst.id, "waiting", None)?;
+                            }
+                            continue;
+                        }
+                        Err(e) => {
+                            self.store
+                                .set_state(&inst.id, "error", Some(&e.to_string()))?;
+                            continue;
+                        }
+                        Ok(false) => {}
                     }
-                    continue;
                 }
                 self.store.settle_jobs(&inst.id)?;
                 let reason = match (self.sup.tracks_boot_id(), self.store.boot_id(&inst.id)?) {
@@ -299,7 +308,7 @@ impl Lifecycle {
         Ok(())
     }
 
-    /// 处理驱动事件：init 意外退出时提交一次恢复操作。
+    /// 处理驱动事件：沙箱意外退出时提交一次恢复操作。
     pub fn listen(self: &Arc<Self>, mut rx: mpsc::UnboundedReceiver<SupEvent>) {
         let this = self.clone();
         tokio::spawn(async move {
@@ -315,11 +324,11 @@ impl Lifecycle {
                             &key,
                             json!({"epoch": epoch}),
                         ) {
-                            Ok(_) => tracing::warn!(instance, epoch, "init 意外退出，正在恢复"),
+                            Ok(_) => tracing::warn!(instance, epoch, "沙箱意外退出，正在恢复"),
                             Err(OpConflict::InFlight(op)) => tracing::info!(
                                 instance,
                                 epoch,
-                                "init 退出，已有操作 {} 在途，不自动恢复",
+                                "沙箱退出，已有操作 {} 在途，不自动恢复",
                                 op.kind
                             ),
                             Err(OpConflict::Store(e)) => {

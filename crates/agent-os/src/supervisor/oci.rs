@@ -50,17 +50,6 @@ fn bind(dest: &str, src: &Path, ro: bool) -> Value {
 }
 
 pub fn config(p: &OciParams<'_>) -> Value {
-    let mut args = vec![
-        format!("{TOOLS_MOUNT}/bin/agent"),
-        "init".into(),
-        "--instance".into(),
-        p.instance.into(),
-        "--epoch".into(),
-        p.epoch.to_string(),
-    ];
-    if p.skip_boot_script {
-        args.push("--skip-boot-script".into());
-    }
     let caps: Vec<&str> = CAPABILITIES.to_vec();
     let mut network = json!({"type": "network"});
     if let Some(ns) = p.netns {
@@ -73,8 +62,12 @@ pub fn config(p: &OciParams<'_>) -> Value {
         "process": {
             "terminal": false,
             "user": {"uid": 0, "gid": 0},
-            "args": args,
+            "args": ["/sbin/init"],
             "env": [
+                "container=agent-os",
+                format!("AGENT_OS_INSTANCE={}", p.instance),
+                format!("AGENT_OS_EPOCH={}", p.epoch),
+                if p.skip_boot_script { "AGENT_OS_BOOT=--skip-boot-script" } else { "AGENT_OS_BOOT=" },
                 "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
                 "HOME=/root",
                 "LANG=C.UTF-8",
@@ -101,8 +94,13 @@ pub fn config(p: &OciParams<'_>) -> Value {
              "options": ["nosuid", "noexec", "nodev", "mode=1777", "size=65536k"]},
             {"destination": "/sys", "type": "sysfs", "source": "sysfs",
              "options": ["nosuid", "noexec", "nodev", "ro"]},
+            // runsc 提供的实例内 cgroup v2，绝不绑定宿主 cgroup 树。
+            {"destination": "/sys/fs/cgroup", "type": "cgroup", "source": "cgroup",
+             "options": ["nosuid", "noexec", "nodev", "rw"]},
             {"destination": "/run", "type": "tmpfs", "source": "tmpfs",
              "options": ["nosuid", "nodev", "mode=755"]},
+            {"destination": "/run/lock", "type": "tmpfs", "source": "tmpfs",
+             "options": ["nosuid", "nodev", "noexec", "mode=1777"]},
             {"destination": "/tmp", "type": "tmpfs", "source": "tmpfs",
              "options": ["nosuid", "nodev", "mode=1777"]},
             bind("/workspace", p.workspace, false),
@@ -111,6 +109,7 @@ pub fn config(p: &OciParams<'_>) -> Value {
         "linux": {
             "namespaces": [
                 {"type": "pid"},
+                {"type": "cgroup"},
                 {"type": "ipc"},
                 {"type": "uts"},
                 {"type": "mount"},
@@ -145,17 +144,22 @@ mod tests {
             pids: 256,
             netns: None,
         });
-        assert_eq!(
-            v["process"]["args"],
-            json!([
-                "/opt/agent-os/bin/agent",
-                "init",
-                "--instance",
-                "i1",
-                "--epoch",
-                "3",
-                "--skip-boot-script"
-            ])
+        assert_eq!(v["process"]["args"], json!(["/sbin/init"]));
+        let env = v["process"]["env"].as_array().unwrap();
+        for expected in [
+            "container=agent-os",
+            "AGENT_OS_INSTANCE=i1",
+            "AGENT_OS_EPOCH=3",
+            "AGENT_OS_BOOT=--skip-boot-script",
+        ] {
+            assert!(env.contains(&json!(expected)));
+        }
+        assert!(
+            v["mounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["destination"] == "/sys/fs/cgroup" && m["type"] == "cgroup")
         );
         assert_eq!(v["linux"]["resources"]["cpu"]["quota"], 150_000);
         assert_eq!(

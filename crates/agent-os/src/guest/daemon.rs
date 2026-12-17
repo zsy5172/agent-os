@@ -1,4 +1,4 @@
-//! `agent init`：实例的 PID 1。监听 bridge 与 CLI 两个 socket，执行宿主派发的脚本
+//! `agent daemon`：由 systemd 管理的实例服务。监听 bridge 与 CLI 两个 socket，执行宿主派发的脚本
 //! 和本机作业，收尸，收到 `SIGTERM` 后停止所有作业并退出。
 
 use std::collections::HashMap;
@@ -13,7 +13,6 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use super::jobs::{Env, Jobs};
-use super::reaper::Reaper;
 use crate::protocol::{
     self, BootState, EXIT_UNAVAILABLE, EXIT_UNKNOWN, Frame, Msg, Stream, read_frame, write_frame,
 };
@@ -25,7 +24,7 @@ pub const DEFAULT_PATH: &str =
     "/opt/agent-os/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 #[derive(Debug, Clone)]
-pub struct InitArgs {
+pub struct DaemonArgs {
     pub instance: String,
     pub epoch: i64,
     pub skip_boot_script: bool,
@@ -35,9 +34,9 @@ pub struct InitArgs {
     pub path: String,
 }
 
-impl InitArgs {
+impl DaemonArgs {
     pub fn parse(args: &[String]) -> Result<Self, String> {
-        let mut a = InitArgs {
+        let mut a = DaemonArgs {
             instance: String::new(),
             epoch: -1,
             skip_boot_script: false,
@@ -68,10 +67,10 @@ impl InitArgs {
 }
 
 pub fn main(args: &[String]) -> i32 {
-    let args = match InitArgs::parse(args) {
+    let args = match DaemonArgs::parse(args) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("agent init: {e}");
+            eprintln!("agent daemon: {e}");
             return 2;
         }
     };
@@ -81,14 +80,14 @@ pub fn main(args: &[String]) -> i32 {
     {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("agent init: {e}");
+            eprintln!("agent daemon: {e}");
             return 1;
         }
     };
     match rt.block_on(run(args)) {
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("agent init: {e}");
+            eprintln!("agent daemon: {e}");
             1
         }
     }
@@ -100,8 +99,8 @@ struct HostConn {
     tasks: Vec<JoinHandle<()>>,
 }
 
-struct Init {
-    args: InitArgs,
+struct Daemon {
+    args: DaemonArgs,
     jobs: Jobs,
     host: Mutex<Option<HostConn>>,
     next_conn: AtomicU64,
@@ -109,11 +108,7 @@ struct Init {
     calls: Mutex<HashMap<u64, oneshot::Sender<Frame>>>,
 }
 
-pub async fn run(args: InitArgs) -> std::io::Result<()> {
-    // 不是 PID 1 时（开发和测试）也收养后代进程。
-    let _ = rustix::process::set_child_subreaper(Some(rustix::process::getpid()));
-    let reaper = Reaper::default();
-    reaper.start()?;
+pub async fn run(args: DaemonArgs) -> std::io::Result<()> {
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
 
@@ -149,14 +144,14 @@ pub async fn run(args: InitArgs) -> std::io::Result<()> {
         scripts,
         vars,
     };
-    let jobs = Jobs::new(args.epoch, reaper, env);
+    let jobs = Jobs::new(args.epoch, env);
     let boot = args.workspace.join(".agent/boot");
     if args.skip_boot_script {
         jobs.lock().boot = BootState::Skipped;
-    } else if is_executable(&boot) {
+    } else if claim_boot(&args.run_dir)? && is_executable(&boot) {
         jobs.start_boot(&boot);
     }
-    let init = Arc::new(Init {
+    let daemon = Arc::new(Daemon {
         args,
         jobs,
         host: Mutex::new(None),
@@ -165,7 +160,7 @@ pub async fn run(args: InitArgs) -> std::io::Result<()> {
         calls: Mutex::new(HashMap::new()),
     });
 
-    let i = init.clone();
+    let i = daemon.clone();
     tokio::spawn(async move {
         loop {
             if let Ok((s, _)) = bridge.accept().await {
@@ -177,7 +172,7 @@ pub async fn run(args: InitArgs) -> std::io::Result<()> {
             }
         }
     });
-    let i = init.clone();
+    let i = daemon.clone();
     tokio::spawn(async move {
         loop {
             if let Ok((s, _)) = cli.accept().await {
@@ -194,7 +189,7 @@ pub async fn run(args: InitArgs) -> std::io::Result<()> {
         _ = term.recv() => {}
         _ = int.recv() => {}
     }
-    init.jobs.stop_all().await;
+    daemon.jobs.stop_all().await;
     Ok(())
 }
 
@@ -205,11 +200,20 @@ fn listen(path: &Path) -> std::io::Result<UnixListener> {
     Ok(l)
 }
 
+// /run 在新沙箱中为空，重启服务时仍保留。先占位，避免重做有副作用的启动脚本。
+fn claim_boot(dir: &Path) -> std::io::Result<bool> {
+    match std::fs::File::create_new(dir.join("boot.claimed")) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 fn is_executable(p: &Path) -> bool {
     std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
-impl Init {
+impl Daemon {
     fn send_ctrl(&self, f: Frame) -> bool {
         let g = self.host.lock().unwrap_or_else(|e| e.into_inner());
         match g.as_ref() {
@@ -247,10 +251,12 @@ impl Init {
                 max: protocol::VERSION_MAX,
             }
         } else if let Some(v) = protocol::negotiate(min, max) {
+            let jobs = self.jobs.lock();
             Msg::HelloOk {
+                active: jobs.active(),
                 version: v,
                 epoch: self.args.epoch,
-                boot: self.jobs.lock().boot.clone(),
+                boot: jobs.boot.clone(),
             }
         } else {
             Msg::HelloErr {
@@ -452,22 +458,19 @@ impl Init {
                 protocol::VERSION_MAX
             )),
             ["job", "start", rest @ ..] => {
-                let (restart, rest) = match rest {
-                    ["--restart", r @ ..] => (true, r),
-                    r => (false, r),
-                };
                 let argv = match rest {
                     ["--", argv @ ..] if !argv.is_empty() => argv,
-                    _ => return usage("agent job start [--restart] -- PROGRAM ARG..."),
+                    _ => {
+                        return usage(
+                            "agent job start -- PROGRAM ARG...（常驻服务请用 systemctl）",
+                        );
+                    }
                 };
                 if let Some(p) = rest.iter().find(|s| **s == "--pty") {
                     return Reply::err(2, &format!("agent: 不支持 {p}\n"));
                 }
                 let argv = argv.iter().map(|s| s.to_string()).collect();
-                match self
-                    .jobs
-                    .start_command(argv, restart, cwd.map(PathBuf::from))
-                {
+                match self.jobs.start_command(argv, cwd.map(PathBuf::from)) {
                     Ok(id) => Reply::out(&format!("[job {id} started]\n")),
                     Err(e) => Reply::err(1, &format!("agent: {e}\n")),
                 }
@@ -557,7 +560,7 @@ impl Init {
         }
         let state = match &local {
             Some(j) => match (j.state.as_str(), j.exit, &j.signal) {
-                ("running" | "backoff", ..) => "running".to_string(),
+                ("running", ..) => "running".to_string(),
                 (_, Some(c), _) => format!("done, exit {c}"),
                 (_, None, Some(s)) => format!("done, killed by {s}"),
                 _ => "done".into(),
