@@ -57,7 +57,7 @@ pub enum ProviderError {
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 
-fn read_key(conn: &ModelConnection) -> Result<String, ProviderError> {
+pub(crate) fn read_key(conn: &ModelConnection) -> Result<String, ProviderError> {
     if let Some(var) = &conn.api_key_env {
         return std::env::var(var)
             .ok()

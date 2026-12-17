@@ -684,6 +684,27 @@ impl Store {
         Ok(ids)
     }
 
+    /// 账号的 app-server 退出或登录失效：使用该账号、尚未结束的会话改为 `blocked`。
+    /// 返回改动的会话。
+    pub fn block_account_sessions(&self, account: &str) -> Result<Vec<i64>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let ids: Vec<i64> = tx
+            .prepare(
+                "SELECT id FROM backend_sessions WHERE account=?1 AND status IN ('idle','running')",
+            )?
+            .query_map([account], |r| r.get(0))?
+            .collect::<db::Result<_>>()?;
+        for id in &ids {
+            tx.execute(
+                "UPDATE backend_sessions SET status='blocked', updated_at=?2 WHERE id=?1",
+                params![id, now()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(ids)
+    }
+
     // ---- 请求 ----
 
     pub fn backend_request(&self, id: i64) -> Result<BackendRequest> {

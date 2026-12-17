@@ -39,6 +39,7 @@ crates/agent-os/src/
       binding.rs    线程绑定：环境注册与核对、线程新建或恢复、选回环境、核对、派发参数
       proto.rs      用到的 Codex 协议字段与解析
       instructions.rs  开发者说明：环境说明、管理说明、管理员补充要求
+      fake.rs       只供测试的进程内模拟 app-server，回合结果由测试安排
   runtime/
     codex_loop.rs   L3 主后端循环：分批、派发、追加、结算、对账
     backend_cli.rs  L2：agent backend 的宿主端
@@ -52,7 +53,7 @@ crates/agent-os/src/
 
 ### 接口草案如何落地
 
-提案的 `AgentBackend` 与 `Session` 是草案。目前只有 Codex 一个后端，两组方法落在 `codex::Hub` 上：`open_thread`、`resume_thread`、`start_turn`、`steer`、`interrupt`、`archive` 和按线程订阅事件。能力声明 `backend::Capabilities { stream_events, follow_up, steer, interrupt, resume }` 对 Codex 0.178.0 全部为真。出现第二个后端时再抽出特征（自定）。
+提案的 `AgentBackend` 与 `Session` 是草案。目前只有 Codex 一个后端，两组方法分在三处：`codex::Hub` 管账号连接（启动、核对、重启、登录）和实例代次的执行环境；`codex::binding` 管线程的新建、恢复、选回环境与核对；回合的派发、追加、中断、归档和按线程订阅事件在 `runtime::codex_loop` 与 `runtime::backend_cli` 里直接调用 app-server。能力声明 `backend::Capabilities { stream_events, follow_up, steer, interrupt, resume }` 对 Codex 0.178.0 全部为真。出现第二个后端时再抽出特征（自定）。
 
 ## 数据表
 
@@ -84,7 +85,7 @@ crates/agent-os/src/
     tmp/                   TMPDIR
 ```
 
-系统用户号为 `uid_base`（默认 64000）加账号的序号，组号相同（自定）。Runtime 以 root 启动 app-server，`setgroups([])`、`setgid`、`setuid` 后执行，环境变量只保留 `PATH=/usr/local/bin:/usr/bin:/bin`、`HOME`、`CODEX_HOME`、`TMPDIR`、`LANG=C.UTF-8`，以及 `[codex] pass_env` 列出的名字（用于代理和证书，自定）。标准流以外的文件描述符都带 `CLOEXEC`，数据库、实例目录和其他账号目录对该用户不可读。Runtime 不是 root 时 Codex 后端不可用，管理端显示原因。系统身份隔离只能在代码里为测试关闭，配置文件不能选择（与 [Runtime](runtime.md) 的宿主进程启动器相同）。
+系统用户号为 `uid_base`（默认 64000）加账号的序号，组号相同（自定）。Runtime 以 root 启动 app-server，`setgroups([])`、`setgid`、`setuid` 后执行（标准库的 `uid`/`gid` 设置在 root 下先清空附加组），环境变量只保留 `PATH=/usr/local/bin:/usr/bin:/bin`、`HOME`、`CODEX_HOME`、`TMPDIR`、`LANG=C.UTF-8`，以及 `[codex] pass_env` 列出的名字（用于代理和证书，自定）。标准流以外的文件描述符都带 `CLOEXEC`，数据库、实例目录和其他账号目录对该用户不可读。Runtime 不是 root 时 Codex 后端不可用，管理端显示原因。系统身份隔离只能在代码里为测试关闭，配置文件不能选择（与 [Runtime](runtime.md) 的宿主进程启动器相同）。
 
 ### 生成的配置
 

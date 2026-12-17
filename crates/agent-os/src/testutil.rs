@@ -132,6 +132,10 @@ impl Fixture {
 #[derive(Default)]
 pub struct FakeSup {
     pub dispatched: Mutex<Vec<(String, String)>>,
+    /// 实例内 `codex --version` 的输出（13）。为空时用 `codex-cli 0.178.0`。
+    pub exec_version: Mutex<Option<String>>,
+    /// 在实例内启动过的命令。
+    pub execs: Mutex<Vec<Vec<String>>>,
 }
 
 #[async_trait]
@@ -149,6 +153,28 @@ impl Supervisor for FakeSup {
         Ok(())
     }
     fn wake(&self, _i: &str, _in: &Inbound, _s: &str, _b: &str) {}
+    /// `--version` 打印版本，其他命令（执行服务）把输入原样回显。
+    async fn exec(
+        &self,
+        _instance: &str,
+        _epoch: i64,
+        argv: &[String],
+    ) -> Result<crate::supervisor::launcher::ExecIo, DriverError> {
+        self.execs.lock().unwrap().push(argv.to_vec());
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        if argv.get(1).map(String::as_str) == Some("--version") {
+            let v = self
+                .exec_version
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| "codex-cli 0.178.0".into());
+            cmd.args(["-c", "printf '%s\\n' \"$1\"", "sh", &v]);
+        } else {
+            cmd.args(["-c", "exec cat"]);
+        }
+        crate::supervisor::launcher::ExecIo::spawn(cmd)
+    }
     fn is_alive(&self, _i: &str) -> bool {
         true
     }
