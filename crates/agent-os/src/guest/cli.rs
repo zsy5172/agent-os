@@ -23,6 +23,17 @@ pub const HELP: &str = "agent：本机与 Agent OS 宿主之间的接口
   agent schedule add --cron EXPR --tz ZONE --message TEXT
   agent schedule list
   agent schedule remove ID      提醒
+  agent backend list            可用的外部后端（Codex）与账号状态
+  agent backend start codex [--cwd DIR]
+                                从 stdin 读任务，新建受管子会话，输出 sN
+  agent backend status sN       子会话状态与当前请求
+  agent backend send sN [--steer]
+                                从 stdin 读消息：排到下一回合，或追加到当前回合
+  agent backend events sN [--after K]
+                                子会话的输出与进度
+  agent backend interrupt sN    中断当前回合，等待终态
+  agent backend resume sN       重新开机后重新绑定子会话
+  agent backend close sN        当前回合结束后关闭子会话
   agent reset                   重置本机：结束所有程序，保留 /workspace 和对话
   agent version                 版本
 
@@ -39,6 +50,7 @@ fn reads_stdin(args: &[String]) -> bool {
         ["reply" | "progress" | "ask" | "send", ..]
             | ["admin", "prompt", "set", ..]
             | ["admin", "memory", "write", ..]
+            | ["backend", "start" | "send", ..]
     )
 }
 

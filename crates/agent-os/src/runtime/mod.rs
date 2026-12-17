@@ -2,6 +2,7 @@
 
 pub mod admin_cli;
 pub mod agent_loop;
+pub mod backend_cli;
 pub mod codex_loop;
 pub mod context;
 pub mod host_api;

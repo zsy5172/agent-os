@@ -825,6 +825,31 @@ impl Store {
         Ok(summary)
     }
 
+    /// 未结束的子会话（服务启动时为它们启动驱动）。
+    pub fn live_sub_sessions(&self) -> Result<Vec<i64>> {
+        Ok(self
+            .conn()
+            .prepare(
+                "SELECT id FROM backend_sessions WHERE role='sub'
+                   AND status IN ('idle','running','closing') ORDER BY id",
+            )?
+            .query_map((), |r| r.get(0))?
+            .collect::<db::Result<_>>()?)
+    }
+
+    /// `agent backend resume`：子会话改到当前代次，等驱动重新绑定。
+    pub fn rebind_sub_session(&self, id: i64, epoch: i64) -> Result<()> {
+        let n = self.conn().execute(
+            "UPDATE backend_sessions SET status='idle', epoch=?2, updated_at=?3
+             WHERE id=?1 AND role='sub' AND status NOT IN ('closed','closing','handed_off')",
+            params![id, epoch, now()],
+        )?;
+        if n == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
     /// 最近一次交接写下的摘要（新主会话保存，供管理端查看）。
     pub fn last_handoff_summary(&self, instance: &str) -> Result<Option<String>> {
         let rows: Vec<String> = self

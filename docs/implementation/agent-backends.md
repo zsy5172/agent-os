@@ -351,6 +351,15 @@ pass_env = []                              # 例如 ["HTTPS_PROXY", "SSL_CERT_FI
 - `runtime::codex_loop::interrupt_main` 供管理端中断主线程的当前回合。
 
 
+L2 子会话（第五批，`runtime/backend_cli.rs`）：
+
+- 命令只读写数据库并立即返回；每个子会话在宿主上有一个驱动任务（`Subs::kick`），负责绑定、按顺序派发、等终态、结算。驱动在没有未结请求时退出，下一条命令再启动它；服务启动时为状态是 `idle`、`running`、`closing` 的子会话各启动一次。
+- 子会话与主会话共用本代执行环境，线程用子会话自己的开发者说明和工作目录。驱动每秒检查一次会话与实例代次（自定），代次变化或实例停止时中断进行中的回合、会话改为 `detached`。
+- `close` 先把会话改为 `closing`（自定的中间状态）：拒绝新输入，进行中的回合照常结束，排队未派发的输入结算为 `interrupted`，最后归档线程、会话为 `closed`。
+- `send --steer` 不写请求，只在事件日志记一条 `input`；回执的回合 ID 不一致或已无进行中的回合时返回 1。
+- `resume`：账号已更换或身份变化时拒绝；否则会话改到当前代次、状态 `idle`，驱动重新走绑定四步并按主会话的规则对账。
+- 输出格式（自定）：`start` 输出 `s4`；`send` 输出 `r5 queued` 或 `r4 steered`；`interrupt` 输出 `r4 <终态>` 或 `r4 unknown`；`events` 每条一行 `[序号] 类型 r<请求> …`，日志被截断时先输出 `[事件 A 到 B 已截断]`。
+
 ## 限制
 
 - 没有在 x86_64 以外的架构上测试，没有对照 `stdio-mux` 和 `environments.toml` 的 `program` 方式（A67 的后半部分）。

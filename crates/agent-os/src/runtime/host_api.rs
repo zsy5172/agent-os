@@ -13,6 +13,7 @@ use crate::store::{Store, StoreError};
 use crate::supervisor::{CallReply, HostApi};
 use crate::util::{fmt_time, random_id};
 
+use super::backend_cli::Subs;
 use super::{admin_cli, schedule};
 
 /// `agent inbox` 的条数与 `agent history` 每次的上限。
@@ -25,6 +26,8 @@ pub struct Api {
     store: Arc<Store>,
     life: OnceLock<Weak<Lifecycle>>,
     control: OnceLock<Weak<Control>>,
+    /// `agent backend`（13）。没有 `[codex]` 时为空。
+    backends: OnceLock<Weak<Subs>>,
 }
 
 impl Api {
@@ -33,6 +36,7 @@ impl Api {
             store,
             life: OnceLock::new(),
             control: OnceLock::new(),
+            backends: OnceLock::new(),
         })
     }
 
@@ -43,6 +47,11 @@ impl Api {
     /// 管理命令与实例间消息（17）经 `Control` 处理。
     pub fn set_control(&self, ctl: &Arc<Control>) {
         let _ = self.control.set(Arc::downgrade(ctl));
+    }
+
+    /// L2 子会话命令（13）经 `Subs` 处理。
+    pub fn set_backends(&self, subs: &Arc<Subs>) {
+        let _ = self.backends.set(Arc::downgrade(subs));
     }
 
     fn control(&self) -> Option<Arc<Control>> {
@@ -290,6 +299,11 @@ impl HostApi for Api {
                     Err(e) => CallReply::err(1, format!("agent: {e}\n")),
                 },
                 None => CallReply::err(1, "agent: agent wait 只能在模型派发的脚本里使用\n"),
+            },
+            ["backend", rest @ ..] => match self.backends.get().and_then(Weak::upgrade) {
+                Some(subs) => subs.command(instance, rest, &stdin).await,
+                None if rest == ["list"] => CallReply::ok(""),
+                None => CallReply::err(1, "agent: 宿主没有配置 Codex 后端\n"),
             },
             ["inbox"] => self.inbox(instance),
             ["history"] => self.history(instance, 0),

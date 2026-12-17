@@ -18,6 +18,7 @@ use crate::config::{Config, Driver, TlsMode};
 use crate::db;
 use crate::lifecycle::Lifecycle;
 use crate::manage::Control;
+use crate::runtime::backend_cli::Subs;
 use crate::runtime::host_api::Api;
 use crate::runtime::{Manager, Settings};
 use crate::store::Store;
@@ -62,6 +63,8 @@ pub struct Runtime {
     pub api: Arc<Api>,
     /// Codex 账号进程与执行环境（13）。没有 `[codex]` 时为空。
     pub hub: Option<Arc<Hub>>,
+    /// L2 子会话（13）。没有 `[codex]` 时为空。
+    pub subs: Option<Arc<Subs>>,
 }
 
 /// 打开数据库并建立驱动与生命周期。须在 Tokio 运行时内调用。
@@ -132,7 +135,7 @@ pub fn open_runtime_codex(
             message_grace: Duration::from_secs(cfg.runtime.message_grace_secs),
         },
     )?;
-    let hub = match (&cfg.codex, spawner) {
+    let (hub, subs) = match (&cfg.codex, spawner) {
         (Some(c), Some(sp)) => {
             let hub = Hub::new(
                 store.clone(),
@@ -146,9 +149,11 @@ pub fn open_runtime_codex(
             }
             let peer_limit = i64::try_from(cfg.messages.peer_per_hour).unwrap_or(i64::MAX);
             manager.set_codex(hub.clone(), peer_limit);
-            Some(hub)
+            let subs = Subs::new(store.clone(), hub.clone(), peer_limit);
+            api.set_backends(&subs);
+            (Some(hub), Some(subs))
         }
-        _ => None,
+        _ => (None, None),
     };
     Ok(Runtime {
         store,
@@ -159,6 +164,7 @@ pub fn open_runtime_codex(
         ctl,
         api,
         hub,
+        subs,
     })
 }
 
@@ -196,6 +202,9 @@ pub async fn run(config_path: &Path) -> Result<()> {
     let rt = open_runtime(&cfg)?;
     rt.life.reconcile().await?;
     rt.manager.spawn();
+    if let Some(subs) = &rt.subs {
+        subs.start_all();
+    }
     let state = AppState::new(rt.ctl.clone());
 
     let mut handles = Vec::new();
