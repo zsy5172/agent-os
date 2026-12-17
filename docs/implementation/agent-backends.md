@@ -1,7 +1,7 @@
 ---
 doc_status: proposal
 doc_owner: agent-os
-status_reviewed: 2026-12-16
+status_reviewed: 2026-12-17
 ---
 
 # Codex 后端的实现
@@ -46,7 +46,9 @@ crates/agent-os/src/
   admin/codex.rs    账号与后端相关的管理端接口
 ```
 
-`supervisor::Supervisor` 增加 `exec(instance, epoch, argv)`，返回一条连着实例内新进程标准流的管道。runsc 驱动用 `runsc exec <完整 runsc ID> <argv>` 实现，进程以实例 root 运行，不经过实例网络。只供测试的宿主进程启动器直接在宿主运行同样的命令。模拟驱动返回不可用。执行前核对实例仍处于该代次的运行状态，否则拒绝。
+`supervisor::Supervisor` 增加 `exec(instance, epoch, argv)`，返回一条连着实例内新进程标准流的管道（`ExecIo`，与 bridge 的 `BridgeIo` 相同，另带 stderr）。runsc 驱动与 bridge 用同一组全局参数（`--root`、`--platform=systrap`、`--overlay2=none`、`--in-sandbox-cgroup=v2`），实现为 `runsc exec --cwd /workspace <完整 runsc ID> <argv>`，进程以实例 root 运行，环境变量沿用 OCI 模板里的 `PATH`、`HOME`、`LANG`，不经过实例网络。只供测试的宿主进程启动器在实例工作区目录里直接在宿主运行同样的命令。模拟驱动返回不可用。执行前核对实例仍处于该代次的运行状态，否则拒绝。
+
+实例以 systemd 为 PID 1（见 [Runtime](runtime.md)）。`runsc exec` 启动的进程不属于 `agent.service` 或任何 unit，systemd 不管理它，也不会重启它；它只活到标准流关闭或沙箱停止。Codex 执行的命令是这个执行服务的子进程，常驻服务按实例说明交给 systemd（`systemctl`），因此不受中继断线、换线程或交接影响，跨代由 systemd 在新代次按 unit 重新启动。
 
 ### 接口草案如何落地
 
@@ -154,6 +156,8 @@ include_local = false
 4. 每条接受的连接经 `Supervisor::exec` 在实例内启动一个 `<exec_server> exec-server --listen stdio`。WebSocket 的一条文本或二进制消息写为一行，消息内含换行时断开连接（一行 JSON-RPC 不能含换行），实例输出的一行发为一条文本消息。单条消息上限 16 MiB，每个方向最多缓冲 64 条，写入等待 30 秒（自定），超出即断开。stderr 逐行记调试日志，每条连接最多 64 KiB。连接断开时结束该进程，残帧丢弃。
 5. 停止、重建、归档或换代时撤销绑定：关闭监听，断开已有连接并结束进程。旧端口和令牌从此无效。
 
+结束执行服务时先关闭它的 stdin（stdio 服务读到 EOF 就退出），5 秒后仍未退出再结束宿主上的 `runsc exec` 进程（自定）。停机时实例内的 `systemctl poweroff` 和沙箱删除会结束剩余进程。
+
 同代断线后 Codex 会用同一地址和令牌重连，中继给新连接新开一个执行服务。原执行会话不能续接，断线时正在执行的命令由实例内进程结束，结果记为 `unknown`，见[结算](#结算)。
 
 ### 版本核对
@@ -175,7 +179,7 @@ L2 和 L3 共用。
 
 ### 开发者说明
 
-`codex::instructions::developer_instructions(inst)` 依次拼接：提案中的四行环境说明；实例有管理权时附 [17](main-agent.md#管理-agent-看到什么) 的管理说明；管理员的 `codex_prompt`。不沿用原生后端的提示词。子会话的环境说明改为说明自己是主 Agent 分派的子会话、最终回答交回主 Agent（自定）。
+`codex::instructions::developer_instructions(inst)` 依次拼接：提案中的四行环境说明（最后一行是“运行 agent help 查看本机命令。常驻服务用 systemctl 管理，日志用 journalctl 查看。”，不再提 `agent job start`）；实例有管理权时附 [17](main-agent.md#管理-agent-看到什么) 的管理说明；管理员的 `codex_prompt`。不沿用原生后端的提示词。子会话的环境说明改为说明自己是主 Agent 分派的子会话、最终回答交回主 Agent（自定）。
 
 文本的 SHA-256 存在会话上。0.178.0 的 `thread/settings/update` 不能改开发者说明，所以说明变化（改补充要求、授予或收回管理权）后，下一回合开始前按交接新建主线程。宿主对每个 `agent admin` 请求按当时的管理权判断，收回立即生效。
 
@@ -302,6 +306,8 @@ pass_env = []                              # 例如 ["HTTPS_PROXY", "SSL_CERT_FI
 | 设备码验证地址 | 只接受 `https://auth.openai.com/`、`https://chatgpt.com/` |
 | 官方 API 地址 | `https://api.openai.com/v1`，或连接未设置 `base_url` |
 | 中继限额 | 单条 16 MiB，每方向 64 条，写入等待 30 秒，stderr 每连接 64 KiB |
+| 执行服务的结束 | 先关 stdin，5 秒后结束 `runsc exec` 进程 |
+| 执行服务的工作目录 | `/workspace` |
 | 输入信头 | `自动回复目标：mN` 或 `自动回复目标：none` |
 | 派发回执等待 | 60 秒 |
 | 客户端消息 ID | `<实例 ID>:r<请求 ID>` |
