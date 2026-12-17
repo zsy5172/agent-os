@@ -1,0 +1,39 @@
+name: Direct runsc systemd probe
+on:
+  push:
+    branches: [lab/direct-systemd]
+permissions:
+  contents: read
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Build disposable Debian 13 and get pinned runsc
+        run: |
+          set -eu
+          sudo apt-get update -qq
+          sudo apt-get install -y mmdebstrap debian-archive-keyring
+          mkdir -p "$RUNNER_TEMP/direct"
+          cd "$RUNNER_TEMP/direct"
+          arch=$(uname -m)
+          case "$arch" in
+            x86_64) sum=f28c69c5312596b0fcb828158cb95476b58178b0062372f0c0ac3081bb2597316d2341ff2659fcc2c01f89c4d9dfde2e667ca8624af903c25f79fcb8bd2c4bf8 ;;
+            aarch64) sum=f614efefc88fae5f1cf120dc1889df470b2b703a33adc2a5846d29a41d9b6ead39fe56791250b133fb5a9bcda1749d3f22dfd82d91c11b0cd3d10bb7fd26b984 ;;
+          esac
+          curl -fsSL --retry 3 "https://storage.googleapis.com/gvisor/releases/release/20261207.4/$arch/gvisor.tar.zstd" -o gvisor.tar.zstd
+          echo "$sum  gvisor.tar.zstd" | sha512sum -c -
+          tar --zstd -xf gvisor.tar.zstd
+          ./runsc --version
+          sudo mmdebstrap --variant=minbase --include=systemd,systemd-sysv,dbus,procps --keyring=/usr/share/keyrings/debian-archive-keyring.gpg trixie rootfs https://deb.debian.org/debian
+      - name: Verify Debian systemd without an outer container engine
+        run: |
+          cd "$RUNNER_TEMP/direct"
+          sudo timeout 180 bash "$GITHUB_WORKSPACE/scripts/direct-test.sh"
