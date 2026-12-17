@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 
 use super::{DriverError, StartRequest, Stats};
 
@@ -47,6 +47,35 @@ impl BridgeIo {
     }
 }
 
+/// 实例内一个新进程的标准流（13：执行中继）。stderr 单独交给调用方。
+pub struct ExecIo {
+    pub child: Child,
+    pub stdin: ChildStdin,
+    pub stdout: ChildStdout,
+    pub stderr: ChildStderr,
+}
+
+impl ExecIo {
+    pub fn spawn(mut cmd: Command) -> Result<Self, DriverError> {
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| DriverError::Failed(format!("无法启动实例内进程：{e}")))?;
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stderr = child.stderr.take().expect("piped stderr");
+        Ok(Self {
+            child,
+            stdin,
+            stdout,
+            stderr,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Launched {
     pub lan_address: Option<String>,
@@ -61,6 +90,16 @@ pub trait Launcher: Send + Sync {
     async fn launch(&self, req: &StartRequest) -> Result<Launched, DriverError>;
     /// 打开一条到 daemon 的 bridge。
     async fn bridge(&self, instance: &str, runsc_id: &str) -> Result<BridgeIo, DriverError>;
+    /// 在实例内以 root 启动一个进程，工作目录 `/workspace`，连着它的标准流（13）。
+    async fn exec(
+        &self,
+        instance: &str,
+        runsc_id: &str,
+        argv: &[String],
+    ) -> Result<ExecIo, DriverError> {
+        let _ = (instance, runsc_id, argv);
+        Err(DriverError::Unavailable("启动器不支持在实例内执行".into()))
+    }
     async fn state(&self, runsc_id: &str) -> SandboxState;
     /// 连续无法握手时，请实例自己的服务管理器启动 daemon。
     async fn ensure_daemon(&self, _runsc_id: &str) {}
@@ -83,6 +122,7 @@ pub struct ProcessLauncher {
     bash: PathBuf,
     data_dir: PathBuf,
     children: Mutex<HashMap<String, Child>>,
+    workspaces: Mutex<HashMap<String, PathBuf>>,
 }
 
 impl ProcessLauncher {
@@ -92,6 +132,7 @@ impl ProcessLauncher {
             bash: bash.to_path_buf(),
             data_dir: data_dir.to_path_buf(),
             children: Mutex::new(HashMap::new()),
+            workspaces: Mutex::new(HashMap::new()),
         }
     }
 
@@ -158,6 +199,10 @@ impl Launcher for ProcessLauncher {
             .spawn()
             .map_err(|e| DriverError::Failed(format!("无法启动 daemon：{e}")))?;
         self.lock().insert(req.runsc_id.clone(), child);
+        self.workspaces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(req.runsc_id.clone(), req.workspace.clone());
         Ok(Launched::default())
     }
 
@@ -169,6 +214,32 @@ impl Launcher for ProcessLauncher {
             self.run_dir(instance).join(format!("e{epoch}")),
         );
         BridgeIo::spawn(cmd)
+    }
+
+    async fn exec(
+        &self,
+        _instance: &str,
+        runsc_id: &str,
+        argv: &[String],
+    ) -> Result<ExecIo, DriverError> {
+        if self.state(runsc_id).await != SandboxState::Running {
+            return Err(DriverError::Unavailable("沙箱没有运行".into()));
+        }
+        let Some((prog, args)) = argv.split_first() else {
+            return Err(DriverError::Failed("命令为空".into()));
+        };
+        let dir = self
+            .workspaces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(runsc_id)
+            .cloned();
+        let mut cmd = Command::new(prog);
+        cmd.args(args);
+        if let Some(d) = dir {
+            cmd.current_dir(d);
+        }
+        ExecIo::spawn(cmd)
     }
 
     async fn state(&self, runsc_id: &str) -> SandboxState {

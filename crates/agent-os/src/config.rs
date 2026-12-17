@@ -22,6 +22,89 @@ pub struct Config {
     pub database: DatabaseConfig,
     pub messages: MessagesConfig,
     pub manager: ManagerConfig,
+    /// `[codex]`：没有这一节时 Codex 后端不可用（13）。
+    pub codex: Option<CodexConfig>,
+}
+
+/// `[codex]`：Codex 后端（13），见 docs/implementation/agent-backends.md 的“配置”。
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodexConfig {
+    /// 宿主上启动 app-server 的命令。
+    #[serde(default = "default_codex_app_server")]
+    pub app_server: Vec<String>,
+    /// 实例内的 codex 可执行文件，来自只读工具目录。
+    #[serde(default = "default_codex_exec_server")]
+    pub exec_server: String,
+    /// 固定版本，app-server 与实例内的版本都必须等于它。
+    #[serde(default = "default_codex_version")]
+    pub version: String,
+    #[serde(default = "default_codex_accounts_dir")]
+    pub accounts_dir: PathBuf,
+    #[serde(default = "default_codex_uid_base")]
+    pub uid_base: u32,
+    /// 额外传给 app-server 的环境变量名（代理、证书）。
+    #[serde(default)]
+    pub pass_env: Vec<String>,
+}
+
+impl Default for CodexConfig {
+    fn default() -> Self {
+        Self {
+            app_server: default_codex_app_server(),
+            exec_server: default_codex_exec_server(),
+            version: default_codex_version(),
+            accounts_dir: default_codex_accounts_dir(),
+            uid_base: default_codex_uid_base(),
+            pass_env: Vec::new(),
+        }
+    }
+}
+
+impl CodexConfig {
+    fn validate(&self) -> Result<()> {
+        if self.app_server.is_empty() || self.app_server[0].is_empty() {
+            bail!("[codex] app_server 不能为空");
+        }
+        if !self.exec_server.starts_with('/') {
+            bail!("[codex] exec_server 必须是实例内的绝对路径");
+        }
+        if self.version.trim().is_empty() {
+            bail!("[codex] version 不能为空");
+        }
+        if !self.accounts_dir.is_absolute() {
+            bail!("[codex] accounts_dir 必须是绝对路径");
+        }
+        if self.uid_base < 1000 {
+            bail!("[codex] uid_base 不能小于 1000");
+        }
+        for n in &self.pass_env {
+            if n.is_empty() || !n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                bail!("[codex] pass_env 含有无效的变量名：{n}");
+            }
+        }
+        Ok(())
+    }
+}
+
+fn default_codex_app_server() -> Vec<String> {
+    vec!["/usr/local/bin/codex".into(), "app-server".into()]
+}
+
+fn default_codex_exec_server() -> String {
+    "/opt/agent-os/bin/codex".into()
+}
+
+fn default_codex_version() -> String {
+    "0.178.0".into()
+}
+
+fn default_codex_accounts_dir() -> PathBuf {
+    PathBuf::from("/var/lib/agent-os-codex")
+}
+
+fn default_codex_uid_base() -> u32 {
+    64000
 }
 
 /// `[messages]`：实例间消息（17）。
@@ -668,6 +751,8 @@ struct RawFile {
     messages: MessagesConfig,
     #[serde(default)]
     manager: ManagerConfig,
+    #[serde(default)]
+    codex: Option<CodexConfig>,
 }
 
 impl Config {
@@ -697,6 +782,9 @@ impl Config {
             },
         };
         raw.database.validate()?;
+        if let Some(c) = &raw.codex {
+            c.validate()?;
+        }
         let mut names = std::collections::HashSet::new();
         for c in &raw.model_connections {
             if !names.insert(c.name.clone()) {
@@ -711,6 +799,7 @@ impl Config {
             database: raw.database,
             messages: raw.messages,
             manager: raw.manager,
+            codex: raw.codex,
         })
     }
 }
@@ -730,6 +819,24 @@ fn check_permissions(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_section_is_optional_with_defaults() {
+        assert!(Config::parse("").unwrap().codex.is_none());
+        let c = Config::parse("[codex]\n").unwrap().codex.unwrap();
+        assert_eq!(c, CodexConfig::default());
+        assert_eq!(c.version, "0.178.0");
+        let c = Config::parse(
+            "[codex]\napp_server = [\"/opt/codex\", \"app-server\"]\npass_env = [\"HTTPS_PROXY\"]\n",
+        )
+        .unwrap()
+        .codex
+        .unwrap();
+        assert_eq!(c.app_server[0], "/opt/codex");
+        assert!(Config::parse("[codex]\nexec_server = \"codex\"\n").is_err());
+        assert!(Config::parse("[codex]\npass_env = [\"A=B\"]\n").is_err());
+        assert!(Config::parse("[codex]\nbogus = 1\n").is_err());
+    }
 
     #[test]
     fn defaults_listen_everywhere_with_tls() {

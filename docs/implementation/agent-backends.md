@@ -60,11 +60,11 @@ crates/agent-os/src/
 
 | 表或字段 | 用途 |
 | --- | --- |
-| `codex_accounts` | 账号 ID、显示名、方式（`chatgpt` 或 `api_key`）、密钥引用（`api_key` 时为模型连接名）、系统用户号、状态（`logged_out`、`pending`、`ready`、`error`）、身份（登录方式、邮箱、套餐、工作区，`account/read` 的结果）、诊断、时间 |
+| `codex_accounts` | 账号 ID、系统用户号 `uid`（唯一）、显示名、方式（`chatgpt` 或 `api_key`）、密钥引用 `api_key_connection`（`api_key` 时为模型连接名）、状态（`logged_out`、`pending`、`ready`、`error`）、身份（登录方式、邮箱、套餐、工作区，`account/read` 的结果）、诊断、时间 |
 | `instances.codex_account`、`instances.codex_prompt`、`instances.main_session` | 实例选用的账号、管理员为 Codex 写的补充要求、当前 L3 主会话 |
 | `instance_configs.codex_account`、`instance_configs.codex_prompt` | 配置修订同时保存，恢复修订时一起恢复 |
-| `backend_sessions` | 本地会话：实例、角色（`main` 或 `sub`）、父会话、后端名和版本、账号与账号身份、Codex 线程 ID、工作目录、状态（`idle`、`running`、`blocked`、`detached`、`closed`、`handed_off`）、绑定代次、开发者说明摘要、交接摘要、时间 |
-| `backend_requests` | 本地请求：会话、实例、代次、决策代号、类型（`turn` 或 `steer`）、本批消息（入站事件序号的 JSON 数组）、交付上界、`auto_reply_to`、原路由、客户端消息 ID、Codex 回合 ID、阶段（`pending`、`submitted`、`running`、`completed`、`interrupted`、`failed`、`unknown`）、最终回答、诊断、是否已通知父会话、时间 |
+| `backend_sessions` | 本地会话：实例、角色（`main` 或 `sub`）、父会话、后端名和版本、账号与账号身份、Codex 线程 ID、工作目录、状态（`idle`、`running`、`blocked`、`detached`、`closed`、`handed_off`）、绑定代次、开发者说明摘要、交接摘要、下一个事件序号 `next_event`、时间 |
+| `backend_requests` | 本地请求：会话、实例、代次、决策代号、类型（`turn` 或 `steer`）、本批消息 `batch`（会话记录序号的 JSON 数组）、交付上界 `upto`、L2 的输入正文 `input`、`auto_reply_to`、原路由、客户端消息 ID（唯一）、Codex 回合 ID、阶段（`pending`、`submitted`、`running`、`completed`、`interrupted`、`failed`、`unknown`）、最终回答、诊断、是否已通知父会话、时间 |
 | `backend_events` | 会话内递增序号、请求、类型（`started`、`progress`、`output`、`completed`、`interrupted`、`failed`、`blocked`、`unknown`）、Codex 回合与项 ID、内容（JSON）、时间。每个会话保留最近 2000 条（自定） |
 | `outbox.request_id` | 自动回复对应的本地请求。部分唯一索引 `outbox_auto_reply ON outbox(instance_id, reply_to, request_id, kind) WHERE request_id IS NOT NULL` 保证重复终态和重启对账只写一条 |
 

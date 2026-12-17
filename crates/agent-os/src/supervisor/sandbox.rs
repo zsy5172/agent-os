@@ -261,6 +261,21 @@ impl Supervisor for SandboxSupervisor {
         true
     }
 
+    async fn exec(
+        &self,
+        instance: &str,
+        epoch: i64,
+        argv: &[String],
+    ) -> Result<super::launcher::ExecIo, DriverError> {
+        let Some(link) = self.link(instance) else {
+            return Err(DriverError::Unavailable("实例没有运行".into()));
+        };
+        if link.epoch != epoch || !link.is_alive() {
+            return Err(DriverError::Unavailable("实例已换代或已停止".into()));
+        }
+        self.launcher.exec(instance, &link.runsc_id, argv).await
+    }
+
     async fn dispatch(
         &self,
         instance: &str,

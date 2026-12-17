@@ -9,7 +9,7 @@ publish = false
 anyhow = "1.0.105"
 argon2 = "0.6.0"
 async-trait = "0.1.92"
-axum = { version = "0.8", features = ["macros"] }
+axum = { version = "0.8", features = ["macros", "ws"] }
 axum-server = { version = "0.9.2", features = ["tls-rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 time = "0.3"
@@ -53,6 +53,7 @@ tempfile = "3.27.0"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "stream"] }
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }
+tokio-tungstenite = "0.29"
 
 [features]
 default = []

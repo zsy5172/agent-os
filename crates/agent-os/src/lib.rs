@@ -2,6 +2,7 @@
 //! `docs/implementation/admin-backend.md`。
 
 pub mod admin;
+pub mod backend;
 pub mod config;
 pub mod db;
 pub mod guest;

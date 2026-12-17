@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tokio::process::Command;
 
-use super::launcher::{BridgeIo, Launched, Launcher, SandboxState};
+use super::launcher::{BridgeIo, ExecIo, Launched, Launcher, SandboxState};
 use super::network::Network;
 use super::oci::{self, OciParams, TOOLS_MOUNT};
 use super::rootfs;
@@ -278,6 +278,24 @@ impl Launcher for RunscLauncher {
             .arg(format!("{TOOLS_MOUNT}/bin/agent"))
             .arg("bridge");
         BridgeIo::spawn(c)
+    }
+
+    async fn exec(
+        &self,
+        _instance: &str,
+        runsc_id: &str,
+        argv: &[String],
+    ) -> Result<ExecIo, DriverError> {
+        if argv.is_empty() {
+            return Err(DriverError::Failed("命令为空".into()));
+        }
+        // 与 bridge 相同的全局参数；环境变量沿用 OCI 模板，进程不属于任何 unit。
+        let mut c = self.base();
+        c.arg("exec")
+            .args(["--cwd", "/workspace"])
+            .arg(runsc_id)
+            .args(argv);
+        ExecIo::spawn(c)
     }
 
     async fn state(&self, runsc_id: &str) -> SandboxState {

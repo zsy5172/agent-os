@@ -151,6 +151,16 @@ pub trait Supervisor: Send + Sync {
         let _ = (instance, runsc_id);
         Ok(())
     }
+    /// 在本代实例内以 root 启动一个进程（13：Codex 执行服务）。实例不在该代次运行时拒绝。
+    async fn exec(
+        &self,
+        instance: &str,
+        epoch: i64,
+        argv: &[String],
+    ) -> Result<launcher::ExecIo, DriverError> {
+        let _ = (instance, epoch, argv);
+        Err(DriverError::Unavailable("驱动不支持在实例内执行".into()))
+    }
     /// 是否记录宿主 boot id，用来区分 `host_reboot` 与 `init_crash`（14）。
     fn tracks_boot_id(&self) -> bool {
         false
