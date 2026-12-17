@@ -76,13 +76,10 @@ pub struct StartRequest {
     pub runtime: RuntimeSettings,
     /// 重建系统目录（`admin_reset`、`first_start`）。
     pub reset_system: bool,
-    pub skip_boot_script: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct BootInfo {
-    /// 启动脚本结果：`none`、`skipped`、`ok` 或失败说明。
-    pub boot_script: String,
     pub lan_address: Option<String>,
 }
 

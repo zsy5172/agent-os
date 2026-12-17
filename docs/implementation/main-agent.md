@@ -128,7 +128,7 @@ CLI 在发送前做三件事：
 | `config get ID` / `config set ID --rev N [...]` | `GET` / `PATCH /api/instances/{id}` | `set` 可改 `--name`、`--description`、`--connection`、`--model`、`--auto-memory on\|off`、`--cpu`、`--memory-mb`、`--pids`、`--network lan\|offline`、`--base-system`。运行设置存为待应用 |
 | `prompt get ID` / `prompt set ID --rev N` / `prompt preview ID` | 同上与 `prompt-preview` | |
 | `start`、`stop`、`restart ID` | `POST .../operations` | `--force`、`--wait` |
-| `reset ID --confirm ID [--skip-boot]` | 同上 | 重建原因 `admin_reset` |
+| `reset ID --confirm ID` | 同上 | 重建原因 `admin_reset` |
 | `archive ID --confirm ID` | 同上 | |
 | `operation OP` / `operation --key KEY` | `GET /api/operations/{op}` | |
 | `history ID [--after N \| --last N]` | `GET .../timeline` | 格式同 `agent history`，另含该实例发出的回复和消息 |

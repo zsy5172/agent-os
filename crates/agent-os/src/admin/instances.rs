@@ -109,7 +109,6 @@ pub async fn patch(
 pub struct OperateReq {
     kind: String,
     force: Option<bool>,
-    skip_boot_script: Option<bool>,
     /// 重建系统需要 `true`。
     confirm: Option<bool>,
     /// 归档需要输入实例显示名。
@@ -156,7 +155,6 @@ pub async fn operate(
         OpReq {
             kind: req.kind,
             force: req.force,
-            skip_boot_script: req.skip_boot_script,
         },
         &key,
     )?;

@@ -88,13 +88,7 @@ pub fn open_runtime_with(cfg: &Config, launcher: Option<Arc<dyn Launcher>>) -> R
             if let Some(p) = l.problem() {
                 tracing::error!("沙箱驱动不可用：{p}。实例无法启动");
             }
-            let s = SandboxSupervisor::new(
-                store.clone(),
-                l,
-                api.clone(),
-                events_tx,
-                Duration::from_secs(cfg.runtime.foreground_timeout_secs),
-            );
+            let s = SandboxSupervisor::new(store.clone(), l, api.clone(), events_tx);
             (s as Arc<dyn Supervisor>, None)
         }
         None => {

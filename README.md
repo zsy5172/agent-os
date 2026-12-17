@@ -52,7 +52,7 @@ While a job runs in the background you can still message the agent and ask how i
  └────────────────────────────────────────────────┘
 ```
 
-The host service calls gVisor's `runsc` directly on the Systrap platform, so **no KVM is needed**. Each Debian 13 sandbox boots systemd as PID 1. Use `systemctl` for services, `journalctl` for their logs and `agent job` for one-off tasks. The guest service `agent.service` runs `agent daemon` and connects to the host over the bridge. Software that depends on kernel modules or special devices may not work. See the [gVisor validation notes](docs/implementation/gvisor-systrap.md) for what has been tested.
+The host service calls gVisor's `runsc` directly on the Systrap platform, so **no KVM is needed**. Each Debian 13 sandbox boots systemd as PID 1. Use `systemctl` for services and `journalctl` for their logs. Scripts that run too long or are interrupted by a message move to the background, where `agent job` shows them. The guest service `agent.service` runs `agent daemon` and connects to the host over the bridge. It is never restarted on its own: if the daemon exits, the instance powers off and the host starts a new generation. Software that depends on kernel modules or special devices may not work. See the [gVisor validation notes](docs/implementation/gvisor-systrap.md) for what has been tested.
 
 ## Quick start
 
@@ -99,7 +99,7 @@ sudo scripts/build-rootfs.sh    # Debian 13 base system → /var/lib/agent-os/im
 
 Then add at least one `[[model_connections]]` entry. The [runtime notes](docs/implementation/runtime.md) have the details.
 
-**Upgrading from the previous prototype?** Stop instances and back up their workspaces, system directories and database first. Rebuild the tools and Debian image, then rebuild each instance’s system. Only the workspace and host records survive a system rebuild. Migrate persistent services to systemd and review existing prompts and boot scripts.
+**Upgrading from the previous prototype?** Stop instances and back up their workspaces, system directories and database first. Rebuild the tools and Debian image, then rebuild each instance’s system. Only the workspace and host records survive a system rebuild. Workspace boot scripts no longer run, so move anything they started into systemd units or have the agent restore it after `system.booted`, and review existing custom prompts.
 
 ## Configuration
 

@@ -65,7 +65,6 @@ impl PatchReq {
 pub struct OpReq {
     pub kind: String,
     pub force: Option<bool>,
-    pub skip_boot_script: Option<bool>,
 }
 
 pub fn store_err(e: StoreError) -> ApiError {
@@ -528,15 +527,8 @@ impl Control {
                 "force 只用于停止类操作",
             ));
         }
-        if req.skip_boot_script.is_some() && req.kind != "reset" {
-            return Err(ApiError::bad_request(
-                "invalid_field",
-                "skip_boot_script 只用于重建系统",
-            ));
-        }
         let params = json!({
             "force": req.force.unwrap_or(false),
-            "skip_boot_script": req.skip_boot_script.unwrap_or(false),
         });
         let (op, created) = self
             .life

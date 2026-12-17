@@ -46,7 +46,7 @@ pub const ADMIN_HELP: &str = "agent admin：管理其他实例（17）
   prompt set ID --rev N < FILE
   prompt preview ID                       下一次请求的系统提示词与记忆快照
   start ID | stop ID | restart ID [--force] [--wait]
-  reset ID --confirm ID [--skip-boot] [--force] [--wait]
+  reset ID --confirm ID [--force] [--wait]
   archive ID --confirm ID [--force] [--wait]
   operation OP | operation --key KEY      操作进度和结果
   history ID [--after N | --last N]       会话记录，含该实例发出的回复和消息
@@ -78,7 +78,6 @@ const SWITCHES: &[&str] = &[
     "--start",
     "--force",
     "--wait",
-    "--skip-boot",
     "--create",
     "--prompt-stdin",
 ];
@@ -846,7 +845,7 @@ async fn wait_op(ctl: &Control, id: &str) -> Value {
 
 async fn operate(ctl: &Control, actor: &Actor, a: &Args, kind: &str, id: &str) -> R {
     match kind {
-        "reset" => a.only(&["--confirm", "--skip-boot", "--force", "--wait"])?,
+        "reset" => a.only(&["--confirm", "--force", "--wait"])?,
         "archive" => a.only(&["--confirm", "--force", "--wait"])?,
         "start" => a.only(&["--wait"])?,
         _ => a.only(&["--force", "--wait"])?,
@@ -860,7 +859,6 @@ async fn operate(ctl: &Control, actor: &Actor, a: &Args, kind: &str, id: &str) -
     let req = OpReq {
         kind: kind.to_string(),
         force: a.has("--force").then_some(true),
-        skip_boot_script: (kind == "reset" && a.has("--skip-boot")).then_some(true),
     };
     let (op, _) = api(ctl.operate(actor, id, req, key))?;
     let mut v = serde_json::to_value(&op).unwrap_or_default();

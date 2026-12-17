@@ -32,7 +32,6 @@ pub struct OciParams<'a> {
     pub system: &'a Path,
     pub workspace: &'a Path,
     pub tools_dir: &'a Path,
-    pub skip_boot_script: bool,
     pub cpu: f64,
     pub memory_mb: u64,
     pub pids: u64,
@@ -67,7 +66,6 @@ pub fn config(p: &OciParams<'_>) -> Value {
                 "container=agent-os",
                 format!("AGENT_OS_INSTANCE={}", p.instance),
                 format!("AGENT_OS_EPOCH={}", p.epoch),
-                if p.skip_boot_script { "AGENT_OS_BOOT=--skip-boot-script" } else { "AGENT_OS_BOOT=" },
                 "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
                 "HOME=/root",
                 "LANG=C.UTF-8",
@@ -138,7 +136,6 @@ mod tests {
             system: Path::new("/d/instances/i1/system"),
             workspace: Path::new("/d/workspaces/w"),
             tools_dir: Path::new("/opt/agent-os"),
-            skip_boot_script: true,
             cpu: 1.5,
             memory_mb: 512,
             pids: 256,
@@ -150,7 +147,6 @@ mod tests {
             "container=agent-os",
             "AGENT_OS_INSTANCE=i1",
             "AGENT_OS_EPOCH=3",
-            "AGENT_OS_BOOT=--skip-boot-script",
         ] {
             assert!(env.contains(&json!(expected)));
         }

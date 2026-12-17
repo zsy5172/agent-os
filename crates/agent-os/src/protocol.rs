@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// 本实现支持的协议版本范围。
-pub const VERSION_MIN: u32 = 2;
-pub const VERSION_MAX: u32 = 2;
+pub const VERSION_MIN: u32 = 3;
+pub const VERSION_MAX: u32 = 3;
 /// 帧总长度上限（不含长度字段本身）。
 pub const MAX_FRAME: usize = 1 << 20;
 /// 输出块的最大字节数。
@@ -35,29 +35,12 @@ impl Stream {
     }
 }
 
-/// 启动脚本的状态，握手时带回。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum BootState {
-    None,
-    Skipped,
-    Running {
-        job: String,
-    },
-    Exited {
-        job: String,
-        exit: Option<i32>,
-        signal: Option<String>,
-    },
-}
-
 /// daemon 报告的作业状态。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobInfo {
     pub job: String,
-    pub kind: String,
     pub command: String,
-    /// `running`、`exited`（顶层已退出、输出可能仍在继续）、`done`。
+    /// `running` 或 `exited`（顶层 Bash 已退出，作业结束）。
     pub state: String,
     pub exit: Option<i32>,
     pub signal: Option<String>,
@@ -79,8 +62,6 @@ pub enum Msg {
     HelloOk {
         version: u32,
         epoch: i64,
-        boot: BootState,
-        active: Vec<String>,
     },
     HelloErr {
         reason: String,
@@ -119,12 +100,6 @@ pub enum Msg {
 
     // ---- 作业事件（daemon → 宿主，有序，直到确认） ----
     // `n` 是作业内的事件序号，从 1 递增；`ack` 按它累计确认。
-    JobStarted {
-        job: String,
-        n: u64,
-        kind: String,
-        command: String,
-    },
     /// 负载为输出数据。
     Output {
         job: String,
@@ -146,11 +121,9 @@ pub enum Msg {
         cursor: u64,
         /// 脚本未通过 `bash -n`，没有执行。
         syntax: bool,
-    },
-    JobEnd {
-        job: String,
-        n: u64,
-        final_block: u64,
+        /// 补读后仍有进程持有输出管道。之后的输出只排空，不保存（01）。
+        #[serde(default)]
+        late: bool,
     },
     /// 宿主已在一个事务中提交该作业序号不大于 `n` 的事件。
     Ack {
@@ -178,7 +151,6 @@ pub enum Msg {
     Cli {
         args: Vec<String>,
         job: Option<String>,
-        cwd: Option<String>,
     },
     /// 负载为 stdout。
     CliOut {
@@ -202,12 +174,7 @@ impl Msg {
     pub fn is_control(&self) -> bool {
         !matches!(
             self,
-            Msg::Dispatch { .. }
-                | Msg::JobStarted { .. }
-                | Msg::Output { .. }
-                | Msg::Gap { .. }
-                | Msg::TopExit { .. }
-                | Msg::JobEnd { .. }
+            Msg::Dispatch { .. } | Msg::Output { .. } | Msg::Gap { .. } | Msg::TopExit { .. }
         )
     }
 }
@@ -326,7 +293,7 @@ mod tests {
 
     #[test]
     fn negotiation() {
-        assert_eq!(negotiate(1, 5), Some(2));
-        assert_eq!(negotiate(1, 1), None);
+        assert_eq!(negotiate(1, 5), Some(3));
+        assert_eq!(negotiate(1, 2), None);
     }
 }

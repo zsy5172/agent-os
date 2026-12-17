@@ -32,7 +32,7 @@ flowchart TD
 | 启动 | 记录启动意图，用 [OCI 模板](https://gvisor.dev/docs/user_guide/quick_start/oci/) 指定 `/sbin/init`，执行 `runsc run --detach --bundle <绝对路径> <ID>` |
 | 核对 | 用 `runsc state <ID>` 比对运行状态、完整 ID、bundle 路径和本地记录。查询失败时暂停该实例，不另开写入者 |
 | 连接 | 宿主启动 `runsc exec <ID> /opt/agent-os/bin/agent bridge`，以非 TTY 标准流和 daemon 双向通信，握手成功后才派发 |
-| 停止 | 先记录停机意图并停止派发，再用 `runsc kill` 向 PID 1 发送 SIGRTMIN+4，由 systemd 关机。超时后用 `runsc kill <ID> KILL` 强制停止。确认退出后清理沙箱 |
+| 停止 | 先记录停机意图并停止派发，再用 `runsc exec <ID> /usr/bin/systemctl --no-block poweroff` 请求 systemd 关机。`runsc kill` 不接受 SIGRTMIN+4 这类实时信号，所以不用信号。超时后用 `runsc kill <ID> KILL` 强制停止。确认退出后清理沙箱 |
 
 宿主使用私有 `--root`、`--platform=systrap` 和 `--in-sandbox-cgroup=v2`，以参数数组调用 runsc。模型正文不进入宿主 Shell。
 

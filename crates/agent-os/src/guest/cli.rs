@@ -16,9 +16,7 @@ pub const HELP: &str = "agent：本机与 Agent OS 宿主之间的接口
   agent wait                    本次脚本结束后等待新事件
   agent inbox                   最近的来信
   agent history --after N       序号大于 N 的会话记录
-  agent job start -- PROGRAM ARG...
-                                启动一次性后台作业。常驻服务用 systemctl 管理
-  agent job list                当前 daemon 的作业
+  agent job list                本次开机的作业：转到后台的脚本
   agent job read ID [--after N] 作业输出，N 为输出块序号
   agent job cancel ID           停止作业
   agent schedule add --at TIME --message TEXT
@@ -132,12 +130,9 @@ pub fn main(args: Vec<String>) -> i32 {
     };
     let path = super::run_dir().join("cli.sock");
     let job = std::env::var("AGENT_JOB").ok();
-    let cwd = std::env::current_dir()
-        .ok()
-        .map(|p| p.display().to_string());
     let res = rt.block_on(async move {
         let mut s = UnixStream::connect(&path).await?;
-        write_frame(&mut s, &Frame::with(Msg::Cli { args, job, cwd }, stdin)).await?;
+        write_frame(&mut s, &Frame::with(Msg::Cli { args, job }, stdin)).await?;
         read_frame(&mut s).await
     });
     match res {

@@ -128,14 +128,22 @@ pub fn render(row: &TimelineRow) -> String {
                 "started" => out.push_str(&format!("[job {job} started]\n")),
                 "cancelled" => out.push_str(&format!("[job {job} cancelled by admin]\n")),
                 "done" => {
+                    let late = if p.get("late").and_then(Value::as_bool) == Some(true) {
+                        ", later output not saved"
+                    } else {
+                        ""
+                    };
                     if let Some(code) = p.get("exit").and_then(Value::as_i64) {
-                        out.push_str(&format!("[job {job} done, exit {code}]\n"));
+                        out.push_str(&format!("[job {job} done, exit {code}{late}]\n"));
                     } else if p["signal"] == "unknown" {
                         out.push_str(&format!("[job {job} result unknown]\n"));
                     } else if let Some(sig) = p.get("signal").and_then(Value::as_str) {
-                        out.push_str(&format!("[job {job} done, killed by {}]\n", escape(sig)));
+                        out.push_str(&format!(
+                            "[job {job} done, killed by {}{late}]\n",
+                            escape(sig)
+                        ));
                     } else {
-                        out.push_str(&format!("[job {job} done]\n"));
+                        out.push_str(&format!("[job {job} done{late}]\n"));
                     }
                 }
                 other => out.push_str(&format!("[job {job} {}]\n", escape(other))),
@@ -148,9 +156,6 @@ pub fn render(row: &TimelineRow) -> String {
                     "[system booted: epoch {epoch}, reason {}",
                     escape(str_of(p, "reason"))
                 ));
-                if p.get("skip_boot_script").and_then(Value::as_bool) == Some(true) {
-                    out.push_str(", boot script skipped");
-                }
                 out.push_str("]\n");
             }
             "memory.changed" => {

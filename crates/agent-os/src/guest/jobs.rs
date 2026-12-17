@@ -1,7 +1,8 @@
-//! 作业表：进程组、输出块、未确认事件的暂存与重发。
+//! 作业表：宿主派发的脚本、进程组、输出块、未确认事件的暂存与重发。
 //!
 //! 所有状态在一把短锁里。读输出、等子进程退出都是单独的任务，
-//! 拿到结果后加锁更新状态，再唤醒发送任务。
+//! 拿到结果后加锁更新状态，再唤醒发送任务。顶层 Bash 退出即作业结束，
+//! 之后仍持有管道的后台进程的输出只排空，不保存（01）。
 
 use std::collections::{BTreeMap, VecDeque};
 use std::os::fd::OwnedFd;
@@ -35,7 +36,7 @@ impl Exit {
         self.signal.map(super::signal_name)
     }
 }
-use crate::protocol::{BootState, CHUNK, Frame, JobInfo, Msg, Stream};
+use crate::protocol::{CHUNK, Frame, JobInfo, Msg, Stream};
 
 /// 未确认输出的总上限。
 pub const SPOOL_LIMIT: usize = 16 << 20;
@@ -45,34 +46,13 @@ pub const UNACKED_LIMIT: usize = 1024;
 const DRAIN: Duration = Duration::from_millis(50);
 /// 取消与停止时 `SIGTERM` 到 `SIGKILL` 的间隔。
 pub const KILL_GRACE: Duration = Duration::from_secs(5);
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
-    /// 宿主派发的脚本。
-    Script,
-    /// `agent job start`。
-    Command,
-    /// 启动脚本。
-    Boot,
-}
-
-impl Kind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Kind::Script => "script",
-            Kind::Command => "command",
-            Kind::Boot => "boot",
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     /// 进程在运行（或正在做语法检查）。
     Running,
-    /// 顶层已退出，管道可能仍有写端。
+    /// 顶层 Bash 已退出，作业结束。管道可能仍有写端，只排空。
     Exited,
-    /// 所有写端已关闭。
-    Done,
 }
 
 impl Phase {
@@ -80,7 +60,6 @@ impl Phase {
         match self {
             Phase::Running => "running",
             Phase::Exited => "exited",
-            Phase::Done => "done",
         }
     }
 }
@@ -96,10 +75,11 @@ struct Event {
 
 pub struct Job {
     pub id: String,
-    pub kind: Kind,
     pub command: String,
-    digest: Option<[u8; 32]>,
+    digest: [u8; 32],
     phase: Phase,
+    /// 进程组号。顶层退出且两条管道都关闭后清空，之后不再向这个号发信号：
+    /// 组已经没有可见的成员，号可能被复用。
     pgid: Option<i32>,
     exit: Option<Exit>,
     /// 当前打开的输出管道数。
@@ -114,7 +94,6 @@ impl Job {
     fn info(&self) -> JobInfo {
         JobInfo {
             job: self.id.clone(),
-            kind: self.kind.as_str().into(),
             command: self.command.clone(),
             state: self.phase.as_str().into(),
             exit: self.exit.and_then(|e| e.code),
@@ -124,7 +103,7 @@ impl Job {
     }
 
     fn terminal_unacked(&self) -> bool {
-        matches!(self.phase, Phase::Exited | Phase::Done) && !self.events.is_empty()
+        self.phase == Phase::Exited && !self.events.is_empty()
     }
 }
 
@@ -140,8 +119,6 @@ pub struct Env {
 
 pub struct State {
     pub jobs: BTreeMap<String, Job>,
-    pub epoch: i64,
-    pub boot: BootState,
     spool: usize,
     order: u64,
     /// 本连接待发送的数据事件：(作业, 事件序号)。
@@ -157,24 +134,11 @@ pub struct Jobs {
     pub env: Arc<Env>,
 }
 
-impl State {
-    // 未确认的终态也属于可恢复作业，握手后仍须重发。
-    pub fn active(&self) -> Vec<String> {
-        self.jobs
-            .values()
-            .filter(|j| j.phase == Phase::Running || j.terminal_unacked())
-            .map(|j| j.id.clone())
-            .collect()
-    }
-}
-
 impl Jobs {
-    pub fn new(epoch: i64, env: Env) -> Self {
+    pub fn new(env: Env) -> Self {
         Self {
             st: Arc::new(Mutex::new(State {
                 jobs: BTreeMap::new(),
-                epoch,
-                boot: BootState::None,
                 spool: 0,
                 order: 0,
                 queue: VecDeque::new(),
@@ -348,20 +312,26 @@ impl Jobs {
 
     // ---- 作业 ----
 
-    fn insert(
-        &self,
-        st: &mut State,
-        id: &str,
-        kind: Kind,
-        command: String,
-        digest: Option<[u8; 32]>,
-    ) {
+    /// 宿主派发的脚本。同一作业号、同一内容返回已知状态，内容不同报冲突。
+    /// 一代只有一个 daemon，作业记录在本代内不删除，所以宿主可以按原作业号补发
+    /// daemon 不认识的脚本。返回 `Err` 为不接收的原因。
+    pub fn dispatch(&self, id: &str, script: Vec<u8>) -> Result<JobInfo, String> {
+        let digest: [u8; 32] = Sha256::digest(&script).into();
+        let mut st = self.lock();
+        if let Some(j) = st.jobs.get(id) {
+            if j.digest == digest {
+                return Ok(j.info());
+            }
+            return Err("conflict".into());
+        }
+        if Self::unacked_terminal(&st) >= UNACKED_LIMIT {
+            return Err("busy".into());
+        }
         st.jobs.insert(
             id.to_string(),
             Job {
                 id: id.to_string(),
-                kind,
-                command,
+                command: first_line(&script),
                 digest,
                 phase: Phase::Running,
                 pgid: None,
@@ -373,84 +343,12 @@ impl Jobs {
                 events: VecDeque::new(),
             },
         );
-    }
-
-    /// 宿主派发的脚本。返回 `Err` 为不接收的原因。
-    pub fn dispatch(&self, id: &str, script: Vec<u8>) -> Result<JobInfo, String> {
-        let digest: [u8; 32] = Sha256::digest(&script).into();
-        let mut st = self.lock();
-        if let Some(j) = st.jobs.get(id) {
-            if j.digest == Some(digest) {
-                return Ok(j.info());
-            }
-            return Err("conflict".into());
-        }
-        if Self::unacked_terminal(&st) >= UNACKED_LIMIT {
-            return Err("busy".into());
-        }
-        let command = first_line(&script);
-        self.insert(&mut st, id, Kind::Script, command, Some(digest));
         let info = st.jobs[id].info();
         drop(st);
         let this = self.clone();
         let id = id.to_string();
         tokio::spawn(async move { this.run_script(id, script).await });
         Ok(info)
-    }
-
-    /// `agent job start`。
-    pub fn start_command(&self, argv: Vec<String>, cwd: Option<PathBuf>) -> Result<String, String> {
-        let mut st = self.lock();
-        if Self::unacked_terminal(&st) >= UNACKED_LIMIT {
-            return Err("未确认的作业终态过多，暂不能创建作业".into());
-        }
-        // daemon 单独重启不改变 epoch。CLI 作业 ID 不依赖内存计数器。
-        let id = crate::util::random_id(&format!("c{}.", st.epoch));
-        let command = shell_words(&argv);
-        self.insert(&mut st, &id, Kind::Command, command.clone(), None);
-        self.push(
-            &mut st,
-            &id,
-            |n| Msg::JobStarted {
-                job: id.clone(),
-                n,
-                kind: Kind::Command.as_str().into(),
-                command,
-            },
-            Vec::new(),
-        );
-        drop(st);
-        let cwd = cwd.unwrap_or_else(|| self.env.workspace.clone());
-        if let Err(e) = self.start_run(&id, argv, cwd, None) {
-            self.fail_before_run(&id, format!("无法启动：{e}\n"));
-            return Err(format!("无法启动：{e}"));
-        }
-        Ok(id)
-    }
-
-    /// 启动脚本 `b<代次>`。
-    pub fn start_boot(&self, program: &Path) {
-        let mut st = self.lock();
-        let id = format!("b{}", st.epoch);
-        let command = program.display().to_string();
-        self.insert(&mut st, &id, Kind::Boot, command.clone(), None);
-        self.push(
-            &mut st,
-            &id,
-            |n| Msg::JobStarted {
-                job: id.clone(),
-                n,
-                kind: Kind::Boot.as_str().into(),
-                command,
-            },
-            Vec::new(),
-        );
-        st.boot = BootState::Running { job: id.clone() };
-        drop(st);
-        let ws = self.env.workspace.clone();
-        if let Err(e) = self.start_run(&id, vec![program.display().to_string()], ws, None) {
-            self.fail_before_run(&id, format!("启动脚本无法运行：{e}\n"));
-        }
     }
 
     async fn run_script(&self, id: String, script: Vec<u8>) {
@@ -503,8 +401,7 @@ impl Jobs {
             "--norc".into(),
             "/dev/fd/3".into(),
         ];
-        let ws = self.env.workspace.clone();
-        if let Err(e) = self.start_run(&id, argv, ws, Some(&path)) {
+        if let Err(e) = self.start_run(&id, argv, &path) {
             self.fail_before_run(&id, format!("agent daemon: 无法运行 Bash：{e}\n"));
         }
     }
@@ -534,14 +431,14 @@ impl Jobs {
     }
 
     /// 启动一次运行：进程组首进程，stdin 接空设备，两条输出管道。
-    fn start_run(
-        &self,
-        id: &str,
-        argv: Vec<String>,
-        cwd: PathBuf,
-        fd3: Option<&Path>,
-    ) -> std::io::Result<()> {
-        let mut child = spawn(&argv, &cwd, &self.env.vars, Some(id), fd3)?;
+    fn start_run(&self, id: &str, argv: Vec<String>, fd3: &Path) -> std::io::Result<()> {
+        let mut child = spawn(
+            &argv,
+            &self.env.workspace,
+            &self.env.vars,
+            Some(id),
+            Some(fd3),
+        )?;
         let pid = child.id().expect("just spawned") as i32;
         {
             let mut st = self.lock();
@@ -549,7 +446,8 @@ impl Jobs {
             j.pgid = Some(pid);
             j.open = 2;
         }
-        // 顶层进程退出与两条管道 EOF 分开处理，后台后代由 systemd 收养。
+        // 顶层进程退出与两条管道 EOF 分开处理，后台后代由 systemd 收养。顶层退出后
+        // 读任务继续排空管道，后台程序不会因写入失败而退出。
         tokio::spawn(
             self.clone()
                 .pump(id.into(), child.stdout.take().unwrap(), Stream::Stdout),
@@ -584,8 +482,9 @@ impl Jobs {
         self.stream_closed(&id);
     }
 
+    /// 记录一段输出。顶层退出后的输出不保存。
     fn output(&self, st: &mut State, id: &str, stream: Stream, data: Vec<u8>) {
-        if data.is_empty() {
+        if data.is_empty() || st.jobs.get(id).is_none_or(|j| j.phase != Phase::Running) {
             return;
         }
         for chunk in data.chunks(CHUNK) {
@@ -615,7 +514,7 @@ impl Jobs {
         };
         j.open = j.open.saturating_sub(1);
         if j.open == 0 && j.phase == Phase::Exited {
-            self.end(&mut st, id);
+            j.pgid = None;
         }
     }
 
@@ -633,33 +532,27 @@ impl Jobs {
             return;
         };
         j.exit = Some(exit);
-        j.pgid = None;
         self.top_exit(&mut st, &id, false);
     }
 
-    /// 顶层退出：以当时最后一块的序号作为观察游标。
+    /// 顶层退出：以当时最后一块的序号作为观察游标，作业到此结束。
     fn top_exit(&self, st: &mut State, id: &str, syntax: bool) {
         let Some(j) = st.jobs.get_mut(id) else {
             return;
         };
-        if matches!(j.phase, Phase::Exited | Phase::Done) {
+        if j.phase == Phase::Exited {
             return;
         }
         j.phase = Phase::Exited;
-        j.pgid = None;
+        let late = j.open > 0;
+        if !late {
+            j.pgid = None;
+        }
         let cursor = j.next_block - 1;
         let exit = j.exit.unwrap_or(Exit {
             code: None,
             signal: None,
         });
-        let open = j.open;
-        if j.kind == Kind::Boot {
-            st.boot = BootState::Exited {
-                job: id.to_string(),
-                exit: exit.code,
-                signal: exit.signal_name(),
-            };
-        }
         self.push(
             st,
             id,
@@ -670,52 +563,23 @@ impl Jobs {
                 signal: exit.signal_name(),
                 cursor,
                 syntax,
+                late,
             },
             Vec::new(),
         );
-        if open == 0 {
-            self.end(st, id);
-        }
         let _ = std::fs::remove_file(self.env.scripts.join(id));
     }
 
-    fn end(&self, st: &mut State, id: &str) {
-        let Some(j) = st.jobs.get_mut(id) else {
-            return;
-        };
-        if j.phase == Phase::Done {
-            return;
-        }
-        j.phase = Phase::Done;
-        let final_block = j.next_block - 1;
-        self.push(
-            st,
-            id,
-            |n| Msg::JobEnd {
-                job: id.to_string(),
-                n,
-                final_block,
-            },
-            Vec::new(),
-        );
-    }
-
-    /// 取消一次性作业。不要向已经结束的进程组补发信号。
+    /// 取消作业：向进程组发 `SIGTERM`，宽限期后组内仍有进程就发 `SIGKILL`。
+    /// 顶层 Bash 先退出不影响补发：忽略 TERM 的后台子进程同样被杀掉。
     pub fn cancel(&self, id: &str) -> Option<JobInfo> {
         let st = self.lock();
         let j = st.jobs.get(id)?;
         if let Some(pg) = j.pgid {
             kill_group(pg, rustix::process::Signal::TERM);
-            let jobs = self.clone();
-            let id = id.to_owned();
             tokio::spawn(async move {
                 tokio::time::sleep(KILL_GRACE).await;
-                if jobs
-                    .lock()
-                    .jobs
-                    .get(&id)
-                    .is_some_and(|j| j.pgid == Some(pg))
-                {
+                if group_alive(pg) {
                     kill_group(pg, rustix::process::Signal::KILL);
                 }
             });
@@ -744,6 +608,12 @@ fn kill_group(pg: i32, sig: rustix::process::Signal) {
     if let Some(pid) = rustix::process::Pid::from_raw(pg) {
         let _ = rustix::process::kill_process_group(pid, sig);
     }
+}
+
+/// 进程组里是否还有进程（`kill(-pg, 0)`）。
+fn group_alive(pg: i32) -> bool {
+    rustix::process::Pid::from_raw(pg)
+        .is_some_and(|pid| rustix::process::test_kill_process_group(pid).is_ok())
 }
 
 /// fork/exec 一个进程：新会话、stdin 接空设备、两条管道、固定环境。`fd3` 以只读
@@ -813,33 +683,66 @@ fn first_line(script: &[u8]) -> String {
     out
 }
 
-/// argv 的可读形式：需要时加单引号。
-pub fn shell_words(argv: &[String]) -> String {
-    argv.iter()
-        .map(|a| {
-            if !a.is_empty()
-                && a.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "-_./=:,+@%".contains(c))
-            {
-                a.clone()
-            } else {
-                format!("'{}'", a.replace('\'', "'\\''"))
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn words() {
-        assert_eq!(
-            shell_words(&["echo".into(), "a b".into(), "it's".into()]),
-            "echo 'a b' 'it'\\''s'"
-        );
         assert_eq!(first_line(b"\n  # hi\nx\n"), "# hi");
+    }
+
+    fn alive(pid: i32) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => !stat
+                .rsplit(')')
+                .next()
+                .unwrap_or("")
+                .trim_start()
+                .starts_with('Z'),
+            Err(_) => false,
+        }
+    }
+
+    /// 03：顶层 Bash 先退出，组内忽略 TERM 的后台进程仍被宽限期后的 KILL 结束；
+    /// 它持有输出管道，所以 `top_exit` 带 `late`。
+    #[tokio::test]
+    async fn cancel_kills_group_after_top_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let scripts = dir.path().join("scripts");
+        std::fs::create_dir(&scripts).unwrap();
+        let jobs = Jobs::new(Env {
+            workspace: dir.path().to_path_buf(),
+            bash: "/bin/bash".into(),
+            scripts,
+            vars: vec![("PATH".into(), "/usr/bin:/bin".into())],
+        });
+        let script = b"(trap '' TERM; exec sleep 60) &\necho $! > child\nexit 3\n".to_vec();
+        jobs.dispatch("j1", script).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while jobs.info("j1").unwrap().state != "exited" {
+            assert!(Instant::now() < deadline, "top exit not seen");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(jobs.info("j1").unwrap().exit, Some(3));
+        let late = jobs.lock().jobs["j1"]
+            .events
+            .iter()
+            .any(|e| matches!(e.frame.msg, Msg::TopExit { late: true, .. }));
+        assert!(late);
+        let pid: i32 = std::fs::read_to_string(dir.path().join("child"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(alive(pid));
+        jobs.cancel("j1").unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(alive(pid), "TERM is ignored");
+        let deadline = Instant::now() + KILL_GRACE + Duration::from_secs(3);
+        while alive(pid) {
+            assert!(Instant::now() < deadline, "child survived cancel");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 }

@@ -19,7 +19,7 @@ status_reviewed: 2026-12-17
 | [03](../proposals/03-rust-runtime.md) | systemd 作为 PID 1，`agent daemon`、`agent bridge`、帧协议、断线暂存与续读 |
 | [04](../proposals/04-state-and-replay.md) | 生成记录、派发条件、输出确认、启动通知去重、上下文构造、压缩、请求失败处理、轮数上限 |
 | [05](../proposals/05-root-and-gateway.md) | 本机控制 socket 与 `SO_PEERCRED`、runsc 参数、实例网络与宿主访问边界 |
-| [06](../proposals/06-system-images.md) | 宿主检查、基础系统归档解包、三类目录、OCI 模板、启动脚本、CNI 联网、cgroup 限额 |
+| [06](../proposals/06-system-images.md) | 宿主检查、基础系统归档解包、三类目录、OCI 模板、CNI 联网、cgroup 限额 |
 | [14](../proposals/14-sandboxes.md) | 六种启动原因、`agent reset`、沙箱退出后恢复 |
 | [15](../proposals/15-memory.md) | 窗口开头的记忆快照、压缩前提醒、`memory.changed` 随下一批事件交付 |
 
@@ -32,7 +32,7 @@ crates/agent-os/
   src/bin/agent.rs            实例内程序 agent：daemon、bridge 与 CLI 的入口
   src/protocol.rs             宿主与 daemon 之间的帧和消息
   src/guest/                  实例内的实现
-    daemon.rs                 agent.service 的主进程，负责本机 socket、派发与启动脚本
+    daemon.rs                 agent.service 的主进程，负责本机 socket 与派发
     jobs.rs                   脚本检查与执行、进程组、输出块和暂存
     bridge.rs                 agent bridge：标准流与 bridge socket 之间转发字节
     cli.rs                    agent 的用户命令
@@ -72,20 +72,18 @@ u32 总长度（大端，不含自身） | u32 头长度 | 头：JSON | 负载�
 
 - 总长度上限 1 MiB（自定）。超长或无法解析的帧视为协议错误，关闭连接，不跳过。
 - 头是带 `t` 字段的 JSON 对象，`t` 是消息类型。请求带 `req`，作业相关消息带 `job`。脚本原文和输出数据放在负载里，不经 JSON 转义。
-- 当前协议为 v2。旧原型的 v1 工具和基础镜像不能混用。升级前停用旧实例，备份系统、工作区和数据库，再构建新工具和镜像并重建实例系统。已有自定义提示词和启动脚本需要手动迁移常驻服务。
+- 当前协议为 v3，宿主与 daemon 只接受同一版本，旧工具和基础镜像不能混用。升级前停用旧实例，备份系统、工作区和数据库，再构建新工具和镜像并重建实例系统。工作区启动脚本不再运行，它启动的程序需要改为 systemd unit，或由 Agent 收到 `system.booted` 后自行恢复。
 
 | 方向 | 消息 | 用途 |
 | --- | --- | --- |
 | 宿主 → daemon | `hello` | 实例 ID、代次、完整 runsc ID、连接编号、协议范围 |
-| daemon → 宿主 | `hello_ok`、`hello_err` | 协议版本、实例代次、启动脚本状态、存活或终态尚未确认的作业 ID |
+| daemon → 宿主 | `hello_ok`、`hello_err` | 协议版本、实例代次 |
 | 宿主 → daemon | `dispatch` | 作业 ID、代次、决策代号，负载为脚本原文 |
 | daemon → 宿主 | `dispatched` | 已接收或已知作业的当前状态，内容不同时报冲突 |
-| daemon → 宿主 | `job_started` | 本机 CLI 或启动脚本创建的作业 |
 | daemon → 宿主 | `output` | 作业 ID、块序号、流，负载为数据 |
 | daemon → 宿主 | `gap` | 暂存满时丢弃的块区间 |
-| daemon → 宿主 | `top_exit` | 顶层进程退出：退出码或信号、观察游标 |
-| daemon → 宿主 | `job_end` | 所有写端关闭，最终块序号 |
-| 宿主 → daemon | `ack` | 某作业已提交到某块序号；或已提交顶层退出、流结束 |
+| daemon → 宿主 | `top_exit` | 顶层进程退出：退出码或信号、观察游标，是否仍有进程持有输出 |
+| 宿主 → daemon | `ack` | 某作业已提交到某块序号；或已提交顶层退出 |
 | 宿主 → daemon | `cancel`、`query` | 取消作业、查询作业状态 |
 | daemon → 宿主 | `call` | 实例内 CLI 需要宿主处理的命令 |
 | 宿主 → daemon | `result` | `call` 的结果 |
@@ -93,11 +91,11 @@ u32 总长度（大端，不含自身） | u32 头长度 | 头：JSON | 负载�
 
 ### 队列与优先级
 
-两端各有一个写任务，从两个有界队列取帧：控制队列（握手、确认、取消、心跳、CLI 调用与结果、退出与结束）和数据队列（脚本、输出、缺失区间）。写任务优先取控制帧，每发送一个数据帧就重新检查控制队列。输出按最多 64 KiB 切块，所以控制帧最多等一个数据块。读任务只解析和分发，处理函数要么很快，要么交给单独的任务。控制队列满或底层写入 30 秒无进展时关闭连接，按[重连](#重连与恢复)处理（自定的时间）。
+两端各有一个写任务，从两个有界队列取帧：控制队列（握手、确认、取消、心跳、CLI 调用与结果）和数据队列（脚本、输出、缺失区间、顶层退出）。写任务优先取控制帧，每发送一个数据帧就重新检查控制队列。输出按最多 64 KiB 切块，所以控制帧最多等一个数据块。读任务只解析和分发，处理函数要么很快，要么交给单独的任务。控制队列满或底层写入 30 秒无进展时关闭连接，按[重连](#重连与恢复)处理（自定的时间）。
 
 ## 实例内：agent
 
-systemd 作为 PID 1 启动 [agent.service](../../scripts/agent.service)。`agent daemon` 运行一次性作业。`agent bridge` 由宿主经 `runsc exec` 启动，其他子命令是 CLI。
+systemd 作为 PID 1 启动 [agent.service](../../scripts/agent.service)。这个 unit 不自动重启，带 `SuccessAction=poweroff` 和 `FailureAction=poweroff`：daemon 无论怎样退出，实例都会关机，宿主看到沙箱停止，按 `init_crash` 开始新一代。所以每一代只有一个 daemon，作业号和暂存都不必跨 daemon 延续。`agent daemon` 运行宿主派发的脚本。`agent bridge` 由宿主经 `runsc exec` 启动，其他子命令是 CLI。
 
 ### daemon
 
@@ -114,21 +112,17 @@ systemd 作为 PID 1 启动 [agent.service](../../scripts/agent.service)。`agen
 2. 检查：`/opt/agent-os/bin/bash --noprofile --norc -n /dev/fd/3`。非零时只返回检查的输出和退出码，不执行。
 3. 执行：同一路径去掉 `-n`。工作目录 `/workspace`，环境只有固定的几项：`PATH`、`HOME=/root`、`LANG=C.UTF-8`、`TERM=dumb`、`USER=root`、`AGENT_JOB=<作业 ID>`。不继承 daemon 的环境，因此没有 `BASH_ENV` 和导出的函数。stdin 接 `/dev/null`。进程以 `setsid` 成为新的会话和进程组首进程。
 4. stdout 和 stderr 各一条管道。daemon 持续读取，按到达顺序编块，两条流共用递增的块序号。
-5. 顶层 Bash 退出时（`waitpid` 收到），对两条管道做最多 50 毫秒的非阻塞补读（自定），以最后一块的序号作为观察游标，发送 `top_exit`。继续读取，直到两条管道都到 EOF，发送 `job_end`。后台子进程的退出不影响顶层退出码。
+5. 顶层 Bash 退出时（`waitpid` 收到），对两条管道做最多 50 毫秒的非阻塞补读（自定），以最后一块的序号作为观察游标，发送 `top_exit`。补读后仍有后台进程持有管道时，`top_exit` 带 `late`，宿主在观察或完成记录里注明“之后的输出不保存”；daemon 继续读到 EOF，只排空不保存，以免写端阻塞。后台子进程的退出不影响顶层退出码。
 
 `AGENT_JOB` 让 CLI 知道自己由哪一个作业调用，`agent wait` 用它把等待意向关联到当前脚本。本机 root 可以伪造这个变量，影响只在本实例内。
 
 ### 作业与输出暂存
 
-- **作业号**。宿主脚本用实例内递增的 `j<N>`，本机 CLI 用 `c<代次>.<随机串>`，启动脚本用 `b<代次>`。同代重启 daemon 不复用本机作业号。
-- **派发**。同一 daemon 识别同号脚本并校验内容。宿主恢复不重发脚本。握手时核对这一代的未结作业，daemon 不再持有的记为中断（`signal=unknown`），保留已落盘输出并结算前台观察。
+- **作业号**。只由宿主分配，实例内递增的 `j<N>`。daemon 不自己创建作业。
+- **派发**。daemon 识别同号脚本并校验内容摘要：相同就返回当前状态，不同报冲突，因此重复派发只执行一次。重连握手后，宿主逐个查询本代仍在运行的作业：daemon 认识的继续续读；不认识且脚本仍在派发中的，说明从未收到，用原作业号和原决策代号补发；不认识又无从补发的，记为结果未知（`signal=unknown`）。断线期间新生成的脚本派发失败后保持派发中，同样在重连时补发。
 - **暂存**。未确认的输出块保存在 daemon 内存中（daemon 位于 `/run` 所在的 tmpfs 之外，内存同样受实例的内存上限约束），总上限 16 MiB（自定）。超出时丢弃最早的未确认块，记录缺失区间。退出状态、观察游标和流结束单独保留，直到宿主确认。未确认的作业终态超过 1024 个时拒绝新作业（自定），已有进程的输出照常排空。
 - **确认**。宿主在同一事务中写入块或缺失区间并推进游标，提交后发送 `ack`，daemon 释放这些块。写入失败时不确认，并立即断开这条连接、按重连退避重建：确认按作业累计，如果继续确认同一作业后面的事件，daemon 会连同没写进去的那条一起释放。新连接握手后，daemon 按作业重发所有未确认的块、区间和终态，宿主按 `(实例, 作业, 块序号)` 去重；重复事件写入是幂等的，确认已经持久化后再次确认。
-- **取消**。向进程组发 `SIGTERM`，5 秒后 `SIGKILL`。重复取消返回当前状态。
-
-### 启动脚本
-
-每代首次启动在 `/run/agent-os` 原子创建 `boot.claimed`。如果没有指定跳过且 `/workspace/.agent/boot` 可执行，就以作业 `b<代次>` 运行。先占位后执行，服务重启不重复触发。遇到崩溃时可能无法确认脚本是否执行完毕。
+- **取消**。向进程组发 `SIGTERM`，5 秒后组内仍有进程就发 `SIGKILL`，即使顶层进程已经先退出。进程组在顶层退出且两条管道都关闭后才放弃。重复取消返回当前状态。
 
 ### bridge
 
@@ -141,8 +135,7 @@ CLI 连接 `/run/agent-os/cli.sock`，发送一帧请求，读取一帧结果，
 | 命令 | 处理 |
 | --- | --- |
 | `agent help`、`agent version` | 本地。`version` 显示 CLI 版本和支持的协议范围 |
-| `agent job start -- PROGRAM ARG...` | 本机按 argv 启动一次性作业，返回作业号。长期服务用 systemd 管理 |
-| `agent job list` | 本地，列出本代作业 |
+| `agent job list` | 本地，列出本次开机的作业：转到后台的脚本 |
 | `agent job read ID [--after N]` | 宿主已确认的块从宿主补读，未确认的块从暂存读取，按序号合并。断线时只显示暂存部分，并注明暂不可读的范围 |
 | `agent job cancel ID` | 本地 |
 | `agent reply/progress/ask --to ID` | 宿主。从 stdin 读正文，返回 `[queued r9]` 或 `[delivered r9]` |
@@ -180,7 +173,7 @@ CLI 连接 `/run/agent-os/cli.sock`，发送一帧请求，读取一帧结果，
 
 宿主按固定模板生成 `config.json`，管理页的任何输入都不能直接进入其中。
 
-- 进程为 `/sbin/init`，环境变量 `container=agent-os`。unit 接收实例 ID、代次和可选的跳过启动脚本标记，启动工具目录中的 `agent daemon`。
+- 进程为 `/sbin/init`，环境变量 `container=agent-os`、`AGENT_OS_INSTANCE`、`AGENT_OS_EPOCH`。unit 接收实例 ID 和代次，启动工具目录中的 `agent daemon`。
 - 能力集：Docker 默认的 14 项能力（自定，提案只要求默认关闭原始套接字）。
 - 根目录：系统目录，可写。
 - 挂载：`/proc`、`/dev`、`/dev/pts`、`/dev/shm`、`/sys`（只读）；`/run` 为 tmpfs（`0755`）；`/tmp` 为 tmpfs（`1777`）；`/workspace` 绑定工作区（`nosuid,nodev`）；`/opt/agent-os` 只读绑定工具目录（`nosuid,nodev`）。
@@ -196,10 +189,10 @@ CLI 连接 `/run/agent-os/cli.sock`，发送一帧请求，读取一帧结果，
 | 启动 | 先记录启动意图（`begin_boot`），准备系统目录、网络和 bundle，再 `runsc run --detach --bundle <绝对路径> <ID>`，标准流接到日志文件 |
 | 核对 | `runsc state <ID>`，比对状态、完整 ID 和 bundle 路径 |
 | 连接 | `runsc exec <ID> /opt/agent-os/bin/agent bridge`，非 TTY 标准流 |
-| 停止 | `runsc exec <ID> /usr/bin/systemctl --no-block poweroff`，强制时 `runsc kill <ID> KILL`。确认停止后删除沙箱并清理本代网络 |
+| 停止 | `runsc exec <ID> /usr/bin/systemctl --no-block poweroff`，强制时 `runsc kill <ID> KILL`。`runsc kill` 不接受 SIGRTMIN+4（名称和编号 38 都报 unknown signal），所以不用信号关机。确认停止后删除沙箱并清理本代网络 |
 | 用量 | `runsc events --stats <ID>`，取 CPU、内存和进程数 |
 
-启动成功后等待握手，然后等待启动脚本：在前台软超时内退出则记录退出码，否则记为“转为后台作业 b<N>”，启动操作照常完成。
+启动成功后等待握手，握手成功即完成启动操作。
 
 ### 网络
 
@@ -214,7 +207,7 @@ CLI 连接 `/run/agent-os/cli.sock`，发送一帧请求，读取一帧结果，
 
 ### 重连与恢复
 
-- **仅连接中断**。宿主退避重建 bridge（1 秒起，上限 30 秒），握手后按作业补读和续读，代次不变，不重跑启动脚本。
+- **仅连接中断**。宿主退避重建 bridge（1 秒起，上限 30 秒），握手后按[派发](#作业与输出暂存)补发和续读，代次不变。
 - **服务重启**。核对时对每个启用的实例查询 `runsc state`：仍在运行且 bundle 一致就接回（不写启动通知）；已停止或不存在则结算旧作业，按启动原因重新启动。停用的实例也要核对：停机先保存 `enabled = false` 再停止沙箱，服务若在两步之间退出，旧沙箱仍在运行。核对时它仍在运行就强制停止并删除，已停止就删除，不存在就不动；然后结算作业，状态记为 `stopped`。清理失败时实例进入 `error`，不会再被启动成两代共用一个工作区。
 
   | 期望 | 实际 | 处理 |
@@ -223,7 +216,7 @@ CLI 连接 `/run/agent-os/cli.sock`，发送一帧请求，读取一帧结果，
   | 启用 | 已停止或不存在 | 结算作业，重新启动 |
   | 停用 | 运行中 | 强制停止并删除，结算作业 |
   | 停用 | 已停止或不存在 | 删除残留（不存在时不动），结算作业 |
-- **服务与沙箱分别恢复**。systemd 单独重启 daemon，其他 unit 继续运行，实例代次不变。只有确认整个沙箱意外停止，才由宿主按 `init_crash` 处理。30 分钟内超过 5 次时暂停。
+- **daemon 退出**。daemon 退出时实例关机，与 PID 1 退出一样表现为沙箱停止。宿主确认旧沙箱停止后结算旧作业，按 `init_crash` 用原系统目录启动新一代。30 分钟内超过 5 次时暂停。
 - **启动原因**。`host_reboot` 与 `init_crash` 按宿主的 `/proc/sys/kernel/random/boot_id` 区分：上一代启动时记录了 boot id，与当前不同就是宿主重启。
 
 ## 宿主：模型循环
@@ -352,7 +345,7 @@ cni_bin_dir = "/usr/lib/cni"
 | `instances.window_start`、`instances.window_snapshot`、`instances.window_summary` | 当前窗口的起点、记忆快照和压缩摘要 |
 | `instances.next_job`、`instances.boot_id`、`instances.compact_warn` | 作业号计数、上一代启动时的宿主 boot id、本窗口是否已提醒 |
 | `instances.rounds`、`instances.crashes` | 连续未等待的轮数和最近沙箱意外退出的时间 |
-| `jobs.kind`、`jobs.foreground`、`jobs.final_block`、`jobs.cursor` | 作业来源、是否仍在前台、最终块序号与观察游标 |
+| `jobs.kind`、`jobs.foreground`、`jobs.cursor` | 作业来源、是否仍在前台与观察游标。`jobs.final_block` 不再写入，列保留以免迁移 |
 | `scripts.wait` | 该脚本调用过 `agent wait` |
 | `schedules` | 提醒 |
 
@@ -364,11 +357,11 @@ cni_bin_dir = "/usr/lib/cni"
 | 输出块大小 | 最多 64 KiB |
 | daemon 暂存上限 | 16 MiB 未确认输出，1024 个未确认终态 |
 | 顶层退出后的补读 | 50 毫秒 |
-| 取消与停止 | `SIGTERM` 后 5 秒 `SIGKILL` |
+| 取消 | `SIGTERM` 后 5 秒，组内仍有进程就 `SIGKILL` |
 | bridge 等待 socket | 每 100 毫秒重试，最多 10 秒 |
 | 重建 bridge | 1 秒起翻倍，上限 30 秒 |
 | 沙箱自动恢复上限 | 30 分钟内 5 次 |
-| 作业号 | 宿主脚本 `j<N>`，本机 `c<代次>.<n>`，启动脚本 `b<代次>` |
+| 作业号 | 宿主分配 `j<N>` |
 | CLI 退出码 | 暂时不可用 75，结果未知 76 |
 | 观察中的输出 | 每条流超过 16 KiB 时保留首尾各 8 KiB，注明总字节数和 `agent job read` |
 | `agent inbox`、`agent history` | 最近 20 条来信；每次最多 200 条记录 |
@@ -435,11 +428,27 @@ cni_bin_dir = "/usr/lib/cni"
 
 ## systemd 版验收
 
+以下是协议 v3 修正之前的记录，当时 daemon 由 systemd 单独重启，并有工作区启动脚本。修正后的行为见下一节。
+
 [双架构测试](https://github.com/zsy5172/agent-os/actions/runs/49970091676) 使用 Ubuntu 24.04 x86_64 和 ARM64 runner、runsc `release-20261207.4`、Debian 13 和静态 musl 工具。复现方法见 [a45_runsc.rs](../../crates/agent-os/tests/a45_runsc.rs) 和[测试工作流](https://github.com/zsy5172/agent-os/blob/ca4994e3e9885aac6a1c34b2a06f64de707a0278/.github/workflows/direct-systemd.yml)。
 
 - 两种架构均通过。宿主直接调用 runsc，沙箱内 PID 1 为 systemd，`agent.service` 处于 active，检查时无失败单元。模型由本地模拟服务代替。
 - 脚本写入工作区后强杀 daemon。独立 unit 继续运行，daemon 恢复后仍为同一代实例。宿主记录结果未知，工作区只有一次写入。
 - 正常停启实例后，工作区保留。再次重启 `agent.service` 没有触发第二次启动脚本。归档后沙箱与网络命名空间清理完毕。
+
+## 协议 v3 修正
+
+按 [03](../proposals/03-rust-runtime.md) 的修订，每一代只有一个 daemon：
+
+- `agent.service` 去掉 `Restart=always`，加上 `SuccessAction=poweroff` 和 `FailureAction=poweroff`。握手不再带存活作业和启动脚本状态，宿主不再对账，改为重连后逐个查询、按原作业号补发。
+- 删除工作区启动脚本（含跳过参数和 `AGENT_OS_BOOT`）、本机作业号、`agent job start`、`job_started`、`job_end` 和最终块序号，以及宿主经 `runsc exec` 拉起 `agent.service` 的逻辑。
+- 取消在宽限期后检查进程组，组内仍有进程就 `SIGKILL`，不再因为顶层先退出而跳过。
+
+在 runsc `release-20261207.4`（systrap，x86_64）上手工验证，根目录为 Ubuntu 24.04 的 systemd 255（Debian 13 镜像源在验证环境中不可达，所以没有用 Debian 13 的 systemd 257）：
+
+- `runsc kill <ID> 38` 与 `runsc kill <ID> SIGRTMIN+4` 都返回“unknown signal”，`runsc kill` 只接受 1 到 31 的传统信号。因此正常停机保留 `runsc exec <ID> /usr/bin/systemctl --no-block poweroff`。
+- 在实例内向 PID 1 发 `SIGRTMIN+4`，systemd 按顺序停止服务（服务的 `ExecStop` 执行了），沙箱约 2 秒内停止。`systemctl --no-block poweroff` 结果相同。
+- 按上面的 unit 设置，用 `SIGKILL` 杀掉服务主进程（`FailureAction`）和用 `SIGTERM` 让它正常退出（`SuccessAction`），沙箱都在约 2 秒内停止。
 
 ## 限制
 

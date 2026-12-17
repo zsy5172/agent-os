@@ -1,5 +1,6 @@
-//! `agent daemon`：由 systemd 管理的实例服务。监听 bridge 与 CLI 两个 socket，执行宿主派发的脚本
-//! 和本机作业，收尸，收到 `SIGTERM` 后停止所有作业并退出。
+//! `agent daemon`：由 systemd 管理的实例服务。监听 bridge 与 CLI 两个 socket，执行宿主派发的
+//! 脚本，收尸，收到 `SIGTERM` 后停止所有作业并退出。unit 不自动重启，daemon 退出即关机，
+//! 所以一代只有一个 daemon（03）。
 
 use std::collections::HashMap;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -14,7 +15,7 @@ use tokio::task::JoinHandle;
 
 use super::jobs::{Env, Jobs};
 use crate::protocol::{
-    self, BootState, EXIT_UNAVAILABLE, EXIT_UNKNOWN, Frame, Msg, Stream, read_frame, write_frame,
+    self, EXIT_UNAVAILABLE, EXIT_UNKNOWN, Frame, Msg, Stream, read_frame, write_frame,
 };
 
 /// 宿主连接上写入无进展的上限。
@@ -27,7 +28,6 @@ pub const DEFAULT_PATH: &str =
 pub struct DaemonArgs {
     pub instance: String,
     pub epoch: i64,
-    pub skip_boot_script: bool,
     pub run_dir: PathBuf,
     pub workspace: PathBuf,
     pub bash: PathBuf,
@@ -39,7 +39,6 @@ impl DaemonArgs {
         let mut a = DaemonArgs {
             instance: String::new(),
             epoch: -1,
-            skip_boot_script: false,
             run_dir: PathBuf::from(super::RUN_DIR),
             workspace: PathBuf::from("/workspace"),
             bash: PathBuf::from("/opt/agent-os/bin/bash"),
@@ -51,7 +50,6 @@ impl DaemonArgs {
             match k.as_str() {
                 "--instance" => a.instance = val()?,
                 "--epoch" => a.epoch = val()?.parse().map_err(|_| "--epoch 无效")?,
-                "--skip-boot-script" => a.skip_boot_script = true,
                 "--run-dir" => a.run_dir = val()?.into(),
                 "--workspace" => a.workspace = val()?.into(),
                 "--bash" => a.bash = val()?.into(),
@@ -144,13 +142,7 @@ pub async fn run(args: DaemonArgs) -> std::io::Result<()> {
         scripts,
         vars,
     };
-    let jobs = Jobs::new(args.epoch, env);
-    let boot = args.workspace.join(".agent/boot");
-    if args.skip_boot_script {
-        jobs.lock().boot = BootState::Skipped;
-    } else if claim_boot(&args.run_dir)? && is_executable(&boot) {
-        jobs.start_boot(&boot);
-    }
+    let jobs = Jobs::new(env);
     let daemon = Arc::new(Daemon {
         args,
         jobs,
@@ -200,19 +192,6 @@ fn listen(path: &Path) -> std::io::Result<UnixListener> {
     Ok(l)
 }
 
-// /run 在新沙箱中为空，重启服务时仍保留。先占位，避免重做有副作用的启动脚本。
-fn claim_boot(dir: &Path) -> std::io::Result<bool> {
-    match std::fs::File::create_new(dir.join("boot.claimed")) {
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-        Err(e) => Err(e),
-    }
-}
-
-fn is_executable(p: &Path) -> bool {
-    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-}
-
 impl Daemon {
     fn send_ctrl(&self, f: Frame) -> bool {
         let g = self.host.lock().unwrap_or_else(|e| e.into_inner());
@@ -251,12 +230,9 @@ impl Daemon {
                 max: protocol::VERSION_MAX,
             }
         } else if let Some(v) = protocol::negotiate(min, max) {
-            let jobs = self.jobs.lock();
             Msg::HelloOk {
-                active: jobs.active(),
                 version: v,
                 epoch: self.args.epoch,
-                boot: jobs.boot.clone(),
             }
         } else {
             Msg::HelloErr {
@@ -413,13 +389,13 @@ impl Daemon {
     async fn cli_conn(self: Arc<Self>, stream: UnixStream) {
         let (mut rd, mut wr) = stream.into_split();
         let Ok(Some(Frame {
-            msg: Msg::Cli { args, job, cwd },
+            msg: Msg::Cli { args, job },
             payload,
         })) = read_frame(&mut rd).await
         else {
             return;
         };
-        let r = self.cli(args, job, cwd, payload).await;
+        let r = self.cli(args, job, payload).await;
         let _ = write_frame(
             &mut wr,
             &Frame::with(
@@ -433,13 +409,7 @@ impl Daemon {
         .await;
     }
 
-    async fn cli(
-        &self,
-        args: Vec<String>,
-        job: Option<String>,
-        cwd: Option<String>,
-        stdin: Vec<u8>,
-    ) -> Reply {
+    async fn cli(&self, args: Vec<String>, job: Option<String>, stdin: Vec<u8>) -> Reply {
         let a: Vec<&str> = args.iter().map(String::as_str).collect();
         match a.as_slice() {
             // 管理实例的帮助多一行，先问宿主；宿主不可达时打印本机帮助（17）。
@@ -457,30 +427,12 @@ impl Daemon {
                 protocol::VERSION_MIN,
                 protocol::VERSION_MAX
             )),
-            ["job", "start", rest @ ..] => {
-                let argv = match rest {
-                    ["--", argv @ ..] if !argv.is_empty() => argv,
-                    _ => {
-                        return usage(
-                            "agent job start -- PROGRAM ARG...（常驻服务请用 systemctl）",
-                        );
-                    }
-                };
-                if let Some(p) = rest.iter().find(|s| **s == "--pty") {
-                    return Reply::err(2, &format!("agent: 不支持 {p}\n"));
-                }
-                let argv = argv.iter().map(|s| s.to_string()).collect();
-                match self.jobs.start_command(argv, cwd.map(PathBuf::from)) {
-                    Ok(id) => Reply::out(&format!("[job {id} started]\n")),
-                    Err(e) => Reply::err(1, &format!("agent: {e}\n")),
-                }
-            }
             ["job", "list"] => {
                 let mut out = String::new();
                 for j in self.jobs.list() {
                     let status = match (j.state.as_str(), j.exit, &j.signal) {
-                        ("exited" | "done", Some(c), _) => format!("exit {c}"),
-                        ("exited" | "done", None, Some(s)) => format!("killed by {s}"),
+                        ("exited", Some(c), _) => format!("exit {c}"),
+                        ("exited", None, Some(s)) => format!("killed by {s}"),
                         (s, _, _) => s.to_string(),
                     };
                     out.push_str(&format!("{}\t{}\t{}\n", j.job, status, j.command));
@@ -496,7 +448,7 @@ impl Daemon {
                 Ok(n) => self.job_read(id, n).await,
                 Err(_) => usage("agent job read ID [--after N]"),
             },
-            ["job", ..] => usage("agent job start|list|read|cancel"),
+            ["job", ..] => usage("agent job list|read|cancel"),
             _ => self.call(args, job, stdin).await,
         }
     }

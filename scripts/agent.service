@@ -1,13 +1,14 @@
 [Unit]
 Description=Agent OS guest
 After=local-fs.target
+# daemon 退出即关机，宿主按 init_crash 换代。一代只有一个 daemon，见 docs/proposals/03。
+SuccessAction=poweroff
+FailureAction=poweroff
 
 [Service]
 Type=exec
-PassEnvironment=AGENT_OS_INSTANCE AGENT_OS_EPOCH AGENT_OS_BOOT
-ExecStart=/opt/agent-os/bin/agent daemon --instance ${AGENT_OS_INSTANCE} --epoch ${AGENT_OS_EPOCH} $AGENT_OS_BOOT
-Restart=always
-RestartSec=2
+PassEnvironment=AGENT_OS_INSTANCE AGENT_OS_EPOCH
+ExecStart=/opt/agent-os/bin/agent daemon --instance ${AGENT_OS_INSTANCE} --epoch ${AGENT_OS_EPOCH}
 TimeoutStopSec=8
 KillMode=control-group
 

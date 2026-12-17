@@ -52,7 +52,7 @@ Agent OS 是一个安装在已有 Linux 服务器上的 Rust 服务。它在同�
  └────────────────────────────────────────────────┘
 ```
 
-宿主服务以 Systrap 平台直接调用 gVisor 的 `runsc`，**无需 KVM**。每个 Debian 13 沙箱由 systemd 启动。用 `systemctl` 管理服务，`journalctl` 查看日志，`agent job` 运行一次性后台任务。实例内的 `agent.service` 运行 `agent daemon`，经 bridge 与宿主通信。依赖内核模块或特殊设备的软件可能无法运行。已验证的范围见 [gVisor 验证记录](docs/implementation/gvisor-systrap.md)。
+宿主服务以 Systrap 平台直接调用 gVisor 的 `runsc`，**无需 KVM**。每个 Debian 13 沙箱由 systemd 启动。用 `systemctl` 管理服务，`journalctl` 查看日志。运行过久或被来信打断的脚本会转到后台，用 `agent job` 查看。实例内的 `agent.service` 运行 `agent daemon`，经 bridge 与宿主通信。它不会被单独重启：daemon 退出时实例关机，宿主开始新一代。依赖内核模块或特殊设备的软件可能无法运行。已验证的范围见 [gVisor 验证记录](docs/implementation/gvisor-systrap.md)。
 
 ## 快速开始
 
@@ -99,7 +99,7 @@ sudo scripts/build-rootfs.sh    # Debian 13 基础系统 → /var/lib/agent-os/i
 
 然后至少添加一个 `[[model_connections]]`。详见 [Runtime 实现记录](docs/implementation/runtime.md)。
 
-**从旧原型升级**。先停用实例，备份工作区、系统目录和数据库。重新构建工具和 Debian 镜像后，旧实例需要重建系统。重建只保留工作区和宿主记录。请先把自定义服务迁到 systemd，并检查已有提示词和启动脚本。
+**从旧原型升级**。先停用实例，备份工作区、系统目录和数据库。重新构建工具和 Debian 镜像后，旧实例需要重建系统。重建只保留工作区和宿主记录。工作区启动脚本不再运行，它启动的程序请改为 systemd unit，或由 Agent 在收到 `system.booted` 后自行恢复，并检查已有的自定义提示词。
 
 ## 配置
 

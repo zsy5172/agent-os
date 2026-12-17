@@ -125,11 +125,11 @@ impl RunscLauncher {
             .await
     }
 
-    // 命令在实例内运行。只读取退出码，实例输出不能占满宿主内存或拖住停机。
-    async fn systemctl(&self, id: &str, args: &[&str]) -> Result<(), DriverError> {
+    /// 实例内 `systemctl --no-block poweroff`。只读取退出码，实例输出不能占满宿主
+    /// 内存或拖住停机。
+    async fn poweroff(&self, id: &str) -> Result<(), DriverError> {
         let mut cmd = self.base();
-        cmd.args(["exec", id, "/usr/bin/systemctl", "--no-block"])
-            .args(args)
+        cmd.args(["exec", id, "/usr/bin/systemctl", "--no-block", "poweroff"])
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         let status = tokio::time::timeout(Duration::from_secs(5), cmd.status())
@@ -137,7 +137,7 @@ impl RunscLauncher {
             .map_err(|_| DriverError::Timeout)?
             .map_err(fail)?;
         if !status.success() && self.state(id).await == SandboxState::Running {
-            return Err(fail(format!("实例内 systemctl 失败：{status}")));
+            return Err(fail(format!("实例内关机命令失败：{status}")));
         }
         Ok(())
     }
@@ -208,7 +208,6 @@ impl Launcher for RunscLauncher {
             system: &system,
             workspace: &req.workspace,
             tools_dir: &self.tools_dir,
-            skip_boot_script: req.skip_boot_script,
             cpu: req.runtime.cpu,
             memory_mb: req.runtime.memory_mb,
             pids: req.runtime.pids,
@@ -308,14 +307,12 @@ impl Launcher for RunscLauncher {
         }
     }
 
-    async fn ensure_daemon(&self, runsc_id: &str) {
-        let _ = self.systemctl(runsc_id, &["start", "agent.service"]).await;
-    }
-
     async fn kill(&self, runsc_id: &str, force: bool) -> Result<(), DriverError> {
-        // systemd 把 TERM 解释为重新执行自身。正常停机走实例内关机事务。
+        // systemd 把 TERM 解释为重新执行自身，runsc kill 又不接受实时信号
+        // （SIGRTMIN+4 和编号 38 都报 unknown signal），所以正常停机在实例内
+        // 执行关机命令（03）。
         if !force {
-            return self.systemctl(runsc_id, &["poweroff"]).await;
+            return self.poweroff(runsc_id).await;
         }
         let o = self
             .output(&["kill", runsc_id, "KILL"])

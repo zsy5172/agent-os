@@ -92,7 +92,7 @@ impl Lifecycle {
                 } else {
                     "admin_restart"
                 };
-                self.boot(&inst, reason, inst.epoch == 0, false).await?;
+                self.boot(&inst, reason, inst.epoch == 0).await?;
                 Ok("started".into())
             }
             "stop" => {
@@ -105,7 +105,7 @@ impl Lifecycle {
                 self.stop(&inst, flag("force")).await?;
                 self.store.set_operation_phase(op, "starting")?;
                 let inst = self.store.get_instance(&inst.id)?;
-                self.boot(&inst, "admin_restart", false, false).await?;
+                self.boot(&inst, "admin_restart", false).await?;
                 Ok("restarted".into())
             }
             "reset" => {
@@ -120,8 +120,7 @@ impl Lifecycle {
                     Some("agent_reset") => "agent_reset",
                     _ => "admin_reset",
                 };
-                self.boot(&inst, reason, true, flag("skip_boot_script"))
-                    .await?;
+                self.boot(&inst, reason, true).await?;
                 Ok("reset".into())
             }
             "recover" => {
@@ -142,7 +141,7 @@ impl Lifecycle {
                 }
                 self.store.set_operation_phase(op, "starting")?;
                 let inst = self.store.get_instance(&inst.id)?;
-                self.boot(&inst, "init_crash", false, false).await?;
+                self.boot(&inst, "init_crash", false).await?;
                 Ok("recovered".into())
             }
             "archive" => {
@@ -193,13 +192,7 @@ impl Lifecycle {
     }
 
     /// 启动新一代：递增代次，驱动就绪后写入 `system.booted`。
-    async fn boot(
-        &self,
-        inst: &Instance,
-        reason: &str,
-        reset_system: bool,
-        skip_boot_script: bool,
-    ) -> Result<(), OpError> {
+    async fn boot(&self, inst: &Instance, reason: &str, reset_system: bool) -> Result<(), OpError> {
         self.store.set_enabled(&inst.id, true)?;
         self.store.clear_error(&inst.id)?;
         let interrupted = self.interrupted_jobs(&inst.id)?;
@@ -211,15 +204,12 @@ impl Lifecycle {
             workspace: self.store.workspace_path(&inst.workspace_id),
             runtime: inst.runtime_applied.clone(),
             reset_system,
-            skip_boot_script,
         };
         match self.sup.start(req).await {
             Ok(info) => {
                 let payload = json!({
                     "reason": reason,
                     "system_kept": !reset_system,
-                    "skip_boot_script": skip_boot_script,
-                    "boot_script": info.boot_script,
                     "interrupted_jobs": interrupted,
                     "lan_address": info.lan_address,
                 });
@@ -284,7 +274,7 @@ impl Lifecycle {
                     (true, Some(old)) if Some(&old) == current_boot.as_ref() => "init_crash",
                     _ => "host_reboot",
                 };
-                if let Err(e) = self.boot(&inst, reason, false, false).await {
+                if let Err(e) = self.boot(&inst, reason, false).await {
                     tracing::warn!(instance = %inst.id, "恢复启动失败：{e}");
                 }
             } else {
@@ -469,13 +459,7 @@ mod tests {
             .unwrap()
             .insert(fx.runsc_id.clone(), SandboxState::Running);
         let (tx, _rx) = mpsc::unbounded_channel();
-        let sup = SandboxSupervisor::new(
-            fx.store.clone(),
-            launcher.clone(),
-            Arc::new(NoApi),
-            tx,
-            Duration::from_secs(5),
-        );
+        let sup = SandboxSupervisor::new(fx.store.clone(), launcher.clone(), Arc::new(NoApi), tx);
         let lc = Lifecycle::new(fx.store.clone(), sup, Duration::from_secs(5));
         lc.reconcile().await.unwrap();
         assert_eq!(

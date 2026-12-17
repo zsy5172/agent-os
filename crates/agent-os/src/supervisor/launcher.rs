@@ -101,8 +101,6 @@ pub trait Launcher: Send + Sync {
         Err(DriverError::Unavailable("启动器不支持在实例内执行".into()))
     }
     async fn state(&self, runsc_id: &str) -> SandboxState;
-    /// 连续无法握手时，请实例自己的服务管理器启动 daemon。
-    async fn ensure_daemon(&self, _runsc_id: &str) {}
     /// 请求正常关机或强制终止沙箱。
     async fn kill(&self, runsc_id: &str, force: bool) -> Result<(), DriverError>;
     /// 删除已停止的沙箱并清理本代网络。
@@ -188,9 +186,6 @@ impl Launcher for ProcessLauncher {
             .arg("--bash")
             .arg(&self.bash)
             .args(["--path", &path]);
-        if req.skip_boot_script {
-            cmd.arg("--skip-boot-script");
-        }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

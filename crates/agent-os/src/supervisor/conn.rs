@@ -1,6 +1,7 @@
 //! 宿主侧的 daemon 连接（03）。每个运行中的实例一条：打开 bridge、握手、
 //! 读取作业事件并在写入数据库后确认、转发派发与查询、处理实例内 CLI 的请求。
-//! 连接中断后按退避重建；沙箱已经停止且不是宿主要求的，报告 PID 1 退出。
+//! 握手后查询本代派发中的脚本，daemon 不认识的用原作业号补发（04）。
+//! 连接中断后按退避重建；沙箱已经停止且不是宿主要求的，报告沙箱意外停止。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -10,9 +11,7 @@ use std::time::Duration;
 use tokio::io::{AsyncWriteExt, BufReader, BufWriter};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::protocol::{
-    BootState, Frame, JobInfo, Msg, VERSION_MAX, VERSION_MIN, read_frame, write_frame,
-};
+use crate::protocol::{Frame, JobInfo, Msg, VERSION_MAX, VERSION_MIN, read_frame, write_frame};
 use crate::store::{Store, StoreError};
 
 use super::launcher::{Launcher, SandboxState};
@@ -30,8 +29,8 @@ pub struct Link {
     out: Mutex<Option<mpsc::UnboundedSender<Frame>>>,
     pending: Mutex<HashMap<u64, oneshot::Sender<Msg>>>,
     next_req: AtomicU64,
-    /// 已握手时为启动脚本状态。
-    state: watch::Sender<Option<BootState>>,
+    /// 是否已握手。
+    state: watch::Sender<bool>,
     stopping: AtomicBool,
     alive: AtomicBool,
 }
@@ -46,7 +45,7 @@ impl Link {
             out: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
             next_req: AtomicU64::new(0),
-            state: watch::channel(None).0,
+            state: watch::channel(false).0,
             stopping: AtomicBool::new(false),
             alive: AtomicBool::new(true),
         })
@@ -69,7 +68,7 @@ impl Link {
 
     fn disconnect(&self) {
         *self.out.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        self.state.send_replace(None);
+        self.state.send_replace(false);
         // 丢弃发送端，等待中的请求得到“连接中断”。
         self.pending
             .lock()
@@ -98,25 +97,25 @@ impl Link {
             .map_err(|_| DriverError::Unavailable("连接中断".into()))
     }
 
-    /// 等待握手完成，返回启动脚本状态。
-    pub async fn connected(&self, timeout: Duration) -> Option<BootState> {
+    /// 等待握手完成。
+    pub async fn connected(&self, timeout: Duration) -> bool {
         let mut rx = self.state.subscribe();
         let res = tokio::time::timeout(timeout, async {
             loop {
-                if let Some(s) = rx.borrow_and_update().clone() {
-                    return Some(s);
+                if *rx.borrow_and_update() {
+                    return true;
                 }
                 if !self.is_alive() || rx.changed().await.is_err() {
-                    return None;
+                    return false;
                 }
             }
         })
         .await;
-        res.ok().flatten()
+        res.unwrap_or(false)
     }
 
     async fn request(&self, make: impl Fn(u64) -> Msg, payload: &[u8]) -> Result<Msg, DriverError> {
-        if self.connected(REQUEST_TIMEOUT).await.is_none() {
+        if !self.connected(REQUEST_TIMEOUT).await {
             return Err(DriverError::Unavailable("实例连接不可用".into()));
         }
         let req = self.next_req.fetch_add(1, Ordering::SeqCst) + 1;
@@ -145,7 +144,8 @@ impl Link {
         }
     }
 
-    /// 不重放结果不明的脚本。断线后通过握手中的作业表和未确认事件结算。
+    /// 派发一段脚本。连接中断时不在这里重试：重连后由 `redispatch` 先查询，
+    /// daemon 不认识的才用原作业号补发。daemon 按作业号和内容去重。
     pub async fn dispatch(
         &self,
         job: &str,
@@ -239,16 +239,13 @@ pub async fn run(
             break;
         }
         if launcher.state(&link.runsc_id).await != SandboxState::Running {
-            tracing::warn!(instance = %link.instance, epoch = link.epoch, "PID 1 已退出");
+            tracing::warn!(instance = %link.instance, epoch = link.epoch, "沙箱已停止");
             link.mark_dead();
             let _ = events.send(SupEvent::Exited {
                 instance: link.instance.clone(),
                 epoch: link.epoch,
             });
             break;
-        }
-        if backoff > Duration::from_secs(1) {
-            launcher.ensure_daemon(&link.runsc_id).await;
         }
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(BACKOFF_MAX);
@@ -282,17 +279,11 @@ async fn session(
         let _ = child.kill().await;
         return false;
     }
-    let (boot, active) = match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame(&mut r)).await {
+    match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame(&mut r)).await {
         Ok(Ok(Some(Frame {
-            msg:
-                Msg::HelloOk {
-                    boot,
-                    epoch,
-                    active,
-                    ..
-                },
+            msg: Msg::HelloOk { epoch, .. },
             ..
-        }))) if epoch == link.epoch => (boot, active),
+        }))) if epoch == link.epoch => {}
         Ok(Ok(Some(Frame {
             msg: Msg::HelloErr { reason, .. },
             ..
@@ -306,15 +297,11 @@ async fn session(
             return false;
         }
     };
-    if let Err(e) = store.reconcile_jobs(&link.instance, link.epoch, &active) {
-        tracing::warn!(instance = %link.instance, "作业核对失败：{e}");
-        let _ = child.kill().await;
-        return false;
-    }
     let (tx, mut rx) = mpsc::unbounded_channel::<Frame>();
     *link.out.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx.clone());
-    link.state.send_replace(Some(boot));
+    link.state.send_replace(true);
     tracing::info!(instance = %link.instance, epoch = link.epoch, conn = conn_no, "已连接 daemon");
+    tokio::spawn(redispatch(link.clone(), store.clone()));
 
     let writer = tokio::spawn(async move {
         while let Some(f) = rx.recv().await {
@@ -401,6 +388,48 @@ async fn session(
     !store_failed
 }
 
+/// 握手后核对本代尚未结算的作业（04）。一代只有一个 daemon，它不认识的脚本就是
+/// 没有收到过的，用原作业号补发；认识的由 daemon 在新连接上重发未确认的事件。
+/// 连接再次中断时停止，下一次握手后重做。
+async fn redispatch(link: Arc<Link>, store: Arc<Store>) {
+    let pending = match store.unsettled_jobs(&link.instance, link.epoch) {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(instance = %link.instance, "读取派发中的脚本失败：{e}");
+            return;
+        }
+    };
+    for p in pending {
+        match link.query(&p.job).await {
+            Ok(Some(_)) => continue,
+            Ok(None) => {}
+            Err(e) => {
+                tracing::debug!(instance = %link.instance, job = %p.job, "查询作业失败：{e}");
+                return;
+            }
+        }
+        let Some((decision, body)) = p.script else {
+            // 不是宿主派发的脚本（旧版本留下的本机作业），无从补发。
+            if let Err(e) = store.settle_unknown_job(&link.instance, &p.job) {
+                tracing::warn!(instance = %link.instance, job = %p.job, "结算作业失败：{e}");
+            }
+            continue;
+        };
+        match link.dispatch(&p.job, decision, &body).await {
+            Ok(_) => {
+                tracing::info!(instance = %link.instance, job = %p.job, "已按原作业号补发脚本")
+            }
+            Err(DriverError::Failed(reason)) => {
+                let _ = store.cancel_dispatch(&link.instance, &p.job, &reason);
+            }
+            Err(e) => {
+                tracing::debug!(instance = %link.instance, job = %p.job, "补发失败：{e}");
+                return;
+            }
+        }
+    }
+}
+
 /// 把一个作业事件写入数据库。提交成功后返回需要确认的 `(作业, n)`；重复投递的
 /// 事件写入是幂等的，确认已经持久化后同样返回，可以再次确认。写入失败返回错误，
 /// 调用方不确认。
@@ -411,16 +440,6 @@ fn apply_event(
     payload: &[u8],
 ) -> Result<Option<(String, u64)>, StoreError> {
     let (job, n, res) = match msg {
-        Msg::JobStarted {
-            job,
-            n,
-            kind,
-            command,
-            ..
-        } => {
-            let r = store.job_started(instance, &job, &kind, &command);
-            (job, n, r)
-        }
         Msg::Output {
             job,
             n,
@@ -440,17 +459,11 @@ fn apply_event(
             exit,
             signal,
             cursor,
+            late,
             ..
         } => {
-            let r = store.job_top_exit(instance, &job, exit, signal.as_deref(), cursor as i64);
-            (job, n, r)
-        }
-        Msg::JobEnd {
-            job,
-            n,
-            final_block,
-        } => {
-            let r = store.job_end(instance, &job, final_block as i64);
+            let r =
+                store.job_top_exit(instance, &job, exit, signal.as_deref(), cursor as i64, late);
             (job, n, r)
         }
         other => {
@@ -471,24 +484,48 @@ mod tests {
     use crate::protocol::Stream;
     use crate::testutil::fixture;
 
+    /// 重连后补发（03、A27）：派发中的脚本带原文和决策代号；不是宿主派发的作业
+    /// 无从补发，结算为 unknown，重复结算只记一次。
     #[test]
-    fn reconnect_keeps_known_jobs_and_settles_only_missing_jobs_once() {
+    fn unsettled_jobs_carry_dispatching_scripts() {
         let fx = fixture();
         let s = &fx.store;
         let id = &fx.id;
-        for j in ["j1", "j2"] {
-            s.job_started(id, j, "command", "sleep").unwrap();
-        }
-        let epoch = s.get_job(id, "j1").unwrap().epoch;
-        s.reconcile_jobs(id, epoch + 1, &[]).unwrap();
-        assert_eq!(s.get_job(id, "j1").unwrap().state, "running");
+        let decision = s.get_instance(id).unwrap().decision;
+        let generation = serde_json::json!({"text": "x"});
+        let p = s
+            .prepare_dispatch(
+                id,
+                &crate::runtime::store_ext::Dispatch {
+                    epoch: fx.epoch,
+                    decision,
+                    runsc_id: &fx.runsc_id,
+                    body: "echo hi\n",
+                    command: "echo hi",
+                    generation: &generation,
+                    upto: 0,
+                    had_wake: false,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        s.job_started(id, "c1", "command", "sleep").unwrap();
+
+        let u = s.unsettled_jobs(id, fx.epoch).unwrap();
+        assert_eq!(u.len(), 2);
+        let script = u.iter().find(|u| u.job == p.job_id).unwrap();
+        assert_eq!(script.script, Some((decision, b"echo hi\n".to_vec())));
+        let other = u.iter().find(|u| u.job == "c1").unwrap();
+        assert_eq!(other.script, None);
+        assert!(s.unsettled_jobs(id, fx.epoch + 1).unwrap().is_empty());
+
         for _ in 0..2 {
-            s.reconcile_jobs(id, epoch, &["j2".into()]).unwrap();
+            s.settle_unknown_job(id, "c1").unwrap();
         }
-        let lost = s.get_job(id, "j1").unwrap();
-        assert_eq!(lost.state, "interrupted");
+        let lost = s.get_job(id, "c1").unwrap();
         assert_eq!(lost.signal.as_deref(), Some("unknown"));
-        assert_eq!(s.get_job(id, "j2").unwrap().state, "running");
+        assert_ne!(lost.state, "running");
+        assert_eq!(s.unsettled_jobs(id, fx.epoch).unwrap().len(), 1);
         assert_eq!(
             fx.count("SELECT COUNT(*) FROM timeline WHERE instance_id=?1 AND type='job'"),
             1
@@ -543,6 +580,7 @@ mod tests {
             signal: None,
             cursor: 0,
             syntax: false,
+            late: false,
         };
         assert!(apply_event(&fx.store, &fx.id, exit(3), b"").is_err());
         assert_eq!(

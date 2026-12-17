@@ -1,4 +1,4 @@
-//! 实例内 CLI 经 bridge 发来的请求（02、14）。`job list`、`job start`、
+//! 实例内 CLI 经 bridge 发来的请求（02、14）。`job list`、`job read`、
 //! `job cancel` 与本机暂存部分由 daemon 自己处理；这里处理需要宿主数据的命令。
 
 use std::sync::{Arc, OnceLock, Weak};

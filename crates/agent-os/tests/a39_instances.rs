@@ -240,11 +240,7 @@ async fn reset_and_archive_need_confirmation() {
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     let r = c
-        .operate(
-            &id,
-            "r-2",
-            json!({"kind": "reset", "confirm": true, "skip_boot_script": true}),
-        )
+        .operate(&id, "r-2", json!({"kind": "reset", "confirm": true}))
         .await;
     assert_eq!(r.status, StatusCode::ACCEPTED);
     let done = c.wait_op(r.body["id"].as_str().unwrap()).await;
@@ -253,8 +249,6 @@ async fn reset_and_archive_need_confirmation() {
     let boot = &d["last_boot"]["boot"];
     assert_eq!(boot["reason"], "admin_reset");
     assert_eq!(boot["system_kept"], false);
-    assert_eq!(boot["skip_boot_script"], true);
-    assert_eq!(boot["boot_script"], "skipped");
 
     let r = c
         .operate(

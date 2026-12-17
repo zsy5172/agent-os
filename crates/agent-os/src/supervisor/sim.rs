@@ -57,14 +57,7 @@ impl Supervisor for SimSupervisor {
 
     async fn start(&self, req: StartRequest) -> Result<BootInfo, DriverError> {
         self.alive().insert(req.instance.clone());
-        Ok(BootInfo {
-            boot_script: if req.skip_boot_script {
-                "skipped".into()
-            } else {
-                "none".into()
-            },
-            lan_address: None,
-        })
+        Ok(BootInfo { lan_address: None })
     }
 
     async fn stop(

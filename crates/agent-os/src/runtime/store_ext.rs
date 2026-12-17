@@ -72,6 +72,16 @@ pub struct Dispatch<'a> {
     pub had_wake: bool,
 }
 
+/// 观察的附注：顶层退出后仍有进程持有输出（01）。
+pub const LATE_NOTE: &str = "顶层 Bash 已退出，仍有后台进程持有输出，之后的输出不保存";
+
+/// 本代尚未结算的作业。`script` 为能补发时的决策代号与脚本原文。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Unsettled {
+    pub job: String,
+    pub script: Option<(i64, Vec<u8>)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Prepared {
     pub script_id: String,
@@ -448,9 +458,10 @@ impl Store {
 
     // ---- 作业事件 ----
 
-    /// 本机 CLI 或启动脚本创建的作业。
+    /// 测试用：直接建立一条运行中的作业记录。
+    #[cfg(test)]
     pub fn job_started(&self, id: &str, job: &str, kind: &str, command: &str) -> Result<()> {
-        let foreground = kind == "boot";
+        let foreground = false;
         self.conn().execute(
             "INSERT INTO jobs (instance_id, job_id, epoch, command, state, started_at, kind, foreground)
              SELECT id, ?2, epoch, ?3, 'running', ?4, ?5, ?6 FROM instances WHERE id=?1
@@ -481,37 +492,41 @@ impl Store {
         Ok(())
     }
 
-    /// 握手后只核对这一代尚未结算的作业。daemon 不认识它时，结果未知。
-    pub fn reconcile_jobs(&self, id: &str, epoch: i64, active: &[String]) -> Result<()> {
-        let pending = self
-            .conn()
+    /// 本代尚未结算的作业，以及能补发时的决策代号与脚本原文（04）。
+    pub fn unsettled_jobs(&self, id: &str, epoch: i64) -> Result<Vec<Unsettled>> {
+        let conn = self.conn();
+        let rows = conn
             .prepare(
-                "SELECT job_id FROM jobs WHERE instance_id=?1 AND epoch=?2 AND state='running'",
+                "SELECT j.job_id, s.decision, s.body FROM jobs j
+                 LEFT JOIN scripts s ON s.instance_id=j.instance_id AND s.job_id=j.job_id AND s.phase='dispatching'
+                 WHERE j.instance_id=?1 AND j.epoch=?2 AND j.state='running'
+                 ORDER BY j.started_at, j.job_id",
             )?
-            .query_map(params![id, epoch], |r| r.get::<String>(0))?
-            .collect::<db::Result<Vec<_>>>()?;
-        let known: std::collections::HashSet<_> = active.iter().collect();
-        for job in pending {
-            if !known.contains(&job) {
-                let last:i64=self.conn().query_row(
-                    "SELECT COALESCE(MAX(block),0) FROM job_output WHERE instance_id=?1 AND job_id=?2",
-                    params![id,job],|r|r.get(0))?;
-                self.job_top_exit(id, &job, None, Some("unknown"), last)?;
-            }
-        }
-        Ok(())
+            .query_map(params![id, epoch], |r| {
+                let decision: Option<i64> = r.get(1)?;
+                let body: Option<Vec<u8>> = r.get(2)?;
+                Ok(Unsettled {
+                    job: r.get(0)?,
+                    script: decision.zip(body),
+                })
+            })?
+            .collect::<db::Result<_>>()?;
+        Ok(rows)
     }
 
-    pub fn job_end(&self, id: &str, job: &str, final_block: i64) -> Result<()> {
-        self.conn().execute(
-            "UPDATE jobs SET final_block=?3 WHERE instance_id=?1 AND job_id=?2",
-            params![id, job, final_block],
+    /// 无法补发、daemon 也不认识的作业：结果未知。
+    pub fn settle_unknown_job(&self, id: &str, job: &str) -> Result<()> {
+        let last: i64 = self.conn().query_row(
+            "SELECT COALESCE(MAX(block),0) FROM job_output WHERE instance_id=?1 AND job_id=?2",
+            params![id, job],
+            |r| r.get(0),
         )?;
-        Ok(())
+        self.job_top_exit(id, job, None, Some("unknown"), last, false)
     }
 
-    /// 顶层退出。仍在前台的脚本写观察；后台作业写 `[job jN done]`（唤醒模型）；
-    /// 前台的启动脚本只记录结果。重复的退出事件不产生第二次完成。
+    /// 顶层退出，作业结束。仍在前台的脚本写观察；后台作业写 `[job jN done]`
+    /// （唤醒模型）。重复的退出事件不产生第二次完成。`late` 表示仍有进程持有输出，
+    /// 之后的输出不保存，观察里注明（01）。
     pub fn job_top_exit(
         &self,
         id: &str,
@@ -519,6 +534,7 @@ impl Store {
         exit: Option<i32>,
         signal: Option<&str>,
         cursor: i64,
+        late: bool,
     ) -> Result<()> {
         let ts = now();
         let seq = {
@@ -549,7 +565,10 @@ impl Store {
                 params![id, job, ts, exit, signal, cursor],
             )?;
             let seq = if let Some(script_id) = script {
-                let obs = observation(&tx, id, job, &script_id, cursor, exit, signal, None)?;
+                let mut obs = observation(&tx, id, job, &script_id, cursor, exit, signal, None)?;
+                if late {
+                    obs.notes.push(LATE_NOTE.into());
+                }
                 tx.execute(
                     "UPDATE scripts SET phase='done' WHERE instance_id=?1 AND id=?2",
                     params![id, script_id],
@@ -562,8 +581,11 @@ impl Store {
                     &serde_json::to_value(obs)?,
                 )?)
             } else if state == "running" && !foreground {
-                let payload =
+                let mut payload =
                     json!({"job_id": job, "event": "done", "exit": exit, "signal": signal});
+                if late {
+                    payload["late"] = json!(true);
+                }
                 Some(insert_timeline(&tx, id, "job", &ts, &payload)?)
             } else {
                 None
@@ -615,15 +637,6 @@ impl Store {
         };
         self.item(id, seq);
         Ok(true)
-    }
-
-    /// 启动脚本超出前台等待时间，转为后台作业。
-    pub fn boot_to_background(&self, id: &str, job: &str) -> Result<()> {
-        self.conn().execute(
-            "UPDATE jobs SET foreground=0 WHERE instance_id=?1 AND job_id=?2",
-            params![id, job],
-        )?;
-        Ok(())
     }
 
     /// `agent inbox`：最近的来信。
