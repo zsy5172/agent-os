@@ -327,10 +327,10 @@ pass_env = []                              # 例如 ["HTTPS_PROXY", "SSL_CERT_FI
 | --- | --- |
 | A18 | `tests/a18_backends.rs`：模拟 app-server 验证 L2 的取消、进度、恢复，L3 的唯一主会话与回复去重 |
 | A25 | 不在 CI：需要 gVisor 与真实 Codex，见[实现记录](#实现记录) |
-| A53 | `tests/a53_codex_peers.rs`：两个 Codex 主后端实例，模拟 app-server 给固定回答 |
-| A60 | 配置核对、记忆关闭、两实例各自的线程与环境（模拟）；真实 Codex 下读各自的 `AGENTS.md`（`tests/codex_real.rs`，设置 `AGENT_OS_TEST_CODEX` 时运行） |
-| A61、A62 | `tests/a61_rebind.rs`：重连、换代、撤销、app-server 与 Runtime 重启、`unknown` 不重放 |
-| A63、A64、A65 | `runtime/codex_loop` 的单元测试与 `tests/a63_auto_reply.rs` |
+| A53 | `tests/a53_codex_peers.rs`：两个 Codex 主后端实例，模拟 app-server 给固定回答；委派后自动回复一次即停止，回合中 `ask` 抑制自动回复，对方的回答送回 |
+| A60 | 模拟部分在 `tests/a53_codex_peers.rs`：同账号两实例各自的线程与环境、工作目录、记忆关闭、来信不串；版本核对见 `backend/codex` 的单元测试。真实 Codex 下读各自的 `AGENTS.md` 不在 CI，按[本地验证真实 Codex](#本地验证真实-codex) |
+| A61、A62 | `tests/a61_rebind.rs`：换代后新环境、沿用原线程、旧回合中断且不回复新来信；中继断开记 `unknown` 不重放；app-server 崩溃后对账并恢复原线程。Runtime 重启见 `runtime/codex_loop` 的单元测试。runsc 下的原地接管、归档恢复与宿主重启不在 CI |
+| A63、A64、A65 | `tests/a63_auto_reply.rs`：同批的 `send`、`progress` 与控制台来信分两回合按原路回复，启动事件和单独的 `reply` 不自动发信；其余细节见 `runtime/codex_loop` 与 `runtime/store_backend` 的单元测试 |
 | A66 | `tests/a66_handoff.rs`：预览、预检失败保留原会话、进行中的请求返回 409、交接摘要、换账号关闭子会话、恢复修订、管理 Agent 新建 Codex 实例；旧线程迟到事件只归档见 `runtime/codex_loop` 的单元测试 |
 | A67 | 中继的分帧、超长消息、断流在 `backend/codex/relay` 的单元测试；arm64 与替代方案对照未做 |
 | A68 | `tests/a68_accounts.rs`：模拟 app-server 的设备码与密钥登录、自定义地址在读密钥前拒绝、退出、两账号互不影响、删除仍被引用的账号；L2 越权见 `runtime/backend_cli` 的单元测试 |
@@ -370,6 +370,23 @@ L2 子会话（第五批，`runtime/backend_cli.rs`）：
 - 接口返回的字段：账号详情另带 `users`（使用它的未归档实例）和 `process`（`running`、`starting`、`unavailable`）；`GET .../backend` 返回 `main_session`、最近 5 个已交接的主会话 `previous_main_sessions`、最近 50 个子会话和主会话最近 20 个请求；`events` 返回 `items`、`first_seq` 和 `truncated`，会话 ID 可写 `s4` 或 `4`；`interrupt` 返回 `{"interrupted": bool}`，没有进行中的回合时为 `false`，审计结果为 `noop`。`prompt-preview` 增加 `backend` 和 `codex`（开发者说明与摘要）。`/api/meta` 增加 `codex`（是否配置、版本、不可用原因）和 `limits.codex_prompt_chars`。
 - `agent admin create --backend codex --account A` 中 `--prompt-file` 的内容作为 Codex 补充要求，原生提示词用默认值；`show` 增加 `codex_account`。
 - 集成测试的模拟 app-server 按账号分开（`fake::FakeAccounts`），各账号的登录状态、线程与环境互不相通。
+
+验收测试（第七批）：
+
+- `tests/a18_backends.rs`、`a53_codex_peers.rs`、`a61_rebind.rs`、`a63_auto_reply.rs` 用进程驱动：真实的 `agent` init、bridge 和中继进程，账号进程换成按账号分开的模拟 app-server。实例内的 `codex` 换成测试写的脚本，`--version` 输出固定版本，作为执行服务时原样回显（模拟 app-server 不经中继执行命令）。实例里的 `agent` 命令经宿主接口直接调用。
+- 测试中发现并修正：主循环换代时可能先把子会话标为 `detached`，子会话驱动见到 `detached` 就退出，进行中的回合没有被中断，`resume` 后驱动还沿用旧绑定一直等它。现在 `detached` 与换代同样中断进行中的回合；绑定记下代次，`resume` 换代后重新绑定并对账。
+- 测试环境：Ubuntu 24.04 x86_64 容器，Rust stable，SQLite 与 PostgreSQL 16 各跑一遍全部测试。runsc、真实 Codex 与 OpenAI 不在其中。
+
+### 本地验证真实 Codex
+
+云端开发环境连不上 OpenAI，下面几项需要在能联网的宿主上手动做：
+
+1. 宿主安装与 `[codex] version` 相同版本的 `codex`（默认 `/usr/local/bin/codex`），同一版本的 Linux 静态二进制放进工具目录的 `bin/codex`（实例内为 `/opt/agent-os/bin/codex`）。`codex --version` 两边一致。
+2. 配置里加 `[codex]`，按需设置 `pass_env`（代理、证书），重启服务。`GET /api/meta` 的 `codex.problem` 应为空。
+3. `POST /api/codex/accounts` 新建 `chatgpt` 账号，`POST .../login` 拿到地址和设备码，在浏览器完成登录；账号状态变为 `ready`。另建一个 `api_key` 账号验证密钥引用。
+4. 建两个主后端为 `codex`、同一账号的实例，在各自 `/workspace` 放不同的文件和 `AGENTS.md`，分别从控制台问“工作目录里有什么、`AGENTS.md` 要求什么”。各自只答自己的内容（A60）。
+5. 对其中一个实例停启、重启服务、在回合中断网，检查 `GET /api/instances/{id}/backend` 的请求阶段：断线期间的回合为 `unknown`，之后不重放；新来信得到新回合的回复（A61、A62）。
+6. 用 `agent backend start codex` 在实例里开子会话，验证进度、`interrupt`、`resume`（A18 的真实部分）。
 
 ## 限制
 

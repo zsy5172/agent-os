@@ -463,13 +463,14 @@ impl Subs {
             }
             return Step::Done;
         }
-        if matches!(s.status.as_str(), "detached" | "blocked") {
+        if s.status == "blocked" {
             return Step::Done;
         }
         let Ok(inst) = self.store.get_instance(&s.instance_id) else {
             return Step::Done;
         };
-        if inst.epoch != s.epoch || !inst.is_running() {
+        // 主循环换代时可能先把会话标为 `detached`，进行中的回合同样要中断。
+        if s.status == "detached" || inst.epoch != s.epoch || !inst.is_running() {
             // 换代或停机：中断进行中的回合，会话脱离，等 `resume`。
             if let Some(b) = bound.as_ref()
                 && let Ok(Some(r)) = self.active(&s).map_err(|_| ())
@@ -505,7 +506,10 @@ impl Subs {
             }
             return Step::Done;
         }
-        if bound.as_ref().is_none_or(|b| b.conn.rpc.is_closed()) {
+        if bound
+            .as_ref()
+            .is_none_or(|b| b.conn.rpc.is_closed() || b.epoch != s.epoch)
+        {
             match self.bind(&s, &inst).await {
                 Ok(b) => {
                     *bound = Some(b);
@@ -569,6 +573,7 @@ impl Subs {
             .map_err(|e| e.to_string())?;
         Ok(Bound {
             conn,
+            epoch: s.epoch,
             env,
             thread,
             notes,
@@ -790,6 +795,8 @@ impl Subs {
 
 struct Bound {
     conn: Arc<Conn>,
+    /// 绑定时会话的代次；`resume` 换代后旧绑定作废，重新绑定并对账。
+    epoch: i64,
     env: Env,
     thread: String,
     notes: broadcast::Receiver<Notification>,

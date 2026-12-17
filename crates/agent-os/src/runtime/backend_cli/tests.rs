@@ -237,6 +237,33 @@ async fn epoch_change_detaches_until_resume() {
 }
 
 #[tokio::test]
+async fn detached_by_the_main_loop_still_interrupts_and_resume_rebinds() {
+    let t = setup(true).await;
+    t.fake.push_reply(Reply::Hold);
+    let (_, out, _) = run(&t, &["start", "codex"], "慢任务").await;
+    let label = out.trim().to_string();
+    let sid: i64 = label[1..].parse().unwrap();
+    until("回合进行中", || phase(&t, sid) == ["running"]).await;
+    // 主循环在换代时先把子会话标为脱离，驱动仍要中断进行中的回合。
+    t.fx.store
+        .conn()
+        .execute("UPDATE instances SET epoch=epoch+1 WHERE id=?1", [&t.fx.id])
+        .unwrap();
+    t.fx.store.detach_sub_sessions(&t.fx.id).unwrap();
+    until("中断", || t.fake.calls("turn/interrupt").len() == 1).await;
+    let (code, _, _) = run(&t, &["resume", &label], "").await;
+    assert_eq!(code, 0);
+    // 换代后重新绑定并对账，旧回合结算，不再等它。
+    until("对账", || phase(&t, sid) == ["interrupted"]).await;
+    let (code, out, _) = run(&t, &["send", &label], "继续").await;
+    assert_eq!((code, out.as_str()), (0, "r2 queued\n"));
+    until("新回合", || {
+        phase(&t, sid) == ["interrupted", "completed"]
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn close_waits_for_the_turn_then_archives() {
     let t = setup(true).await;
     t.fake.push_reply(Reply::Hold);

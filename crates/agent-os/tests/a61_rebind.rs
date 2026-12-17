@@ -1,0 +1,148 @@
+//! A61、A62：换代后重新注册执行环境、旧回合中断且不回复新来信；中继断开时回合结算为
+//! `unknown` 且不重放；app-server 重启后对账并恢复原线程。进程驱动（真实的中继进程），
+//! 模拟 app-server。Runtime 重启见 `runtime/codex_loop` 的单元测试。只用合成数据。
+
+mod common;
+
+use std::time::Duration;
+
+use agent_os::backend::codex::env_id;
+use agent_os::backend::codex::fake::Reply;
+use common::codex::*;
+use common::*;
+use serde_json::json;
+
+fn seq(m: &str) -> i64 {
+    m[1..].parse().unwrap()
+}
+
+async fn running(h: &Harness, id: &str) {
+    wait("回合进行中", || async {
+        h.requests(id).last() == Some(&("turn".to_string(), "running".to_string()))
+    })
+    .await;
+}
+
+async fn settled(h: &Harness, id: &str, n: usize) {
+    wait("回合全部结算", || async {
+        let r = h.requests(id);
+        r.len() >= n && r.iter().all(|(_, p)| p != "pending" && p != "running")
+    })
+    .await;
+}
+
+fn env_of(call: &serde_json::Value) -> String {
+    call["environments"][0]["environmentId"]
+        .as_str()
+        .unwrap_or("")
+        .to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a61_epoch_change_rebinds_and_old_turn_never_replies() {
+    let h = harness().await;
+    let c = h.admin().await;
+    account(&h, &c, "a1", "one@example.com").await;
+    let id = codex_instance(&c, "助手", "a1").await;
+    settled(&h, &id, 1).await;
+    let fake = h.fake("a1");
+    let e1 = env_id(&id, h.epoch(&id));
+    assert!(fake.environment(&e1).is_some());
+    let thread = h.main_thread(&id).unwrap();
+
+    fake.push_reply(Reply::Hold);
+    let _old = console(&c, &id, "c1", "换代前的问题").await;
+    running(&h, &id).await;
+    let r = c
+        .operate(&id, "restart-1", json!({"kind": "restart"}))
+        .await;
+    let op = r.body["id"].as_str().unwrap().to_string();
+    assert_eq!(c.wait_op(&op).await["phase"], "succeeded");
+    let e2 = env_id(&id, h.epoch(&id));
+    assert_ne!(e1, e2);
+    // 旧回合被中断，结算为 interrupted，不回复。
+    wait("旧回合中断", || async {
+        h.requests(&id)[1].1 == "interrupted"
+    })
+    .await;
+    assert!(!fake.calls("turn/interrupt").is_empty());
+    assert!(!fake.finish(&thread, Reply::Answer("迟到的回答".into())));
+
+    // 新代：注册新环境，沿用原线程；新来信只得到新回合的回复。
+    let m2 = console(&c, &id, "c2", "换代后的问题").await;
+    wait("新来信的回复", || async {
+        h.auto_replies(&id).len() == 1
+    })
+    .await;
+    assert_eq!(
+        h.auto_replies(&id),
+        vec![(Some(seq(&m2)), "好的".to_string())]
+    );
+    assert!(fake.environment(&e2).is_some());
+    assert_eq!(h.main_thread(&id).as_deref(), Some(thread.as_str()));
+    let last = fake.calls("turn/start").pop().unwrap();
+    assert_eq!(env_of(&last), e2);
+    assert_eq!(
+        h.count(
+            "SELECT COUNT(*) FROM backend_sessions WHERE instance_id=?1 AND role='main'",
+            &id
+        ),
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a62_disconnect_is_unknown_and_app_server_restart_resumes() {
+    let h = harness().await;
+    let c = h.admin().await;
+    account(&h, &c, "a1", "one@example.com").await;
+    let id = codex_instance(&c, "助手", "a1").await;
+    settled(&h, &id, 1).await;
+    let fake = h.fake("a1");
+    let thread = h.main_thread(&id).unwrap();
+
+    // 回合中中继断开：结果无法核实，记为 unknown，不重放、不回复。
+    fake.push_reply(Reply::Hold);
+    let _m1 = console(&c, &id, "c1", "跑一个命令").await;
+    running(&h, &id).await;
+    fake.disconnect_env(&env_id(&id, h.epoch(&id)));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(fake.finish(&thread, Reply::Answer("完成".into())));
+    wait("结果未知", || async {
+        h.requests(&id)[1].1 == "unknown"
+    })
+    .await;
+    // 结果未知写一条唤醒的系统事件，下一回合没有自动回复目标。
+    settled(&h, &id, 3).await;
+    let inputs = h.turn_inputs("a1", &thread);
+    assert_eq!(
+        inputs.iter().filter(|t| t.contains("跑一个命令")).count(),
+        1
+    );
+    assert!(
+        inputs[2].starts_with("自动回复目标：none\n\n"),
+        "{inputs:?}"
+    );
+    assert!(h.auto_replies(&id).is_empty());
+
+    // app-server 崩溃重启：进行中的回合对账结算，原线程恢复后照常回复。
+    fake.push_reply(Reply::Hold);
+    let _m2 = console(&c, &id, "c2", "长任务").await;
+    running(&h, &id).await;
+    fake.crash();
+    wait("对账结算", || async {
+        h.requests(&id)[3].1 == "interrupted"
+    })
+    .await;
+    let m3 = console(&c, &id, "c3", "还在吗").await;
+    wait("恢复后回复", || async {
+        h.auto_replies(&id).len() == 1
+    })
+    .await;
+    assert_eq!(
+        h.auto_replies(&id),
+        vec![(Some(seq(&m3)), "好的".to_string())]
+    );
+    assert_eq!(h.main_thread(&id).as_deref(), Some(thread.as_str()));
+    assert!(!fake.calls("thread/resume").is_empty());
+}

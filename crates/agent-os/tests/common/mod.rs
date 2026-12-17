@@ -3,6 +3,7 @@
 
 #![allow(dead_code)]
 
+pub mod codex;
 pub mod fake;
 
 use std::net::SocketAddr;
@@ -163,13 +164,36 @@ tls = "{tls}"
         rt_extra = o.runtime_extra,
         codex = if o.codex {
             format!(
-                "[codex]\nversion = \"{CODEX_VERSION}\"\naccounts_dir = \"{}\"\n",
-                data_dir.join("codex").display()
+                "[codex]\nversion = \"{CODEX_VERSION}\"\naccounts_dir = \"{}\"\n{}",
+                data_dir.join("codex").display(),
+                if o.process {
+                    format!("exec_server = \"{}\"\n", exec_stub(data_dir).display())
+                } else {
+                    String::new()
+                }
             )
         } else {
             String::new()
         },
     )
+}
+
+/// 进程驱动下代替实例内 `codex` 的脚本：报告版本，作为执行服务时原样回显（模拟 app-server
+/// 不经中继执行命令，只需要中继能启动）。
+pub fn exec_stub(data_dir: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let p = data_dir.join("codex-stub.sh");
+    if !p.exists() {
+        std::fs::write(
+            &p,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"codex-cli {CODEX_VERSION}\"; else exec cat; fi\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    p
 }
 
 /// 测试用的 Codex 版本。

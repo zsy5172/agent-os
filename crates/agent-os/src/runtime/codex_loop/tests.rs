@@ -343,3 +343,55 @@ async fn interrupt_main_stops_the_running_turn() {
     .await;
     assert!(!t.fake.calls("thread/backgroundTerminals/clean").is_empty());
 }
+
+#[tokio::test]
+async fn runtime_restart_reconciles_without_replay() {
+    let mut t = setup().await;
+    t.fake.push_reply(Reply::Hold);
+    t.fx.message("e1", "长任务");
+    until("请求进行中", || {
+        phases(&t) == vec![("turn".into(), "running".into())]
+    })
+    .await;
+    let thread = main_thread(&t);
+    let session = t.fx.store.main_backend_session(&t.fx.id).unwrap().unwrap();
+    // Runtime 退出：循环停止、账号进程随之退出（实例在 runsc 下被接管，代次不变）。
+    t.task.take().unwrap().abort();
+    t.hub.shutdown().await;
+    t.fake.crash();
+    t.hub = Hub::new(
+        t.fx.store.clone(),
+        Arc::new(FakeSup::default()),
+        CodexConfig::default(),
+        t.fake.spawner(),
+        Backoff {
+            first: Duration::from_millis(20),
+            max: Duration::from_millis(80),
+        },
+    );
+    t.hub.start_all();
+    start(&mut t);
+    until("对账结算", || {
+        phases(&t) == vec![("turn".into(), "interrupted".into())]
+    })
+    .await;
+    // 不重放、不回复；新来信照常派发到原线程、原会话。
+    t.fx.message("e2", "还在吗");
+    until("回复", || outbox(&t).len() == 1).await;
+    assert_eq!(
+        starts(&t)
+            .iter()
+            .filter(|c| input_text(c).contains("长任务"))
+            .count(),
+        1
+    );
+    assert_eq!(main_thread(&t), thread);
+    assert_eq!(
+        t.fx.store
+            .main_backend_session(&t.fx.id)
+            .unwrap()
+            .unwrap()
+            .id,
+        session.id
+    );
+}
