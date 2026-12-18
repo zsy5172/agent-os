@@ -1,7 +1,7 @@
 ---
 doc_status: proposal
 doc_owner: agent-os
-status_reviewed: 2026-12-17
+status_reviewed: 2026-12-18
 ---
 
 # 13 · 第三方 Agent 后端
@@ -104,6 +104,8 @@ use_memories = false
 `include_local = false` 只控制可选执行环境。Codex 仍有[宿主文件接口](https://github.com/openai/codex/blob/45b87b451a4770c15f586c16b14eadedf3765913/codex-rs/exec-server/src/environment.rs#L425-L442)。账号目录不配置共享的全局说明文件。宿主禁用 hooks、MCP 服务、插件和技能，不加载实例提供的配置，不向模型开放宿主工具。任何无法确认执行位置的能力先关闭，无法关闭时该版本不启用受管后端。
 
 ### 执行环境与中继
+
+[多节点部署](18-execution-nodes.md)时，账号、app-server、线程和回环中继都留在 Main。所属节点按实例和代次在沙箱内启动配套的执行服务，通过 [19](19-node-connection.md) 的独立数据连接转发标准流。重连按原规则核对线程和环境，不向节点下发账号目录、模型密钥或回环令牌。
 
 | 标识 | 作用与有效期 |
 | --- | --- |

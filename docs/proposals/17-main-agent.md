@@ -1,7 +1,7 @@
 ---
 doc_status: proposal
 doc_owner: agent-os
-status_reviewed: 2026-12-17
+status_reviewed: 2026-12-18
 ---
 
 # 17 · 管理 Agent 与实例间消息
@@ -38,6 +38,7 @@ status_reviewed: 2026-12-17
 | 能力 | 管理 Agent |
 | --- | --- |
 | 列出、查看实例，预览下一次请求 | 能 |
+| 节点 | 列出节点、查看详情、发起邀请及撤销其他远端节点。不能撤销自身所在节点或 `local`，不能改变节点信任、Main 地址或登录配置，不能领取邀请明文 |
 | 新建实例 | 能。未归档的实例达到 `max_instances`（默认 20）时拒绝，网页管理员不受此限 |
 | 修改其他实例的配置和系统提示词 | 能，带修订号 |
 | 启动、停止、重启、重建、归档其他实例 | 能。重建和归档要求确认参数 |
@@ -61,13 +62,16 @@ status_reviewed: 2026-12-17
 
 ## 管理命令
 
-`agent admin` 与 [16](16-admin-console.md) 的 HTTP 接口一一对应，两者调用宿主同一套管理代码。
+`agent admin` 和 [16](16-admin-console.md) 的 HTTP 接口调用 Main 同一套管理代码。管理员专属的操作不提供 CLI 入口。
 
 | 命令 | 作用 |
 | --- | --- |
 | `agent admin list`、`agent admin show ID` | 实例列表与详情 |
+| `agent admin nodes`、`agent admin node info NODE_ID` | 查看节点、资源和可用镜像 |
+| `agent admin node invite` | 在管理页交付一次性加入命令。CLI 和 `--json` 只返回邀请 ID、期限和交付状态 |
+| `agent admin node revoke NODE_ID --confirm NODE_ID` | 撤销远端节点，保留实例归属和数据 |
 | `agent admin models` | 可引用的模型连接、Codex 账号和模型名 |
-| `agent admin create --name NAME --connection REF --model MODEL [--description TEXT] [--prompt-file PATH] [--start]` | 新建实例。原生默认使用 [01](01-shell-protocol.md) 的文本。Codex 主后端用 `--backend codex --account ACCOUNT` 代替 `--connection`，提示词文件仅提供 [13](13-agent-backends.md) 的补充要求 |
+| `agent admin create --name NAME [--node NODE_ID] --connection REF --model MODEL [--description TEXT] [--prompt-file PATH] [--start]` | 新建实例。原生默认使用 [01](01-shell-protocol.md) 的文本。Codex 主后端用 `--backend codex --account ACCOUNT` 代替 `--connection`，提示词文件仅提供 [13](13-agent-backends.md) 的补充要求 |
 | `agent admin config get ID`、`agent admin config set ID --rev N [选项…]` | 读取和修改配置。运行设置按 [14](14-sandboxes.md) 存为待应用 |
 | `agent admin prompt get ID`、`agent admin prompt set ID --rev N < FILE`、`agent admin prompt preview ID` | 系统提示词 |
 | `agent admin start ID`、`agent admin stop ID`、`agent admin restart ID` | 启停 |
@@ -80,9 +84,10 @@ status_reviewed: 2026-12-17
 | `agent admin audit [--before N]` | 审计记录 |
 | `agent admin peers resume ID ID` | 恢复两个实例之间被暂停的消息，见[防止往来不停](#防止往来不停) |
 
-- **输出**。默认输出便于阅读的表格和文本。所有命令都支持 `--json`，字段与 16 的接口相同，例如新建后返回的实例 ID。管理 Agent 可以自己写脚本做批量管理和巡检。
+- **输出**。默认输出便于阅读的表格和文本。所有命令都支持 `--json`，只返回操作者有权查看的字段，例如新建后返回的实例 ID。管理 Agent 可以自己写脚本做批量管理和巡检。
 - **文件参数**。`--prompt-file` 和从 stdin 读入的内容都由实例里的 CLI 读取，随请求发送。宿主不按路径读取文件。
 - **来源**。管理命令发出的来信，例如 `memory tidy` 的整理请求，以 `agent` 入口和管理实例的身份送达，与 `agent send` 相同。网页上的同一操作仍以 `console` 送达。
+- **节点**。`NODE_ID` 是 [18](18-execution-nodes.md) 的稳定节点 ID。新建时省略 `--node` 则使用已启用的 `local`。邀请按 [19](19-node-connection.md) 交付，不经模型、普通消息或命令输出。相同幂等键只返回原邀请的非敏感状态。
 - **目标**。`ID` 是实例 ID。显示名可以修改，不能作为目标。
 - **并发修改**。配置和提示词带 `--rev`，记忆带 `--etag`，与管理页使用同一套修订号和 SHA-256 版本。不一致时以 3 退出，输出当前修订号或版本，不覆盖。
 - **确认参数**。重建和归档要求 `--confirm` 再写一遍目标 ID，防止参数写错。不另设人工审批。
@@ -140,7 +145,7 @@ EOF
 - **来源**。宿主根据 bridge 绑定写入发送方，入口固定为 `agent`，显示为 `<名称>@<实例 ID>`。正文不能改变显示的发送方。实例不能以 `console`、网关入口或其他实例的身份发消息。
 - **编号**。每个实例只看到自己的编号：发送方拿到出站编号 `r57`，接收方看到入站编号 `m12`。回复送回时带 `[reply to r57]`，进度和提问分别带 `[progress on r57]`、`[question on r57]`，发送方按自己的出站编号对应。
 - **回复**。接收方用 `agent reply`、`agent progress` 或 `agent ask --to m12`，按原来信的入口送回发送方。发送方可以继续用 `agent reply --to m208`，形成一条往来链。
-- **投递**。消息只在宿主内部转发。出站记录和对方的入站事件在同一个数据库事务里写入，提交即 `delivered`，不会出现 `unknown`。实例对被暂停时例外，见[下文](#防止往来不停)。
+- **投递**。消息由同一个 Main 转发，收发实例可以分属不同节点。出站记录和对方的入站事件在同一个数据库事务里写入，提交即 `delivered`，不会出现 `unknown`。实例对被暂停时例外，见[下文](#防止往来不停)。
 - **幂等**。发往其他实例的 `send`、`reply`、`progress` 和 `ask` 都先把 `[key KEY]` 写到 stderr。以 76 退出时带同一个 `--key` 重试，只入库一次。去重按发送实例和键，不同实例用相同的键互不影响。同一发送方用同一个键发出不同的目标或正文时，以 3 退出。
 - **唤醒**。`send`、`reply` 和 `ask` 唤醒接收方。`progress` 不单独唤醒，随下一批事件交付。
 - **不打断**。其他实例的来信不打断正在进行的生成和前台脚本。它们按 [02](02-terminal-events.md) 中作业事件的规则排队，等生成或脚本结束后一起交付。原生后端仅允许用户来信（`console` 和网关入口）打断。L3 的用户来信按 [13](13-agent-backends.md) 排队或实时追加。管理 Agent 因此可以一次处理一批其他实例的反馈。
@@ -148,7 +153,7 @@ EOF
 - **停机与归档**。对方停用时消息按顺序保留，下次启动后与启动通知一起交付。对方已归档时以 1 退出。不能发给自己。
 - **大小**。正文上限 64 KB。大量数据通过网络服务传递，消息里写明位置。
 
-实例仍可通过同一网桥直接互访，见 [05](05-root-and-gateway.md)。消息用来交代事情和唤醒对方，对方停机也能收到，发送方身份由宿主保证。传输数据和长期运行的服务仍走网络。
+同一节点的联网实例仍可通过网桥直接互访，跨节点服务需要部署网络可达，见 [05](05-root-and-gateway.md)。消息用来交代事情和唤醒对方，对方停机也能收到，发送方身份由宿主保证。传输数据和长期运行的服务仍走网络。
 
 ### 防止往来不停
 
@@ -217,7 +222,7 @@ Runtime 不解释这些文件。分工、汇报关系和何时新建或归档实
 ## 实现要点
 
 - 把管理端现有的业务操作抽成独立的管理模块。HTTP 处理函数和 `agent admin` 都调用它，并传入操作者。权限只在这一处判断：网页操作者已通过 16 的登录和 CSRF 检查，实例操作者检查管理权、代次和本篇的限制。
-- `agent admin`、`agent send` 和 `agent peers` 走现有的 CLI → daemon → bridge 路径到达宿主。不新增网络服务，不改变实例网络规则。
+- `agent admin`、`agent send` 和 `agent peers` 走现有的 CLI → daemon → bridge 路径到达 Main。跨节点时由 [19](19-node-connection.md) 转发 bridge，实例内不为控制协议开放网络端口。
 - 现有的打断判断把所有 `message.in` 都当作用户来信，接入实例间消息时要按来源区分，见[上文](#实例间消息)。
 - 管理页新增以下内容：管理权开关、实例简介、配置修订历史与恢复、记忆的历史版本、恢复归档、审计按操作者筛选，以及概览中被暂停的实例对。会话视图里来自其他实例的消息标出发送实例，可以跳转。
 
@@ -242,12 +247,12 @@ Runtime 不解释这些文件。分工、汇报关系和何时新建或归档实
 - 群发和订阅。需要时由 Agent 自己循环调用 `agent send`。
 - 消息附件。
 - A2A 消息入口。
-- 跨主机的实例与消息。
+- 跨独立 Main 的实例管理与消息互通。
 
 ## 验收
 
-见 [12](12-implementation-plan.md) 的 A46–A59。Codex 担任管理 Agent 时另验 A25、A63–A66。
+见 [12](12-implementation-plan.md) 的 A46–A59 和 A69–A80。Codex 担任管理 Agent 时另验 A25、A63–A66。
 
 ---
 
-[上一篇](16-admin-console.md) · [提案索引](README.md)
+[上一篇](16-admin-console.md) · [提案索引](README.md) · [下一篇](18-execution-nodes.md)

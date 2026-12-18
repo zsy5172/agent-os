@@ -1,12 +1,14 @@
 ---
 doc_status: proposal
 doc_owner: agent-os
-status_reviewed: 2026-12-17
+status_reviewed: 2026-12-18
 ---
 
 # 06 · 最低系统要求与基础系统归档
 
 ## 安装在现有 Linux 上
+
+下表按单机部署列出。[多节点部署](18-execution-nodes.md)时，运行环境、资源和实例网络要求适用于每个执行节点。只做管理的 Main 无需 runsc 或 CNI。数据库和模型连接只在 Main 配置。
 
 | 项目 | 首版要求 |
 | --- | --- |
@@ -41,7 +43,7 @@ OCI 模板为 `/run` 和 `/tmp` 分别挂载实例私有的 tmpfs，根目录权
 
 ## 联网和资源
 
-联网实例各有独立网络命名空间及局域网地址。宿主可用[现有 CNI 插件](https://gvisor.dev/docs/tutorials/cni/)将它们接入同一网桥，写入 OCI 网络配置，使用 `--network=sandbox`。支持实例间直接通信，默认可达范围见 [05](05-root-and-gateway.md)。每次建立网络时只为本项目的网桥配置转发与访问边界，保留已有宿主网络规则。停止后清理该代网络，初始化失败时不借用宿主网络。离线实例用 `--network=none`，仍可通过 bridge 使用本机 CLI。
+联网实例各有独立网络命名空间及局域网地址。每个节点可用[现有 CNI 插件](https://gvisor.dev/docs/tutorials/cni/)将它们接入同一网桥，写入 OCI 网络配置，使用 `--network=sandbox`。同一网桥支持实例间直接通信。跨节点互访由部署网络提供路由，[节点连接](19-node-connection.md)不自动发布实例网段。默认可达范围见 [05](05-root-and-gateway.md)。每次建立网络时只为本项目的网桥配置转发与访问边界，保留已有宿主网络规则。停止后清理该代网络，初始化失败时不借用宿主网络。离线实例用 `--network=none`，仍可通过 bridge 使用本机 CLI。
 
 宿主 cgroup 约束整个实例。沙箱内单独使用 runsc 提供的可写 cgroup v2，禁止绑定宿主 cgroup 目录。
 

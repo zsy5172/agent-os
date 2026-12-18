@@ -1,7 +1,7 @@
 ---
 doc_status: proposal
 doc_owner: agent-os
-status_reviewed: 2026-12-17
+status_reviewed: 2026-12-18
 ---
 
 # 09 · 常规构建、安装与更新
@@ -31,6 +31,10 @@ systemctl enable --now agent-os
 systemctl status agent-os
 journalctl -u agent-os
 ```
+
+同一个 `agent-os` 二进制也提供 [19](19-node-connection.md) 的 `node join` 和 `node serve`。加入只启用本机的 `agent-os-node.service`，不启用管理 Web。常规安装仍可先安装文件再由管理员决定启动方式。内嵌 Tailscale 为可选构建功能，普通发行包使用直连或系统网络。
+
+Main 和 Node 各自由机器所有者更新，先协商节点协议，再核对实例 IPC 和执行工具版本。不兼容时保留已有数据和进程，报告具体缺项，禁止绕过节点执行。
 
 更新使用发行包的常规流程。管理员备份本地数据（使用远端 PostgreSQL 时同时备份该数据库），替换软件包并重启服务。启动时检查数据库格式，按 [03](03-rust-runtime.md) 与每个运行中的 daemon 协商 IPC 协议版本。协议兼容时恢复连接，继续读取作业结果。协议无交集时只暂停受影响实例的新派发，显示双方支持的范围，保留作业供管理员安排停启。实例停启时换用新工具目录并保留已安装的软件。
 
