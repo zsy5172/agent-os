@@ -1,7 +1,7 @@
 ---
 doc_status: implemented
 doc_owner: agent-os
-status_reviewed: 2026-12-17
+status_reviewed: 2026-12-18
 ---
 
 # 发行包、安装与更新
@@ -123,10 +123,31 @@ RestartSec=5
 - 手工检查 `--rootfs`：同名同内容跳过；同名不同内容在安装任何文件之前拒绝，退出码 1；名称含空格等字符时退出码 2。
 - `release.yml` 只做了 YAML 解析检查，还没有在 GitHub 上运行过。
 
+## A17 验证记录
+
+2026-12-18 在一台装有 runsc 的 x86_64 宿主上，按上文“更新”的步骤手工验证。旧版本发行包用 `6ca11d7` 构建，新版本用 `16e46ce` 的代码构建。
+
+- 环境：systemd 作 PID 1，runsc `release-20261207.4`，CNI 插件在 `/usr/lib/cni`，基础系统是 `build-rootfs.sh` 构建的 Debian 13。宿主装有 Docker。数据库用默认的 SQLite。
+- 两个包的 `sha256sum -c` 都通过，归档里的属主都是 0。两版的 `agent` 不同，所以工具版本会变。
+
+| 步骤 | 结果 |
+| --- | --- |
+| 安装旧版本 | 在没有网络的命名空间（`unshare -n`）里执行 `install.sh --rootfs …`，成功。配置从示例新建（0640），unit 写入并且 `daemon-reload` 生效，没有启用 |
+| 配置与启动 | 改用 `runsc` 驱动，填入基础系统名和模型连接，然后 `systemctl start agent-os`。unit 的 `KillMode=process` 生效 |
+| 运行中重启 | 新建原生实例，作业 `sleep 90; …` 运行中执行 `systemctl restart agent-os`：沙箱 PID 不变，代次仍为 1，日志有“已接回运行中的沙箱”，协议 3。作业跑完，作业里的 `agent reply` 照常送达 |
+| 替换发行包 | 另一个作业运行中，同样在断网环境下安装新版本：配置逐字节不变，`/opt/agent-os.prev` 是旧工具，宿主服务和工具目录换成新版本，旧服务继续运行 |
+| 升级后重启 | `systemctl restart agent-os`：实例原地接回，作业完成并回复。运行中的实例仍用旧版本的 `agent`（固定的工具版本） |
+| 停启实例 | 第 2 代换用新版本工具，旧工具版本目录被清理。工作区文件和装在系统目录里的程序都保留（`system_kept: true`）。旧版本留下的 CNI 地址转换规则被删除，见 [Runtime](runtime.md#地址转换规则泄漏) |
+
+- systemd 每次停止或启动服务都报 gVisor 的 `runsc-fd-parking` 进程留在 `agent-os.service` 的 cgroup 里（“left-over process … unclean termination”）。沙箱的 gofer 和 sentry 都在 `/agent-os/<runsc ID>`，只有这个进程在服务的 cgroup 里。`KillMode=process` 下不影响接管。
+- 新版本的基础系统归档和旧版本内容相同，但默认名带版本号，所以又存了一份（约 119 MB）。
+
 ## 限制
 
 - 发布工作流没有实际跑过，第一次推送版本标签时需要看一遍结果，特别是 ARM64 runner 上的 musl 构建和 `build-rootfs.sh`（本环境无法访问 Debian 镜像源）。
-- 没有在真实宿主上用 root 安装、启用 systemd unit，也没有验证 `KillMode=process` 下重启服务时 runsc 沙箱确实保留并被接回。这对应 A17，需要在装有 runsc 的机器上验证。
+- A17 只在一台 x86_64 宿主上、用 SQLite 手工验证过（[A17 验证记录](#a17-验证记录)）。没有验证：启用 unit 后的宿主重启、PostgreSQL、aarch64，以及跨协议版本的升级（两个版本都只有协议 v3）。
+- `runsc-fd-parking` 留在服务的 cgroup 里，systemd 每次重启服务都会报残留进程。
+- `--rootfs` 的默认名带版本号，内容相同的归档每次升级都会另存一份。
 - 发行包不含 Codex 二进制。
 - 安装脚本只处理 systemd；没有 deb、rpm 包。
 

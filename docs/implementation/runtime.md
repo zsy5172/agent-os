@@ -541,7 +541,7 @@ cni_bin_dir = "/usr/lib/cni"
 - `a45_runsc` 新增 `runsc_upgrade_keeps_pinned_tools_until_restart`：在 runsc `release-20261207.4` 上，用本次构建的 musl `agent` 和 Ubuntu 24.04 根目录（打包成 `debian-13.tar`），`AGENT_OS_TEST_RUNSC=/srv/a45 AGENT_OS_TEST_RUNSC_BIN=/opt/gvisor/runsc cargo test --test a45_runsc -- --test-threads=1` 两条都通过，约 17 秒。升级场景依次验证：运行中替换宿主工具目录后实例里仍是旧版本；断开 bridge 后重连照常派发，作业看到的仍是旧版本和系统目录里装的程序；停止后旧版本被清理；再启动后换用新版本，系统目录里装的程序和工作区都在；归档后版本目录清空。
 - 全部测试在 SQLite 与 PostgreSQL 上通过，`cargo fmt`、`clippy -D warnings` 干净；前端类型检查、42 个单元测试和构建通过。
 
-未覆盖：服务重启后接回旧版本沙箱的协商只在单元测试里用假 bridge 验证；真实的服务重启接管仍按 A17 由本地环境验证。目前只有协议 v3，按版本选择帧的分支还没有实际用处。
+未覆盖：服务重启后接回旧版本沙箱的协商只在单元测试里用假 bridge 验证。真实的服务重启接管与升级已在 A17 中手工验证（[发行包的 A17 验证记录](release.md#a17-验证记录)），但两个版本都只有协议 v3，按版本选择帧的分支还没有实际用处。
 
 ## Responses 适配器与单一 bash 工具（01）
 

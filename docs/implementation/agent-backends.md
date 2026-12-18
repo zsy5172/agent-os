@@ -1,7 +1,7 @@
 ---
 doc_status: proposal
 doc_owner: agent-os
-status_reviewed: 2026-12-17
+status_reviewed: 2026-12-18
 ---
 
 # Codex 后端的实现
@@ -325,11 +325,11 @@ pass_env = []                              # 例如 ["HTTPS_PROXY", "SSL_CERT_FI
 
 | 验收 | 测试 |
 | --- | --- |
-| A18 | `tests/a18_backends.rs`：模拟 app-server 验证 L2 的取消、进度、恢复，L3 的唯一主会话与回复去重 |
+| A18 | `tests/a18_backends.rs`：模拟 app-server 验证 L2 的取消、进度、恢复，L3 的唯一主会话与回复去重。真实 Codex 下的子会话见[真实 Codex 验证记录](#真实-codex-验证记录) |
 | A25 | 不在 CI：需要 gVisor 与真实 Codex，见[实现记录](#实现记录) |
 | A53 | `tests/a53_codex_peers.rs`：两个 Codex 主后端实例，模拟 app-server 给固定回答；委派后自动回复一次即停止，回合中 `ask` 抑制自动回复，对方的回答送回 |
-| A60 | 模拟部分在 `tests/a53_codex_peers.rs`：同账号两实例各自的线程与环境、工作目录、记忆关闭、来信不串；版本核对见 `backend/codex` 的单元测试。真实 Codex 下读各自的 `AGENTS.md` 不在 CI，按[本地验证真实 Codex](#本地验证真实-codex) |
-| A61、A62 | `tests/a61_rebind.rs`：换代后新环境、沿用原线程、旧回合中断且不回复新来信；中继断开记 `unknown` 不重放；app-server 崩溃后对账并恢复原线程。Runtime 重启见 `runtime/codex_loop` 的单元测试。runsc 下的原地接管、归档恢复与宿主重启不在 CI |
+| A60 | 模拟部分在 `tests/a53_codex_peers.rs`：同账号两实例各自的线程与环境、工作目录、记忆关闭、来信不串；版本核对见 `backend/codex` 的单元测试。真实 Codex 下读各自的 `AGENTS.md` 不在 CI，按[本地验证真实 Codex](#本地验证真实-codex)，结果见[真实 Codex 验证记录](#真实-codex-验证记录) |
+| A61、A62 | `tests/a61_rebind.rs`：换代后新环境、沿用原线程、旧回合中断且不回复新来信；中继断开记 `unknown` 不重放；app-server 崩溃后对账并恢复原线程。Runtime 重启见 `runtime/codex_loop` 的单元测试。runsc 下的停启、原地接管、中继断开和断网在[真实 Codex 验证记录](#真实-codex-验证记录)里手工验证；重建、归档恢复与宿主重启不在 CI，也没有手工验证 |
 | A63、A64、A65 | `tests/a63_auto_reply.rs`：同批的 `send`、`progress` 与控制台来信分两回合按原路回复，启动事件和单独的 `reply` 不自动发信；其余细节见 `runtime/codex_loop` 与 `runtime/store_backend` 的单元测试 |
 | A66 | `tests/a66_handoff.rs`：预览、预检失败保留原会话、进行中的请求返回 409、交接摘要、换账号关闭子会话、恢复修订、管理 Agent 新建 Codex 实例；旧线程迟到事件只归档见 `runtime/codex_loop` 的单元测试 |
 | A67 | 中继的分帧、超长消息、断流在 `backend/codex/relay` 的单元测试；arm64 与替代方案对照未做 |
@@ -382,16 +382,45 @@ L2 子会话（第五批，`runtime/backend_cli.rs`）：
 
 云端开发环境连不上 OpenAI，下面几项需要在能联网的宿主上手动做：
 
-1. 宿主安装与 `[codex] version` 相同版本的 `codex`（默认 `/usr/local/bin/codex`），同一版本的 Linux 静态二进制放进工具目录的 `bin/codex`（实例内为 `/opt/agent-os/bin/codex`）。`codex --version` 两边一致。
+1. 宿主安装与 `[codex] version` 相同版本的 `codex`（默认 `/usr/local/bin/codex`），同一版本的 Linux 静态二进制放进工具目录的 `bin/codex`（实例内为 `/opt/agent-os/bin/codex`）。`codex --version` 两边一致。0.178.0 还需要同一发行版的 `codex-code-mode-host`，放在宿主 `codex` 的同一目录（官方的 `codex-package-<架构>` 归档里有，单独的 `codex-<架构>` 二进制没有）。缺了它模型不能执行命令，系统也不报错（见[限制](#限制)）。实例内不需要它。
 2. 配置里加 `[codex]`，按需设置 `pass_env`（代理、证书），重启服务。`GET /api/meta` 的 `codex.problem` 应为空。
 3. `POST /api/codex/accounts` 新建 `chatgpt` 账号，`POST .../login` 拿到地址和设备码，在浏览器完成登录；账号状态变为 `ready`。另建一个 `api_key` 账号验证密钥引用。
 4. 建两个主后端为 `codex`、同一账号的实例，在各自 `/workspace` 放不同的文件和 `AGENTS.md`，分别从控制台问“工作目录里有什么、`AGENTS.md` 要求什么”。各自只答自己的内容（A60）。
 5. 对其中一个实例停启、重启服务、在回合中断网，检查 `GET /api/instances/{id}/backend` 的请求阶段：断线期间的回合为 `unknown`，之后不重放；新来信得到新回合的回复（A61、A62）。
 6. 用 `agent backend start codex` 在实例里开子会话，验证进度、`interrupt`、`resume`（A18 的真实部分）。
 
+### 真实 Codex 验证记录
+
+2026-12-18 在一台 x86_64 宿主上按上面的步骤手工验证，代码为 `16e46ce`。
+
+- 环境：runsc `release-20261207.4`（systrap），Debian 13 基础系统（systemd 257），codex 0.178.0 官方静态二进制，宿主经 HTTP 代理访问 OpenAI（`pass_env` 传代理变量）。
+- 一个设备码登录的 ChatGPT 账号，两个主后端为 `codex` 的实例。服务直接运行调试构建，重启服务即向服务进程发 SIGTERM 后再启动。
+
+| 步骤 | 结果 |
+| --- | --- |
+| 1 安装 | 只装 `codex` 时模型不能执行命令；补上 `codex-code-mode-host` 后正常，已写进第 1 步 |
+| 2 配置 | `codex.problem` 为空，版本 0.178.0 |
+| 3 登录 | 设备码登录后账号为 `ready`；app-server 以账号的系统用户运行，凭据文件为 0600；服务重启后仍为 `ready`。`api_key` 账号引用自定义地址的连接时被拒（422）。官方地址的密钥没有验证 |
+| 4 A60 | 两个实例各自只读到自己的文件，并遵守自己的 `AGENTS.md`（两份对答复首行、末行的要求不同）；命令经中继在实例内执行；控制台来信的最终回答自动回复，启动事件不回复（`no_target`） |
+| 5 停启 | 新一代沿用原线程，新来信得到新回合的回复 |
+| 5 空闲时重启服务 | 沙箱 PID 和代次不变，没有新的开机事件，主会话沿用原线程，新来信有回复 |
+| 5 回合中重启服务 | 进行中的请求记为 `interrupted`，不是 `unknown`；没有重放；实例内的命令被结束 |
+| 5 回合中断开中继 | 用 `ss -K` 切断 app-server 与中继之间的 WebSocket：请求记为 `unknown`，诊断为“派发后执行环境断开过，结果无法核实”；不自动回复，写唤醒事件，不重放。Codex 不结束回合，模型在同一回合里重跑了命令 |
+| 5 回合中断网 | 只切断账号进程的外网：Codex 按 5、10、20、40 秒再每 60 秒重试，回合一直进行中；恢复后正常完成并自动回复 |
+| 6 子会话 | `start` 有进度和最终回答事件；`interrupt` 结算为 `interrupted`，实例内的命令被结束；停启后为 `detached`，`resume` 后沿用原线程 |
+
+- 真实 Codex 0.178.0 会发出 `thread/environment/disconnected`；模型的消息分 `commentary` 和 `final_answer` 两个阶段。两者都与模拟 app-server 的假设一致。
+- 直接结束宿主上执行服务的 `runsc exec` 进程断不开中继：标准流由沙箱持有，回合照常完成。
+- 发现的问题记在[限制](#限制)。
+
 ## 限制
 
 - 没有在 x86_64 以外的架构上测试，没有对照 `stdio-mux` 和 `environments.toml` 的 `program` 方式（A67 的后半部分）。
-- 云端开发环境连不上 OpenAI，没有用真实账号做设备码登录、真实限流和真实模型的 `phase` 字段。这些只用模拟服务和模拟 app-server 验证。
+- 真实 Codex 只在一台 x86_64 宿主上用 ChatGPT 账号验证过（[验证记录](#真实-codex-验证记录)）。没有验证：官方地址的 `api_key` 账号、真实限流、A25 的逐项能力、重建、归档恢复与宿主重启。
+- 缺少 `codex-code-mode-host` 时（0.178.0），账号和实例都显示正常，模型却不能执行命令。`/api/meta` 和账号详情都不报问题，app-server 的报错只在调试日志里。
+- 正常停服务时，服务先关 app-server，还在运行的主后端循环随即把每个 Codex 实例标为 `paused`。会话记录里多一条“Codex 主后端暂停：Codex 核对失败：账号 … 没有 app-server”，下一回合会交给模型；有管理 Agent 时它会被唤醒一次。
+- 回合中重启 Runtime 时，进行中的请求按 Codex 线程历史记为 `interrupted`，不是 [13](../proposals/13-agent-backends.md) 要求的 `unknown`，也不写唤醒事件。`tests/a61_rebind.rs` 目前也按 `interrupted` 断言。
+- 中继断开时请求记为 `unknown`，但 Codex 不结束回合，模型可能在同一回合重跑结果未知的命令。Codex 的开发者说明里也没有“结果未知时先查询”的要求。
+- 断网期间 Codex 的重试通知（`error`）不记录，控制台只看到 `running`。
 - 发行包里还没有放 `codex` 二进制，管理员需要自己把同一版本放到宿主路径和工具目录。
 - 管理页前端后来另做，Codex 账号页见[管理端前端](admin-frontend.md)。
