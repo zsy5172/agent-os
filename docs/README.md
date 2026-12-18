@@ -10,7 +10,7 @@
 
 ## 另一台 Linux 机器也能提供算力吗？
 
-[多节点提案](proposals/18-execution-nodes.md)中，管理员在管理页创建[一次性邀请](proposals/19-node-connection.md)。在另一台机器上执行加入命令后，创建实例时可以选它。所有实例仍在同一个管理页面里。远端机器离线时能查看历史、继续留言，需要现场执行的操作在重连后才能发起。
+[多节点提案](proposals/18-execution-nodes.md)中，管理员可以直接在管理页创建[一次性邀请](proposals/19-node-connection.md)，也可以让管理 Agent 执行 `agent admin node invite`，再到管理页领取。加入链接只在管理页显示一次。在另一台机器上执行加入命令后，创建实例时可以选它。所有实例仍在同一个管理页面里。远端机器离线时能查看历史、继续留言，需要现场执行的操作在重连后才能发起。
 
 ## Agent 看到什么？
 

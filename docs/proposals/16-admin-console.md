@@ -72,11 +72,11 @@ session_max_hours = 168
 
 ## 节点管理
 
-[18](18-execution-nodes.md) 的节点页列出节点 ID、名称、在线状态、版本、架构、资源、运行能力、最后心跳和所属实例。点击节点筛选现有实例列表。管理员可按优先级填写多个 Main 地址、调整顺序，查看各节点是否已同步当前列表，见 [19](19-node-connection.md)。
+[18](18-execution-nodes.md) 的节点页列出节点 ID、名称、在线状态、版本、架构、资源、运行能力、最后心跳和所属实例。点击节点筛选现有实例列表。管理员可填写直连地址和可选的 WSS 地址，调整优先顺序，查看各节点是否已同步当前列表，见 [19](19-node-connection.md)。
 
-“添加节点”显示一次性邀请、加入命令、剩余有效期、复制与撤销按钮。邀请只在这次响应中出现，响应禁用缓存，普通列表、审计和事件流只含邀请 ID 与状态。添加和撤销节点只在管理页进行。撤销前列出受影响实例并说明远端进程可能仍在运行。
+管理员点击“添加节点”可直接得到一次性邀请。管理 Agent 执行 `agent admin node invite` 后，节点页显示待领取的邀请、发起实例和剩余时间。管理员点击“领取”后，在页面上复制链接和加入命令。无需再次审批。两条路径都只显示一次明文，见 [19](19-node-connection.md)。列表、审计和事件流只显示非敏感元数据。撤销邀请或节点限登录管理员，撤销节点前列出受影响实例并说明远端进程可能仍在运行。
 
-节点页同时显示 [20](20-instance-network.md) 的子网、当前跨节点连接数、地址冲突和截获规则的失败原因。页面不接受自定义宿主路由或防火墙规则。
+节点页同时显示 [20](20-instance-network.md) 的子网、当前跨节点连接数、冲突节点与网段、截获失败原因和已应用的网络配置版本。页面不接受自定义宿主路由或防火墙规则。
 
 浏览器只访问 Main。节点离线时标明实例状态和统计的最后确认时间，保留历史查看、发消息和中心配置编辑。需要节点执行的按钮显示不可用原因，不能将失联显示为已停止。
 
@@ -209,7 +209,8 @@ L3 主后端按 [13](13-agent-backends.md) 运行时，会话视图显示来信�
 | `POST /api/accounts/{id}/login`、`DELETE /api/accounts/{id}/login` | 发起登录（仅向发起者返回设备码，或使用已校验的 OpenAI 官方连接引用）、退出登录 |
 | `GET /api/nodes`、`GET /api/nodes/{id}` | 节点列表和详情 |
 | `GET /api/node-endpoints`、`PUT /api/node-endpoints` | 读取与更新有序地址列表 |
-| `POST /api/node-invitations`、`GET /api/node-invitations` | 创建邀请（仅在本次响应中返回邀请）、列出邀请状态 |
+| `POST /api/node-invitations`、`GET /api/node-invitations` | 网页直接创建并交付一次、列出邀请状态。列表不返回明文 |
+| `POST /api/node-invitations/{id}/claim` | 登录管理员一次性领取管理 Agent 发起的邀请，校验 CSRF。已交付返回冲突，已撤销或过期返回失效 |
 | `DELETE /api/node-invitations/{id}` | 撤销邀请 |
 | `PATCH /api/nodes/{id}`、`POST /api/nodes/{id}/revoke` | 修改名称、撤销节点。不向管理 Agent 开放 |
 | `GET /api/audit?before=N` | 管理员操作审计 |

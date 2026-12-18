@@ -26,6 +26,7 @@ status_reviewed: 2026-12-18
 - 实例内 root 可以管理自己的系统。可用能力由 OCI 配置、runsc 开关和 Sentry 实现共同决定。普通 TCP、UDP 协作不要求原始发包权限。默认保持 `--net-raw=false` 和 `--allow-packet-socket-write=false`。单独核对 daemon 子进程与 `runsc exec` 启动的 bridge 的实际能力，bridge 不额外申请网络权限。见[测试版本的参数定义](https://github.com/gvisor/gvisor/blob/release-20261207.4/runsc/config/flags.go#L181-L182)。
 - 实例内 root 写入的文件在宿主上可能属于 uid 0，带 setuid 位或包含符号链接。实例目录的宿主挂载使用 `nosuid,nodev`，上层目录只允许宿主服务访问。清理、核对和备份从已验证的目录句柄出发，逐层使用 [openat2](https://man7.org/linux/man-pages/man2/openat2.2.html) 的 `RESOLVE_BENEATH`、`RESOLVE_NO_SYMLINKS` 和 `RESOLVE_NO_XDEV`，不跟随链接、不跨挂载点。分别打开系统目录与工作区作为遍历起点。
 - 联网实例默认允许双向访问彼此开放的服务。同节点经 CNI 网桥直连，跨节点的 TCP 连接按 [20](20-instance-network.md) 经节点会话由 Main 转发，目标只能是其他节点上运行中的联网实例，不能借它访问宿主、Main 管理口、云元数据或物理网段。实例可使用 HTTP、SSH 或其他协议协作，由服务提供者决定认证和共享范围。只供本机使用的服务监听回环地址。管理页默认对外监听并启用 TLS，见 [16](16-admin-console.md)。无论监听哪个地址，宿主网络规则默认阻止实例访问宿主管理服务和云元数据，保留网关转发、必要的网络基础服务与实例互访。其他外部访问由部署网络和上游网关管理。
+- [20](20-instance-network.md) 的 TCP 截获在源节点终止连接，宿主只允许从受管网桥经指定重定向规则到达代理的流量。直接访问代理端口仍拒绝。未截获的受管跨节点流量不得回落到物理出口。目标服务看到网关地址，不能据此授予来源实例权限。
 - 实例发起的 CLI 控制请求只通过 [03](03-rust-runtime.md) 中与目标实例绑定的 bridge 接收。局域网服务和本机控制协议分开。`agent reset` 只作用于发出请求的实例。实例间消息和管理命令同样经 bridge 到达宿主，宿主按绑定连接确定发送方和管理权。管理实例内的 root 程序都能使用管理权，应视为信任级别最高的实例，见 [17](17-main-agent.md)。
 - 宿主侧的 Codex app-server 按账号隔离系统身份、文件和凭据。关闭本地执行环境后仍须验证工具执行位置。模型发起的命令和本地文件操作只允许落在对应实例，见 [13](13-agent-backends.md)。
 - gVisor、Linux 和管理服务属于可信基础。隔离实验不能证明不存在逃逸漏洞。重置也不能保护已被本机 root 删除的工作数据。

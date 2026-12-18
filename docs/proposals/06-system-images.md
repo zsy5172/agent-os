@@ -43,7 +43,7 @@ OCI 模板为 `/run` 和 `/tmp` 分别挂载实例私有的 tmpfs，根目录权
 
 ## 联网和资源
 
-联网实例各有独立网络命名空间及局域网地址。每个节点可用[现有 CNI 插件](https://gvisor.dev/docs/tutorials/cni/)将它们接入同一网桥，写入 OCI 网络配置，使用 `--network=sandbox`。同一网桥内直接通信。跨节点时，Node 按 [20](20-instance-network.md) 截获发往其他节点的 TCP 连接，经 [19](19-node-connection.md) 的节点会话转发。同节点实例间的流量保留源 IP，普通出网仍按节点网段做地址转换。默认可达范围见 [05](05-root-and-gateway.md)。每次建立网络时只为本项目的网桥配置转发与访问边界，保留已有宿主网络规则。停止后清理该代接口，保留实例的固定地址。初始化失败时不借用宿主网络。离线实例用 `--network=none`，仍可通过 bridge 使用本机 CLI。
+联网实例各有独立网络命名空间及局域网地址。Main 规划受管子网和实例 IP，Node 用 CNI 在本机配置网桥、接口、地址和路由。[gVisor 网络栈](https://gvisor.dev/docs/architecture_guide/networking/) 启动时读取命名空间中的接口配置。节点在 OCI 中指定网络命名空间，使用 `--network=sandbox`。同一网桥内直接通信。跨节点时，Node 按 [20](20-instance-network.md) 截获发往其他节点的 TCP 连接，经 [19](19-node-connection.md) 的节点会话转发。同节点实例间的流量保留源 IP，普通出网仍按节点网段做地址转换。默认可达范围见 [05](05-root-and-gateway.md)。每次建立网络时只为本项目的网桥配置转发与访问边界，保留已有宿主网络规则。节点启用或变更截获范围前，检查所有受管网段与本机网络的冲突。停止和归档只清理该代接口，保留实例的固定地址。初始化失败时不借用宿主网络。离线实例用 `--network=none`，仍可通过 bridge 使用本机 CLI。
 
 宿主 cgroup 约束整个实例。沙箱内单独使用 runsc 提供的可写 cgroup v2，禁止绑定宿主 cgroup 目录。
 
