@@ -70,6 +70,10 @@ pub struct Dispatch<'a> {
     /// 本次请求包含的最后一条记录，提交后成为交付位置。
     pub upto: i64,
     pub had_wake: bool,
+    /// 单一 `bash` 工具的调用 ID（01）：后续请求按工具调用重放。
+    pub tool_call: Option<&'a str>,
+    /// Responses 消息阶段（01）：后续请求重放时带上同样的阶段。
+    pub message_phase: Option<&'a str>,
 }
 
 /// 观察的附注：顶层退出后仍有进程持有输出（01）。
@@ -330,7 +334,7 @@ impl Store {
                  VALUES (?1, ?2, ?3, ?4, 'running', ?5, 'script', 1)",
                 params![id, job_id, d.epoch, d.command, ts],
             )?;
-            let payload = json!({
+            let mut payload = json!({
                 "script_id": script_id,
                 "epoch": d.epoch,
                 "decision": d.decision,
@@ -338,6 +342,12 @@ impl Store {
                 "job_id": job_id,
                 "body": d.body,
             });
+            if let Some(c) = d.tool_call {
+                payload["tool_call"] = json!(c);
+            }
+            if let Some(p) = d.message_phase {
+                payload["message_phase"] = json!(p);
+            }
             let seq = insert_timeline(&tx, id, "script", &ts, &payload)?;
             tx.execute(
                 "UPDATE instances SET state='executing', updated_at=?2 WHERE id=?1",

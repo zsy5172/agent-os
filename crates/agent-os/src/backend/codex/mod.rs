@@ -682,6 +682,7 @@ mod tests {
             api_key_file: Some(t.fx.dir.path().join("missing")),
             context_tokens: 1,
             max_output_tokens: 1,
+            bash_tool_models: vec![],
         };
         let e = t.hub.login_api_key("a1", &m).await.unwrap_err();
         assert!(e.contains("自定义地址"), "{e}");

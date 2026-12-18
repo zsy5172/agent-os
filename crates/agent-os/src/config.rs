@@ -437,6 +437,16 @@ pub struct ModelConnection {
     pub context_tokens: u64,
     #[serde(default = "default_max_output")]
     pub max_output_tokens: u64,
+    /// 改用单一 `bash` 工具传送脚本的模型（01），必须同时列在 `models` 里。默认为空。
+    #[serde(default)]
+    pub bash_tool_models: Vec<String>,
+}
+
+impl ModelConnection {
+    /// 该模型是否用单一 `bash` 工具传送脚本。
+    pub fn bash_tool(&self, model: &str) -> bool {
+        self.bash_tool_models.iter().any(|m| m == model)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
@@ -445,6 +455,18 @@ pub enum ProviderKind {
     #[default]
     Openai,
     Anthropic,
+    /// OpenAI Responses 接口，支持消息阶段（01）。
+    Responses,
+}
+
+impl ProviderKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            ProviderKind::Openai => "openai",
+            ProviderKind::Anthropic => "anthropic",
+            ProviderKind::Responses => "responses",
+        }
+    }
 }
 
 fn default_context_tokens() -> u64 {
@@ -790,6 +812,12 @@ impl Config {
             if !names.insert(c.name.clone()) {
                 bail!("模型连接重名: {}", c.name);
             }
+            if let Some(m) = c.bash_tool_models.iter().find(|m| !c.models.contains(m)) {
+                bail!(
+                    "模型连接 {} 的 bash_tool_models 里的 {m} 不在 models 里",
+                    c.name
+                );
+            }
         }
         Ok(Self {
             path: None,
@@ -933,6 +961,19 @@ mod tests {
         );
         assert!(Config::parse("[database]\nschema = \"other\"\n").is_err());
         assert!(Config::parse(&format!("{base}connect_timeout_secs = 0\n")).is_err());
+    }
+
+    #[test]
+    fn bash_tool_models_must_be_listed() {
+        let base =
+            "[[model_connections]]\nname = \"r\"\nkind = \"responses\"\nmodels = [\"a\", \"b\"]\n";
+        let c = Config::parse(&format!("{base}bash_tool_models = [\"b\"]\n")).unwrap();
+        let m = &c.model_connections[0];
+        assert_eq!(m.kind, ProviderKind::Responses);
+        assert!(m.bash_tool("b") && !m.bash_tool("a"));
+        assert!(!Config::parse(base).unwrap().model_connections[0].bash_tool("a"));
+        let e = Config::parse(&format!("{base}bash_tool_models = [\"c\"]\n")).unwrap_err();
+        assert!(format!("{e:#}").contains("bash_tool_models"), "{e:#}");
     }
 
     #[test]

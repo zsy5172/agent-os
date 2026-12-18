@@ -562,6 +562,8 @@ mod tests {
                     generation: &generation,
                     upto: 0,
                     had_wake: false,
+                    tool_call: None,
+                    message_phase: None,
                 },
             )
             .unwrap()

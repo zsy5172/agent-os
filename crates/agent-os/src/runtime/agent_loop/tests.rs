@@ -51,11 +51,11 @@ impl Env {
         self.lp.compact(&self.inst(), &self.st(), &self.conn).await;
     }
     fn request_text(&self) -> String {
-        let b = context::build(&self.fx.store, &self.inst(), &self.st(), 1024).unwrap();
+        let b = context::build(&self.fx.store, &self.inst(), &self.st(), 1024, false).unwrap();
         b.request
             .messages
             .iter()
-            .map(|m| m.1.as_str())
+            .map(|m| m.text.as_str())
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -139,7 +139,7 @@ async fn fallback_summary_carries_previous_summary() {
 }
 
 fn text(s: &str) -> Outcome {
-    Outcome::Text(s.into(), Usage::default())
+    Outcome::plain(s, Usage::default())
 }
 
 /// 审查 P1：脚本记录写入失败时，来信不能被标为已交付，也不能留下半个生成。
@@ -148,7 +148,7 @@ async fn failed_dispatch_record_does_not_consume_messages() {
     let e = env().await;
     let m = e.fx.message("a", "请列出示例目录。");
     let st = e.st();
-    let built = context::build(&e.fx.store, &e.inst(), &st, 1024).unwrap();
+    let built = context::build(&e.fx.store, &e.inst(), &st, 1024, false).unwrap();
     assert!(built.upto >= m.timeline_seq);
     e.fx.fail_inserts("scripts");
     let retry =
@@ -180,7 +180,7 @@ async fn failed_dispatch_record_does_not_consume_messages() {
     // 存储恢复后同一批记录重新生成、派发，交付位置才推进。
     e.fx.heal("scripts");
     let st = e.st();
-    let built = context::build(&e.fx.store, &e.inst(), &st, 1024).unwrap();
+    let built = context::build(&e.fx.store, &e.inst(), &st, 1024, false).unwrap();
     let retry =
         e.lp.finish(
             &e.inst(),
@@ -205,7 +205,7 @@ async fn stale_decision_does_not_consume_messages() {
     let e = env().await;
     let m = e.fx.message("a", "请列出示例目录。");
     let st = e.st();
-    let built = context::build(&e.fx.store, &e.inst(), &st, 1024).unwrap();
+    let built = context::build(&e.fx.store, &e.inst(), &st, 1024, false).unwrap();
     e.fx.store.bump_decision(&e.fx.id).unwrap();
     let retry =
         e.lp.finish(

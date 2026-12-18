@@ -14,7 +14,7 @@ use crate::util::parse_time;
 
 use super::Settings;
 use super::context::{self, Built};
-use super::provider::{Client, Outcome, ProviderError, Usage};
+use super::provider::{Client, Kind, Outcome, ProviderError, Usage};
 use super::store_ext::{Dispatch, Foreground, ROUND_LIMIT};
 
 const RETRY_MIN: Duration = Duration::from_secs(5);
@@ -233,7 +233,13 @@ impl AgentLoop {
         };
         let decision = st.decision;
         let ctx = conn.context_tokens.max(1000);
-        let mut built = match context::build(&self.store, &inst, &st, conn.max_output_tokens) {
+        let mut built = match context::build(
+            &self.store,
+            &inst,
+            &st,
+            conn.max_output_tokens,
+            conn.bash_tool(&inst.model),
+        ) {
             Ok(b) => b,
             Err(e) => {
                 tracing::warn!(instance = %self.id, "请求构造失败：{e}");
@@ -243,7 +249,14 @@ impl AgentLoop {
         if built.tokens * 10 >= ctx * 8 {
             self.compact(&inst, &st, &conn).await;
             st = self.store.loop_state(&self.id).ok()?;
-            built = context::build(&self.store, &inst, &st, conn.max_output_tokens).ok()?;
+            built = context::build(
+                &self.store,
+                &inst,
+                &st,
+                conn.max_output_tokens,
+                conn.bash_tool(&inst.model),
+            )
+            .ok()?;
         } else if built.tokens * 10 >= ctx * 7 && st.compact_warn == 0 {
             let _ = self.store.set_compact_warn(&self.id, 1);
         }
@@ -273,7 +286,14 @@ impl AgentLoop {
                     compacted_once = true;
                     self.compact(&inst, &st, &conn).await;
                     st = self.store.loop_state(&self.id).ok()?;
-                    built = context::build(&self.store, &inst, &st, conn.max_output_tokens).ok()?;
+                    built = context::build(
+                        &self.store,
+                        &inst,
+                        &st,
+                        conn.max_output_tokens,
+                        conn.bash_tool(&inst.model),
+                    )
+                    .ok()?;
                     continue;
                 }
                 Gen::Done(Err(ProviderError::Retryable {
@@ -362,7 +382,7 @@ impl AgentLoop {
     ) -> Option<Retry> {
         let base = json!({
             "connection": conn.name,
-            "provider": match conn.kind { crate::config::ProviderKind::Openai => "openai", crate::config::ProviderKind::Anthropic => "anthropic" },
+            "provider": conn.kind.name(),
             "model": inst.model,
             "config_rev": inst.config_rev,
             "decision": decision,
@@ -375,14 +395,27 @@ impl AgentLoop {
             v["usage"] = usage_json(usage);
             v
         };
-        let (body, generation) = match outcome {
-            Outcome::Text(t, u) => (t, with("ok", &u)),
-            Outcome::Truncated(u) | Outcome::Refused(u) | Outcome::Empty(u) => {
-                let mut v = with("not_executed", &u);
-                v["reason"] = json!("回答被截断、被拒绝或没有正文，不执行");
+        let mut generation = with("ok", &outcome.usage);
+        if let Some(c) = &outcome.commentary {
+            generation["commentary"] = json!(c);
+        }
+        if let Some(t) = &outcome.text {
+            generation["text"] = json!(t);
+        }
+        let script = match outcome.kind {
+            Kind::Script(s) => s,
+            other => {
+                generation["status"] = json!("not_executed");
+                generation["reason"] = json!(match other {
+                    Kind::Truncated => "回答被截断，不执行".to_string(),
+                    Kind::Refused => "回答被拒绝，不执行".to_string(),
+                    Kind::Empty => "没有脚本，不执行".to_string(),
+                    Kind::Conflict(why) => format!("协议冲突，不执行：{why}"),
+                    Kind::Script(_) => unreachable!(),
+                });
                 if let Err(e) =
                     self.store
-                        .finish_generation(&self.id, &v, built.upto, built.had_wake)
+                        .finish_generation(&self.id, &generation, built.upto, built.had_wake)
                 {
                     tracing::warn!(instance = %self.id, "生成记录写入失败：{e}");
                     return Some(Retry::BACKOFF);
@@ -391,6 +424,7 @@ impl AgentLoop {
                 return None;
             }
         };
+        let body = script.body;
         let Ok(st) = self.store.loop_state(&self.id) else {
             return Some(Retry::BACKOFF);
         };
@@ -410,6 +444,8 @@ impl AgentLoop {
                 generation: &generation,
                 upto: built.upto,
                 had_wake: built.had_wake,
+                tool_call: script.call.as_deref(),
+                message_phase: script.phase.as_deref(),
             },
         );
         let job = match prepared {
@@ -465,14 +501,13 @@ impl AgentLoop {
         let previous = st.window_summary.as_deref();
         let req = context::summary_request(inst, previous, &rows, &open, conn.max_output_tokens);
         let summary = match self.client.complete(conn, &inst.model, &req).await {
-            Ok(Outcome::Text(t, _)) => t,
-            other => {
-                if let Err(e) = other {
-                    tracing::warn!(instance = %self.id, "摘要请求失败，使用确定性截断：{e}");
-                }
-                context::fallback_summary(previous, &rows, &open)
+            Ok(o) => o.into_text(),
+            Err(e) => {
+                tracing::warn!(instance = %self.id, "摘要请求失败，使用确定性截断：{e}");
+                None
             }
-        };
+        }
+        .unwrap_or_else(|| context::fallback_summary(previous, &rows, &open));
         let text = format!("seq {a}–{b} 已压缩，原文: agent history --after {}", a - 1);
         if self
             .store

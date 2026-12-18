@@ -23,7 +23,7 @@ status_reviewed: 2026-12-17
 | [14](../proposals/14-sandboxes.md) | 六种启动原因、`agent reset`、沙箱退出后恢复 |
 | [15](../proposals/15-memory.md) | 窗口开头的记忆快照、压缩前提醒、`memory.changed` 随下一批事件交付 |
 
-不在本篇：[13](../proposals/13-agent-backends.md) 的 L2、L3（`agent backend`，见[第三方后端](agent-backends.md)）、可选的单一 `bash` 工具通道、Responses 接口的消息阶段、发布流水线。见[限制](#限制)。
+不在本篇：[13](../proposals/13-agent-backends.md) 的 L2、L3（`agent backend`，见[第三方后端](agent-backends.md)）、发布流水线。见[限制](#限制)。
 
 ## 代码结构
 
@@ -50,7 +50,7 @@ crates/agent-os/
     mod.rs                    每实例一个循环任务的管理
     agent_loop.rs             原生模型循环：唤醒、推理、派发、打断、等待
     context.rs                请求构造、窗口、记忆快照、压缩
-    provider.rs               模型接口适配：openai、anthropic
+    provider.rs               模型接口适配：openai、anthropic、responses，可选的单一 bash 工具
     host_api.rs               处理实例内 CLI 经 bridge 发来的请求
     schedule.rs               提醒
     store_ext.rs              循环、作业与提醒用到的数据库操作
@@ -313,7 +313,7 @@ CLI 连接 `/run/agent-os/cli.sock`，发送一帧请求，读取一帧结果，
 ```toml
 [[model_connections]]
 name = "default"
-kind = "openai"                      # openai 或 anthropic
+kind = "openai"                      # openai、anthropic 或 responses
 base_url = "https://api.example.test/v1"
 api_key_env = "AGENT_OS_DEFAULT_KEY"  # 或 api_key_file = "/etc/agent-os/keys/default"（0600）
 models = ["example-model"]
@@ -323,10 +323,49 @@ max_output_tokens = 8192
 
 - `openai`：`POST {base_url}/chat/completions`，消息为 system、user、assistant 文本。正文取 `choices[0].message.content`；`finish_reason` 为 `length` 时记为截断，不执行。
 - `anthropic`：`POST {base_url}/messages`，带 `anthropic-version: 2023-06-01`，系统提示词放 `system`，正文按顺序拼接 `text` 块；`stop_reason` 为 `max_tokens` 时记为截断，`refusal` 时记为拒绝。
+- `responses`：`POST {base_url}/responses`，系统提示词放 `instructions`，对话放 `input`（user 为 `input_text`，assistant 为 `output_text`），带 `store: false`，见下文“Responses 与消息阶段”。
 - 只请求一个候选，不使用流式。取消生成即放弃这次 HTTP 请求。
 - 密钥只在发起请求时读取，不进入日志、会话记录、接口响应或实例环境（[05](../proposals/05-root-and-gateway.md)）。
 
 生成记录（`generation`）保存提供方、模型、配置修订、记忆快照摘要、输入记录范围、用量和结果。
+
+#### Responses 与消息阶段
+
+按 [01](../proposals/01-shell-protocol.md#通道映射) 逐个读取 `output` 里的输出项，不用合并文本的 `output_text` 聚合字段：
+
+- `message` 项内按顺序拼接 `output_text` 片段，不加换行；含 `refusal` 片段时记为拒绝。
+- 有任何一项带 `phase` 时按阶段划分：`final_answer` 的文本是脚本；`commentary` 的文本只写进生成记录的 `commentary`，不执行，也不发给用户（自定：01 允许作为进度发出，但进度要指定回复的来信，模型需要时自己用 `agent progress`）。
+- 没有任何阶段字段时，使用唯一一个 `message` 项的正文。
+- 有多个 `final_answer` 项，或没有阶段时有多个 `message` 项，记为协议冲突，不执行，不拼接。
+- `reasoning` 项不执行，也不带回后续请求（自定：`store: false` 且不请求加密推理内容，跨请求不保留推理）。没有注册工具时出现的工具调用项记为协议冲突。
+- `status` 为 `incomplete` 时，`incomplete_details.reason` 为 `max_output_tokens` 记为截断，`content_filter` 记为拒绝，其他原因也不执行。
+- 用量取 `usage.input_tokens` 和 `usage.output_tokens`。
+
+脚本来自带 `phase` 的项时，脚本记录保存 `message_phase: "final_answer"`。后续请求重放这条脚本时，assistant 消息带上同样的 `phase`；当时没有阶段字段的脚本按原样不带。
+
+#### 单一 bash 工具（可选）
+
+按模型显式开启，默认关闭，不会因为格式错误在会话中自动切换（[01](../proposals/01-shell-protocol.md)）：
+
+```toml
+[[model_connections]]
+name = "default"
+models = ["example-model", "tool-model"]
+bash_tool_models = ["tool-model"]   # 必须同时列在 models 里
+```
+
+开启后请求只注册一个工具 `bash`，参数为 `{"script": "<脚本文本>"}`，由模型自行决定是否调用（`auto`），并关闭并行调用（`openai` 和 `responses` 为 `parallel_tool_calls: false`，`anthropic` 为 `disable_parallel_tool_use`）。
+
+| 回答 | 处理 |
+| --- | --- |
+| 恰好一次 `bash` 调用，参数是只含字符串 `script` 的对象 | 解码后的字符串就是脚本字节，检查和执行与正文相同 |
+| 同一回答里的普通文本 | 写进生成记录的 `text`，不执行，不发给用户 |
+| 没有工具调用 | 按空脚本处理：不执行，等待新事件 |
+| 多次调用、工具名不是 `bash`、参数无法解析 | 协议冲突，不执行 |
+
+脚本记录保存工具调用 ID（`tool_call`）。后续请求把这条脚本重放为一次 `bash` 调用，下一段终端记录（到下一个提示符为止）作为该次调用的结果：`openai` 为 assistant 的 `tool_calls` 加 `role: tool` 消息，`anthropic` 为 `tool_use` 块加 `tool_result` 块，`responses` 为 `function_call` 项加 `function_call_output` 项。没有调用 ID 的脚本（开启之前生成的）按普通文本重放；模型关闭工具后，带 ID 的脚本也按普通文本重放。
+
+协议冲突和截断、拒绝一样写一条 `not_executed` 生成记录，`reason` 说明原因。
 
 ## 提醒
 
@@ -501,9 +540,27 @@ cni_bin_dir = "/usr/lib/cni"
 
 未覆盖：服务重启后接回旧版本沙箱的协商只在单元测试里用假 bridge 验证；真实的服务重启接管仍按 A17 由本地环境验证。目前只有协议 v3，按版本选择帧的分支还没有实际用处。
 
+## Responses 适配器与单一 bash 工具（01）
+
+按 [01](../proposals/01-shell-protocol.md#通道映射) 的通道映射实现上文[模型接口](#responses-与消息阶段)两节：
+
+- `provider.rs`：请求消息带调用 ID 和消息阶段；回答统一为“脚本、截断、拒绝、空、协议冲突”五种，另记 `commentary` 和工具调用旁的文本。三种接口各自构造工具定义、解析工具调用、重放带 ID 的脚本。
+- `context.rs`：脚本记录的 `tool_call` 和 `message_phase` 带进请求；带调用 ID 的脚本之后那段终端记录标为该次调用的结果。
+- `store_ext.rs`：派发时把这两个字段写进脚本记录。
+- `agent_loop.rs`：生成记录增加 `commentary`、`text`；不执行时 `reason` 区分截断、拒绝、没有脚本和协议冲突。
+- 配置增加 `bash_tool_models`，`kind` 增加 `responses`。Codex 的 API Key 账号也接受 `responses` 连接（见[第三方后端](agent-backends.md)）。
+
+测试：
+
+- 单元测试：Responses 没有阶段字段、带阶段字段两种回答（01 要求两者都测），聚合字段 `output_text` 不读；多个 `final_answer`、没有阶段时多个 `message`、未完成的三种原因、`refusal` 片段、未注册的工具调用；三种接口的工具模式下恰好一次调用、调用旁的文本、没有调用、两次调用、工具名不对、参数不是 JSON、参数多出字段或类型不对；三种接口按开关重放工具调用和阶段；脚本记录到请求消息的转换；`bash_tool_models` 必须列在 `models` 里。
+- `a44_model_loop` 新增三条：`responses` 带阶段回答两条来信，脚本记录有 `message_phase`，生成记录有 `commentary`，第二次请求按阶段重放、不重放 commentary 和推理；`openai` 与 `responses` 的工具模式各两条来信，脚本记录有调用 ID，第二次请求把第一条脚本重放为工具调用和调用结果。
+
+未覆盖：`anthropic` 的工具模式只有单元测试；都没有对真实接口测试，阶段字段的实际出现比例和模型对工具的适应程度要按 [12](../proposals/12-implementation-plan.md) 用真实模型试验。
+
 ## 限制
 
-- [01](../proposals/01-shell-protocol.md) 的可选单一 `bash` 工具和带消息阶段的 Responses 适配器没有实现，模型接口只有 chat completions 和 messages 两种。13 号已取消本机模型代理，配置里的开关已删除，见[存储](storage.md)的迁移版本 3。
+- 13 号已取消本机模型代理，配置里的开关已删除，见[存储](storage.md)的迁移版本 3。
+- `responses` 适配器和单一 `bash` 工具只用假的接口测过，消息阶段的实际出现比例需要开发者的真实模型试验（[12](../proposals/12-implementation-plan.md)）。
 - 主分支常规 CI 跳过 `a45_runsc`，独立验证任务使用 root、runsc 和 CNI 插件。
 - 只用假的 OpenAI 接口测过；`anthropic` 适配器没有对真实接口测试。
 - 宿主进程启动器（`ProcessLauncher`）只供测试，脚本直接在宿主上以当前用户运行，没有隔离，不能用于部署；配置无法选到它。

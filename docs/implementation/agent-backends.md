@@ -142,7 +142,7 @@ include_local = false
 ### 登录与退出
 
 - **ChatGPT**：`POST /api/codex/accounts/{id}/login {"type":"chatgpt"}` 调用 `account/login/start {type:"chatgptDeviceCode"}`，验证地址和一次性代码只在这次响应里返回给发起的管理员，不写入数据库、审计或日志。验证地址必须是 `https://auth.openai.com/` 或 `https://chatgpt.com/` 下的地址，否则取消登录并报错（自定）。收到匹配 `loginId` 的 `account/login/completed` 后用 `account/read` 核对，成功则为 `ready` 并保存身份。
-- **API Key**：账号方式为 `api_key` 时，密钥引用是 `[[model_connections]]` 里一个连接的名字。先检查该连接：`kind` 必须是 `openai`，`base_url` 未设置或等于 `https://api.openai.com/v1`。不满足时在读取密钥前拒绝。通过后按连接的 `api_key_env` 或 `api_key_file` 读取密钥，经标准流交给 `account/login/start {type:"apiKey"}`。不设置任何源站。
+- **API Key**：账号方式为 `api_key` 时，密钥引用是 `[[model_connections]]` 里一个连接的名字。先检查该连接：`kind` 必须是 `openai` 或 `responses`（自定：两者用同一个 OpenAI 密钥），`base_url` 未设置或等于 `https://api.openai.com/v1`。不满足时在读取密钥前拒绝。通过后按连接的 `api_key_env` 或 `api_key_file` 读取密钥，经标准流交给 `account/login/start {type:"apiKey"}`。不设置任何源站。
 - **退出**：`account/logout`，账号为 `logged_out`。
 - **失效**：`account/updated` 或请求报未登录时，账号改为 `logged_out` 或 `error`，关联会话为 `blocked`，暂停新派发，来信照常入库。
 - **换身份**：登录成功后的身份（方式、邮箱、工作区）与会话保存的账号身份不同，该会话不再派发，下一次派发按[交接](#交接)新建线程。

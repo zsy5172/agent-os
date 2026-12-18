@@ -359,8 +359,11 @@ pub async fn start_device_login(conn: &Conn) -> Result<DeviceCode, String> {
 
 /// 检查官方密钥的模型连接。读取密钥之前调用。
 pub fn check_api_key_connection(conn: &ModelConnection) -> Result<(), String> {
-    if conn.kind != ProviderKind::Openai {
-        return Err(format!("模型连接 {} 不是 openai 类型", conn.name));
+    if !matches!(conn.kind, ProviderKind::Openai | ProviderKind::Responses) {
+        return Err(format!(
+            "模型连接 {} 不是 openai 或 responses 类型",
+            conn.name
+        ));
     }
     match conn.base_url.as_deref() {
         None => Ok(()),
@@ -418,6 +421,7 @@ mod tests {
             api_key_file: None,
             context_tokens: 1,
             max_output_tokens: 1,
+            bash_tool_models: vec![],
         }
     }
 

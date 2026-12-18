@@ -11,7 +11,7 @@ use crate::prompt::system_prompt;
 use crate::render::{PROMPT, render};
 use crate::store::{Instance, Store, TimelineRow};
 
-use super::provider::{ChatRequest, Role};
+use super::provider::{ChatRequest, Message};
 use super::store_ext::LoopState;
 
 /// 估计 token 数：字节数除以 3（自定）。
@@ -52,22 +52,30 @@ fn snapshot(store: &Store, inst: &Instance, st: &LoopState) -> (String, Option<S
     }
 }
 
-/// 把窗口内的记录分成对话消息。
-pub fn transcript(head: &str, rows: &[TimelineRow]) -> Vec<(Role, String)> {
+/// 把窗口内的记录分成对话消息。脚本记录带 `tool_call` 时，assistant 消息带上调用
+/// ID，下一段终端记录（到下一个提示符为止）作为这次调用的结果；带 `message_phase`
+/// 时 assistant 消息带上同样的阶段（01）。
+pub fn transcript(head: &str, rows: &[TimelineRow]) -> Vec<Message> {
     let mut msgs = Vec::new();
-    let mut user = head.to_string();
+    let mut user = Message::user(head);
     for r in rows {
         if r.kind == "script" {
-            user.push_str(PROMPT);
-            msgs.push((Role::User, std::mem::take(&mut user)));
-            let body = r.payload["body"].as_str().unwrap_or("").to_string();
-            msgs.push((Role::Assistant, body));
+            user.text.push_str(PROMPT);
+            msgs.push(std::mem::replace(&mut user, Message::user("")));
+            let call = r.payload["tool_call"].as_str().map(str::to_string);
+            msgs.push(Message {
+                text: r.payload["body"].as_str().unwrap_or("").to_string(),
+                call: call.clone(),
+                phase: r.payload["message_phase"].as_str().map(str::to_string),
+                ..Message::assistant("")
+            });
+            user.call = call;
         } else {
-            user.push_str(&render(r));
+            user.text.push_str(&render(r));
         }
     }
-    user.push_str(PROMPT);
-    msgs.push((Role::User, user));
+    user.text.push_str(PROMPT);
+    msgs.push(user);
     msgs
 }
 
@@ -76,6 +84,7 @@ pub fn build(
     inst: &Instance,
     st: &LoopState,
     max_tokens: u64,
+    bash_tool: bool,
 ) -> crate::store::Result<Built> {
     let upto = store.latest_timeline_seq(&inst.id)?;
     let rows = store.window_rows(&inst.id, st.window_start, upto)?;
@@ -97,12 +106,13 @@ pub fn build(
     }
     let system = system_prompt(inst);
     let messages = transcript(&head, &rows);
-    let bytes = system.len() + messages.iter().map(|m| m.1.len()).sum::<usize>();
+    let bytes = system.len() + messages.iter().map(|m| m.text.len()).sum::<usize>();
     Ok(Built {
         request: ChatRequest {
             system,
             messages,
             max_tokens,
+            bash_tool,
         },
         upto,
         had_wake,
@@ -179,8 +189,9 @@ pub fn summary_request(
 进行中的作业（作业号与用途）、尚未完成的外部动作、最近一段脚本和它的结果。不要输出\
 命令，不要编造记录里没有的内容，不要把结果未知的动作写成成功。"
             .into(),
-        messages: vec![(Role::User, text)],
+        messages: vec![Message::user(text)],
         max_tokens,
+        bash_tool: false,
     }
 }
 
@@ -256,6 +267,7 @@ pub fn fallback_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::provider::Role;
     use serde_json::json;
 
     fn row(seq: i64, kind: &str, payload: serde_json::Value) -> TimelineRow {
@@ -286,22 +298,60 @@ mod tests {
         ];
         let msgs = transcript("", &rows);
         assert_eq!(msgs.len(), 3);
-        assert_eq!(msgs[1], (Role::Assistant, "echo hi".to_string()));
+        assert_eq!(msgs[1], Message::assistant("echo hi"));
         let joined: String = msgs
             .iter()
             .enumerate()
             .map(|(i, m)| {
-                if m.0 == Role::Assistant {
-                    format!("{}\n", m.1)
+                if m.role == Role::Assistant {
+                    format!("{}\n", m.text)
                 } else if i + 1 == msgs.len() {
-                    m.1.trim_end_matches(PROMPT).to_string()
+                    m.text.trim_end_matches(PROMPT).to_string()
                 } else {
-                    m.1.clone()
+                    m.text.clone()
                 }
             })
             .collect();
         let view: String = rows.iter().map(render).collect();
         assert_eq!(joined, view);
-        assert!(msgs[2].1.ends_with(PROMPT));
+        assert!(msgs[2].text.ends_with(PROMPT));
+        assert!(msgs.iter().all(|m| m.call.is_none() && m.phase.is_none()));
+    }
+
+    /// 带调用 ID 和消息阶段的脚本：下一段终端记录标记为这次调用的结果（01）。
+    #[test]
+    fn transcript_marks_tool_calls_and_phases() {
+        let rows = vec![
+            row(
+                1,
+                "script",
+                json!({"script_id":"s1","body":"ls","tool_call":"call_1"}),
+            ),
+            row(
+                2,
+                "observation",
+                json!({"script_id":"s1","stdout":"a\n","stderr":"","exit":0}),
+            ),
+            row(
+                3,
+                "script",
+                json!({"script_id":"s2","body":"pwd","message_phase":"final_answer"}),
+            ),
+            row(
+                4,
+                "observation",
+                json!({"script_id":"s2","stdout":"/\n","stderr":"","exit":0}),
+            ),
+        ];
+        let msgs = transcript("", &rows);
+        assert_eq!(msgs.len(), 5);
+        assert_eq!(msgs[0].call, None);
+        assert_eq!(msgs[1].call.as_deref(), Some("call_1"));
+        assert_eq!(msgs[1].phase, None);
+        assert_eq!(msgs[2].role, Role::User);
+        assert_eq!(msgs[2].call.as_deref(), Some("call_1"));
+        assert_eq!(msgs[3].phase.as_deref(), Some("final_answer"));
+        assert_eq!(msgs[3].call, None);
+        assert_eq!(msgs[4].call, None);
     }
 }

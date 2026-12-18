@@ -248,3 +248,150 @@ async fn agent_reset_rebuilds_with_reason() {
     .await;
     *fake.before.lock().unwrap() = String::new();
 }
+
+/// 01：`responses` 适配器与单一 `bash` 工具。发两条来信，第二次请求必须按原样重放
+/// 第一条脚本（消息阶段或工具调用），生成记录保存 commentary 和调用旁的文本。
+async fn two_messages(kind: &str, model: &str) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+    let (fake, base) = fake_model().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let key = tmp.path().join("key");
+    std::fs::write(&key, "synthetic-test-key\n").unwrap();
+    let extra = format!(
+        "[[model_connections]]\nname = \"fake\"\nmodels = [\"plain-model\", \"tool-model\"]\n\
+         bash_tool_models = [\"tool-model\"]\nkind = \"{kind}\"\n\
+         base_url = \"{base}\"\napi_key_file = \"{}\"\n",
+        key.display()
+    );
+    std::mem::forget(tmp);
+    let h = Harness::with(Opts {
+        process: true,
+        sim_echo: false,
+        extra,
+        ..Default::default()
+    })
+    .await;
+    let c = h.admin().await;
+    let v = c
+        .create(
+            "loop",
+            json!({"start": true, "model_connection": "fake", "model": model}),
+        )
+        .await;
+    let id = v["id"].as_str().unwrap().to_string();
+    let op = v["operation"]["id"].as_str().unwrap().to_string();
+    assert_eq!(c.wait_op(&op).await["phase"], "succeeded");
+    let path = format!("/api/instances/{id}/timeline");
+    for (i, body) in ["请记下示例任务一", "请记下示例任务二"].iter().enumerate() {
+        let r = c
+            .post(
+                &format!("/api/instances/{id}/messages"),
+                json!({"client_msg_id": format!("c-{i}"), "body": body}),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+        eventually_for(Duration::from_secs(30), || async {
+            let tl = c.get(&path).await.body;
+            let items = tl["items"].as_array().unwrap();
+            items
+                .iter()
+                .filter(|i| i["type"] == "message.out" && i["status"] == "delivered")
+                .count()
+                > i
+                && items.iter().filter(|i| i["type"] == "observation").count() > i
+        })
+        .await;
+    }
+    let rows = h.state.store.window_rows(&id, 0, i64::MAX).unwrap();
+    let rows = rows
+        .into_iter()
+        .filter(|r| r.kind == "script" || r.kind == "generation")
+        .map(|r| json!({"kind": r.kind, "payload": r.payload}))
+        .collect();
+    let reqs = fake.requests.lock().unwrap().clone();
+    (rows, reqs)
+}
+
+fn of<'a>(rows: &'a [serde_json::Value], kind: &str) -> Vec<&'a serde_json::Value> {
+    rows.iter()
+        .filter(|r| r["kind"] == kind)
+        .map(|r| &r["payload"])
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn responses_phases_are_recorded_and_replayed() {
+    let (rows, reqs) = two_messages("responses", "plain-model").await;
+    let scripts = of(&rows, "script");
+    assert!(scripts.len() >= 2, "{rows:?}");
+    assert!(scripts.iter().all(|s| s["message_phase"] == "final_answer"));
+    assert!(scripts.iter().all(|s| s.get("tool_call").is_none()));
+    let gens = of(&rows, "generation");
+    assert!(
+        gens.iter()
+            .any(|g| g["provider"] == "responses" && g["commentary"] == "先看看有没有新来信。")
+    );
+    let last = reqs.last().unwrap();
+    assert_eq!(last["store"], false);
+    assert!(last.get("tools").is_none());
+    let input = last["input"].as_array().unwrap();
+    let replayed: Vec<_> = input.iter().filter(|i| i["role"] == "assistant").collect();
+    assert!(!replayed.is_empty(), "{last}");
+    assert!(
+        replayed
+            .iter()
+            .all(|i| i["phase"] == "final_answer" && i["type"] == "message")
+    );
+    // commentary 不重放，推理不带回。
+    assert!(!last.to_string().contains("先看看有没有新来信"));
+    assert!(input.iter().all(|i| i["type"] != "reasoning"));
+}
+
+async fn tool_mode(kind: &str) {
+    let (rows, reqs) = two_messages(kind, "tool-model").await;
+    let scripts = of(&rows, "script");
+    assert!(scripts.len() >= 2, "{rows:?}");
+    assert!(
+        scripts.iter().all(|s| s["tool_call"]
+            .as_str()
+            .is_some_and(|c| c.starts_with("call_"))),
+        "{scripts:?}"
+    );
+    let first = scripts[0]["tool_call"].as_str().unwrap().to_string();
+    let last = reqs.last().unwrap();
+    assert_eq!(last["parallel_tool_calls"], false);
+    let s = last.to_string();
+    assert!(s.contains(&first), "第一条脚本应按工具调用重放：{s}");
+    match kind {
+        "openai" => {
+            let msgs = last["messages"].as_array().unwrap();
+            let i = msgs
+                .iter()
+                .position(|m| m["tool_calls"][0]["id"] == first.as_str())
+                .unwrap();
+            assert_eq!(msgs[i + 1]["role"], "tool");
+            assert_eq!(msgs[i + 1]["tool_call_id"], first.as_str());
+            let gens = of(&rows, "generation");
+            assert!(gens.iter().any(|g| g["text"] == "我来处理。"), "{gens:?}");
+        }
+        _ => {
+            let input = last["input"].as_array().unwrap();
+            let i = input
+                .iter()
+                .position(|m| m["type"] == "function_call" && m["call_id"] == first.as_str())
+                .unwrap();
+            assert!(input[i].get("id").is_none());
+            assert_eq!(input[i + 1]["type"], "function_call_output");
+            assert_eq!(input[i + 1]["call_id"], first.as_str());
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn openai_bash_tool_round_trip() {
+    tool_mode("openai").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn responses_bash_tool_round_trip() {
+    tool_mode("responses").await;
+}

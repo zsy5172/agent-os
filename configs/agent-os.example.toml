@@ -25,13 +25,15 @@ stop_timeout_secs = 30
 [[model_connections]]
 name = "example"
 models = ["example-model"]
-# kind = "openai"                          # 或 "anthropic"
+# kind = "openai"                          # 或 "anthropic"、"responses"
 # base_url = "https://api.example.test/v1"
 # 密钥不写进配置：用环境变量名或 0600 的文件路径。
 # api_key_env = "AGENT_OS_EXAMPLE_KEY"
 # api_key_file = "/etc/agent-os/keys/example"
 # context_tokens = 128000
 # max_output_tokens = 8192
+# 个别模型无法稳定输出纯 Bash 时，改用唯一一个 bash 工具传送脚本（默认关闭，01）。
+# bash_tool_models = ["example-model"]
 
 [database]
 # 不写本节时使用数据目录中的 SQLite（<data_dir>/agent-os.db）。

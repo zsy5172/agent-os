@@ -23,16 +23,23 @@ fn last_message_id(text: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
-async fn chat(State(f): State<Fake>, Json(req): Json<Value>) -> Json<Value> {
-    let all: String = req["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|m| m["content"].as_str().unwrap_or("").to_string())
-        .collect::<Vec<_>>()
-        .join("\n");
-    f.requests.lock().unwrap().push(req);
-    let script = match last_message_id(&all) {
+/// 请求里所有字符串依次拼接（含工具调用参数），用于找来信与已回复的记录。
+fn strings(v: &Value, out: &mut String) {
+    match v {
+        Value::String(s) => {
+            out.push_str(s);
+            out.push('\n');
+        }
+        Value::Array(a) => a.iter().for_each(|x| strings(x, out)),
+        Value::Object(o) => o.values().for_each(|x| strings(x, out)),
+        _ => {}
+    }
+}
+
+fn next_script(f: &Fake, req: &Value) -> String {
+    let mut all = String::new();
+    strings(req, &mut all);
+    match last_message_id(&all) {
         Some(id) if !all.contains(&format!("agent reply --to {id}")) => {
             let before = f.before.lock().unwrap().clone();
             format!(
@@ -40,12 +47,70 @@ async fn chat(State(f): State<Fake>, Json(req): Json<Value>) -> Json<Value> {
             )
         }
         _ => "agent wait".to_string(),
+    }
+}
+
+fn has_tools(req: &Value) -> bool {
+    req["tools"].as_array().is_some_and(|t| !t.is_empty())
+}
+
+async fn chat(State(f): State<Fake>, Json(req): Json<Value>) -> Json<Value> {
+    let script = next_script(&f, &req);
+    let tools = has_tools(&req);
+    let n = {
+        let mut r = f.requests.lock().unwrap();
+        r.push(req);
+        r.len()
+    };
+    let message = if tools {
+        json!({"role": "assistant", "content": "我来处理。", "tool_calls": [{
+            "id": format!("call_{n}"),
+            "type": "function",
+            "function": {"name": "bash", "arguments": json!({"script": script}).to_string()},
+        }]})
+    } else {
+        json!({"role": "assistant", "content": script})
     };
     Json(json!({
         "id": "chatcmpl-test",
         "object": "chat.completion",
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": script}, "finish_reason": "stop"}],
+        "choices": [{"index": 0, "message": message, "finish_reason": if tools { "tool_calls" } else { "stop" }}],
         "usage": {"prompt_tokens": 100, "completion_tokens": 20}
+    }))
+}
+
+/// Responses 接口：带消息阶段回答（先一条 commentary，再一条 final_answer）；
+/// 请求注册了工具时用一次 `bash` 调用回答。
+async fn responses(State(f): State<Fake>, Json(req): Json<Value>) -> Json<Value> {
+    let script = next_script(&f, &req);
+    let tools = has_tools(&req);
+    let n = {
+        let mut r = f.requests.lock().unwrap();
+        r.push(req);
+        r.len()
+    };
+    let commentary = json!({"type": "message", "role": "assistant", "phase": "commentary",
+        "content": [{"type": "output_text", "text": "先看看有没有新来信。"}]});
+    let output = if tools {
+        vec![
+            commentary,
+            json!({"type": "function_call", "id": format!("fc_{n}"), "call_id": format!("call_{n}"),
+                "name": "bash", "arguments": json!({"script": script}).to_string()}),
+        ]
+    } else {
+        vec![
+            json!({"type": "reasoning", "id": "rs_1", "summary": []}),
+            commentary,
+            json!({"type": "message", "role": "assistant", "phase": "final_answer",
+                "content": [{"type": "output_text", "text": script}]}),
+        ]
+    };
+    Json(json!({
+        "id": format!("resp_{n}"),
+        "object": "response",
+        "status": "completed",
+        "output": output,
+        "usage": {"input_tokens": 100, "output_tokens": 20}
     }))
 }
 
@@ -53,6 +118,7 @@ pub async fn fake_model() -> (Fake, String) {
     let f = Fake::default();
     let app = axum::Router::new()
         .route("/v1/chat/completions", post(chat))
+        .route("/v1/responses", post(responses))
         .with_state(f.clone());
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
