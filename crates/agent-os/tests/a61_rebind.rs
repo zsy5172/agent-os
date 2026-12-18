@@ -146,3 +146,111 @@ async fn a62_disconnect_is_unknown_and_app_server_restart_resumes() {
     assert_eq!(h.main_thread(&id).as_deref(), Some(thread.as_str()));
     assert!(!fake.calls("thread/resume").is_empty());
 }
+
+/// 实例时间线上的系统记录（正文 JSON），按序号。
+fn system_rows(h: &Harness, id: &str) -> Vec<(i64, String)> {
+    let conn = h.state.store.conn();
+    let st = conn
+        .prepare(
+            "SELECT seq, payload FROM timeline WHERE instance_id=?1 AND type='system' ORDER BY seq",
+        )
+        .unwrap();
+    st.query_map(agent_os::db::params![id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+fn last_seq(h: &Harness, id: &str) -> i64 {
+    h.count(
+        "SELECT COALESCE(MAX(seq), 0) FROM timeline WHERE instance_id=?1",
+        id,
+    )
+}
+
+/// 正常停服务（SIGTERM）时先关账号进程：还在运行的主后端循环不能把它当成核对失败，
+/// 实例不暂停，不写系统记录，不唤醒管理 Agent；重启后照常回复。
+#[tokio::test(flavor = "multi_thread")]
+async fn a62_service_stop_does_not_pause() {
+    let h = harness().await;
+    let c = h.admin().await;
+    account(&h, &c, "a1", "one@example.com").await;
+    let a = codex_instance(&c, "甲", "a1").await;
+    let b = codex_instance(&c, "乙", "a1").await;
+    let m = codex_instance(&c, "管理", "a1").await;
+    assert_eq!(
+        c.set_manager(&m, true).await.status,
+        reqwest::StatusCode::OK
+    );
+    for id in [&a, &b, &m] {
+        settled(&h, id, 1).await;
+    }
+    let ids = [a.clone(), b.clone(), m.clone()];
+    let before: Vec<i64> = ids.iter().map(|id| last_seq(&h, id)).collect();
+    let new_system = |h: &Harness| -> Vec<(String, Vec<String>)> {
+        ids.iter()
+            .zip(&before)
+            .map(|(id, n)| {
+                let rows = system_rows(h, id)
+                    .into_iter()
+                    .filter(|(s, _)| s > n)
+                    .map(|(_, p)| p)
+                    .collect();
+                (id.clone(), rows)
+            })
+            .collect()
+    };
+
+    // 服务退出：关账号进程后给还在运行的循环一点时间。
+    h.hub.as_ref().unwrap().shutdown().await;
+    // 模拟 app-server 没有子进程可杀，这里让连接像真实进程被结束时一样断开。
+    h.fake("a1").crash();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    for id in &ids {
+        let i = h.state.store.get_instance(id).unwrap();
+        assert_ne!(i.state, "paused", "{id} 被误标暂停：{:?}", i.last_error);
+    }
+    for (id, rows) in new_system(&h) {
+        assert!(rows.is_empty(), "{id} 多了系统记录：{rows:?}");
+    }
+    let h = h.restart().await;
+    let c = h.admin().await;
+    let m1 = console(&c, &a, "c1", "重启后的问题").await;
+    wait("重启后回复", || async {
+        h.auto_replies(&a).iter().any(|(r, _)| *r == Some(seq(&m1)))
+    })
+    .await;
+    // 进程驱动不能原地接管，重启后实例重新开机（runsc 下原地接管见验证记录）；
+    // 除开机记录外不应有暂停或核对失败的记录。
+    for id in &ids {
+        let i = h.state.store.get_instance(id).unwrap();
+        assert_ne!(i.state, "paused", "{id}：{:?}", i.last_error);
+    }
+    for (id, rows) in new_system(&h) {
+        let bad: Vec<_> = rows
+            .iter()
+            .filter(|p| p.contains("暂停") || p.contains("paused") || p.contains("核对失败"))
+            .collect();
+        assert!(bad.is_empty(), "{id} 多了暂停记录：{bad:?}");
+    }
+}
+
+/// 对照：不是停服务时，账号进程起不来照常在时间线上记暂停原因。
+#[tokio::test(flavor = "multi_thread")]
+async fn a62_real_app_server_failure_still_noted() {
+    let h = harness().await;
+    let c = h.admin().await;
+    account(&h, &c, "a1", "one@example.com").await;
+    let id = codex_instance(&c, "甲", "a1").await;
+    settled(&h, &id, 1).await;
+    let n = last_seq(&h, &id);
+    let fake = h.fake("a1");
+    fake.fail_spawn(Some("找不到程序"));
+    fake.crash();
+    wait("暂停原因", || async {
+        system_rows(&h, &id)
+            .into_iter()
+            .any(|(s, p)| s > n && p.contains("Codex 主后端暂停"))
+    })
+    .await;
+}

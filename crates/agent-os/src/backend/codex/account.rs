@@ -77,6 +77,49 @@ pub trait Spawner: Send + Sync {
     fn unavailable(&self) -> Option<String> {
         None
     }
+    /// 不妨碍启动、但会让 Codex 不能正常工作的问题（例如缺 `codex-code-mode-host`），
+    /// 管理端显示。每次调用重新检查。
+    fn problem(&self) -> Option<String> {
+        None
+    }
+}
+
+/// 启动 app-server 时的 `PATH`，也用来解析不含 `/` 的 `app_server[0]`。
+const APP_SERVER_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
+
+/// 期望的 `codex-code-mode-host` 路径：配置写明的，或 `app_server[0]` 解开符号链接后
+/// 所在目录里的。配置为空字符串时不检查，返回 `None`。
+pub fn code_mode_host_path(cfg: &CodexConfig) -> Option<PathBuf> {
+    if let Some(p) = &cfg.code_mode_host {
+        return (!p.is_empty()).then(|| PathBuf::from(p));
+    }
+    let prog = cfg.app_server.first()?;
+    let exe = if prog.contains('/') {
+        PathBuf::from(prog)
+    } else {
+        APP_SERVER_PATH
+            .split(':')
+            .map(|d| Path::new(d).join(prog))
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| Path::new("/usr/local/bin").join(prog))
+    };
+    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+    Some(exe.parent()?.join("codex-code-mode-host"))
+}
+
+/// `codex-code-mode-host` 不是可执行的普通文件时的说明。
+pub fn code_mode_host_problem(cfg: &CodexConfig) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = code_mode_host_path(cfg)?;
+    let ok =
+        std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+    (!ok).then(|| {
+        format!(
+            "找不到可执行的 codex-code-mode-host（{}），模型不能执行命令。\
+             把同一版本的它放在宿主 codex 的同一目录，或在 [codex] code_mode_host 写明路径",
+            path.display()
+        )
+    })
 }
 
 /// 账号目录的布局。
@@ -163,6 +206,10 @@ impl Spawner for ProcessSpawner {
             .then(|| "Runtime 不是以 root 运行，无法以账号的系统用户启动 Codex".to_string())
     }
 
+    fn problem(&self) -> Option<String> {
+        code_mode_host_problem(&self.cfg)
+    }
+
     fn spawn(&self, account: &CodexAccount) -> BoxFuture<'static, Result<AppServerIo, String>> {
         if let Some(why) = self.unavailable() {
             return Box::pin(async move { Err(why) });
@@ -181,7 +228,7 @@ impl Spawner for ProcessSpawner {
             let mut cmd = Command::new(prog);
             cmd.args(args)
                 .env_clear()
-                .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+                .env("PATH", APP_SERVER_PATH)
                 .env("HOME", &dirs.home)
                 .env("CODEX_HOME", &dirs.codex_home)
                 .env("TMPDIR", &dirs.tmp)
@@ -443,6 +490,61 @@ mod tests {
             .is_err()
         );
         assert!(check_api_key_connection(&model(ProviderKind::Anthropic, None)).is_err());
+    }
+
+    #[test]
+    fn code_mode_host_check() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("codex-0.178.0");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("codex"), "").unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        std::os::unix::fs::symlink(real.join("codex"), bin.join("codex")).unwrap();
+        let cfg = CodexConfig {
+            app_server: vec![bin.join("codex").display().to_string(), "app-server".into()],
+            ..Default::default()
+        };
+        // 默认取解开符号链接后的目录。
+        let want = std::fs::canonicalize(&real)
+            .unwrap()
+            .join("codex-code-mode-host");
+        assert_eq!(code_mode_host_path(&cfg), Some(want.clone()));
+        let why = code_mode_host_problem(&cfg).expect("缺少时报告");
+        assert!(why.contains(&want.display().to_string()), "{why}");
+        // 不可执行仍报告；可执行后问题消失。
+        std::fs::write(&want, "").unwrap();
+        std::fs::set_permissions(&want, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(code_mode_host_problem(&cfg).is_some());
+        std::fs::set_permissions(&want, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(code_mode_host_problem(&cfg), None);
+        // 目录不算。
+        std::fs::remove_file(&want).unwrap();
+        std::fs::create_dir(&want).unwrap();
+        assert!(code_mode_host_problem(&cfg).is_some());
+        // 包装脚本：写明路径；空字符串不检查。
+        let wrapped = CodexConfig {
+            app_server: vec!["/usr/local/sbin/codex-wrapper".into()],
+            code_mode_host: Some(
+                dir.path()
+                    .join("x/codex-code-mode-host")
+                    .display()
+                    .to_string(),
+            ),
+            ..Default::default()
+        };
+        assert!(
+            code_mode_host_problem(&wrapped)
+                .unwrap()
+                .contains("x/codex-code-mode-host")
+        );
+        let off = CodexConfig {
+            code_mode_host: Some(String::new()),
+            ..Default::default()
+        };
+        assert_eq!(code_mode_host_path(&off), None);
+        assert_eq!(code_mode_host_problem(&off), None);
     }
 
     #[test]

@@ -438,6 +438,10 @@ impl Subs {
 
     /// 驱动的一步：检查会话、绑定、派发或等终态。
     async fn step(&self, sid: i64, bound: &mut Option<Bound>) -> Step {
+        // 服务正在退出：静默结束，会话状态不变，重启后按启动时的规则再起驱动。
+        if self.hub.closing() {
+            return Step::Done;
+        }
         let Ok(s) = self.store.backend_session(sid) else {
             return Step::Done;
         };
@@ -517,6 +521,9 @@ impl Subs {
                     return Step::Again;
                 }
                 Err(e) => {
+                    if self.hub.closing() {
+                        return Step::Done;
+                    }
                     tracing::warn!(session = sid, "子会话绑定失败：{e}");
                     let _ = self.store.set_backend_session_status(sid, "blocked");
                     return Step::Done;

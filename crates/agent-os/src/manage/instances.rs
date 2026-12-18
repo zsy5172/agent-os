@@ -132,7 +132,7 @@ impl Control {
             "codex": {
                 "configured": cfg.codex.is_some(),
                 "version": cfg.codex.as_ref().map(|c| c.version.clone()),
-                "problem": self.hub().and_then(|h| h.unavailable()),
+                "problem": self.hub().and_then(|h| h.problem()),
             },
             "default_runtime": validate::default_runtime(&cfg),
             "driver": self.life.sup.name(),

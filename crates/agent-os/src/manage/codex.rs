@@ -106,6 +106,12 @@ impl Control {
 
     fn account_view(&self, a: &CodexAccount) -> ApiResult<Value> {
         let mut v = serde_json::to_value(a).map_err(ApiError::internal)?;
+        // 账号自己没有错误时显示 Codex 整体的问题（缺 `codex-code-mode-host` 等）。
+        if a.diagnostic.is_none()
+            && let Some(p) = self.hub().and_then(|h| h.problem())
+        {
+            v["diagnostic"] = json!(p);
+        }
         v["users"] = json!(self.store.codex_account_users(&a.id)?);
         v["process"] = json!(match self.hub() {
             Some(h) if h.conn(&a.id).is_ok() => "running",

@@ -211,3 +211,48 @@ async fn codex_unavailable_without_config() {
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(c.get("/api/codex/accounts").await.body["items"], json!([]));
 }
+
+/// 缺 `codex-code-mode-host` 这类不妨碍启动的问题：`/api/meta` 和账号详情写明原因，
+/// 账号进程照常启动；问题消失后两处都不再显示。
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_problem_shown_in_meta_and_account() {
+    let keys = tempfile::tempdir().unwrap();
+    let key = keys.path().join("key");
+    std::fs::write(&key, "sk-synthetic").unwrap();
+    let h = Harness::with(opts(&key)).await;
+    let c = h.admin().await;
+    let r = c
+        .post(
+            "/api/codex/accounts",
+            json!({"id": "a1", "method": "chatgpt"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+    let why = "找不到可执行的 codex-code-mode-host（/opt/codex/codex-code-mode-host）";
+    h.fakes.as_ref().unwrap().set_problem(Some(why));
+
+    let meta = c.get("/api/meta").await.body;
+    assert_eq!(meta["codex"]["problem"], json!(why));
+    let a = c.get("/api/codex/accounts/a1").await.body;
+    assert_eq!(a["diagnostic"], json!(why));
+    // 只报告：账号进程照常运行，登录照常进行。
+    let r = c
+        .post("/api/codex/accounts/a1/login", json!({"type": "chatgpt"}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    h.fake("a1").complete_login("one@example.com", true);
+    eventually(|| async { status(&c, "a1").await == "ready" }).await;
+    let items = c.get("/api/codex/accounts").await.body;
+    assert_eq!(items["items"][0]["diagnostic"], json!(why));
+    assert_eq!(items["items"][0]["process"], json!("running"));
+
+    h.fakes.as_ref().unwrap().set_problem(None);
+    assert_eq!(
+        c.get("/api/meta").await.body["codex"]["problem"],
+        json!(null)
+    );
+    assert_eq!(
+        c.get("/api/codex/accounts/a1").await.body["diagnostic"],
+        json!(null)
+    );
+}

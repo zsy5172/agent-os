@@ -46,6 +46,9 @@ pub struct CodexConfig {
     /// 额外传给 app-server 的环境变量名（代理、证书）。
     #[serde(default)]
     pub pass_env: Vec<String>,
+    /// 宿主上 `codex-code-mode-host` 的路径。不写时从 `app_server[0]` 推出，空字符串表示不检查。
+    #[serde(default)]
+    pub code_mode_host: Option<String>,
 }
 
 impl Default for CodexConfig {
@@ -57,6 +60,7 @@ impl Default for CodexConfig {
             accounts_dir: default_codex_accounts_dir(),
             uid_base: default_codex_uid_base(),
             pass_env: Vec::new(),
+            code_mode_host: None,
         }
     }
 }
@@ -77,6 +81,12 @@ impl CodexConfig {
         }
         if self.uid_base < 1000 {
             bail!("[codex] uid_base 不能小于 1000");
+        }
+        if let Some(p) = &self.code_mode_host
+            && !p.is_empty()
+            && !p.starts_with('/')
+        {
+            bail!("[codex] code_mode_host 必须是绝对路径");
         }
         for n in &self.pass_env {
             if n.is_empty() || !n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
@@ -864,6 +874,12 @@ mod tests {
         assert!(Config::parse("[codex]\nexec_server = \"codex\"\n").is_err());
         assert!(Config::parse("[codex]\npass_env = [\"A=B\"]\n").is_err());
         assert!(Config::parse("[codex]\nbogus = 1\n").is_err());
+        assert!(Config::parse("[codex]\ncode_mode_host = \"bin/x\"\n").is_err());
+        let c = Config::parse("[codex]\ncode_mode_host = \"\"\n")
+            .unwrap()
+            .codex
+            .unwrap();
+        assert_eq!(c.code_mode_host.as_deref(), Some(""));
     }
 
     #[test]

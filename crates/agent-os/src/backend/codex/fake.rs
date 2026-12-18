@@ -532,6 +532,8 @@ fn send(st: &State, v: Value) {
 pub struct FakeAccounts {
     version: String,
     fakes: Mutex<HashMap<String, Arc<FakeCodex>>>,
+    /// `Spawner::problem` 的返回值（模拟缺 `codex-code-mode-host` 等）。
+    problem: Mutex<Option<String>>,
 }
 
 impl FakeAccounts {
@@ -539,7 +541,13 @@ impl FakeAccounts {
         Arc::new(Self {
             version: version.to_string(),
             fakes: Mutex::new(HashMap::new()),
+            problem: Mutex::new(None),
         })
+    }
+
+    /// 设置或清除不妨碍启动的问题。
+    pub fn set_problem(&self, why: Option<&str>) {
+        *self.problem.lock().unwrap_or_else(|e| e.into_inner()) = why.map(str::to_string);
     }
 
     /// 账号的模拟 app-server，没有时新建（未登录）。
@@ -562,6 +570,14 @@ struct AccountsSpawner(Arc<FakeAccounts>);
 impl Spawner for AccountsSpawner {
     fn spawn(&self, account: &CodexAccount) -> BoxFuture<'static, Result<AppServerIo, String>> {
         FakeSpawner(self.0.get(&account.id)).spawn(account)
+    }
+
+    fn problem(&self) -> Option<String> {
+        self.0
+            .problem
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 

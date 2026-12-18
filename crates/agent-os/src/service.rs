@@ -146,6 +146,8 @@ pub fn open_runtime_codex(
             );
             if let Some(p) = hub.unavailable() {
                 tracing::error!("Codex 后端不可用：{p}");
+            } else if let Some(p) = hub.problem() {
+                tracing::warn!("Codex 后端有问题：{p}");
             }
             let peer_limit = i64::try_from(cfg.messages.peer_per_hour).unwrap_or(i64::MAX);
             manager.set_codex(hub.clone(), peer_limit);

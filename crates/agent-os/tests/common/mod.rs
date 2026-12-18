@@ -214,6 +214,8 @@ pub struct Harness {
     pub api: Arc<agent_os::runtime::host_api::Api>,
     /// `Opts::codex` 时每个账号的模拟 app-server。重启沿用同一组。
     pub fakes: Option<Arc<FakeAccounts>>,
+    /// `[codex]` 时的账号进程与执行环境。
+    pub hub: Option<Arc<agent_os::backend::codex::Hub>>,
 }
 
 impl Harness {
@@ -231,6 +233,10 @@ impl Harness {
     /// 模拟服务重启：停掉当前监听，用同一个数据目录和配置重新启动。
     pub async fn restart(self) -> Self {
         self.handle.shutdown();
+        // 与服务收到 SIGTERM 时一样关掉账号进程（service::run）。
+        if let Some(hub) = &self.hub {
+            hub.shutdown().await;
+        }
         let Harness {
             dir,
             opts_text,
@@ -266,6 +272,8 @@ impl Harness {
                 fakes.as_ref().map(|f| f.spawner()),
             )
             .expect("runtime");
+            // 与 service::run 一样先核对实例再启动循环（重启后接回实例）。
+            rt.life.reconcile().await.expect("reconcile");
             rt.manager.spawn();
             if let Some(s) = &rt.subs {
                 s.start_all();
@@ -297,6 +305,7 @@ impl Harness {
                 .expect("cert")
         });
         let _ = cfg;
+        let hub = rt.hub.clone();
         let state = AppState::new(rt.ctl.clone());
         let listener = service::bind("127.0.0.1:0".parse().unwrap()).expect("bind");
         let addr = listener.local_addr().unwrap();
@@ -319,6 +328,7 @@ impl Harness {
             handle,
             cert_pem,
             fakes,
+            hub,
         }
     }
 

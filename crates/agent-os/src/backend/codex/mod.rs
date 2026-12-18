@@ -12,6 +12,7 @@ pub mod proto;
 pub mod relay;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -92,6 +93,8 @@ pub struct Hub {
     limits: Limits,
     slots: Mutex<HashMap<String, Arc<Slot>>>,
     envs: tokio::sync::Mutex<HashMap<String, Arc<EnvBinding>>>,
+    /// 服务正在退出：主后端循环与子会话驱动见到它就静默退出，不暂停、不记录、不唤醒。
+    closing: AtomicBool,
 }
 
 impl Hub {
@@ -111,6 +114,7 @@ impl Hub {
             limits: Limits::default(),
             slots: Mutex::new(HashMap::new()),
             envs: tokio::sync::Mutex::new(HashMap::new()),
+            closing: AtomicBool::new(false),
         })
     }
 
@@ -125,6 +129,12 @@ impl Hub {
     /// Codex 后端不可用的原因。
     pub fn unavailable(&self) -> Option<String> {
         self.spawner.unavailable()
+    }
+
+    /// 管理端显示的问题：不可用的原因，或不妨碍启动但会让 Codex 不能正常工作的问题
+    /// （缺 `codex-code-mode-host`）。每次调用重新检查。
+    pub fn problem(&self) -> Option<String> {
+        self.unavailable().or_else(|| self.spawner.problem())
     }
 
     /// 为数据库里的每个账号启动 app-server。
@@ -175,8 +185,15 @@ impl Hub {
         }
     }
 
-    /// 停止全部 app-server 和中继（服务退出）。
+    /// 服务是否正在退出（`shutdown` 已开始）。
+    pub fn closing(&self) -> bool {
+        self.closing.load(Ordering::SeqCst)
+    }
+
+    /// 停止全部 app-server 和中继（服务退出）。先标记正在退出，再关 app-server，
+    /// 免得还在运行的循环把关掉的连接当成核对失败。
     pub async fn shutdown(&self) {
+        self.closing.store(true, Ordering::SeqCst);
         let ids: Vec<String> = lock(&self.slots).keys().cloned().collect();
         for id in ids {
             self.remove_account(&id).await;

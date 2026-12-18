@@ -126,7 +126,8 @@ impl CodexLoop {
                     .is_some_and(|e| e.starts_with(PAUSE_PREFIX))
         });
         loop {
-            if !self.current() {
+            // 服务退出时静默结束：进行中的回合留给重启后的对账。
+            if !self.current() || self.hub.closing() {
                 break;
             }
             match self.prepare(&mut bound, &mut active).await {
@@ -137,6 +138,8 @@ impl CodexLoop {
                     let _ = self.store.resume_paused(&self.id, Some(self.epoch));
                 }
                 Err(Hold::Stop) => break,
+                // 服务正在退出，账号进程是被服务自己关掉的：不暂停、不记录、不唤醒。
+                Err(_) if self.hub.closing() => break,
                 Err(hold @ (Hold::Wait(_) | Hold::Pause(_))) => {
                     let (why, pause) = match hold {
                         Hold::Pause(w) => (w, true),
@@ -210,7 +213,10 @@ impl CodexLoop {
             }
         }
         // 停止、换代或改回原生：中断进行中的回合，稍等它的终态；等不到时留给下一代对账。
-        if let (Some(b), Some(a)) = (bound.as_mut(), active.take()) {
+        // 服务退出时不中断，回合留给重启后的对账。
+        if !self.hub.closing()
+            && let (Some(b), Some(a)) = (bound.as_mut(), active.take())
+        {
             self.stop_turn(b, a).await;
         }
         self.hub.revoke_epoch(&self.id, self.epoch).await;
@@ -386,7 +392,9 @@ impl CodexLoop {
             .env(&self.id, self.epoch, &account)
             .await
             .map_err(|e| {
-                let _ = self.store.set_backend_session_status(session.id, "blocked");
+                if !self.hub.closing() {
+                    let _ = self.store.set_backend_session_status(session.id, "blocked");
+                }
                 Hold::Pause(format!("{PAUSE_PREFIX}{e}"))
             })?;
         let notes = conn.rpc.subscribe();
@@ -402,7 +410,9 @@ impl CodexLoop {
             // 线程还有进行中的回合（多半是本会话的请求）：先对账，等它结束。
             Err(BindError::Busy) => session.thread_id.clone().unwrap_or_default(),
             Err(BindError::Failed(e)) => {
-                let _ = self.store.set_backend_session_status(session.id, "blocked");
+                if !self.hub.closing() {
+                    let _ = self.store.set_backend_session_status(session.id, "blocked");
+                }
                 return Err(Hold::Pause(format!("{PAUSE_PREFIX}{e}")));
             }
         };
