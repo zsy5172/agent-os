@@ -241,6 +241,22 @@ async fn runsc_sandbox_runs_model_scripts() {
         .output()
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "");
+    // 地址转换按网段由本项目的链做，每代不在宿主上留规则（runsc 把网卡地址移进
+    // gVisor 后，CNI DEL 删不掉插件 ipMasq 建的规则）。两条用例并行时会重建这条链，
+    // 所以只检查结构，不检查网段。
+    let out = std::process::Command::new("iptables")
+        .args(["-w", "5", "-t", "nat", "-S"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let nat = String::from_utf8_lossy(&out.stdout);
+    assert!(!nat.contains(&format!("aos-{id}-e")), "{nat}");
+    assert!(nat.contains("-A POSTROUTING -j AOS-POSTROUTING"), "{nat}");
+    assert!(
+        nat.lines().any(|l| l.starts_with("-A AOS-POSTROUTING -s ")
+            && l.ends_with("! -d 224.0.0.0/4 -j MASQUERADE")),
+        "{nat}"
+    );
 }
 
 /// 在唯一运行中的沙箱里执行一段 Bash，返回标准输出。

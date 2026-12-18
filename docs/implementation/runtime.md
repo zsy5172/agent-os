@@ -1,7 +1,7 @@
 ---
 doc_status: implemented
 doc_owner: agent-os
-status_reviewed: 2026-12-17
+status_reviewed: 2026-12-18
 ---
 
 # Runtime 实现 · systemd、Agent 服务、runsc 驱动与模型循环
@@ -214,12 +214,15 @@ CLI 连接 `/run/agent-os/cli.sock`，发送一帧请求，读取一帧结果，
 
 `network = "lan"` 的实例每代有自己的网络命名空间。宿主在 `<data_dir>/netns/<runsc ID>` 创建命名空间（新线程 `unshare(CLONE_NEWNET)` 后把 `/proc/thread-self/ns/net` 绑定挂载到该文件），调用 CNI 插件 `bridge`（带 `host-local` 地址分配）把它接入网桥 `aos0`，runsc 用 `--network=sandbox`。停止后调用 CNI `DEL`，卸载并删除命名空间文件。初始化失败时启动失败，不退回宿主网络（[06](../proposals/06-system-images.md)、A19）。
 
-宿主访问边界用 iptables 实现（[05](../proposals/05-root-and-gateway.md)）：
+插件的 `ipMasq` 关闭。runsc 启动后把命名空间里网卡的地址移进 gVisor，插件的 `DEL` 按网卡上现有的地址删除自己建的地址转换规则，找不到地址就把这一代的规则留在宿主上（见 [Debian 13 验证与地址转换修正](#debian-13-验证与地址转换修正)）。出网地址转换改由下面的 `AOS-POSTROUTING` 按网段做，每代不在宿主上留规则。
+
+宿主访问边界和地址转换用 iptables 实现（[05](../proposals/05-root-and-gateway.md)）：
 
 - 链 `AOS-INPUT`（挂在 `INPUT`）：来自实例网段、目的为本机的包，只放行已建立的连接、DHCP 与 DNS（UDP/TCP 53），其余丢弃。这同时挡住管理端口和宿主上其他服务。
-- 链 `AOS-FORWARD`（挂在 `FORWARD`）：来自实例网段、目的为 `169.254.0.0/16` 的包丢弃；实例之间、实例到外部的转发放行。
+- 链 `AOS-FORWARD`（挂在 `FORWARD`）：来自实例网段、目的为 `169.254.0.0/16` 的包丢弃，其余不处理，实例之间、实例到外部的转发是否放行取决于宿主原有规则（见[限制](#限制)）。
+- 链 `AOS-POSTROUTING`（挂在 nat 表的 `POSTROUTING`）：来自实例网段的包，目的在网段内的不转换，组播不转换，其余伪装成宿主地址，与插件的 `ipMasq` 相同。
 
-规则在服务启动时按固定参数建立，只增删本项目的链，不改动其他规则（自定的实现方式；提案只要求结果）。`network = "offline"` 的实例用 `--network=none`，仍可经 bridge 使用 CLI。
+规则在服务内第一次建立实例网络时按固定参数建立，只增删本项目的链，不改动其他规则（自定的实现方式；提案只要求结果）。建好之后删除旧版本留下的插件地址转换规则：`POSTROUTING` 中注释为 `name: "agent-os" id: "aos-…"` 的规则及其跳转的 `CNI-…` 链。`network = "offline"` 的实例用 `--network=none`，仍可经 bridge 使用 CLI。
 
 ### 重连与恢复
 
@@ -557,11 +560,59 @@ cni_bin_dir = "/usr/lib/cni"
 
 未覆盖：`anthropic` 的工具模式只有单元测试；都没有对真实接口测试，阶段字段的实际出现比例和模型对工具的适应程度要按 [12](../proposals/12-implementation-plan.md) 用真实模型试验。
 
+## Debian 13 验证与地址转换修正
+
+2026-12-18 在一台 x86_64 Debian 13 宿主（Linux 6.12，root，装有 Docker）上补做真实 runsc 验证，并修正验证中发现的地址转换规则泄漏（[05](../proposals/05-root-and-gateway.md)、[06](../proposals/06-system-images.md)）。
+
+环境：runsc `release-20261207.4`（systrap）、CNI 插件 1.1.1、`scripts/build-tools.sh` 构建的 musl `agent` 与静态 Bash、`scripts/build-rootfs.sh debian-13` 构建的 Debian 13 根目录（systemd 257.13-1~deb13u1）。上文[协议 v3 修正](#协议-v3-修正)当时只在 Ubuntu 24.04 的 systemd 255 上验证过。
+
+### systemd 257 上的关机
+
+在 6ca11d7 上 `a45_runsc` 两条都通过。另用 `agent-os serve` 加真实 runsc 和不可达的假模型手工检查，实例里的脚本在 `agent.service` 离开 active 时记下单元状态：
+
+| 操作 | systemd 记录 | 结果 |
+| --- | --- | --- |
+| 读取单元 | `Type=exec`、`Restart=no`、`SuccessAction=poweroff`、`FailureAction=poweroff`；系统 `running`，无失败单元 | — |
+| `kill -TERM` daemon | `Result=success`，退出码 0 | `SuccessAction` 关机，沙箱 0.5 秒内停止，宿主以 `init_crash` 启动下一代 |
+| `kill -KILL` daemon | `Result=signal`，信号 9，单元 `failed` | `FailureAction` 关机，沙箱 0.4 秒内停止，`init_crash` |
+| 管理端正常停止（实例内 `systemctl --no-block poweroff`） | daemon 由 systemd 停止，退出码 0 | 操作 0.7 秒内成功，没有改用强制停止 |
+| 实例内 `kill -RTMIN+4 1` | — | systemd 关机，沙箱 0.4 秒内停止 |
+| `runsc kill <ID>` 发 `SIGRTMIN+4`、`RTMIN+4`、`38` | — | 都报 unknown signal，与上文一致 |
+
+### 地址转换规则泄漏
+
+每停一代沙箱，宿主 nat 表就多一条 `POSTROUTING` 规则和一条 `CNI-…` 链（插件 `ipMasq` 所建，注释为 `name: "agent-os" id: "<runsc ID>"`），归档实例后仍在。`a45_runsc` 只检查命名空间和沙箱，没有发现。
+
+原因：runsc `--network=sandbox` 启动后把命名空间里网卡的 IPv4 地址移进 gVisor。运行中的实例，宿主侧命名空间的 `eth0` 没有 IPv4 地址，实例内的 `eth0` 有。插件 1.1.1 的 `DEL` 按网卡上现有的地址删除地址转换规则，找不到地址就不删，仍然返回成功。不经 runsc 单独调用插件复现：
+
+| 调用 `DEL` 前 | 规则 |
+| --- | --- |
+| 不动网卡 | 删除 |
+| 清空网卡地址（与 runsc 相同） | 留下 |
+| 清空网卡地址，`DEL` 的配置带 `prevResult` | 留下 |
+| 删除网卡 | 留下 |
+
+修正：
+
+- CNI 配置关闭 `ipMasq`，出网地址转换由本项目的 `AOS-POSTROUTING` 按网段建立（见[网络](#网络)），每代不在宿主上留规则。
+- 建立规则时删除旧版本留下的插件规则和链。只认注释里的网络名 `agent-os`、以 `aos-` 开头的沙箱 ID 和以 `CNI-` 开头的链，其他程序的规则不动。先建好网段规则再删，从旧版本升级时仍在运行的沙箱出网不中断。
+
+测试：
+
+- 单元测试 `legacy_masq_rules_only_match_this_projects_cni_rules`：别的网络名、别的 ID 前缀、跳转目标不是 `CNI-` 链的规则都不认。
+- `a45_runsc` 在归档后检查 nat 表里没有该实例任何一代的规则，`POSTROUTING` 跳到 `AOS-POSTROUTING`，链里有网段的 `MASQUERADE`。修正前这项检查失败（留下三代的规则）；修正后两条用例都通过，启动时删除了之前几轮测试留下的 12 条旧规则。两条用例并行时会重建同一条链，所以只检查结构，不检查网段。
+- 手工检查升级：修正前的服务启动实例 A（带插件规则）后停止服务，修正后的服务接回 A（代次不变），启动实例 B 时删除了 A 的旧规则。之后 A、B 访问外部 HTTPS 都成功，`MASQUERADE` 计数增加；归档后没有 CNI 规则、链和命名空间文件。
+- `cargo fmt --check`、`cargo clippy --all-targets --locked -- -D warnings`、`cargo test --locked`（SQLite）通过。
+
+这台宿主 `FORWARD` 的默认策略为 `DROP`（Docker 所设），实例访问外部时转发被丢弃，修正前后都一样。上面的出网检查临时在 `AOS-FORWARD` 里放行了测试网段，检查后删除。见[限制](#限制)。
+
 ## 限制
 
 - 13 号已取消本机模型代理，配置里的开关已删除，见[存储](storage.md)的迁移版本 3。
 - `responses` 适配器和单一 `bash` 工具只用假的接口测过，消息阶段的实际出现比例需要开发者的真实模型试验（[12](../proposals/12-implementation-plan.md)）。
 - 主分支常规 CI 跳过 `a45_runsc`，独立验证任务使用 root、runsc 和 CNI 插件。
+- 宿主 `FORWARD` 的默认策略为 `DROP` 时（例如装了 Docker），实例到外部的转发被丢弃。`AOS-FORWARD` 只丢弃、不放行，[05](../proposals/05-root-and-gateway.md) 要求保留的网关转发目前靠宿主原有规则放行。
+- `AOS-*` 链按固定名称在每个服务里清空重建。同一宿主上的多个服务（或并行的 `a45_runsc` 用例）会互相覆盖，只保留最后建立的网段的访问边界和地址转换。
 - 只用假的 OpenAI 接口测过；`anthropic` 适配器没有对真实接口测试。
 - 宿主进程启动器（`ProcessLauncher`）只供测试，脚本直接在宿主上以当前用户运行，没有隔离，不能用于部署；配置无法选到它。
 - 沙箱意外退出时若已有操作在途，由该操作结束后的核对处理。
