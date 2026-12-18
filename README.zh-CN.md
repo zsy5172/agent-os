@@ -134,7 +134,7 @@ Agent OS 以文档驱动开发：设计写成提案，已实现的行为另行�
 
 - [了解 Agent OS](docs/README.md)：管理员和 Agent 分别看到什么、Agent 之间的协作、重启与重置的区别
 - [提案索引](docs/proposals/README.md)：完整设计，从 Bash 协议到沙箱、记忆、管理端和第三方 Agent 后端
-- 实现记录：[管理端后端](docs/implementation/admin-backend.md) · [Runtime](docs/implementation/runtime.md) · [存储](docs/implementation/storage.md) · [管理 Agent 与实例间消息](docs/implementation/main-agent.md) · [Codex 后端](docs/implementation/agent-backends.md) · [发行包与安装](docs/implementation/release.md) · [备份与恢复](docs/implementation/backup.md) · [管理端前端](docs/implementation/admin-frontend.md) · [gVisor 验证记录](docs/implementation/gvisor-systrap.md)
+- 实现记录：[管理端后端](docs/implementation/admin-backend.md) · [Runtime](docs/implementation/runtime.md) · [存储](docs/implementation/storage.md) · [管理 Agent 与实例间消息](docs/implementation/main-agent.md) · [Codex 后端](docs/implementation/agent-backends.md) · [发行包与安装](docs/implementation/release.md) · [备份与恢复](docs/implementation/backup.md) · [确定性回放](docs/implementation/replay.md) · [管理端前端](docs/implementation/admin-frontend.md) · [gVisor 验证记录](docs/implementation/gvisor-systrap.md)
 
 ## 路线图
 

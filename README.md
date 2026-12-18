@@ -134,7 +134,7 @@ Agent OS is developed docs-first: designs are written as proposals, and what has
 
 - [Overview](docs/README.md): what admins and agents see, collaboration, restart vs. reset
 - [Proposals](docs/proposals/README.md): the full design, from the Bash protocol to sandboxes, memory, the admin console and third-party agent backends
-- Implementation records: [admin backend](docs/implementation/admin-backend.md) · [runtime](docs/implementation/runtime.md) · [storage](docs/implementation/storage.md) · [admin agent and messaging](docs/implementation/main-agent.md) · [Codex backend](docs/implementation/agent-backends.md) · [release and install](docs/implementation/release.md) · [backup and restore](docs/implementation/backup.md) · [admin frontend](docs/implementation/admin-frontend.md) · [gVisor validation](docs/implementation/gvisor-systrap.md)
+- Implementation records: [admin backend](docs/implementation/admin-backend.md) · [runtime](docs/implementation/runtime.md) · [storage](docs/implementation/storage.md) · [admin agent and messaging](docs/implementation/main-agent.md) · [Codex backend](docs/implementation/agent-backends.md) · [release and install](docs/implementation/release.md) · [backup and restore](docs/implementation/backup.md) · [deterministic replay](docs/implementation/replay.md) · [admin frontend](docs/implementation/admin-frontend.md) · [gVisor validation](docs/implementation/gvisor-systrap.md)
 
 ## Roadmap
 

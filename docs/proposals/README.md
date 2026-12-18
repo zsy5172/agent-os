@@ -32,7 +32,7 @@ Agent OS 是安装在现有 Linux 上的 Rust 应用。管理员在同一服务�
 - [12 · 执行计划与验收用例](12-implementation-plan.md)
 - [13 · 第三方 Agent 后端](13-agent-backends.md)
 
-管理端后端的实现记录见 [admin-backend](../implementation/admin-backend.md)，管理端前端见 [admin-frontend](../implementation/admin-frontend.md)，Runtime 的实现记录见 [runtime](../implementation/runtime.md)，数据库（SQLite 与 PostgreSQL）见 [storage](../implementation/storage.md)。Codex 后端（13）见 [agent-backends](../implementation/agent-backends.md)。发行包、安装与更新（09）见 [release](../implementation/release.md)。实例备份与恢复（05、A21）见 [backup](../implementation/backup.md)。
+管理端后端的实现记录见 [admin-backend](../implementation/admin-backend.md)，管理端前端见 [admin-frontend](../implementation/admin-frontend.md)，Runtime 的实现记录见 [runtime](../implementation/runtime.md)，数据库（SQLite 与 PostgreSQL）见 [storage](../implementation/storage.md)。Codex 后端（13）见 [agent-backends](../implementation/agent-backends.md)。发行包、安装与更新（09）见 [release](../implementation/release.md)。实例备份与恢复（05、A21）见 [backup](../implementation/backup.md)。确定性回放（04、A20）见 [replay](../implementation/replay.md)。
 
 编号保留历史空位。设计与已实现行为分开记录。独立探针的源码、环境和限制见 [gVisor 验证记录](../implementation/gvisor-systrap.md)。
 

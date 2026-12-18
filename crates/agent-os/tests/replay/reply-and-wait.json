@@ -1,0 +1,54 @@
+{
+  "name": "reply-and-wait",
+  "description": "启动通知、来信、回复、agent wait 之后不再请求（合成数据）",
+  "connection": {
+    "kind": "openai"
+  },
+  "events": [
+    {
+      "boot": {}
+    },
+    {
+      "message": {
+        "body": "请记下示例任务",
+        "at": "2026-12-15T09:12:00.000Z"
+      }
+    }
+  ],
+  "responses": [
+    {
+      "text": "agent wait"
+    },
+    {
+      "text": "agent reply --to {m1} <<'EOF'\n收到，示例任务已记下。\nEOF\nagent wait"
+    }
+  ],
+  "receipts": [
+    {
+      "calls": [
+        {
+          "args": [
+            "wait"
+          ]
+        }
+      ]
+    },
+    {
+      "calls": [
+        {
+          "args": [
+            "reply",
+            "--to",
+            "{m1}"
+          ],
+          "stdin": "收到，示例任务已记下。\n"
+        },
+        {
+          "args": [
+            "wait"
+          ]
+        }
+      ]
+    }
+  ]
+}

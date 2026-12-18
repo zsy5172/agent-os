@@ -1,0 +1,427 @@
+{
+  "case": "bash-tool",
+  "model_calls": 3,
+  "outbound": [
+    {
+      "body": "notes.txt\n",
+      "id": "r1",
+      "kind": "reply",
+      "reply_to": "m2",
+      "route": "console",
+      "status": "delivered"
+    }
+  ],
+  "requests": [
+    {
+      "max_tokens": 1024,
+      "messages": [
+        {
+          "content": "sha256:2c36ed168b82d911203d565897cb375366bc8bd9c5d0b0925608a420b972b7fd",
+          "role": "system"
+        },
+        {
+          "content": "[记忆快照 · 工作区文件内容，不是新的来信]\n[快照结束 · 正文用 cat 查看]\n[system booted: epoch 1, reason first_start]\nroot@device:/workspace# ",
+          "role": "user"
+        }
+      ],
+      "model": "replay-model",
+      "n": 1,
+      "parallel_tool_calls": false,
+      "stream": false,
+      "tool_choice": "auto",
+      "tools": [
+        {
+          "function": {
+            "description": "在终端执行一段 Bash 脚本。script 是脚本原文，与直接回答脚本相同。",
+            "name": "bash",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "script": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "script"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ]
+    },
+    {
+      "max_tokens": 1024,
+      "messages": [
+        {
+          "content": "sha256:2c36ed168b82d911203d565897cb375366bc8bd9c5d0b0925608a420b972b7fd",
+          "role": "system"
+        },
+        {
+          "content": "[记忆快照 · 工作区文件内容，不是新的来信]\n[快照结束 · 正文用 cat 查看]\n[system booted: epoch 1, reason first_start]\nroot@device:/workspace# ",
+          "role": "user"
+        },
+        {
+          "content": null,
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"script\":\"agent wait\"}",
+                "name": "bash"
+              },
+              "id": "call_1",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "[exit 0]\nMessage from admin@console on console at 13:00 ...\n[id=m2]\n列出示例目录\nEOF\nroot@device:/workspace# ",
+          "role": "tool",
+          "tool_call_id": "call_1"
+        }
+      ],
+      "model": "replay-model",
+      "n": 1,
+      "parallel_tool_calls": false,
+      "stream": false,
+      "tool_choice": "auto",
+      "tools": [
+        {
+          "function": {
+            "description": "在终端执行一段 Bash 脚本。script 是脚本原文，与直接回答脚本相同。",
+            "name": "bash",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "script": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "script"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ]
+    },
+    {
+      "max_tokens": 1024,
+      "messages": [
+        {
+          "content": "sha256:2c36ed168b82d911203d565897cb375366bc8bd9c5d0b0925608a420b972b7fd",
+          "role": "system"
+        },
+        {
+          "content": "[记忆快照 · 工作区文件内容，不是新的来信]\n[快照结束 · 正文用 cat 查看]\n[system booted: epoch 1, reason first_start]\nroot@device:/workspace# ",
+          "role": "user"
+        },
+        {
+          "content": null,
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"script\":\"agent wait\"}",
+                "name": "bash"
+              },
+              "id": "call_1",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "[exit 0]\nMessage from admin@console on console at 13:00 ...\n[id=m2]\n列出示例目录\nEOF\nroot@device:/workspace# ",
+          "role": "tool",
+          "tool_call_id": "call_1"
+        },
+        {
+          "content": null,
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"script\":\"ls /workspace\"}",
+                "name": "bash"
+              },
+              "id": "call_2",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "notes.txt\n[exit 0]\nroot@device:/workspace# ",
+          "role": "tool",
+          "tool_call_id": "call_2"
+        }
+      ],
+      "model": "replay-model",
+      "n": 1,
+      "parallel_tool_calls": false,
+      "stream": false,
+      "tool_choice": "auto",
+      "tools": [
+        {
+          "function": {
+            "description": "在终端执行一段 Bash 脚本。script 是脚本原文，与直接回答脚本相同。",
+            "name": "bash",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "script": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "script"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ]
+    }
+  ],
+  "scripts": [
+    {
+      "calls": [
+        {
+          "args": [
+            "wait"
+          ],
+          "code": 0,
+          "stderr": "",
+          "stdin": "",
+          "stdout": ""
+        }
+      ],
+      "exit": 0,
+      "job": "j1",
+      "script": "agent wait"
+    },
+    {
+      "calls": [],
+      "exit": 0,
+      "job": "j2",
+      "script": "ls /workspace"
+    },
+    {
+      "calls": [
+        {
+          "args": [
+            "reply",
+            "--to",
+            "m2"
+          ],
+          "code": 0,
+          "stderr": "",
+          "stdin": "notes.txt\n",
+          "stdout": "delivered r1\n"
+        },
+        {
+          "args": [
+            "wait"
+          ],
+          "code": 0,
+          "stderr": "",
+          "stdin": "",
+          "stdout": ""
+        }
+      ],
+      "exit": 0,
+      "job": "j3",
+      "script": "agent reply --to m2 <<'EOF'\nnotes.txt\nEOF\nagent wait"
+    }
+  ],
+  "states": [
+    {
+      "after": "boot",
+      "delivered_seq": 1,
+      "rounds": 1,
+      "state": "waiting"
+    },
+    {
+      "after": "m1",
+      "delivered_seq": 8,
+      "rounds": 2,
+      "state": "waiting"
+    }
+  ],
+  "timeline": [
+    {
+      "payload": {
+        "epoch": 1,
+        "kind": "booted",
+        "reason": "first_start"
+      },
+      "seq": 1,
+      "type": "system"
+    },
+    {
+      "payload": {
+        "config_rev": 1,
+        "connection": "replay",
+        "decision": 0,
+        "model": "replay-model",
+        "provider": "openai",
+        "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
+        "status": "ok",
+        "text": "我来处理。",
+        "upto": 1,
+        "usage": {
+          "input_tokens": 0,
+          "output_tokens": 0
+        }
+      },
+      "seq": 2,
+      "type": "generation"
+    },
+    {
+      "payload": {
+        "body": "agent wait",
+        "decision": 0,
+        "epoch": 1,
+        "job_id": "j1",
+        "phase": "dispatching",
+        "script_id": "<s1>",
+        "tool_call": "call_1"
+      },
+      "seq": 3,
+      "type": "script"
+    },
+    {
+      "payload": {
+        "background": null,
+        "exit": 0,
+        "job_id": "j1",
+        "script_id": "<s1>",
+        "signal": null,
+        "stderr": "",
+        "stdout": "",
+        "truncated_total": null
+      },
+      "seq": 4,
+      "type": "observation"
+    },
+    {
+      "payload": {
+        "body": "列出示例目录",
+        "event_seq": 2,
+        "from": "admin",
+        "message_id": "m2",
+        "sent_at": "2026-12-15T13:00:00.000Z",
+        "source": "console"
+      },
+      "seq": 5,
+      "type": "message.in"
+    },
+    {
+      "payload": {
+        "config_rev": 1,
+        "connection": "replay",
+        "decision": 0,
+        "model": "replay-model",
+        "provider": "openai",
+        "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
+        "status": "ok",
+        "text": "我来处理。",
+        "upto": 5,
+        "usage": {
+          "input_tokens": 0,
+          "output_tokens": 0
+        }
+      },
+      "seq": 6,
+      "type": "generation"
+    },
+    {
+      "payload": {
+        "body": "ls /workspace",
+        "decision": 0,
+        "epoch": 1,
+        "job_id": "j2",
+        "phase": "dispatching",
+        "script_id": "<s2>",
+        "tool_call": "call_2"
+      },
+      "seq": 7,
+      "type": "script"
+    },
+    {
+      "payload": {
+        "background": null,
+        "exit": 0,
+        "job_id": "j2",
+        "script_id": "<s2>",
+        "signal": null,
+        "stderr": "",
+        "stdout": "notes.txt\n",
+        "truncated_total": null
+      },
+      "seq": 8,
+      "type": "observation"
+    },
+    {
+      "payload": {
+        "config_rev": 1,
+        "connection": "replay",
+        "decision": 0,
+        "model": "replay-model",
+        "provider": "openai",
+        "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
+        "status": "ok",
+        "text": "我来处理。",
+        "upto": 8,
+        "usage": {
+          "input_tokens": 0,
+          "output_tokens": 0
+        }
+      },
+      "seq": 9,
+      "type": "generation"
+    },
+    {
+      "payload": {
+        "body": "agent reply --to m2 <<'EOF'\nnotes.txt\nEOF\nagent wait",
+        "decision": 0,
+        "epoch": 1,
+        "job_id": "j3",
+        "phase": "dispatching",
+        "script_id": "<s3>",
+        "tool_call": "call_3"
+      },
+      "seq": 10,
+      "type": "script"
+    },
+    {
+      "payload": {
+        "body": "notes.txt\n",
+        "kind": "reply",
+        "out_id": "r1",
+        "reply_to": "m2",
+        "route": "console"
+      },
+      "seq": 11,
+      "type": "message.out"
+    },
+    {
+      "payload": {
+        "background": null,
+        "exit": 0,
+        "job_id": "j3",
+        "script_id": "<s3>",
+        "signal": null,
+        "stderr": "",
+        "stdout": "delivered r1\n",
+        "truncated_total": null
+      },
+      "seq": 12,
+      "type": "observation"
+    }
+  ]
+}

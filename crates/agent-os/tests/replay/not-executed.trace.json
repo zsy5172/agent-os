@@ -1,0 +1,226 @@
+{
+  "case": "not-executed",
+  "model_calls": 3,
+  "outbound": [
+    {
+      "body": "两条都收到了。\n",
+      "id": "r1",
+      "kind": "reply",
+      "reply_to": "m3",
+      "route": "console",
+      "status": "delivered"
+    }
+  ],
+  "requests": [
+    {
+      "max_tokens": 1024,
+      "messages": [
+        {
+          "content": "[记忆快照 · 工作区文件内容，不是新的来信]\n[快照结束 · 正文用 cat 查看]\n[system booted: epoch 1, reason first_start]\nroot@device:/workspace# ",
+          "role": "user"
+        }
+      ],
+      "model": "replay-model",
+      "system": "sha256:2c36ed168b82d911203d565897cb375366bc8bd9c5d0b0925608a420b972b7fd"
+    },
+    {
+      "max_tokens": 1024,
+      "messages": [
+        {
+          "content": "[记忆快照 · 工作区文件内容，不是新的来信]\n[快照结束 · 正文用 cat 查看]\n[system booted: epoch 1, reason first_start]\nMessage from admin@console on console at 11:00 ...\n[id=m2]\n第一条示例来信\nEOF\nroot@device:/workspace# ",
+          "role": "user"
+        }
+      ],
+      "model": "replay-model",
+      "system": "sha256:2c36ed168b82d911203d565897cb375366bc8bd9c5d0b0925608a420b972b7fd"
+    },
+    {
+      "max_tokens": 1024,
+      "messages": [
+        {
+          "content": "[记忆快照 · 工作区文件内容，不是新的来信]\n[快照结束 · 正文用 cat 查看]\n[system booted: epoch 1, reason first_start]\nMessage from admin@console on console at 11:00 ...\n[id=m2]\n第一条示例来信\nEOF\nMessage from admin@console on console at 11:30 ...\n[id=m3]\n第二条示例来信\nEOF\nroot@device:/workspace# ",
+          "role": "user"
+        }
+      ],
+      "model": "replay-model",
+      "system": "sha256:2c36ed168b82d911203d565897cb375366bc8bd9c5d0b0925608a420b972b7fd"
+    }
+  ],
+  "scripts": [
+    {
+      "calls": [
+        {
+          "args": [
+            "reply",
+            "--to",
+            "m3"
+          ],
+          "code": 0,
+          "stderr": "",
+          "stdin": "两条都收到了。\n",
+          "stdout": "delivered r1\n"
+        },
+        {
+          "args": [
+            "wait"
+          ],
+          "code": 0,
+          "stderr": "",
+          "stdin": "",
+          "stdout": ""
+        }
+      ],
+      "exit": 0,
+      "job": "j1",
+      "script": "agent reply --to m3 <<'EOF'\n两条都收到了。\nEOF\nagent wait"
+    }
+  ],
+  "states": [
+    {
+      "after": "boot",
+      "delivered_seq": 1,
+      "rounds": 0,
+      "state": "waiting"
+    },
+    {
+      "after": "m1",
+      "delivered_seq": 3,
+      "rounds": 0,
+      "state": "waiting"
+    },
+    {
+      "after": "m2",
+      "delivered_seq": 5,
+      "rounds": 1,
+      "state": "waiting"
+    }
+  ],
+  "timeline": [
+    {
+      "payload": {
+        "epoch": 1,
+        "kind": "booted",
+        "reason": "first_start"
+      },
+      "seq": 1,
+      "type": "system"
+    },
+    {
+      "payload": {
+        "config_rev": 1,
+        "connection": "replay",
+        "decision": 0,
+        "model": "replay-model",
+        "provider": "anthropic",
+        "reason": "回答被截断，不执行",
+        "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
+        "status": "not_executed",
+        "upto": 1,
+        "usage": {
+          "input_tokens": 0,
+          "output_tokens": 0
+        }
+      },
+      "seq": 2,
+      "type": "generation"
+    },
+    {
+      "payload": {
+        "body": "第一条示例来信",
+        "event_seq": 2,
+        "from": "admin",
+        "message_id": "m2",
+        "sent_at": "2026-12-15T11:00:00.000Z",
+        "source": "console"
+      },
+      "seq": 3,
+      "type": "message.in"
+    },
+    {
+      "payload": {
+        "config_rev": 1,
+        "connection": "replay",
+        "decision": 0,
+        "model": "replay-model",
+        "provider": "anthropic",
+        "reason": "回答被拒绝，不执行",
+        "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
+        "status": "not_executed",
+        "upto": 3,
+        "usage": {
+          "input_tokens": 0,
+          "output_tokens": 0
+        }
+      },
+      "seq": 4,
+      "type": "generation"
+    },
+    {
+      "payload": {
+        "body": "第二条示例来信",
+        "event_seq": 3,
+        "from": "admin",
+        "message_id": "m3",
+        "sent_at": "2026-12-15T11:30:00.000Z",
+        "source": "console"
+      },
+      "seq": 5,
+      "type": "message.in"
+    },
+    {
+      "payload": {
+        "config_rev": 1,
+        "connection": "replay",
+        "decision": 0,
+        "model": "replay-model",
+        "provider": "anthropic",
+        "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
+        "status": "ok",
+        "upto": 5,
+        "usage": {
+          "input_tokens": 0,
+          "output_tokens": 0
+        }
+      },
+      "seq": 6,
+      "type": "generation"
+    },
+    {
+      "payload": {
+        "body": "agent reply --to m3 <<'EOF'\n两条都收到了。\nEOF\nagent wait",
+        "decision": 0,
+        "epoch": 1,
+        "job_id": "j1",
+        "phase": "dispatching",
+        "script_id": "<s1>"
+      },
+      "seq": 7,
+      "type": "script"
+    },
+    {
+      "payload": {
+        "body": "两条都收到了。\n",
+        "kind": "reply",
+        "out_id": "r1",
+        "reply_to": "m3",
+        "route": "console"
+      },
+      "seq": 8,
+      "type": "message.out"
+    },
+    {
+      "payload": {
+        "background": null,
+        "exit": 0,
+        "job_id": "j1",
+        "script_id": "<s1>",
+        "signal": null,
+        "stderr": "",
+        "stdout": "delivered r1\n",
+        "truncated_total": null
+      },
+      "seq": 9,
+      "type": "observation"
+    }
+  ]
+}

@@ -732,6 +732,20 @@ impl Store {
         external_id: &str,
         body: &str,
     ) -> Result<Inbound> {
+        self.insert_inbound_at(instance, source, sender, external_id, body, None)
+    }
+
+    /// 同 [`Store::insert_inbound`]，`sent_at` 为来信时刻，渲染时代替记录时间
+    /// （确定性回放用它固定模型看到的时刻，见 replay.md）。
+    pub fn insert_inbound_at(
+        &self,
+        instance: &str,
+        source: &str,
+        sender: &str,
+        external_id: &str,
+        body: &str,
+        sent_at: Option<&str>,
+    ) -> Result<Inbound> {
         let ts = now();
         let res = {
             let mut conn = self.conn();
@@ -748,13 +762,16 @@ impl Store {
             )?;
             let message_id = format!("m{event_seq}");
             let timeline_seq = if inserted == 1 {
-                let payload = json!({
+                let mut payload = json!({
                     "message_id": message_id,
                     "event_seq": event_seq,
                     "source": source,
                     "from": sender,
                     "body": body,
                 });
+                if let Some(at) = sent_at {
+                    payload["sent_at"] = json!(at);
+                }
                 insert_timeline(&tx, instance, "message.in", &ts, &payload)?
             } else {
                 tx.query_row(

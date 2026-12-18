@@ -1,0 +1,76 @@
+{
+  "name": "not-executed",
+  "description": "截断和拒绝的回答不派发，之后没有新事件就不再请求；新来信照常处理（anthropic，合成数据）",
+  "connection": {
+    "kind": "anthropic"
+  },
+  "events": [
+    {
+      "message": {
+        "body": "第一条示例来信",
+        "at": "2026-12-15T11:00:00.000Z"
+      }
+    },
+    {
+      "message": {
+        "body": "第二条示例来信",
+        "at": "2026-12-15T11:30:00.000Z"
+      }
+    }
+  ],
+  "responses": [
+    {
+      "raw": {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "agent reply --to"
+          }
+        ],
+        "stop_reason": "max_tokens",
+        "usage": {
+          "input_tokens": 0,
+          "output_tokens": 0
+        }
+      }
+    },
+    {
+      "raw": {
+        "id": "msg_2",
+        "type": "message",
+        "role": "assistant",
+        "content": [],
+        "stop_reason": "refusal",
+        "usage": {
+          "input_tokens": 0,
+          "output_tokens": 0
+        }
+      }
+    },
+    {
+      "text": "agent reply --to {m2} <<'EOF'\n两条都收到了。\nEOF\nagent wait"
+    }
+  ],
+  "receipts": [
+    {
+      "calls": [
+        {
+          "args": [
+            "reply",
+            "--to",
+            "{m2}"
+          ],
+          "stdin": "两条都收到了。\n"
+        },
+        {
+          "args": [
+            "wait"
+          ]
+        }
+      ]
+    }
+  ]
+}

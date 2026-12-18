@@ -13,6 +13,7 @@ pub mod memory;
 pub mod prompt;
 pub mod protocol;
 pub mod render;
+pub mod replay;
 pub mod runtime;
 pub mod safefs;
 pub mod service;

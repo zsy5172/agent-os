@@ -1,0 +1,125 @@
+{
+  "name": "responses-phase",
+  "description": "Responses 带阶段回答：commentary 只记录，final_answer 是脚本，下一次请求按阶段重放（合成数据）",
+  "connection": {
+    "kind": "responses"
+  },
+  "events": [
+    {
+      "message": {
+        "body": "请确认示例任务",
+        "at": "2026-12-15T12:00:00.000Z"
+      }
+    }
+  ],
+  "responses": [
+    {
+      "raw": {
+        "id": "resp_1",
+        "object": "response",
+        "status": "completed",
+        "output": [
+          {
+            "type": "reasoning",
+            "id": "rs_1",
+            "summary": []
+          },
+          {
+            "type": "message",
+            "role": "assistant",
+            "phase": "commentary",
+            "content": [
+              {
+                "type": "output_text",
+                "text": "先看看有没有新来信。"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "role": "assistant",
+            "phase": "final_answer",
+            "content": [
+              {
+                "type": "output_text",
+                "text": "agent wait"
+              }
+            ]
+          }
+        ],
+        "usage": {
+          "input_tokens": 0,
+          "output_tokens": 0
+        }
+      }
+    },
+    {
+      "raw": {
+        "id": "resp_2",
+        "object": "response",
+        "status": "completed",
+        "output": [
+          {
+            "type": "reasoning",
+            "id": "rs_2",
+            "summary": []
+          },
+          {
+            "type": "message",
+            "role": "assistant",
+            "phase": "commentary",
+            "content": [
+              {
+                "type": "output_text",
+                "text": "先看看有没有新来信。"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "role": "assistant",
+            "phase": "final_answer",
+            "content": [
+              {
+                "type": "output_text",
+                "text": "agent reply --to {m1} <<'EOF'\n已确认。\nEOF\nagent wait"
+              }
+            ]
+          }
+        ],
+        "usage": {
+          "input_tokens": 0,
+          "output_tokens": 0
+        }
+      }
+    }
+  ],
+  "receipts": [
+    {
+      "calls": [
+        {
+          "args": [
+            "wait"
+          ]
+        }
+      ]
+    },
+    {
+      "calls": [
+        {
+          "args": [
+            "reply",
+            "--to",
+            "{m1}"
+          ],
+          "stdin": "已确认。\n"
+        },
+        {
+          "args": [
+            "wait"
+          ]
+        }
+      ]
+    }
+  ]
+}

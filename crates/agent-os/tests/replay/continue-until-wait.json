@@ -1,0 +1,70 @@
+{
+  "name": "continue-until-wait",
+  "description": "脚本不等待时循环继续，观察进入下一次上下文；记忆快照在窗口开头（合成数据）",
+  "connection": {
+    "kind": "openai"
+  },
+  "workspace": {
+    "AGENTS.md": "示例项目放在 /workspace/demo。\n",
+    ".agent/memory/MEMORY.md": "- demo-port.md：示例服务端口\n",
+    ".agent/memory/demo-port.md": "示例服务监听 8080。\n"
+  },
+  "events": [
+    {
+      "message": {
+        "body": "示例服务在哪个端口？",
+        "at": "2026-12-15T10:05:00.000Z"
+      }
+    }
+  ],
+  "responses": [
+    {
+      "text": "agent wait"
+    },
+    {
+      "text": "ls /workspace/demo"
+    },
+    {
+      "text": "cat /workspace/demo/port.txt"
+    },
+    {
+      "text": "agent reply --to {m1} <<'EOF'\n8080\nEOF\nagent wait"
+    }
+  ],
+  "receipts": [
+    {
+      "calls": [
+        {
+          "args": [
+            "wait"
+          ]
+        }
+      ]
+    },
+    {
+      "stdout": "README.md\nserver.py\n",
+      "exit": 0
+    },
+    {
+      "stderr": "cat: /workspace/demo/port.txt: No such file or directory\n",
+      "exit": 1
+    },
+    {
+      "calls": [
+        {
+          "args": [
+            "reply",
+            "--to",
+            "{m1}"
+          ],
+          "stdin": "8080\n"
+        },
+        {
+          "args": [
+            "wait"
+          ]
+        }
+      ]
+    }
+  ]
+}

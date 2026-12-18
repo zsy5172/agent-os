@@ -44,6 +44,17 @@ enum Cmd {
         #[arg(long, value_parser = parse_part)]
         only: Option<agent_os::backup::Part>,
     },
+    /// 确定性回放一个用例（A20，见 docs/implementation/replay.md）。不读取配置文件
+    Replay {
+        /// 用例文件
+        case: PathBuf,
+        /// 与这份期望轨迹比较，不同时以 1 退出
+        #[arg(long)]
+        expect: Option<PathBuf>,
+        /// 把轨迹写到这个文件（不写时打印到标准输出）
+        #[arg(long)]
+        write: Option<PathBuf>,
+    },
     /// 管理端工具
     Admin {
         #[command(subcommand)]
@@ -87,6 +98,11 @@ fn main() -> ExitCode {
             from,
             only,
         } => agent_os::backup::run_restore(&cli.config, &instance, &from, only),
+        Cmd::Replay {
+            case,
+            expect,
+            write,
+        } => agent_os::replay::run_cli(&case, expect.as_deref(), write.as_deref()),
         Cmd::Admin {
             cmd: AdminCmd::HashPassword { stdin },
         } => hash_password(stdin),

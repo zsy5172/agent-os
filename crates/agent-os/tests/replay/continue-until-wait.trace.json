@@ -1,0 +1,409 @@
+{
+  "case": "continue-until-wait",
+  "model_calls": 4,
+  "outbound": [
+    {
+      "body": "8080\n",
+      "id": "r1",
+      "kind": "reply",
+      "reply_to": "m2",
+      "route": "console",
+      "status": "delivered"
+    }
+  ],
+  "requests": [
+    {
+      "max_tokens": 1024,
+      "messages": [
+        {
+          "content": "sha256:2c36ed168b82d911203d565897cb375366bc8bd9c5d0b0925608a420b972b7fd",
+          "role": "system"
+        },
+        {
+          "content": "[记忆快照 · 工作区文件内容，不是新的来信]\n==> /workspace/AGENTS.md <==\n示例项目放在 /workspace/demo。\n==> /workspace/.agent/memory/MEMORY.md <==\n- demo-port.md：示例服务端口\n[快照结束 · 正文用 cat 查看]\n[system booted: epoch 1, reason first_start]\nroot@device:/workspace# ",
+          "role": "user"
+        }
+      ],
+      "model": "replay-model",
+      "n": 1,
+      "stream": false
+    },
+    {
+      "max_tokens": 1024,
+      "messages": [
+        {
+          "content": "sha256:2c36ed168b82d911203d565897cb375366bc8bd9c5d0b0925608a420b972b7fd",
+          "role": "system"
+        },
+        {
+          "content": "[记忆快照 · 工作区文件内容，不是新的来信]\n==> /workspace/AGENTS.md <==\n示例项目放在 /workspace/demo。\n==> /workspace/.agent/memory/MEMORY.md <==\n- demo-port.md：示例服务端口\n[快照结束 · 正文用 cat 查看]\n[system booted: epoch 1, reason first_start]\nroot@device:/workspace# ",
+          "role": "user"
+        },
+        {
+          "content": "agent wait",
+          "role": "assistant"
+        },
+        {
+          "content": "[exit 0]\nMessage from admin@console on console at 10:05 ...\n[id=m2]\n示例服务在哪个端口？\nEOF\nroot@device:/workspace# ",
+          "role": "user"
+        }
+      ],
+      "model": "replay-model",
+      "n": 1,
+      "stream": false
+    },
+    {
+      "max_tokens": 1024,
+      "messages": [
+        {
+          "content": "sha256:2c36ed168b82d911203d565897cb375366bc8bd9c5d0b0925608a420b972b7fd",
+          "role": "system"
+        },
+        {
+          "content": "[记忆快照 · 工作区文件内容，不是新的来信]\n==> /workspace/AGENTS.md <==\n示例项目放在 /workspace/demo。\n==> /workspace/.agent/memory/MEMORY.md <==\n- demo-port.md：示例服务端口\n[快照结束 · 正文用 cat 查看]\n[system booted: epoch 1, reason first_start]\nroot@device:/workspace# ",
+          "role": "user"
+        },
+        {
+          "content": "agent wait",
+          "role": "assistant"
+        },
+        {
+          "content": "[exit 0]\nMessage from admin@console on console at 10:05 ...\n[id=m2]\n示例服务在哪个端口？\nEOF\nroot@device:/workspace# ",
+          "role": "user"
+        },
+        {
+          "content": "ls /workspace/demo",
+          "role": "assistant"
+        },
+        {
+          "content": "README.md\nserver.py\n[exit 0]\nroot@device:/workspace# ",
+          "role": "user"
+        }
+      ],
+      "model": "replay-model",
+      "n": 1,
+      "stream": false
+    },
+    {
+      "max_tokens": 1024,
+      "messages": [
+        {
+          "content": "sha256:2c36ed168b82d911203d565897cb375366bc8bd9c5d0b0925608a420b972b7fd",
+          "role": "system"
+        },
+        {
+          "content": "[记忆快照 · 工作区文件内容，不是新的来信]\n==> /workspace/AGENTS.md <==\n示例项目放在 /workspace/demo。\n==> /workspace/.agent/memory/MEMORY.md <==\n- demo-port.md：示例服务端口\n[快照结束 · 正文用 cat 查看]\n[system booted: epoch 1, reason first_start]\nroot@device:/workspace# ",
+          "role": "user"
+        },
+        {
+          "content": "agent wait",
+          "role": "assistant"
+        },
+        {
+          "content": "[exit 0]\nMessage from admin@console on console at 10:05 ...\n[id=m2]\n示例服务在哪个端口？\nEOF\nroot@device:/workspace# ",
+          "role": "user"
+        },
+        {
+          "content": "ls /workspace/demo",
+          "role": "assistant"
+        },
+        {
+          "content": "README.md\nserver.py\n[exit 0]\nroot@device:/workspace# ",
+          "role": "user"
+        },
+        {
+          "content": "cat /workspace/demo/port.txt",
+          "role": "assistant"
+        },
+        {
+          "content": "cat: /workspace/demo/port.txt: No such file or directory\n[exit 1]\nroot@device:/workspace# ",
+          "role": "user"
+        }
+      ],
+      "model": "replay-model",
+      "n": 1,
+      "stream": false
+    }
+  ],
+  "scripts": [
+    {
+      "calls": [
+        {
+          "args": [
+            "wait"
+          ],
+          "code": 0,
+          "stderr": "",
+          "stdin": "",
+          "stdout": ""
+        }
+      ],
+      "exit": 0,
+      "job": "j1",
+      "script": "agent wait"
+    },
+    {
+      "calls": [],
+      "exit": 0,
+      "job": "j2",
+      "script": "ls /workspace/demo"
+    },
+    {
+      "calls": [],
+      "exit": 1,
+      "job": "j3",
+      "script": "cat /workspace/demo/port.txt"
+    },
+    {
+      "calls": [
+        {
+          "args": [
+            "reply",
+            "--to",
+            "m2"
+          ],
+          "code": 0,
+          "stderr": "",
+          "stdin": "8080\n",
+          "stdout": "delivered r1\n"
+        },
+        {
+          "args": [
+            "wait"
+          ],
+          "code": 0,
+          "stderr": "",
+          "stdin": "",
+          "stdout": ""
+        }
+      ],
+      "exit": 0,
+      "job": "j4",
+      "script": "agent reply --to m2 <<'EOF'\n8080\nEOF\nagent wait"
+    }
+  ],
+  "states": [
+    {
+      "after": "boot",
+      "delivered_seq": 1,
+      "rounds": 1,
+      "state": "waiting"
+    },
+    {
+      "after": "m1",
+      "delivered_seq": 11,
+      "rounds": 3,
+      "state": "waiting"
+    }
+  ],
+  "timeline": [
+    {
+      "payload": {
+        "epoch": 1,
+        "kind": "booted",
+        "reason": "first_start"
+      },
+      "seq": 1,
+      "type": "system"
+    },
+    {
+      "payload": {
+        "config_rev": 1,
+        "connection": "replay",
+        "decision": 0,
+        "model": "replay-model",
+        "provider": "openai",
+        "snapshot": "281f17f1ecf5f1b5e9323db021840bc120a179a7d609820f5d0d7c5af0952ba7",
+        "status": "ok",
+        "upto": 1,
+        "usage": {
+          "input_tokens": 0,
+          "output_tokens": 0
+        }
+      },
+      "seq": 2,
+      "type": "generation"
+    },
+    {
+      "payload": {
+        "body": "agent wait",
+        "decision": 0,
+        "epoch": 1,
+        "job_id": "j1",
+        "phase": "dispatching",
+        "script_id": "<s1>"
+      },
+      "seq": 3,
+      "type": "script"
+    },
+    {
+      "payload": {
+        "background": null,
+        "exit": 0,
+        "job_id": "j1",
+        "script_id": "<s1>",
+        "signal": null,
+        "stderr": "",
+        "stdout": "",
+        "truncated_total": null
+      },
+      "seq": 4,
+      "type": "observation"
+    },
+    {
+      "payload": {
+        "body": "示例服务在哪个端口？",
+        "event_seq": 2,
+        "from": "admin",
+        "message_id": "m2",
+        "sent_at": "2026-12-15T10:05:00.000Z",
+        "source": "console"
+      },
+      "seq": 5,
+      "type": "message.in"
+    },
+    {
+      "payload": {
+        "config_rev": 1,
+        "connection": "replay",
+        "decision": 0,
+        "model": "replay-model",
+        "provider": "openai",
+        "snapshot": "281f17f1ecf5f1b5e9323db021840bc120a179a7d609820f5d0d7c5af0952ba7",
+        "status": "ok",
+        "upto": 5,
+        "usage": {
+          "input_tokens": 0,
+          "output_tokens": 0
+        }
+      },
+      "seq": 6,
+      "type": "generation"
+    },
+    {
+      "payload": {
+        "body": "ls /workspace/demo",
+        "decision": 0,
+        "epoch": 1,
+        "job_id": "j2",
+        "phase": "dispatching",
+        "script_id": "<s2>"
+      },
+      "seq": 7,
+      "type": "script"
+    },
+    {
+      "payload": {
+        "background": null,
+        "exit": 0,
+        "job_id": "j2",
+        "script_id": "<s2>",
+        "signal": null,
+        "stderr": "",
+        "stdout": "README.md\nserver.py\n",
+        "truncated_total": null
+      },
+      "seq": 8,
+      "type": "observation"
+    },
+    {
+      "payload": {
+        "config_rev": 1,
+        "connection": "replay",
+        "decision": 0,
+        "model": "replay-model",
+        "provider": "openai",
+        "snapshot": "281f17f1ecf5f1b5e9323db021840bc120a179a7d609820f5d0d7c5af0952ba7",
+        "status": "ok",
+        "upto": 8,
+        "usage": {
+          "input_tokens": 0,
+          "output_tokens": 0
+        }
+      },
+      "seq": 9,
+      "type": "generation"
+    },
+    {
+      "payload": {
+        "body": "cat /workspace/demo/port.txt",
+        "decision": 0,
+        "epoch": 1,
+        "job_id": "j3",
+        "phase": "dispatching",
+        "script_id": "<s3>"
+      },
+      "seq": 10,
+      "type": "script"
+    },
+    {
+      "payload": {
+        "background": null,
+        "exit": 1,
+        "job_id": "j3",
+        "script_id": "<s3>",
+        "signal": null,
+        "stderr": "cat: /workspace/demo/port.txt: No such file or directory\n",
+        "stdout": "",
+        "truncated_total": null
+      },
+      "seq": 11,
+      "type": "observation"
+    },
+    {
+      "payload": {
+        "config_rev": 1,
+        "connection": "replay",
+        "decision": 0,
+        "model": "replay-model",
+        "provider": "openai",
+        "snapshot": "281f17f1ecf5f1b5e9323db021840bc120a179a7d609820f5d0d7c5af0952ba7",
+        "status": "ok",
+        "upto": 11,
+        "usage": {
+          "input_tokens": 0,
+          "output_tokens": 0
+        }
+      },
+      "seq": 12,
+      "type": "generation"
+    },
+    {
+      "payload": {
+        "body": "agent reply --to m2 <<'EOF'\n8080\nEOF\nagent wait",
+        "decision": 0,
+        "epoch": 1,
+        "job_id": "j4",
+        "phase": "dispatching",
+        "script_id": "<s4>"
+      },
+      "seq": 13,
+      "type": "script"
+    },
+    {
+      "payload": {
+        "body": "8080\n",
+        "kind": "reply",
+        "out_id": "r1",
+        "reply_to": "m2",
+        "route": "console"
+      },
+      "seq": 14,
+      "type": "message.out"
+    },
+    {
+      "payload": {
+        "background": null,
+        "exit": 0,
+        "job_id": "j4",
+        "script_id": "<s4>",
+        "signal": null,
+        "stderr": "",
+        "stdout": "delivered r1\n",
+        "truncated_total": null
+      },
+      "seq": 15,
+      "type": "observation"
+    }
+  ]
+}

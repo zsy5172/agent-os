@@ -1,0 +1,139 @@
+{
+  "name": "bash-tool",
+  "description": "openai 的单一 bash 工具：脚本记录带调用 ID，下一次请求按工具调用和调用结果重放（合成数据）",
+  "connection": {
+    "kind": "openai",
+    "bash_tool": true
+  },
+  "events": [
+    {
+      "message": {
+        "body": "列出示例目录",
+        "at": "2026-12-15T13:00:00.000Z"
+      }
+    }
+  ],
+  "responses": [
+    {
+      "raw": {
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "choices": [
+          {
+            "index": 0,
+            "finish_reason": "tool_calls",
+            "message": {
+              "role": "assistant",
+              "content": "我来处理。",
+              "tool_calls": [
+                {
+                  "id": "call_1",
+                  "type": "function",
+                  "function": {
+                    "name": "bash",
+                    "arguments": "{\"script\": \"agent wait\"}"
+                  }
+                }
+              ]
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 0,
+          "completion_tokens": 0
+        }
+      }
+    },
+    {
+      "raw": {
+        "id": "chatcmpl-2",
+        "object": "chat.completion",
+        "choices": [
+          {
+            "index": 0,
+            "finish_reason": "tool_calls",
+            "message": {
+              "role": "assistant",
+              "content": "我来处理。",
+              "tool_calls": [
+                {
+                  "id": "call_2",
+                  "type": "function",
+                  "function": {
+                    "name": "bash",
+                    "arguments": "{\"script\": \"ls /workspace\"}"
+                  }
+                }
+              ]
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 0,
+          "completion_tokens": 0
+        }
+      }
+    },
+    {
+      "raw": {
+        "id": "chatcmpl-3",
+        "object": "chat.completion",
+        "choices": [
+          {
+            "index": 0,
+            "finish_reason": "tool_calls",
+            "message": {
+              "role": "assistant",
+              "content": "我来处理。",
+              "tool_calls": [
+                {
+                  "id": "call_3",
+                  "type": "function",
+                  "function": {
+                    "name": "bash",
+                    "arguments": "{\"script\": \"agent reply --to {m1} <<'EOF'\\nnotes.txt\\nEOF\\nagent wait\"}"
+                  }
+                }
+              ]
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 0,
+          "completion_tokens": 0
+        }
+      }
+    }
+  ],
+  "receipts": [
+    {
+      "calls": [
+        {
+          "args": [
+            "wait"
+          ]
+        }
+      ]
+    },
+    {
+      "stdout": "notes.txt\n"
+    },
+    {
+      "calls": [
+        {
+          "args": [
+            "reply",
+            "--to",
+            "{m1}"
+          ],
+          "stdin": "notes.txt\n"
+        },
+        {
+          "args": [
+            "wait"
+          ]
+        }
+      ]
+    }
+  ]
+}
