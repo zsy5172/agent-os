@@ -179,6 +179,8 @@ impl Launcher for RunscLauncher {
         for d in [&inst_dir, &logs, &bundle] {
             mkdir_private(d).map_err(fail)?;
         }
+        // 与备份、恢复互斥；锁到本次启动准备完成（backup.md）。
+        let _ops = crate::backup::lock_instance(&inst_dir).map_err(|e| fail(format!("{e:#}")))?;
         // 系统目录：首次启动、重建或缺失时从归档建立。
         if req.reset_system || rootfs::missing(&system) {
             let (images, name, sys) = (

@@ -3,6 +3,7 @@
 
 pub mod admin;
 pub mod backend;
+pub mod backup;
 pub mod config;
 pub mod db;
 pub mod guest;
@@ -13,6 +14,7 @@ pub mod prompt;
 pub mod protocol;
 pub mod render;
 pub mod runtime;
+pub mod safefs;
 pub mod service;
 pub mod store;
 pub mod supervisor;

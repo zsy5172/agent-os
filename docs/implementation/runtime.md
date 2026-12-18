@@ -165,10 +165,11 @@ CLI 连接 `/run/agent-os/cli.sock`，发送一帧请求，读取一帧结果，
   instances/<id>/bundles/<runsc_id>/config.json
   tools/<工具版本>/                 启动时固定的工具目录副本，只读挂到 /opt/agent-os
   instances/<id>/logs/            runsc 的诊断输出，实例服务日志见 journalctl
+  instances/<id>/ops.lock         启动准备、备份与恢复互斥的锁
   netns/                          每代实例的网络命名空间挂载点
 ```
 
-- **系统目录**。首次启动和重建时，从 `images_dir` 中对应基础系统的归档（`<名称>.tar.zst` 或 `<名称>.tar`）解包到同级的临时目录，旧沙箱确认停止后改名替换，新一代就绪后删除旧目录。解包保留权限和属主，不跟随链接，不写出归档根目录之外。普通停启复用原目录。
+- **系统目录**。首次启动和重建时，从 `images_dir` 中对应基础系统的归档（`<名称>.tar.zst` 或 `<名称>.tar`）解包到同级的临时目录，旧沙箱确认停止后改名替换，新一代就绪后删除旧目录。解包保留权限和属主，不跟随链接，不写出归档根目录之外。旧目录和失败的临时目录用 `safefs::remove_tree` 删除：不跟随链接，不进入挂载点（[backup](backup.md#删除)）。普通停启复用原目录。启动准备期间独占 `instances/<id>/ops.lock`，与备份、恢复互斥。
 - **启动前核对**。系统目录和工作区存在、是目录、属于 root；工作区身份不符或缺失时停止并报告（[06](../proposals/06-system-images.md)）。
 - 每次启动前把宿主 `/etc/resolv.conf` 中非回环的名称服务器写入系统目录的 `/etc/resolv.conf`，主机名写为 `device`（自定）。
 

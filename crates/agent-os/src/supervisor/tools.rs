@@ -160,7 +160,7 @@ impl ToolStore {
             let copied = copy_tree(&self.src, &entries, &tmp)
                 .and_then(|_| std::fs::rename(&tmp, &dir).map_err(Into::into));
             if let Err(e) = copied {
-                let _ = std::fs::remove_dir_all(&tmp);
+                let _ = crate::safefs::remove_tree(&tmp);
                 return Err(e.context(format!("无法固定工具版本 {id}")));
             }
         }
@@ -203,9 +203,9 @@ impl ToolStore {
             if keep.contains(&p) {
                 continue;
             }
-            match std::fs::remove_dir_all(&p) {
+            match crate::safefs::remove_tree(&p) {
                 Ok(()) => removed += 1,
-                Err(err) => tracing::warn!("无法删除工具版本 {}：{err}", p.display()),
+                Err(err) => tracing::warn!("无法删除工具版本 {}：{err:#}", p.display()),
             }
         }
         if removed > 0 {

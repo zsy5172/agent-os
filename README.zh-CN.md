@@ -6,7 +6,7 @@
 
 Agent OS 是一个安装在已有 Linux 服务器上的 Rust 服务。它在同一台服务器上运行多个独立的 Agent，每个 Agent 都有一台属于自己的沙箱 Linux 电脑：终端、文件、消息收件箱和自己的工作习惯。你用自然语言交代任务，它用 Bash 操作自己的电脑完成。
 
-> **状态：早期、实验性。** 设计已完整成文，核心部分已实现：[管理端后端](docs/implementation/admin-backend.md)、[Runtime](docs/implementation/runtime.md)（gVisor `runsc` 驱动、沙箱内的 daemon 与 bridge、原生模型循环）、支持 SQLite 和 PostgreSQL 的[存储层](docs/implementation/storage.md)，[管理 Agent 与实例间消息](docs/implementation/main-agent.md)、[Codex 后端](docs/implementation/agent-backends.md)、[发行包](docs/implementation/release.md)以及[管理页面](docs/implementation/admin-frontend.md)。目前还没有发布过版本，接口仍可能变化。欢迎反馈和参与。
+> **状态：早期、实验性。** 设计已完整成文，核心部分已实现：[管理端后端](docs/implementation/admin-backend.md)、[Runtime](docs/implementation/runtime.md)（gVisor `runsc` 驱动、沙箱内的 daemon 与 bridge、原生模型循环）、支持 SQLite 和 PostgreSQL 的[存储层](docs/implementation/storage.md)，[管理 Agent 与实例间消息](docs/implementation/main-agent.md)、[Codex 后端](docs/implementation/agent-backends.md)、[发行包](docs/implementation/release.md)、[实例备份与恢复](docs/implementation/backup.md)以及[管理页面](docs/implementation/admin-frontend.md)。目前还没有发布过版本，接口仍可能变化。欢迎反馈和参与。
 
 ## 为什么需要 Agent OS？
 
@@ -111,6 +111,8 @@ sudo systemctl enable --now agent-os
 
 更新时运行新包的 `install.sh`，再 `systemctl restart agent-os`。运行中的实例不停，服务启动后接回；实例停启后换用新工具。详见[发行包实现记录](docs/implementation/release.md)。
 
+备份实例时先在管理页停止它，再运行 `agent-os backup --instance <ID> --out inst.tar.zst`；用 `agent-os restore --instance <ID> --from inst.tar.zst` 恢复。符号链接只归档链接文本，不跟随；其中的挂载点跳过。数据库另行备份（SQLite 文件或 `pg_dump`）。详见[备份与恢复实现记录](docs/implementation/backup.md)。
+
 **从旧原型升级**。先停用实例，备份工作区、系统目录和数据库。重新构建工具和 Debian 镜像后，旧实例需要重建系统。重建只保留工作区和宿主记录。工作区启动脚本不再运行，它启动的程序请改为 systemd unit，或由 Agent 在收到 `system.booted` 后自行恢复，并检查已有的自定义提示词。
 
 ## 配置
@@ -132,7 +134,7 @@ Agent OS 以文档驱动开发：设计写成提案，已实现的行为另行�
 
 - [了解 Agent OS](docs/README.md)：管理员和 Agent 分别看到什么、Agent 之间的协作、重启与重置的区别
 - [提案索引](docs/proposals/README.md)：完整设计，从 Bash 协议到沙箱、记忆、管理端和第三方 Agent 后端
-- 实现记录：[管理端后端](docs/implementation/admin-backend.md) · [Runtime](docs/implementation/runtime.md) · [存储](docs/implementation/storage.md) · [管理 Agent 与实例间消息](docs/implementation/main-agent.md) · [Codex 后端](docs/implementation/agent-backends.md) · [发行包与安装](docs/implementation/release.md) · [管理端前端](docs/implementation/admin-frontend.md) · [gVisor 验证记录](docs/implementation/gvisor-systrap.md)
+- 实现记录：[管理端后端](docs/implementation/admin-backend.md) · [Runtime](docs/implementation/runtime.md) · [存储](docs/implementation/storage.md) · [管理 Agent 与实例间消息](docs/implementation/main-agent.md) · [Codex 后端](docs/implementation/agent-backends.md) · [发行包与安装](docs/implementation/release.md) · [备份与恢复](docs/implementation/backup.md) · [管理端前端](docs/implementation/admin-frontend.md) · [gVisor 验证记录](docs/implementation/gvisor-systrap.md)
 
 ## 路线图
 

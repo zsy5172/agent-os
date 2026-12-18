@@ -56,14 +56,16 @@ pub fn install(images_dir: &Path, name: &str, system: &Path) -> Result<()> {
     fs::create_dir(&tmp)?;
     fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
     if let Err(e) = unpack(&archive, &tmp) {
-        let _ = fs::remove_dir_all(&tmp);
+        let _ = crate::safefs::remove_tree(&tmp);
         return Err(e);
     }
     if fs::symlink_metadata(system).is_ok() {
         let old = parent.join(format!(".system-old-{}", random_token(8)));
         fs::rename(system, &old)?;
         fs::rename(&tmp, system)?;
-        let _ = fs::remove_dir_all(&old);
+        if let Err(e) = crate::safefs::remove_tree(&old) {
+            tracing::warn!("旧系统目录没有删干净：{e:#}");
+        }
     } else {
         fs::rename(&tmp, system)?;
     }

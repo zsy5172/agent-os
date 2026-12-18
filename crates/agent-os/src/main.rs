@@ -20,6 +20,30 @@ struct Cli {
 enum Cmd {
     /// 运行宿主服务（默认）
     Serve,
+    /// 备份一个已停用实例的工作区和系统目录
+    Backup {
+        /// 实例 ID
+        #[arg(long)]
+        instance: String,
+        /// 输出文件，以 .zst 结尾时压缩；已存在时拒绝
+        #[arg(long)]
+        out: PathBuf,
+        /// 只备份 workspace 或 system
+        #[arg(long, value_parser = parse_part)]
+        only: Option<agent_os::backup::Part>,
+    },
+    /// 从备份恢复一个已停用实例的工作区和系统目录
+    Restore {
+        /// 实例 ID
+        #[arg(long)]
+        instance: String,
+        /// 备份文件
+        #[arg(long)]
+        from: PathBuf,
+        /// 只恢复 workspace 或 system
+        #[arg(long, value_parser = parse_part)]
+        only: Option<agent_os::backup::Part>,
+    },
     /// 管理端工具
     Admin {
         #[command(subcommand)]
@@ -39,6 +63,10 @@ enum AdminCmd {
     TlsFingerprint,
 }
 
+fn parse_part(s: &str) -> Result<agent_os::backup::Part, String> {
+    agent_os::backup::Part::parse(s).ok_or_else(|| "只能是 workspace 或 system".into())
+}
+
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -49,6 +77,16 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let res = match cli.cmd.unwrap_or(Cmd::Serve) {
         Cmd::Serve => serve(cli.config),
+        Cmd::Backup {
+            instance,
+            out,
+            only,
+        } => agent_os::backup::run_backup(&cli.config, &instance, &out, only),
+        Cmd::Restore {
+            instance,
+            from,
+            only,
+        } => agent_os::backup::run_restore(&cli.config, &instance, &from, only),
         Cmd::Admin {
             cmd: AdminCmd::HashPassword { stdin },
         } => hash_password(stdin),

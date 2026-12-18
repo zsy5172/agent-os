@@ -6,7 +6,7 @@ English · [简体中文](README.zh-CN.md)
 
 Agent OS is a Rust service you install on an existing Linux server. It runs many independent agents side by side and gives each one its own sandboxed Linux machine: a terminal, a filesystem, a message inbox and its own working habits. You describe the job in plain language, and the agent gets it done with Bash on its own computer.
 
-> **Status: early and experimental.** The design is written up in full, and a working core exists: the [admin backend](docs/implementation/admin-backend.md), the [runtime](docs/implementation/runtime.md) (gVisor `runsc` driver, in-sandbox daemon and bridge, native model loop), [storage](docs/implementation/storage.md) on SQLite or PostgreSQL, [admin agents with instance-to-instance messaging](docs/implementation/main-agent.md), the [Codex backend](docs/implementation/agent-backends.md), [release packaging](docs/implementation/release.md), and the [web admin console](docs/implementation/admin-frontend.md). No release has been published yet, so expect rough edges and breaking changes. Feedback and contributions are very welcome.
+> **Status: early and experimental.** The design is written up in full, and a working core exists: the [admin backend](docs/implementation/admin-backend.md), the [runtime](docs/implementation/runtime.md) (gVisor `runsc` driver, in-sandbox daemon and bridge, native model loop), [storage](docs/implementation/storage.md) on SQLite or PostgreSQL, [admin agents with instance-to-instance messaging](docs/implementation/main-agent.md), the [Codex backend](docs/implementation/agent-backends.md), [release packaging](docs/implementation/release.md), [instance backup and restore](docs/implementation/backup.md), and the [web admin console](docs/implementation/admin-frontend.md). No release has been published yet, so expect rough edges and breaking changes. Feedback and contributions are very welcome.
 
 ## Why Agent OS?
 
@@ -111,6 +111,8 @@ sudo systemctl enable --now agent-os
 
 To update, run the new package's `install.sh` and `systemctl restart agent-os`. Running instances keep going and are reconnected; they pick up the new tools when restarted. See [release](docs/implementation/release.md).
 
+To back up an instance, stop it in the admin console, then run `agent-os backup --instance <ID> --out inst.tar.zst`; `agent-os restore --instance <ID> --from inst.tar.zst` puts it back. Symlinks are archived as link text and never followed, and mount points inside are skipped. Back up the database separately (the SQLite file or `pg_dump`). See [backup](docs/implementation/backup.md).
+
 **Upgrading from the previous prototype?** Stop instances and back up their workspaces, system directories and database first. Rebuild the tools and Debian image, then rebuild each instance’s system. Only the workspace and host records survive a system rebuild. Workspace boot scripts no longer run, so move anything they started into systemd units or have the agent restore it after `system.booted`, and review existing custom prompts.
 
 ## Configuration
@@ -132,7 +134,7 @@ Agent OS is developed docs-first: designs are written as proposals, and what has
 
 - [Overview](docs/README.md): what admins and agents see, collaboration, restart vs. reset
 - [Proposals](docs/proposals/README.md): the full design, from the Bash protocol to sandboxes, memory, the admin console and third-party agent backends
-- Implementation records: [admin backend](docs/implementation/admin-backend.md) · [runtime](docs/implementation/runtime.md) · [storage](docs/implementation/storage.md) · [admin agent and messaging](docs/implementation/main-agent.md) · [Codex backend](docs/implementation/agent-backends.md) · [release and install](docs/implementation/release.md) · [admin frontend](docs/implementation/admin-frontend.md) · [gVisor validation](docs/implementation/gvisor-systrap.md)
+- Implementation records: [admin backend](docs/implementation/admin-backend.md) · [runtime](docs/implementation/runtime.md) · [storage](docs/implementation/storage.md) · [admin agent and messaging](docs/implementation/main-agent.md) · [Codex backend](docs/implementation/agent-backends.md) · [release and install](docs/implementation/release.md) · [backup and restore](docs/implementation/backup.md) · [admin frontend](docs/implementation/admin-frontend.md) · [gVisor validation](docs/implementation/gvisor-systrap.md)
 
 ## Roadmap
 
