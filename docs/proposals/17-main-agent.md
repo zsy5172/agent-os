@@ -111,9 +111,9 @@ agent admin list --json |
 
 ```text
 root@device:/workspace# agent peers
-ID                  名称  状态       简介
-inst-n4wd8r2vfc6e   新闻  waiting    每天整理新闻摘要
-inst-d8p3s6hy2j5b   开发  executing  维护日报程序
+ID                  名称  状态       网络  虚拟 IP      内部域名                              简介
+inst-n4wd8r2vfc6e   新闻  waiting    可达  10.88.2.2    inst-n4wd8r2vfc6e.agent.internal      每天整理新闻摘要
+inst-d8p3s6hy2j5b   开发  executing  可达  10.88.3.2    inst-d8p3s6hy2j5b.agent.internal      维护日报程序
 root@device:/workspace# agent send inst-n4wd8r2vfc6e <<'TEXT'
 试做一次今天的新闻摘要，每条附来源链接，完成后回复我。
 TEXT
@@ -141,7 +141,7 @@ Message from 新闻@inst-n4wd8r2vfc6e on agent at 13:31 ...
 EOF
 ```
 
-- **地址**。`agent send ID` 的目标是实例 ID。`agent peers` 列出其他未归档实例的 ID、名称、状态、简介和局域网地址，所有实例都能使用。简介由管理员或管理 Agent 在实例配置里填写，说明这个实例负责什么。
+- **地址**。`agent send ID` 的目标是实例 ID。`agent peers` 列出其他未归档实例的 ID、名称、状态、简介、虚拟 IP、内部域名和网络状态，所有实例都能使用。离线实例不提供网络地址。简介由管理员或管理 Agent 在实例配置里填写，说明这个实例负责什么。
 - **来源**。宿主根据 bridge 绑定写入发送方，入口固定为 `agent`，显示为 `<名称>@<实例 ID>`。正文不能改变显示的发送方。实例不能以 `console`、网关入口或其他实例的身份发消息。
 - **编号**。每个实例只看到自己的编号：发送方拿到出站编号 `r57`，接收方看到入站编号 `m12`。回复送回时带 `[reply to r57]`，进度和提问分别带 `[progress on r57]`、`[question on r57]`，发送方按自己的出站编号对应。
 - **回复**。接收方用 `agent reply`、`agent progress` 或 `agent ask --to m12`，按原来信的入口送回发送方。发送方可以继续用 `agent reply --to m208`，形成一条往来链。
@@ -153,7 +153,7 @@ EOF
 - **停机与归档**。对方停用时消息按顺序保留，下次启动后与启动通知一起交付。对方已归档时以 1 退出。不能发给自己。
 - **大小**。正文上限 64 KB。大量数据通过网络服务传递，消息里写明位置。
 
-同一节点的联网实例仍可通过网桥直接互访，跨节点服务需要部署网络可达，见 [05](05-root-and-gateway.md)。消息用来交代事情和唤醒对方，对方停机也能收到，发送方身份由宿主保证。传输数据和长期运行的服务仍走网络。
+同节点走网桥，跨节点由 [20](20-instance-network.md) 自动转发。两种情况下都可直接用内部域名或虚拟 IP，访问范围见 [05](05-root-and-gateway.md)。消息用来交代事情和唤醒对方，对方停机也能收到，发送方身份由宿主保证。传输数据和长期运行的服务仍走网络。
 
 ### 防止往来不停
 
