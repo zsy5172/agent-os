@@ -152,7 +152,7 @@ scripts/build-web.sh    pnpm install --frozen-lockfile 与 pnpm build，输出 w
 
 ## 安全与外观
 
-- 不使用内联脚本、内联样式表、外部字体、CDN 和外部图片。Vite 产物只有同源的脚本和样式文件，满足 16 的内容安全策略。CodeMirror 以可构造样式表注入样式，不受 `style-src 'self'` 限制。Vue 的样式绑定通过 CSSOM 设置，也不受限制。
+- 不使用内联脚本、内联样式表、外部字体、CDN 和外部图片。Vite 产物只有同源的脚本和样式文件，满足 16 的内容安全策略。CodeMirror 的样式由 style-mod 注入：挂在普通文档里时它会插入 `<style>` 元素，被 `style-src 'self'` 拦下；挂在 shadow root 里时改用可构造样式表（`adoptedStyleSheets`），不受限制。因此编辑器和合并视图都挂在开放的 shadow root 中（`lib/shadowMount.ts`），CSS 变量穿过 shadow 边界继承，配色仍跟随主题。Vue 的样式绑定通过 CSSOM 设置，也不受限制。
 - 所有服务端文字都以文本插入，只有 Markdown 渲染结果使用 `v-html`，且 markdown-it 已关闭原始 HTML。单元测试覆盖脚本标签、事件属性、`javascript:` 链接和图片。
 - 主题跟随系统，顶栏可手动切换为浅色或深色，选择存于 `localStorage`。颜色全部是 CSS 变量，状态色在两种主题下都满足 WCAG 2.1 AA 对比度。
 - 所有操作可用键盘完成，焦点样式可见，对话框打开时焦点移入，`Esc` 关闭并把焦点还给触发按钮。
@@ -185,11 +185,12 @@ scripts/build-web.sh    pnpm install --frozen-lockfile 与 pnpm build，输出 w
 
 环境：Ubuntu 24.04 x86_64，Node 22，pnpm 10.28.0，Rust 1.97.0。
 
-- `scripts/build-web.sh` 通过：`pnpm install --frozen-lockfile`、`vue-tsc` 类型检查、Vite 构建、Vitest 8 个文件 40 项单元测试。`tsconfig.node.json`（Vite、Vitest、Playwright 配置与端到端测试代码）也通过类型检查。
+- `scripts/build-web.sh` 通过：`pnpm install --frozen-lockfile`、`vue-tsc` 类型检查、Vite 构建、Vitest 9 个文件 42 项单元测试。`tsconfig.node.json`（Vite、Vitest、Playwright 配置与端到端测试代码）也通过类型检查。
 - 产物的 `index.html` 只引用同源的模块脚本和样式文件，没有内联脚本或样式。最大的分块是编辑器（CodeMirror 与合并视图），约 614 kB，按需加载，只在记忆页和设置页用到。
 - `cargo build --features embed-web` 与 `cargo clippy --features embed-web --all-targets -- -D warnings` 通过。用 `sim` 驱动冒烟：`/` 返回 HTML、`Cache-Control: no-cache` 和 16 的内容安全策略头；`/assets/*.js` 为 `text/javascript` 并长期缓存；`/i/...` 等前端路径回退到 `index.html`；未知的 `/api/...` 仍返回 JSON 404。
 - `tests/e2e/serve.sh` 的配置在本地能启动，管理员 `admin` / `secret123` 能登录。
 - 第一次在 CI 跑端到端测试时，新建实例的“创建”按钮点了没有反应：CPU 和内存输入框的 `min`/`step` 让默认值（2 核、4096 MB）不满足浏览器的步长校验，表单被原生校验拦下。改为 CPU `min=0 step=any`、内存 `min=64 max=1048576 step=1`，与后端范围一致，并加了在 jsdom 中检查表单原生校验的单元测试。
+- 第二次 CI 中发消息、看到回复、HTML 按文本显示都通过，但页面记录到一条内容安全策略违规：CodeMirror 挂在普通文档时往 `<head>` 插入 `<style>`（style-mod 只在 shadow root 中使用可构造样式表），编辑器的基础样式在正式页面里不会生效。改为挂在 shadow root 中，见“安全与外观”，并加了单元测试确认编辑器不再往文档插入样式。同一轮还修了端到端脚本中按钮名称的模糊匹配（“退出”也匹配到“最后退出码”）。
 - 本环境无法下载 Playwright 的 Chromium，端到端测试只在 GitHub CI 的 `e2e` 任务中运行。为了在合入 `main` 前跑 CI，`ci.yml` 的推送触发加上了 `wip/**` 分支。
 
 限制：

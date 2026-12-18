@@ -8,6 +8,8 @@ export const editorTheme = EditorView.theme({
     color: 'var(--text)',
     fontSize: '13px',
     height: '100%',
+    flex: '1',
+    minWidth: '0',
   },
   '.cm-scroller': { fontFamily: 'var(--font-mono)', lineHeight: '1.55' },
   '.cm-content': { caretColor: 'var(--text)' },

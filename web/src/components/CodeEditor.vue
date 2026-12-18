@@ -1,11 +1,12 @@
 <script setup lang="ts">
-// CodeMirror 6 编辑器。样式以可构造样式表注入，不受 style-src 'self' 限制。
+// CodeMirror 6 编辑器，挂在 shadow root 中，样式以可构造样式表注入（见 lib/shadowMount.ts）。
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { EditorView, basicSetup } from 'codemirror'
 import { Compartment, EditorState, RangeSetBuilder, StateEffect, StateField } from '@codemirror/state'
 import { Decoration, type DecorationSet } from '@codemirror/view'
 import { markdown } from '@codemirror/lang-markdown'
 import { editorTheme } from '@/lib/cmTheme'
+import { shadowMount } from '@/lib/shadowMount'
 
 const props = withDefaults(
   defineProps<{
@@ -49,8 +50,10 @@ function readonlyExt(ro: boolean) {
 }
 
 onMounted(() => {
+  const { root, parent } = shadowMount(host.value!)
   view = new EditorView({
-    parent: host.value!,
+    parent,
+    root,
     state: EditorState.create({
       doc: props.modelValue,
       extensions: [
@@ -103,9 +106,5 @@ defineExpose({ focus: () => view?.focus() })
   border-radius: var(--radius);
   overflow: hidden;
   display: flex;
-}
-.code-editor :deep(.cm-editor) {
-  flex: 1;
-  min-width: 0;
 }
 </style>

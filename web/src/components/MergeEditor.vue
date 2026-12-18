@@ -7,6 +7,7 @@ import { EditorState } from '@codemirror/state'
 import { EditorView } from '@codemirror/view'
 import { markdown } from '@codemirror/lang-markdown'
 import { editorTheme } from '@/lib/cmTheme'
+import { shadowMount } from '@/lib/shadowMount'
 
 const props = defineProps<{ current: string; mine: string }>()
 const emit = defineEmits<{ 'update:mine': [string] }>()
@@ -14,8 +15,11 @@ const host = ref<HTMLDivElement | null>(null)
 let mv: MergeView | null = null
 
 onMounted(() => {
+  const { root, parent } = shadowMount(host.value!)
+  parent.style.display = 'block'
   mv = new MergeView({
-    parent: host.value!,
+    parent,
+    root,
     a: {
       doc: props.current,
       extensions: [

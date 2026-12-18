@@ -46,7 +46,7 @@ test('登录失败与成功', async ({ page, baseURL }) => {
   await page.getByLabel('密码').fill(PASS)
   await page.getByRole('button', { name: '登录' }).click()
   await expect(page).not.toHaveURL(/\/login/)
-  await expect(page.getByRole('button', { name: '退出' })).toBeVisible()
+  await expect(page.getByRole('button', { name: '退出', exact: true })).toBeVisible()
   expect(problems).toEqual([])
 })
 
@@ -76,7 +76,7 @@ test('终端视图与 timeline 拼接一致', async ({ page, baseURL }) => {
   const problems = watch(page, baseURL!)
   await login(page)
   await page.goto(`/i/${instanceId}`)
-  await page.getByRole('button', { name: '终端' }).click()
+  await page.getByRole('button', { name: '终端', exact: true }).click()
   const pre = page.getByTestId('terminal')
   await expect(pre).toContainText('收到：hello')
   const tl = await (await page.request.get(`/api/instances/${instanceId}/timeline?limit=200`)).json()
@@ -84,7 +84,7 @@ test('终端视图与 timeline 拼接一致', async ({ page, baseURL }) => {
   for (const it of tl.items as { terminal: string }[]) expected += it.terminal
   if (!expected.endsWith('\n')) expected += '\n'
   expect(await pre.evaluate((el) => el.textContent)).toBe(expected)
-  await page.getByRole('button', { name: '对话' }).click()
+  await page.getByRole('button', { name: '对话', exact: true }).click()
   expect(problems).toEqual([])
 })
 
@@ -94,9 +94,9 @@ test('记忆条目新建、修改、冲突与删除', async ({ page, baseURL }) 
   await page.goto(`/i/${instanceId}/memory`)
   await page.getByRole('button', { name: '新建条目' }).click()
   await page.getByLabel('名称').fill('Bad_Name')
-  await expect(page.getByRole('button', { name: '创建' })).toBeDisabled()
+  await expect(page.getByRole('button', { name: '创建', exact: true })).toBeDisabled()
   await page.getByLabel('名称').fill('e2e-note')
-  await page.getByRole('button', { name: '创建' }).click()
+  await page.getByRole('button', { name: '创建', exact: true }).click()
 
   const editor = page.getByLabel('e2e-note.md 内容')
   await editor.click()
