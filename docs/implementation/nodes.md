@@ -18,7 +18,7 @@ status_reviewed: 2026-12-18
 | 2 | 节点身份、邀请、`node join`、mTLS + yamux 会话、WSS 入口、地址列表、撤销与退出 | A70–A73、A80 |
 | 3 | 远端 Node 执行：生命周期、bridge、工作区、Codex 执行流、断线核对 | A74–A79 |
 
-本篇先写到第 1 批。后续批次开工前补写对应章节。
+本篇写到第 2 批。第 3 批开工前补写对应章节。
 
 ## 节点接口落在启动器一层
 
@@ -105,11 +105,189 @@ local = true
 
 本机节点的架构取当前程序的架构，按 [09](../proposals/09-build-and-release.md) 的写法记为 `x86_64` 或 `arm64`；版本为程序版本；可用表示本机执行已开启且驱动检查通过，否则附原因。普通实例执行这两个管理命令仍以 77 拒绝，和其他 `agent admin` 命令一致（[17](../proposals/17-main-agent.md)）。
 
-实例列表和详情增加 `node_id`。管理页新建表单在“运行设置”里加“所属节点”下拉框，只列出可用节点，默认 `local`；实例列表和详情显示所属节点。节点页（列表、邀请、地址）随第 2 批加入。
+实例列表和详情增加 `node_id`。管理页新建表单在“运行设置”里加“所属节点”下拉框，只列出可用节点，默认 `local`；实例列表和详情显示所属节点。节点页（列表、邀请、地址）见下文第 2 批。
 
 ## 备份
 
 `agent-os backup` 和 `restore` 只处理属于 `local` 的实例，其他节点的实例报错（自定：[18](../proposals/18-execution-nodes.md) 要求备份按归属分别进行，远端节点的备份随第 3 批提供）。
+
+## 节点接入（第 2 批）
+
+第 2 批实现 [19](../proposals/19-node-connection.md) 的身份、邀请、注册、日常会话、两种入口、地址列表、撤销和退出。远端节点能加入、连接、上报能力并显示在节点页，但还不能运行实例：远端启动器、bridge 和第三方执行流属于第 3 批。第 2 批里远端节点在线时也显示为不可用，原因写明“这个版本还不能在远端节点上运行实例”，新建时按 `node_offline` 拒绝。
+
+代码在新模块 `node/`：
+
+| 文件 | 内容 |
+| --- | --- |
+| `node/identity.rs` | 身份密钥、证书、公钥和指纹 |
+| `node/tls.rs` | 只认公钥的 TLS 配置 |
+| `node/wire.rs` | 帧格式和消息 |
+| `node/mux.rs` | yamux 连接的驱动 |
+| `node/ws.rs` | WebSocket 与字节流的适配 |
+| `node/endpoint.rs` | 地址的解析、校验和拨号 |
+| `node/invite.rs` | 邀请的编码和解码 |
+| `node/hub.rs` | Main 端：入口、注册、会话 |
+| `node/agent.rs` | Node 端：`join`、`serve`、`leave`、`set-endpoint` 和本机检查 |
+
+### 身份
+
+- 两端的长期身份都是 Ed25519 密钥（自定：只支持这一种算法，校验时据此识别公钥）。Main 的私钥在 `<data_dir>/node-identity/key.pem`，Node 的在 `<data_dir>/node/key.pem`，目录 0700、文件 0600，首次需要时生成，以后不变。
+- 每次进程启动用私钥现签一张自签名证书承载公钥，有效期、名称和扩展都不参与校验。
+- 公钥的文本形式是 32 字节原始公钥的 base64url（无填充）。`main_id` 是 Main 原始公钥 SHA-256 的十六进制（自定）。`nodes.public_key` 存节点公钥的文本形式，唯一。
+
+### 只认公钥的 TLS
+
+节点连接只用 TLS 1.3，签名算法只用 Ed25519，ALPN 为 `agent-os-node/1`（自定）。
+
+- **Node 校验 Main**：取证书的公钥，须为 Ed25519 且等于邀请固定的公钥；再用该公钥校验握手签名。不查有效期、名称、签发者。公钥不符时握手失败，Node 没有发出任何应用数据，令牌和 `hello` 都不会发送。
+- **Main 校验 Node**：要求客户端证书，公钥须为 Ed25519，校验握手签名，不查有效期。握手只证明对端持有私钥，是否已注册由之后的 `join` 或 `hello` 按公钥查库决定。
+- 两端都不检查证书时间，所以任一端时钟错误或证书“过期”都能连接。
+
+### 一个端口上的两种入口
+
+- **直连**（管理页启用 TLS 时）。管理页的 TLS 监听先读 ClientHello：ALPN 含 `agent-os-node/1` 的连接改用节点的 TLS 配置握手，交给节点会话，不进入 HTTP；其余连接照旧用管理页证书。浏览器看到的仍是管理页证书。`tls = "off"` 的监听不提供直连入口。
+- **WSS**。每个监听（含 `tls = "off"`）都提供 `GET /node/v1/connect`，升级为 WebSocket 后把二进制消息按序拼成字节流，在其上做同样的节点 TLS 握手。这条路由在 16 的来源检查之外：不检查 `Host`、`Origin`、CSRF 和明文访问限制，不读 Cookie。单条消息和帧不超过 1 MiB（自定），文本消息视为违规并断开。
+- **未认证连接的限制**（自定）：两种入口合计最多 64 条尚未完成 `join` 或 `hello` 的连接，超出的立即关闭；从接受 TCP（直连）或完成升级（WSS）起 15 秒内必须完成 TLS 和第一条请求的答复，否则关闭。
+- 节点连接的套接字设置 `TCP_NODELAY` 和 `TCP_NOTSENT_LOWAT = 128 KiB`（自定）。经 WSS 时 Main 侧的套接字在 HTTP 层，不另设。
+
+### 会话和帧
+
+- TLS 之上用 yamux（`yamux` 0.13），Node 为客户端，Main 为服务端，最多 256 个流（自定）。
+- 每个流上的消息是 4 字节大端长度加 UTF-8 JSON，单条不超过 1 MiB（自定）。超限、无法解析或类型不对时关闭连接。
+- Node 打开的第一个流是控制流，第一条消息必须是 `join` 或 `hello`。认证前收到其他流、其他消息或超时都关闭连接。第 2 批没有其他用途的流：认证后 Node 再开的流被立即关闭，Main 不开流。
+
+| 方向 | 消息 | 字段 |
+| --- | --- | --- |
+| N→M | `join` | `protocol`（支持的版本列表）、`invite_id`、`token`、`version`、`arch`、`hostname` |
+| M→N | `joined` | `node_id`、`main_id` |
+| N→M | `hello` | `protocol`、`node_id`、`version`、`arch`、`boot_id`、`endpoints_digest` |
+| M→N | `welcome` | `protocol`、`session_id`、`node_id`、`endpoints`、`endpoints_digest` |
+| N→M | `report` | `version`、`arch`、`boot_id`、`base_systems`、`checks`、`instances` |
+| 双向 | `heartbeat` | Node 发出时带 `endpoints_digest` |
+| M→N | `endpoints` | `endpoints`、`endpoints_digest` |
+| N→M | `leave` | 无 |
+| M→N | `left` | 无 |
+| M→N | `closing` | `code`：`revoked`、`replaced` 或 `left` |
+| M→N | `error` | `code`、`message` |
+
+协议版本只有 1。`protocol` 与 Main 没有交集时答复 `protocol_unsupported`。
+
+### 注册
+
+1. Main 按 `invite_id` 查邀请，用常数时间比较令牌摘要。不存在或不符答复 `invite_invalid`。
+2. 邀请已用于同一公钥、且仍在令牌有效期内：答复原来的 `node_id`（回包丢失后的重试）。已用于其他公钥：`invite_used`。
+3. 已撤销：`invite_revoked`；待领取或令牌已过期：`invite_expired`。
+4. 公钥已绑定其他节点：`key_registered`。
+5. 在一个事务里：把邀请从 `ready` 条件更新为 `used` 并记下公钥和节点 ID，插入节点行（`kind = remote`、`status = active`，名称取主机名，架构和版本取请求）。条件更新失败说明另一把公钥抢先，答复 `invite_used`。
+6. 答复 `joined` 后关闭连接。注册连接不建立会话。
+
+节点 ID 为 `node-` 加 12 位随机小写字母数字（自定）。
+
+### 日常会话
+
+1. Main 按握手中的公钥查节点。查不到答复 `node_unknown`，已撤销答复 `node_revoked`，已退出答复 `node_left`。`hello` 里的 `node_id` 须与查到的一致，否则 `node_unknown`。
+2. 分配 `session_id`，原子替换该节点的当前会话：旧会话收到 `closing`（`replaced`）后关闭。旧会话之后到达的消息不再写库。
+3. 答复 `welcome`，带当前地址列表。Node 原子保存非空的列表。
+4. Node 随即发 `report`，之后每 60 秒一次；每 15 秒发 `heartbeat`。Main 每 15 秒也发 `heartbeat`。任一端 45 秒没有收到任何消息就关闭连接（自定）。一次心跳延迟不判定离线。
+5. `report` 和 `heartbeat` 更新 `last_seen_at`；`report` 还更新 `arch`、`version` 和 `report` 列。节点页的“在线”取 Main 内存里是否有当前会话。
+6. 地址列表修改后，Main 向所有会话推送 `endpoints`。Node 心跳带上已保存列表的摘要，节点页据此显示是否已同步。
+
+Node 在 `node_unknown`、`node_revoked`、`node_left`、`protocol_unsupported` 或收到 `closing`（`revoked`、`left`）时停止重连，以退出码 78 结束（自定）；节点服务的 systemd unit 设 `RestartPreventExitStatus=78`。其他失败（不可达、超时、公钥不符、连接中断）换下一个地址或退避重试。
+
+### 地址列表
+
+- 存在新表 `main_settings` 的 `node_endpoints` 项，值为 JSON 数组。摘要是数组紧凑 JSON 的 SHA-256 十六进制（自定）。
+- 每项是 `host:port`（IPv4、`[IPv6]` 或域名，端口必填）或 `wss://host[:port]/path`（无查询、片段和用户信息）。最多 16 项，每项不超过 256 个字符，不能重复（自定）。
+- 列表为空时不能创建或领取邀请，答复 `no_endpoints`。
+
+Node 端拨号：
+
+- 首次（`join`）按邀请里的顺序。之后每轮先试上次成功且仍在列表里的地址，再按顺序试其余。每个地址连接超时 5 秒，TLS 和第一条答复合计 15 秒（自定）。一轮全部失败后退避，从 1 秒加倍到 60 秒，加 ±25% 随机（自定）。每轮开始前重新读取本机保存的列表，所以 `set-endpoint` 不需要重启服务。
+- `wss://` 地址的外层 TLS 用 webpki 根证书加系统的 `/etc/ssl/certs/ca-certificates.crt`（存在时）校验（自定），升级后再做内层节点 TLS。
+
+### 邀请
+
+迁移 7 增加：
+
+```sql
+CREATE TABLE node_invites (
+  id TEXT PRIMARY KEY,
+  status TEXT NOT NULL,       -- pending_claim | ready | used | revoked
+  token_hash TEXT,            -- 令牌 SHA-256，领取或直接创建时写入
+  created_by TEXT NOT NULL,   -- admin 或 agent:<实例 ID>
+  claim_deadline TEXT,        -- 待领取的领取期限
+  expires_at TEXT,            -- 令牌过期时间
+  public_key TEXT,            -- 注册成功时的节点公钥
+  node_id TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE main_settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+```
+
+- 过期不单独存状态：待领取超过 `claim_deadline`、待用超过 `expires_at` 都显示为 `expired`，不能再领取或注册。
+- 邀请 ID 为 `inv-` 加 12 位随机字符，令牌为 32 字节随机数的 base64url（自定）。
+- 邀请文本：`agent-os://join/` 加 JSON 的 base64url，JSON 含 `v`（1）、`main_key`、`endpoints`、`invite_id`、`token`、`expires_at`。
+
+| 入口 | 行为 |
+| --- | --- |
+| `GET /api/node-invites` | 邀请列表，不含令牌和邀请文本 |
+| `POST /api/node-invites` | 网页直接创建：状态 `ready`，令牌 10 分钟有效。答复含邀请文本，只这一次 |
+| `POST /api/node-invites/{id}/claim` | 领取：`pending_claim` 且未过领取期限时，条件更新为 `ready` 并生成令牌、开始 10 分钟计时，答复含邀请文本；否则 `invite_not_claimable` |
+| `POST /api/node-invites/{id}/revoke` | 撤销 `pending_claim` 或 `ready` 的邀请；否则 `invite_not_revocable` |
+| `agent admin node invite` | 管理 Agent 发起：状态 `pending_claim`，24 小时内领取。按 `--key` 幂等，重试返回原回执（邀请 ID、状态、领取期限） |
+
+- 网页入口都要求登录和 CSRF（16 的规则不变）。领取和撤销只有网页入口，管理 Agent 没有对应命令，宿主接口也不提供。
+- 含邀请文本的答复与其他 API 一样带 `Cache-Control: no-store`。直接创建没有幂等键，答复丢失时撤销后重新创建。
+- 令牌和邀请文本不写日志、审计、操作记录或事件。审计只记邀请 ID 和动作：`node_invite_create`、`node_invite_claim`、`node_invite_revoke`。
+
+### 节点撤销和退出
+
+- `POST /api/nodes/{id}/revoke`（只有网页管理员）：`local` 不能撤销（`local_node`）；把 `status` 改为 `revoked`、记 `revoked_at`，关闭当前会话（先发 `closing`，`revoked`）。之后按该公钥的 `hello` 被拒。审计 `node_revoke`。
+- Node 发 `leave` 时 Main 把节点改为 `left`、记 `revoked_at`，答复 `left` 后关闭会话。
+- 节点行、实例归属和历史都保留。
+
+### 地址列表接口
+
+| 入口 | 行为 |
+| --- | --- |
+| `GET /api/node-endpoints` | `{"endpoints": [...], "digest": "..."}` |
+| `PUT /api/node-endpoints` | 请求体 `{"endpoints": [...]}`，校验后保存并推送给在线节点。审计 `node_endpoints` |
+
+### 节点视图的新字段
+
+`GET /api/nodes` 的每项增加 `online`（Main 是否有它的当前会话；本机节点恒为真）、`endpoints_digest`（节点最后报告的摘要）、`endpoints_synced`、`checks`（最后一次上报的检查项）。远端节点的 `available` 在第 2 批恒为 `false`，`problem` 依次为“节点已撤销”“节点已退出”“节点未连接”“节点缺少：…”“这个版本还不能在远端节点上运行实例”。
+
+### Node 端命令
+
+Node 机器使用同一个程序和同一种配置文件，只读取 `[runtime]`（数据目录、runsc、工具目录、镜像目录、基础系统、CNI 目录），其他节不使用（自定）。同一个数据目录不能同时用于 `agent-os serve`。
+
+| 命令 | 行为 |
+| --- | --- |
+| `agent-os node join [--stdin] [--no-service]` | 默认以不回显的提示读取邀请；`--stdin` 读取标准输入第一行。不接受含邀请的位置参数。生成或读取身份密钥，按邀请的地址依次尝试，成功后在 `<data_dir>/node/binding.json` 原子保存 `main_key`、`main_id`、`node_id`、地址列表和上次成功的地址（0600）。之后以 root 运行且有 `systemctl` 时执行 `systemctl enable --now agent-os-node.service`，否则提示手动启动；`--no-service` 跳过这一步（自定） |
+| `agent-os node serve` | 读取绑定，按上文拨号和保持会话。没有绑定时报错退出 |
+| `agent-os node leave [--stop] [--no-service]` | 停用并停止 `agent-os-node.service`（同上条件），尽力连接 Main 发送 `leave`（5 秒内），删除绑定和身份密钥。第 2 批节点上没有受管实例，`--stop` 只提示这一点 |
+| `agent-os node set-endpoint ENDPOINT` | 校验后把地址放到已保存列表的最前面（已存在则移到最前），沿用原身份 |
+
+- 已有绑定时再执行 `join`：邀请的 Main 公钥相同则不重新注册，只继续启用服务；不同则拒绝，提示先 `leave`。
+- 身份密钥在第一次连接前写盘，回包丢失后用同一邀请重试会取回同一个节点 ID。
+- `report` 的检查项：runsc 能报告版本；工具目录有可执行的 `bin/agent` 和 `bin/bash`；CNI 目录有 `bridge` 和 `host-local`；数据目录可写；每个基础系统的归档存在。`base_systems` 只列归档存在的项。`instances` 在第 2 批为空。
+- 发行包增加 `agent-os-node.service`（`ExecStart=/usr/local/bin/agent-os --config /etc/agent-os/agent-os.toml node serve`，`KillMode=process`，`Restart=on-failure`，`RestartPreventExitStatus=78`），`install.sh` 一并安装，不启用。
+
+### 管理页
+
+新增“节点”页（`/nodes`），导航里与“Codex 账号”并列：
+
+- **Main 地址**：每行一个地址，保存时按上文校验，显示摘要前 12 位。
+- **添加节点**：创建邀请后在对话框里显示邀请文本和 `sudo agent-os node join`，提示只显示一次、10 分钟内有效。关闭对话框后不再保留。
+- **邀请**：列出未用的邀请，待领取的有“领取”，待领取和待用的有“撤销”。
+- **节点**：名称、ID、在线、可用及原因、架构、版本、地址是否同步、最后上报时间、检查项；远端节点有“撤销”（确认后执行）。
+
+页面不把邀请文本写进本地存储或地址栏。
 
 ## 测试
 
