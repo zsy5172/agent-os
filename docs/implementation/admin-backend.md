@@ -171,7 +171,7 @@ x86_64 Linux 容器，Rust 1.97.0（`rust-toolchain.toml` 固定），`driver = 
 ### 限制
 
 - **runsc 驱动与模型循环**。本篇完成时两者尚未实现，后已在 [Runtime 实现](runtime.md) 中完成：runsc 驱动、init、bridge、作业输出写入、生成记录与记忆窗口快照都有了调用方。`driver = "sim"` 仍保留给开发和前端联调。
-- **前端未包含**。默认构建显示说明页。`embed-web` 特性需要先构建 `web/dist`。
+- **前端另见[管理端前端](admin-frontend.md)**。默认构建仍显示说明页，`embed-web` 特性需要先运行 `scripts/build-web.sh`；发行包带前端。
 - **HTTP/2 的 `:authority`**。校验逻辑已实现，测试只覆盖了 HTTP/1.1。
 
 ---

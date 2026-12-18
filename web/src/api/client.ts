@@ -39,10 +39,11 @@ export function onUnauthorized(fn: Listener): () => void {
 }
 
 export function newKey(): string {
-  if (typeof crypto !== 'undefined' && 'randomUUID' in crypto) return crypto.randomUUID()
+  const c: Crypto = globalThis.crypto
+  if (typeof c.randomUUID === 'function') return c.randomUUID()
   // 非安全上下文没有 randomUUID，退回到 getRandomValues。
   const b = new Uint8Array(16)
-  crypto.getRandomValues(b)
+  c.getRandomValues(b)
   return Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('')
 }
 

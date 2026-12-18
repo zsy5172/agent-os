@@ -1,0 +1,58 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { flushPromises, mount } from '@vue/test-utils'
+import MessageComposer from '@/components/MessageComposer.vue'
+
+afterEach(() => vi.unstubAllGlobals())
+
+function setup(responses: Array<() => Response | Promise<Response>>) {
+  const fn = vi.fn(async () => responses.shift()!())
+  vi.stubGlobal('fetch', fn)
+  const w = mount(MessageComposer, {
+    props: { instanceId: 'inst-1', name: '日报', hint: '发送后立即唤醒 Agent', status: '等待事件', maxBytes: 10 },
+  })
+  return { w, fn }
+}
+const ok = () => new Response(JSON.stringify({ message_id: 'm', seq: 3, duplicate: false }), { status: 200 })
+const bodyOf = (fn: ReturnType<typeof vi.fn>, i: number) =>
+  JSON.parse((fn.mock.calls[i] as unknown as [string, RequestInit])[1].body as string) as { client_msg_id: string; body: string }
+
+describe('MessageComposer', () => {
+  it('Ctrl+Enter 发送，成功后清空并通知', async () => {
+    const { w, fn } = setup([ok])
+    const ta = w.get('textarea')
+    await ta.setValue('你好')
+    await ta.trigger('keydown', { key: 'Enter', ctrlKey: true })
+    await flushPromises()
+    expect(fn).toHaveBeenCalledOnce()
+    expect(bodyOf(fn, 0).body).toBe('你好')
+    expect((ta.element as HTMLTextAreaElement).value).toBe('')
+    expect(w.emitted('sent')).toHaveLength(1)
+  })
+
+  it('普通 Enter 不发送', async () => {
+    const { w, fn } = setup([ok])
+    await w.get('textarea').setValue('x')
+    await w.get('textarea').trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    expect(fn).not.toHaveBeenCalled()
+  })
+
+  it('失败后重试沿用同一个 client_msg_id', async () => {
+    const { w, fn } = setup([() => Promise.reject(new TypeError('net')), ok])
+    await w.get('textarea').setValue('hi')
+    await w.get('form').trigger('submit')
+    await flushPromises()
+    expect(w.text()).toContain('可以重试')
+    await w.get('form').trigger('submit')
+    await flushPromises()
+    expect(fn).toHaveBeenCalledTimes(2)
+    expect(bodyOf(fn, 0).client_msg_id).toBe(bodyOf(fn, 1).client_msg_id)
+  })
+
+  it('超过上限不能发送', async () => {
+    const { w } = setup([ok])
+    await w.get('textarea').setValue('一二三四')
+    expect(w.text()).toContain('上限')
+    expect(w.get('button[type=submit]').attributes('disabled')).toBeDefined()
+  })
+})

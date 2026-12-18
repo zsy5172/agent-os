@@ -18,7 +18,7 @@ status_reviewed: 2026-12-17
 | 服务管理 | 包内的 `agent-os.service`，由管理员启用 |
 | 发布 | `.github/workflows/release.yml`：版本标签触发，测试、按架构构建、检查后发布 |
 
-不在本篇：管理页前端。发行包在 `web/dist/index.html` 存在时带 `embed-web` 构建，否则访问页面显示“前端未构建”的说明页，见[管理端后端](admin-backend.md#静态资源)。Codex 的二进制不进发行包，见[第三方后端](agent-backends.md)。
+管理页前端见[管理端前端](admin-frontend.md)。发布工作流先用 `scripts/build-web.sh` 构建 `web/dist`，发行包因此带 `embed-web`；本地打包时没有 `web/dist` 则不嵌入，访问页面显示“前端未构建”的说明页，见[管理端后端](admin-backend.md#静态资源)。Codex 的二进制不进发行包，见[第三方后端](agent-backends.md)。
 
 ## 代码结构
 
@@ -110,7 +110,7 @@ RestartSec=5
 
 - 只有 `publish` 取得写权限，且不检出代码、不运行构建产物。
 - Action 都固定到提交号。没有使用第三方发布 Action，发布用 runner 自带的 `gh`。
-- 构建前端的步骤在 `web/package.json` 存在时才运行，用 `npm ci`。
+- 打包前用 `actions/setup-node` 装 Node 22，运行 `scripts/build-web.sh`（pnpm 冻结锁文件安装、类型检查、构建、单元测试），失败则不打包。
 
 ## 提交、测试与结果
 
@@ -125,7 +125,7 @@ RestartSec=5
 
 - 发布工作流没有实际跑过，第一次推送版本标签时需要看一遍结果，特别是 ARM64 runner 上的 musl 构建和 `build-rootfs.sh`（本环境无法访问 Debian 镜像源）。
 - 没有在真实宿主上用 root 安装、启用 systemd unit，也没有验证 `KillMode=process` 下重启服务时 runsc 沙箱确实保留并被接回。这对应 A17，需要在装有 runsc 的机器上验证。
-- 发行包不含管理页（前端未完成）和 Codex 二进制。
+- 发行包不含 Codex 二进制。
 - 安装脚本只处理 systemd；没有 deb、rpm 包。
 
 ---

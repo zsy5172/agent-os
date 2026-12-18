@@ -1,0 +1,155 @@
+import { expect, test, type APIRequestContext, type Page } from '@playwright/test'
+
+const USER = 'admin'
+const PASS = 'secret123'
+
+/** 记录内容安全策略违规与跨源请求，每个测试结束时检查。 */
+function watch(page: Page, baseURL: string) {
+  const problems: string[] = []
+  page.on('console', (m) => {
+    if (/Content Security Policy|Refused to/i.test(m.text())) problems.push(m.text())
+  })
+  page.on('pageerror', (e) => problems.push(`pageerror: ${e.message}`))
+  page.on('request', (r) => {
+    const u = r.url()
+    if (!u.startsWith(baseURL) && !u.startsWith('data:')) problems.push(`external request: ${u}`)
+  })
+  return problems
+}
+
+async function login(page: Page) {
+  await page.goto('/login')
+  await page.getByLabel('用户名').fill(USER)
+  await page.getByLabel('密码').fill(PASS)
+  await page.getByRole('button', { name: '登录' }).click()
+  await expect(page).not.toHaveURL(/\/login/)
+}
+
+/** 带 CSRF 与 Origin 的接口请求，与页面共用 Cookie。 */
+async function apiHeaders(request: APIRequestContext, baseURL: string) {
+  const s = await (await request.get('/api/session')).json()
+  return { 'X-CSRF-Token': s.csrf_token as string, Origin: baseURL }
+}
+
+test.describe.configure({ mode: 'serial' })
+
+let instanceId = ''
+
+test('登录失败与成功', async ({ page, baseURL }) => {
+  const problems = watch(page, baseURL!)
+  await page.goto('/')
+  await expect(page).toHaveURL(/\/login/)
+  await page.getByLabel('用户名').fill(USER)
+  await page.getByLabel('密码').fill('wrong-password')
+  await page.getByRole('button', { name: '登录' }).click()
+  await expect(page.getByRole('alert')).toContainText('用户名或密码错误')
+  await page.getByLabel('密码').fill(PASS)
+  await page.getByRole('button', { name: '登录' }).click()
+  await expect(page).not.toHaveURL(/\/login/)
+  await expect(page.getByRole('button', { name: '退出' })).toBeVisible()
+  expect(problems).toEqual([])
+})
+
+test('新建并启动实例，发消息后看到回复', async ({ page, baseURL }) => {
+  const problems = watch(page, baseURL!)
+  await login(page)
+  await page.goto('/new')
+  await page.getByLabel('显示名').fill('e2e')
+  await page.getByLabel('简介').fill('端到端测试')
+  await expect(page.getByLabel('创建后立即启用')).toBeChecked()
+  await page.getByRole('button', { name: '创建', exact: true }).click()
+  await expect(page).toHaveURL(/\/i\/inst-[a-z0-9]+$/)
+  instanceId = page.url().split('/i/')[1]!
+
+  const text = 'hello <b>bold</b> \u001b[31mred'
+  await page.getByLabel('给 e2e 发消息').fill(text)
+  await page.getByLabel('给 e2e 发消息').press('Control+Enter')
+  const reply = page.locator('.bubble.agent').filter({ hasText: '收到：hello' })
+  await expect(reply).toBeVisible()
+  // HTML 与控制字符按文本显示
+  await expect(page.locator('.bubble').filter({ hasText: '<b>bold</b>' }).first()).toBeVisible()
+  await expect(page.locator('.bubble b')).toHaveCount(0)
+  expect(problems).toEqual([])
+})
+
+test('终端视图与 timeline 拼接一致', async ({ page, baseURL }) => {
+  const problems = watch(page, baseURL!)
+  await login(page)
+  await page.goto(`/i/${instanceId}`)
+  await page.getByRole('button', { name: '终端' }).click()
+  const pre = page.getByTestId('terminal')
+  await expect(pre).toContainText('收到：hello')
+  const tl = await (await page.request.get(`/api/instances/${instanceId}/timeline?limit=200`)).json()
+  let expected = ''
+  for (const it of tl.items as { terminal: string }[]) expected += it.terminal
+  if (!expected.endsWith('\n')) expected += '\n'
+  expect(await pre.evaluate((el) => el.textContent)).toBe(expected)
+  await page.getByRole('button', { name: '对话' }).click()
+  expect(problems).toEqual([])
+})
+
+test('记忆条目新建、修改、冲突与删除', async ({ page, baseURL }) => {
+  const problems = watch(page, baseURL!)
+  await login(page)
+  await page.goto(`/i/${instanceId}/memory`)
+  await page.getByRole('button', { name: '新建条目' }).click()
+  await page.getByLabel('名称').fill('Bad_Name')
+  await expect(page.getByRole('button', { name: '创建' })).toBeDisabled()
+  await page.getByLabel('名称').fill('e2e-note')
+  await page.getByRole('button', { name: '创建' }).click()
+
+  const editor = page.getByLabel('e2e-note.md 内容')
+  await editor.click()
+  await page.keyboard.press('ControlOrMeta+End')
+  await page.keyboard.type('第一版')
+  await page.getByRole('button', { name: '保存', exact: true }).click()
+  await expect(page.getByRole('status').filter({ hasText: '已创建 e2e-note.md' })).toBeVisible()
+
+  // 另一方通过接口改写文件
+  const headers = await apiHeaders(page.request, baseURL!)
+  const cur = await (await page.request.get(`/api/instances/${instanceId}/memory/entries/e2e-note`)).json()
+  const put = await page.request.put(`/api/instances/${instanceId}/memory/entries/e2e-note`, {
+    headers: { ...headers, 'If-Match': cur.sha256 },
+    data: { content: `${cur.content}\n对方的修改\n` },
+  })
+  expect(put.ok()).toBe(true)
+
+  await editor.click()
+  await page.keyboard.press('ControlOrMeta+End')
+  await page.keyboard.type('\n我的修改')
+  await page.getByRole('button', { name: '保存', exact: true }).click()
+  await expect(page.getByRole('alert').filter({ hasText: '文件在你打开后被修改过' })).toBeVisible()
+  await expect(page.getByLabel('磁盘上的当前内容')).toContainText('对方的修改')
+  await page.getByRole('button', { name: '保存合并结果' }).click()
+  await expect(page.getByRole('status').filter({ hasText: '已保存 e2e-note.md' })).toBeVisible()
+  const saved = await (await page.request.get(`/api/instances/${instanceId}/memory/entries/e2e-note`)).json()
+  expect(saved.content).toContain('我的修改')
+
+  await page.getByRole('button', { name: '删除条目' }).click()
+  await page.getByRole('dialog', { name: '删除记忆条目' }).getByRole('button', { name: '删除' }).click()
+  await expect(page.getByRole('status').filter({ hasText: '已删除 e2e-note.md' })).toBeVisible()
+  expect(problems).toEqual([])
+})
+
+test('停止与归档需要确认', async ({ page, baseURL }) => {
+  const problems = watch(page, baseURL!)
+  await login(page)
+  await page.goto(`/i/${instanceId}/overview`)
+  await page.getByRole('button', { name: '停止', exact: true }).click()
+  await expect(page.locator('header').getByText('已停止')).toBeVisible()
+
+  await page.getByRole('button', { name: '更多 ▾' }).click()
+  await page.getByRole('menuitem', { name: '归档…' }).click()
+  const dialog = page.getByRole('dialog', { name: '归档实例' })
+  const confirm = dialog.getByRole('button', { name: '归档', exact: true })
+  await expect(confirm).toBeDisabled()
+  await dialog.getByLabel(/输入实例显示名/).fill('e2e')
+  await confirm.click()
+
+  await expect
+    .poll(async () => (await (await page.request.get(`/api/instances/${instanceId}`)).json()).archived)
+    .toBe(true)
+  await page.goto('/archived')
+  await expect(page.getByRole('cell', { name: /e2e/ })).toBeVisible()
+  expect(problems).toEqual([])
+})

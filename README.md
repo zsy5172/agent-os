@@ -6,7 +6,7 @@ English · [简体中文](README.zh-CN.md)
 
 Agent OS is a Rust service you install on an existing Linux server. It runs many independent agents side by side and gives each one its own sandboxed Linux machine: a terminal, a filesystem, a message inbox and its own working habits. You describe the job in plain language, and the agent gets it done with Bash on its own computer.
 
-> **Status: early and experimental.** The design is written up in full, and a working core exists: the [admin backend](docs/implementation/admin-backend.md), the [runtime](docs/implementation/runtime.md) (gVisor `runsc` driver, in-sandbox daemon and bridge, native model loop), [storage](docs/implementation/storage.md) on SQLite or PostgreSQL, [admin agents with instance-to-instance messaging](docs/implementation/main-agent.md), the [Codex backend](docs/implementation/agent-backends.md), and [release packaging](docs/implementation/release.md). No release has been published and there is no web UI yet, so expect rough edges and breaking changes. Feedback and contributions are very welcome.
+> **Status: early and experimental.** The design is written up in full, and a working core exists: the [admin backend](docs/implementation/admin-backend.md), the [runtime](docs/implementation/runtime.md) (gVisor `runsc` driver, in-sandbox daemon and bridge, native model loop), [storage](docs/implementation/storage.md) on SQLite or PostgreSQL, [admin agents with instance-to-instance messaging](docs/implementation/main-agent.md), the [Codex backend](docs/implementation/agent-backends.md), [release packaging](docs/implementation/release.md), and the [web admin console](docs/implementation/admin-frontend.md). No release has been published yet, so expect rough edges and breaking changes. Feedback and contributions are very welcome.
 
 ## Why Agent OS?
 
@@ -84,7 +84,7 @@ sudo cp configs/agent-os.example.toml /etc/agent-os/agent-os.toml   # driver = "
 sudo ./target/release/agent-os                      # same as `agent-os serve`
 ```
 
-The admin API listens on port 7700 with a self-signed certificate; `agent-os admin tls-fingerprint` prints its fingerprint. Pass `--config <path>` to use a config file somewhere else.
+The admin API and web console listen on port 7700 with a self-signed certificate; `agent-os admin tls-fingerprint` prints its fingerprint. A source build includes the web console only when built with `scripts/build-web.sh` and `--features embed-web`; release packages always include it. Pass `--config <path>` to use a config file somewhere else.
 
 ### Run real sandboxes
 
@@ -132,13 +132,12 @@ Agent OS is developed docs-first: designs are written as proposals, and what has
 
 - [Overview](docs/README.md): what admins and agents see, collaboration, restart vs. reset
 - [Proposals](docs/proposals/README.md): the full design, from the Bash protocol to sandboxes, memory, the admin console and third-party agent backends
-- Implementation records: [admin backend](docs/implementation/admin-backend.md) · [runtime](docs/implementation/runtime.md) · [storage](docs/implementation/storage.md) · [admin agent and messaging](docs/implementation/main-agent.md) · [Codex backend](docs/implementation/agent-backends.md) · [release and install](docs/implementation/release.md) · [gVisor validation](docs/implementation/gvisor-systrap.md)
+- Implementation records: [admin backend](docs/implementation/admin-backend.md) · [runtime](docs/implementation/runtime.md) · [storage](docs/implementation/storage.md) · [admin agent and messaging](docs/implementation/main-agent.md) · [Codex backend](docs/implementation/agent-backends.md) · [release and install](docs/implementation/release.md) · [admin frontend](docs/implementation/admin-frontend.md) · [gVisor validation](docs/implementation/gvisor-systrap.md)
 
 ## Roadmap
 
 Not built yet, according to the docs:
 
-- Web admin console (the backend API exists; the front end doesn't)
 - Testing the Codex backend against a real Codex and OpenAI account (the implementation is tested with a simulated app-server); Claude Code and other backends are still being researched
 - Publishing the first release ([proposal 09](docs/proposals/09-build-and-release.md)); the packaging and release workflow exist
 - Run the x86_64 and ARM64 `runsc` tests in regular CI and test the Anthropic adapter against a real endpoint

@@ -6,7 +6,7 @@
 
 Agent OS 是一个安装在已有 Linux 服务器上的 Rust 服务。它在同一台服务器上运行多个独立的 Agent，每个 Agent 都有一台属于自己的沙箱 Linux 电脑：终端、文件、消息收件箱和自己的工作习惯。你用自然语言交代任务，它用 Bash 操作自己的电脑完成。
 
-> **状态：早期、实验性。** 设计已完整成文，核心部分已实现：[管理端后端](docs/implementation/admin-backend.md)、[Runtime](docs/implementation/runtime.md)（gVisor `runsc` 驱动、沙箱内的 daemon 与 bridge、原生模型循环）、支持 SQLite 和 PostgreSQL 的[存储层](docs/implementation/storage.md)，[管理 Agent 与实例间消息](docs/implementation/main-agent.md)、[Codex 后端](docs/implementation/agent-backends.md)以及[发行包](docs/implementation/release.md)。目前还没有发布过版本，也没有管理页面，接口仍可能变化。欢迎反馈和参与。
+> **状态：早期、实验性。** 设计已完整成文，核心部分已实现：[管理端后端](docs/implementation/admin-backend.md)、[Runtime](docs/implementation/runtime.md)（gVisor `runsc` 驱动、沙箱内的 daemon 与 bridge、原生模型循环）、支持 SQLite 和 PostgreSQL 的[存储层](docs/implementation/storage.md)，[管理 Agent 与实例间消息](docs/implementation/main-agent.md)、[Codex 后端](docs/implementation/agent-backends.md)、[发行包](docs/implementation/release.md)以及[管理页面](docs/implementation/admin-frontend.md)。目前还没有发布过版本，接口仍可能变化。欢迎反馈和参与。
 
 ## 为什么需要 Agent OS？
 
@@ -84,7 +84,7 @@ sudo cp configs/agent-os.example.toml /etc/agent-os/agent-os.toml   # 默认 dri
 sudo ./target/release/agent-os                      # 等同于 `agent-os serve`
 ```
 
-管理端接口默认监听 7700 端口并使用自签名证书，`agent-os admin tls-fingerprint` 显示证书指纹。用 `--config <路径>` 指定其他配置文件。
+管理端接口和管理页面默认监听 7700 端口并使用自签名证书，`agent-os admin tls-fingerprint` 显示证书指纹。从源码构建时，先运行 `scripts/build-web.sh` 并加 `--features embed-web` 才带管理页面；发行包总是带。用 `--config <路径>` 指定其他配置文件。
 
 ### 运行真实沙箱
 
@@ -132,13 +132,12 @@ Agent OS 以文档驱动开发：设计写成提案，已实现的行为另行�
 
 - [了解 Agent OS](docs/README.md)：管理员和 Agent 分别看到什么、Agent 之间的协作、重启与重置的区别
 - [提案索引](docs/proposals/README.md)：完整设计，从 Bash 协议到沙箱、记忆、管理端和第三方 Agent 后端
-- 实现记录：[管理端后端](docs/implementation/admin-backend.md) · [Runtime](docs/implementation/runtime.md) · [存储](docs/implementation/storage.md) · [管理 Agent 与实例间消息](docs/implementation/main-agent.md) · [Codex 后端](docs/implementation/agent-backends.md) · [发行包与安装](docs/implementation/release.md) · [gVisor 验证记录](docs/implementation/gvisor-systrap.md)
+- 实现记录：[管理端后端](docs/implementation/admin-backend.md) · [Runtime](docs/implementation/runtime.md) · [存储](docs/implementation/storage.md) · [管理 Agent 与实例间消息](docs/implementation/main-agent.md) · [Codex 后端](docs/implementation/agent-backends.md) · [发行包与安装](docs/implementation/release.md) · [管理端前端](docs/implementation/admin-frontend.md) · [gVisor 验证记录](docs/implementation/gvisor-systrap.md)
 
 ## 路线图
 
 按文档记录，以下尚未实现：
 
-- 管理页面（后端接口已有，前端还没有）
 - 用真实 Codex 和 OpenAI 账号测试 Codex 后端（现有测试用模拟的 app-server）；Claude Code 等其他后端仍在调研
 - 发布第一个版本（[09 号提案](docs/proposals/09-build-and-release.md)）；打包脚本和发布工作流已有
 - 将 x86_64 和 ARM64 的 `runsc` 测试纳入常规 CI，用真实接口测试 `anthropic` 适配器

@@ -63,12 +63,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends musl-tools bash-static mmdebstrap debian-archive-keyring zstd
           rustup toolchain install 1.97.0 --profile minimal --target ${{ matrix.arch }}-unknown-linux-musl
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
       - name: Build web console
-        if: hashFiles('web/package.json') != ''
-        working-directory: web
-        run: |
-          npm ci
-          npm run build
+        run: scripts/build-web.sh
       - name: Package
         run: scripts/package.sh "$GITHUB_REF_NAME" dist
       - name: Check package

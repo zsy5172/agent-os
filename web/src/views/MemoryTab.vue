@@ -13,7 +13,7 @@ import type {
 import AppModal from '@/components/AppModal.vue'
 import CodeEditor from '@/components/CodeEditor.vue'
 import MergeEditor from '@/components/MergeEditor.vue'
-import { bytes, dateTime } from '@/lib/format'
+import { bytes, dateTime, utf8Length } from '@/lib/format'
 import { useInstanceContext } from '@/lib/instanceContext'
 import { ENTRY_TYPES, TYPE_LABELS, entryTemplate, groupEntries, truncationOffset, validEntryName } from '@/lib/memory'
 
@@ -73,7 +73,7 @@ const markFrom = computed(() => {
 
 const overLimit = computed(() => {
   const max = listing.value?.limits.file_bytes
-  return max ? new TextEncoder().encode(content.value).length > max : false
+  return max ? utf8Length(content.value) > max : false
 })
 
 async function loadListing() {
@@ -507,7 +507,7 @@ onBeforeUnmount(() => ctx.setDirty(false))
             <td class="mono">{{ v.file }}</td>
             <td>{{ dateTime(v.created_at) }}</td>
             <td>{{ v.actor }}</td>
-            <td>{{ bytes(new TextEncoder().encode(v.content).length) }}</td>
+            <td>{{ bytes(utf8Length(v.content)) }}</td>
             <td><button type="button" class="btn small" @click="loadVersion(v)">载入编辑器</button></td>
           </tr>
         </tbody>

@@ -1,0 +1,66 @@
+import { describe, expect, it } from 'vitest'
+import type { TimelineItem } from '@/api/types'
+import { groupBlocks, mergeItems, systemText, terminalLines, terminalText } from '@/lib/timeline'
+
+const at = '2026-12-17T00:00:00Z'
+const msgIn = (seq: number, body = 'hi'): TimelineItem => ({
+  type: 'message.in', seq, at, terminal: `[来信] ${body}\n`, body, from: 'console', source: 'console', message_id: `m${seq}`,
+})
+const script = (seq: number, id: string): TimelineItem => ({
+  type: 'script', seq, at, terminal: `root@device:/workspace# echo ${id}\n`, body: `echo ${id}`, script_id: id, epoch: 1, decision: seq, job_id: null, phase: 'done',
+})
+const obs = (seq: number, id: string, exit = 0): TimelineItem => ({
+  type: 'observation', seq, at, terminal: `${id}\n`, script_id: id, job_id: null, stdout: `${id}\n`, stderr: '', exit, signal: null, background: null, truncated: false, truncated_total: null,
+})
+const out = (seq: number): TimelineItem => ({
+  type: 'message.out', seq, at, terminal: '[回复] ok\n', body: 'ok', kind: 'reply', out_id: `o${seq}`, reply_to: null, route: 'console', status: 'delivered',
+})
+
+describe('mergeItems', () => {
+  it('去重并按 seq 升序，新到的覆盖旧的', () => {
+    const a = [msgIn(1), msgIn(3)]
+    const b = [msgIn(2), { ...msgIn(3), body: 'new' } as TimelineItem]
+    const m = mergeItems(a, b)
+    expect(m.map((x) => x.seq)).toEqual([1, 2, 3])
+    expect((m[2] as { body: string }).body).toBe('new')
+  })
+  it('空的新记录原样返回', () => {
+    const a = [msgIn(1)]
+    expect(mergeItems(a, [])).toBe(a)
+  })
+})
+
+describe('groupBlocks', () => {
+  it('两次消息之间的脚本与观察合并为一个执行过程块', () => {
+    const items = [msgIn(1), script(2, 's1'), obs(3, 's1'), script(4, 's2'), obs(5, 's2', 2), out(6)]
+    const blocks = groupBlocks(items)
+    expect(blocks.map((b) => b.kind)).toEqual(['in', 'exec', 'out'])
+    const exec = blocks[1] as Extract<ReturnType<typeof groupBlocks>[number], { kind: 'exec' }>
+    expect(exec.scriptCount).toBe(2)
+    expect(exec.steps[0]!.observations).toHaveLength(1)
+    expect(exec.lastExit).toBe(2)
+  })
+  it('找不到脚本的观察单独成一步', () => {
+    const blocks = groupBlocks([obs(1, 'missing')])
+    const exec = blocks[0] as Extract<ReturnType<typeof groupBlocks>[number], { kind: 'exec' }>
+    expect(exec.steps[0]!.script).toBeNull()
+    expect(exec.scriptCount).toBe(0)
+  })
+})
+
+describe('终端视图', () => {
+  it('按 seq 拼接 terminal 字段', () => {
+    const items = [msgIn(1), script(2, 's1'), obs(3, 's1')]
+    expect(terminalText(items)).toBe('[来信] hi\nroot@device:/workspace# echo s1\ns1\n')
+  })
+  it('标出提示符行', () => {
+    const lines = terminalLines('root@device:/workspace# ls\na\n')
+    expect(lines).toEqual([
+      { text: 'root@device:/workspace# ls', prompt: true },
+      { text: 'a', prompt: false },
+    ])
+  })
+  it('系统事件去掉方括号', () => {
+    expect(systemText({ type: 'system', seq: 1, at, terminal: '[系统已启动]\n', kind: 'booted' })).toBe('系统已启动')
+  })
+})

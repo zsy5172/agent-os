@@ -156,7 +156,7 @@ scripts/build-web.sh    pnpm install --frozen-lockfile 与 pnpm build，输出 w
 - 所有服务端文字都以文本插入，只有 Markdown 渲染结果使用 `v-html`，且 markdown-it 已关闭原始 HTML。单元测试覆盖脚本标签、事件属性、`javascript:` 链接和图片。
 - 主题跟随系统，顶栏可手动切换为浅色或深色，选择存于 `localStorage`。颜色全部是 CSS 变量，状态色在两种主题下都满足 WCAG 2.1 AA 对比度。
 - 所有操作可用键盘完成，焦点样式可见，对话框打开时焦点移入，`Esc` 关闭并把焦点还给触发按钮。
-- 界面文字集中在 `lib/strings.ts`。
+- 界面是中文。几处共用的文字（状态名、操作名、错误说明）放在 `lib/states.ts`、`lib/format.ts` 等模块的表里，各页面自己的标签直接写在组件中。
 
 ## 测试
 
@@ -178,10 +178,23 @@ scripts/build-web.sh    pnpm install --frozen-lockfile 与 pnpm build，输出 w
 - 16 写的是 `cargo xtask build-web`。仓库的构建辅助都在 `scripts/` 下，这里改为 `scripts/build-web.sh`，作用相同。16 已同步。
 - 侧栏状态用轮询更新，原因见上文。
 - 概览页的“工作区用量”暂不显示，后端尚未提供该值。
+- Codex 账号接口按[第三方后端](agent-backends.md)的实现走 `/api/codex/accounts*`，退出登录是 `POST .../logout`，不是 16 接口表里的 `/api/accounts` 和 `DELETE .../login`。
+- 计划中把界面文字集中到 `lib/strings.ts`，实际只把共用文字放在各模块的表里，见“安全与外观”。
 
 ## 实现记录
 
-见文末提交记录与结果，随实现补充。
+环境：Ubuntu 24.04 x86_64，Node 22，pnpm 10.28.0，Rust 1.97.0。
+
+- `scripts/build-web.sh` 通过：`pnpm install --frozen-lockfile`、`vue-tsc` 类型检查、Vite 构建、Vitest 7 个文件 37 项单元测试。`tsconfig.node.json`（Vite、Vitest、Playwright 配置与端到端测试代码）也通过类型检查。
+- 产物的 `index.html` 只引用同源的模块脚本和样式文件，没有内联脚本或样式。最大的分块是编辑器（CodeMirror 与合并视图），约 614 kB，按需加载，只在记忆页和设置页用到。
+- `cargo build --features embed-web` 与 `cargo clippy --features embed-web --all-targets -- -D warnings` 通过。用 `sim` 驱动冒烟：`/` 返回 HTML、`Cache-Control: no-cache` 和 16 的内容安全策略头；`/assets/*.js` 为 `text/javascript` 并长期缓存；`/i/...` 等前端路径回退到 `index.html`；未知的 `/api/...` 仍返回 JSON 404。
+- `tests/e2e/serve.sh` 的配置在本地能启动，管理员 `admin` / `secret123` 能登录。
+- 本环境无法下载 Playwright 的 Chromium，端到端测试只在 GitHub CI 的 `e2e` 任务中运行。为了在合入 `main` 前跑 CI，`ci.yml` 的推送触发加上了 `wip/**` 分支。
+
+限制：
+
+- 没有在真实的 runsc 实例和真实 Codex 账号上用过页面，只用 `sim` 驱动联调。设备码登录流程只按接口约定实现，未与 OpenAI 实际走通（本环境无法访问）。
+- 侧栏状态靠轮询，实例很多时请求量随之增加。
 
 ---
 
