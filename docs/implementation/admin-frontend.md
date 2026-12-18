@@ -191,6 +191,7 @@ scripts/build-web.sh    pnpm install --frozen-lockfile 与 pnpm build，输出 w
 - `tests/e2e/serve.sh` 的配置在本地能启动，管理员 `admin` / `secret123` 能登录。
 - 第一次在 CI 跑端到端测试时，新建实例的“创建”按钮点了没有反应：CPU 和内存输入框的 `min`/`step` 让默认值（2 核、4096 MB）不满足浏览器的步长校验，表单被原生校验拦下。改为 CPU `min=0 step=any`、内存 `min=64 max=1048576 step=1`，与后端范围一致，并加了在 jsdom 中检查表单原生校验的单元测试。
 - 第二次 CI 中发消息、看到回复、HTML 按文本显示都通过，但页面记录到一条内容安全策略违规：CodeMirror 挂在普通文档时往 `<head>` 插入 `<style>`（style-mod 只在 shadow root 中使用可构造样式表），编辑器的基础样式在正式页面里不会生效。改为挂在 shadow root 中，见“安全与外观”，并加了单元测试确认编辑器不再往文档插入样式。同一轮还修了端到端脚本中按钮名称的模糊匹配（“退出”也匹配到“最后退出码”）。
+- 第三次 CI（提交 44f42b2）四个任务全部通过：Rust、PostgreSQL、前端，以及端到端 5 项（登录、新建并对话、终端拼接、记忆冲突合并、停止与归档），没有重试，页面没有内容安全策略违规和外部请求。
 - 本环境无法下载 Playwright 的 Chromium，端到端测试只在 GitHub CI 的 `e2e` 任务中运行。为了在合入 `main` 前跑 CI，`ci.yml` 的推送触发加上了 `wip/**` 分支。
 
 限制：
