@@ -115,7 +115,7 @@ impl SandboxSupervisor {
     async fn wait_stopped(&self, runsc_id: &str, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         loop {
-            if self.launcher.state(runsc_id).await != SandboxState::Running {
+            if self.launcher.state(runsc_id).await.is_gone() {
                 return true;
             }
             if Instant::now() >= deadline {
@@ -133,7 +133,7 @@ impl Supervisor for SandboxSupervisor {
     }
 
     async fn start(&self, req: StartRequest) -> Result<BootInfo, DriverError> {
-        if let Some(p) = self.launcher.problem() {
+        if let Some(p) = self.launcher.problem_for(&req.instance) {
             return Err(DriverError::Unavailable(p));
         }
         if let Some(old) = self.link(&req.instance) {
@@ -158,9 +158,10 @@ impl Supervisor for SandboxSupervisor {
             ));
         }
         if self.tracks_boot_id() {
-            let _ = self
-                .store
-                .set_boot_id(&req.instance, host_boot_id().as_deref());
+            let _ = self.store.set_boot_id(
+                &req.instance,
+                self.launcher.boot_id(&req.instance).as_deref(),
+            );
         }
         Ok(BootInfo {
             lan_address: launched.lan_address,
@@ -272,12 +273,19 @@ impl Supervisor for SandboxSupervisor {
     }
 
     async fn adopt(&self, instance: &str, epoch: i64, runsc_id: &str) -> Result<bool, DriverError> {
-        if let Some(problem) = self.launcher.problem() {
+        if let Some(problem) = self.launcher.problem_for(instance) {
             return Err(DriverError::Unavailable(problem));
         }
         let Some(launched) = self.launcher.adopt(instance, runsc_id).await else {
-            if self.launcher.state(runsc_id).await == SandboxState::Running {
-                return Err(DriverError::Failed("运行中的沙箱与本地记录不符".into()));
+            match self.launcher.state(runsc_id).await {
+                SandboxState::Running => {
+                    return Err(DriverError::Failed("运行中的沙箱与本地记录不符".into()));
+                }
+                // 节点不可用，查不到沙箱状态：不清理，留到节点回来再接回（18）。
+                SandboxState::Unknown => {
+                    return Err(DriverError::Unavailable("node_offline：节点不可用".into()));
+                }
+                SandboxState::Stopped | SandboxState::Missing => {}
             }
             self.launcher.destroy(instance, runsc_id).await;
             return Ok(false);
@@ -304,8 +312,12 @@ impl Supervisor for SandboxSupervisor {
         self.launcher.name() == "runsc"
     }
 
+    fn boot_id(&self, instance: &str) -> Option<String> {
+        self.launcher.boot_id(instance)
+    }
+
     async fn reap(&self, instance: &str, runsc_id: &str) -> Result<(), DriverError> {
-        if let Some(p) = self.launcher.problem() {
+        if let Some(p) = self.launcher.problem_for(instance) {
             return Err(DriverError::Unavailable(p));
         }
         match self.launcher.state(runsc_id).await {
@@ -318,6 +330,9 @@ impl Supervisor for SandboxSupervisor {
                 }
             }
             SandboxState::Stopped => {}
+            SandboxState::Unknown => {
+                return Err(DriverError::Unavailable("node_offline：节点不可用".into()));
+            }
         }
         self.launcher.destroy(instance, runsc_id).await;
         Ok(())

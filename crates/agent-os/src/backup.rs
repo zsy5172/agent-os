@@ -674,6 +674,14 @@ fn context(config: &Path, instance: &str) -> Result<Ctx> {
     let inst = store
         .get_instance(instance)
         .map_err(|e| anyhow::anyhow!("找不到实例 {instance}：{e}"))?;
+    // 只备份本机节点的实例，其他节点的工作区不在本机（18）。
+    if inst.node_id != crate::supervisor::nodes::LOCAL {
+        bail!(
+            "实例 {} 属于节点 {}，本机只能备份和恢复本机节点的实例",
+            inst.id,
+            inst.node_id
+        );
+    }
     let inst_dir = data_dir.join("instances").join(&inst.id);
     Ok(Ctx {
         workspace: store.workspace_path(&inst.workspace_id),

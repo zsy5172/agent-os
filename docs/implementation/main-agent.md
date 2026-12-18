@@ -115,6 +115,8 @@ CLI 在发送前做三件事：
 
 `agent help` 改为先问宿主：宿主返回原帮助，管理实例另加 `agent admin` 一行。宿主不可达时 daemon 打印原帮助。`agent admin help` 只对管理实例可用。
 
+执行节点的 `nodes`、`node info` 和 `create --node` 见 [执行节点](nodes.md)。
+
 ### 子命令
 
 与提案一致。文本输出是给模型读的表格或键值行，`--json` 输出与 HTTP 接口相同的字段。

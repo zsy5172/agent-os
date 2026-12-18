@@ -36,8 +36,11 @@ pub const ADMIN_HELP: &str = "agent admin：管理其他实例（17）
   list                                    实例列表
   show ID                                 实例详情
   models                                  可引用的模型连接和模型名
+  nodes                                   执行节点列表
+  node info NODE_ID                       节点详情和所属实例
   create --name N [--connection C] [--model M] [--description T]
-         [--prompt-file PATH] [--start]   新建实例
+         [--node NODE_ID] [--prompt-file PATH] [--start]
+                                          新建实例，默认在本机节点
   config get ID
   config set ID --rev N [--name N] [--description T] [--connection C] [--model M]
          [--auto-memory on|off] [--cpu N] [--memory-mb N] [--pids N]
@@ -483,6 +486,8 @@ pub async fn admin(
         ["list"] => list(ctl, &actor, &a),
         ["show", id] => show(ctl, &actor, &a, id),
         ["models"] => models(ctl, &a),
+        ["nodes"] => nodes(ctl, &actor, &a),
+        ["node", "info", id] => node_info(ctl, &actor, &a, id),
         ["create"] => create(ctl, &actor, &a, stdin),
         ["config", "get", id] => config_get(ctl, &actor, &a, id),
         ["config", "set", id] => config_set(ctl, &actor, &a, id),
@@ -556,6 +561,7 @@ const DETAIL_KEYS: &[&str] = &[
     "state",
     "enabled",
     "can_manage",
+    "node_id",
     "config_rev",
     "backend",
     "codex_account",
@@ -580,6 +586,78 @@ fn show(ctl: &Control, actor: &Actor, a: &Args, id: &str) -> R {
         if v["operation"].is_object() {
             t.push_str(&op_text(&v["operation"]));
         }
+        t
+    }))
+}
+
+fn node_row(n: &Value) -> Vec<String> {
+    let avail = if n["available"] == true {
+        "是".to_string()
+    } else {
+        format!("否：{}", s(n, "problem"))
+    };
+    vec![
+        s(n, "id"),
+        s(n, "name"),
+        s(n, "kind"),
+        s(n, "status"),
+        avail,
+        s(n, "arch"),
+        n["instances"].to_string(),
+    ]
+}
+
+const NODE_HEAD: &[&str] = &["ID", "名称", "类型", "状态", "可用", "架构", "实例数"];
+
+fn nodes(ctl: &Control, actor: &Actor, a: &Args) -> R {
+    a.only(&[])?;
+    let v = api(ctl.nodes(actor))?;
+    let items = v["items"].clone();
+    Ok(out(a.json(), &items, || {
+        let rows: Vec<Vec<String>> = items
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(node_row)
+            .collect();
+        table(NODE_HEAD, &rows)
+    }))
+}
+
+fn node_info(ctl: &Control, actor: &Actor, a: &Args, id: &str) -> R {
+    a.only(&[])?;
+    let v = api(ctl.node(actor, id))?;
+    Ok(out(a.json(), &v, || {
+        let mut t = kv(
+            &v,
+            &[
+                "id",
+                "name",
+                "kind",
+                "status",
+                "available",
+                "problem",
+                "arch",
+                "version",
+                "base_systems",
+                "last_seen_at",
+                "created_at",
+                "revoked_at",
+            ],
+        );
+        let rows: Vec<Vec<String>> = v["instance_list"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|i| {
+                vec![
+                    s(i, "id"),
+                    s(i, "name"),
+                    if i["archived"] == true { "是" } else { "-" }.into(),
+                ]
+            })
+            .collect();
+        t.push_str(&table(&["实例", "名称", "已归档"], &rows));
         t
     }))
 }
@@ -620,6 +698,7 @@ fn create(ctl: &Control, actor: &Actor, a: &Args, stdin: &[u8]) -> R {
         "--start",
         "--backend",
         "--account",
+        "--node",
     ])?;
     if a.pos.len() != 1 {
         return Err(usage("create 不接受位置参数"));
@@ -662,6 +741,7 @@ fn create(ctl: &Control, actor: &Actor, a: &Args, stdin: &[u8]) -> R {
         codex_account: a.get("--account").map(str::to_string),
         codex_prompt,
         start: a.has("--start").then_some(true),
+        node_id: a.get("--node").map(str::to_string),
     };
     let (v, _) = api(ctl.create(actor, req, a.key()))?;
     Ok(out(a.json(), &v, || {

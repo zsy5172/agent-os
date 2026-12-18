@@ -3,7 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { api, newKey } from '@/api'
 import { ApiError, errorText } from '@/api/client'
-import type { CodexAccount, Meta } from '@/api/types'
+import type { CodexAccount, Meta, NodeSummary } from '@/api/types'
 import InstanceForm from '@/components/InstanceForm.vue'
 import { createInput, emptyForm, type InstanceFormState } from '@/lib/instanceForm'
 import { useInstances } from '@/stores/instances'
@@ -12,6 +12,7 @@ const store = useInstances()
 const router = useRouter()
 const meta = ref<Meta | null>(null)
 const accounts = ref<CodexAccount[]>([])
+const nodes = ref<NodeSummary[]>([])
 const form = ref<InstanceFormState | null>(null)
 const formRef = ref<InstanceType<typeof InstanceForm> | null>(null)
 const start = ref(true)
@@ -39,6 +40,16 @@ onMounted(async () => {
   } catch {
     accounts.value = []
   }
+  try {
+    nodes.value = (await api.nodes()).items
+    // 本机执行关闭时默认选第一个可用节点（18）。
+    const first = nodes.value.find((n) => n.available)
+    if (form.value && first && !nodes.value.some((n) => n.available && n.id === form.value!.node_id)) {
+      form.value.node_id = first.id
+    }
+  } catch {
+    nodes.value = []
+  }
 })
 
 async function submit() {
@@ -60,6 +71,9 @@ async function submit() {
     if (e instanceof ApiError && e.code === 'invalid_field' && typeof e.body.field === 'string') {
       fieldErrors.value = { [e.body.field]: e.message }
       error.value = '有字段没有通过检查，见下方标红处。'
+    } else if (e instanceof ApiError && e.code.startsWith('node_')) {
+      fieldErrors.value = { node_id: e.message }
+      error.value = errorText(e)
     } else {
       error.value = errorText(e)
     }
@@ -75,7 +89,14 @@ async function submit() {
     <p v-if="full" class="banner">已达到实例上限 {{ meta?.max_instances }} 个，归档不用的实例后再新建。</p>
     <p v-if="error" class="banner error" role="alert">{{ error }}</p>
     <form v-if="form && meta" @submit.prevent="submit">
-      <InstanceForm ref="formRef" v-model="form" :meta="meta" :accounts="accounts" :field-errors="fieldErrors" />
+      <InstanceForm
+        ref="formRef"
+        v-model="form"
+        :meta="meta"
+        :accounts="accounts"
+        :nodes="nodes"
+        :field-errors="fieldErrors"
+      />
       <div class="actions row">
         <label class="check">
           <input v-model="start" type="checkbox" />

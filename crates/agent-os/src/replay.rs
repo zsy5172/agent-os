@@ -421,6 +421,7 @@ pub async fn run_case(case: &Case) -> anyhow::Result<Value> {
         },
         codex_account: None,
         codex_prompt: String::new(),
+        node_id: "local".into(),
     })?;
     let ws = store.workspace_path(&inst.workspace_id);
     for (p, content) in &case.workspace {

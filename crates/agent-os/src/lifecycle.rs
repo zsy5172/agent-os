@@ -253,7 +253,6 @@ impl Lifecycle {
         if n > 0 {
             tracing::warn!("{n} 个操作因服务重启中断");
         }
-        let current_boot = crate::supervisor::host_boot_id();
         for inst in self.store.list_instances(false)? {
             if self.sup.is_alive(&inst.id) {
                 continue;
@@ -271,6 +270,11 @@ impl Lifecycle {
                         }
                         // 驱动已把实例标为暂停，连接任务继续重试握手。
                         Err(DriverError::Paused(_)) => continue,
+                        // 所属节点不可用：查不到沙箱，保留实例当前状态，等节点回来（18）。
+                        Err(e) if e.is_node_offline() => {
+                            tracing::warn!(instance = %inst.id, "启动核对跳过：{e}");
+                            continue;
+                        }
                         Err(e) => {
                             self.store
                                 .set_state(&inst.id, "error", Some(&e.to_string()))?;
@@ -281,7 +285,9 @@ impl Lifecycle {
                 }
                 self.store.settle_jobs(&inst.id)?;
                 let reason = match (self.sup.tracks_boot_id(), self.store.boot_id(&inst.id)?) {
-                    (true, Some(old)) if Some(&old) == current_boot.as_ref() => "init_crash",
+                    (true, Some(old)) if Some(&old) == self.sup.boot_id(&inst.id).as_ref() => {
+                        "init_crash"
+                    }
                     _ => "host_reboot",
                 };
                 if let Err(e) = self.boot(&inst, reason, false).await {

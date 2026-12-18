@@ -46,6 +46,15 @@ pub fn merge_runtime(
     base: RuntimeSettings,
     input: RuntimeInput,
 ) -> Result<RuntimeSettings, ApiError> {
+    merge_runtime_on(&cfg.runtime.base_systems, base, input)
+}
+
+/// 同 [`merge_runtime`]，基础系统须在给定节点公布的列表中（18）。
+pub fn merge_runtime_on(
+    base_systems: &[String],
+    base: RuntimeSettings,
+    input: RuntimeInput,
+) -> Result<RuntimeSettings, ApiError> {
     let r = RuntimeSettings {
         base_system: input.base_system.unwrap_or(base.base_system),
         cpu: input.cpu.unwrap_or(base.cpu),
@@ -53,10 +62,10 @@ pub fn merge_runtime(
         pids: input.pids.unwrap_or(base.pids),
         network: input.network.unwrap_or(base.network),
     };
-    if !cfg.runtime.base_systems.contains(&r.base_system) {
+    if !base_systems.contains(&r.base_system) {
         return Err(invalid(
             "runtime.base_system",
-            "基础系统版本不在配置的列表中",
+            "基础系统版本不在所属节点的列表中",
         ));
     }
     if !(r.cpu > 0.0 && r.cpu <= 256.0) || !r.cpu.is_finite() {

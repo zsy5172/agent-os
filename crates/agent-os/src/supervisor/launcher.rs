@@ -19,6 +19,15 @@ pub enum SandboxState {
     Running,
     Stopped,
     Missing,
+    /// 所属节点当前不可用，查不到真实状态（18）。不等于已停止。
+    Unknown,
+}
+
+impl SandboxState {
+    /// 确定已经不在运行。`Unknown` 不算。
+    pub fn is_gone(self) -> bool {
+        matches!(self, SandboxState::Stopped | SandboxState::Missing)
+    }
 }
 
 /// 一条 bridge：宿主写入 `stdin`，从 `stdout` 读取。
@@ -88,6 +97,16 @@ pub trait Launcher: Send + Sync {
     fn name(&self) -> &'static str;
     /// 宿主检查失败的说明。`Some` 时驱动不可用。
     fn problem(&self) -> Option<String>;
+    /// 某个实例所在节点的问题。默认与 `problem` 相同（18）。
+    fn problem_for(&self, instance: &str) -> Option<String> {
+        let _ = instance;
+        self.problem()
+    }
+    /// 实例所在节点的主机启动标识，用来区分沙箱崩溃和主机重启（18）。
+    fn boot_id(&self, instance: &str) -> Option<String> {
+        let _ = instance;
+        super::host_boot_id()
+    }
     /// 准备目录、网络与 bundle 并启动沙箱，返回后仍需等待 daemon 握手。
     async fn launch(&self, req: &StartRequest) -> Result<Launched, DriverError>;
     /// 打开一条到 daemon 的 bridge。

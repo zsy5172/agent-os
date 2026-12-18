@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest'
+import { reactive } from 'vue'
 import { mount } from '@vue/test-utils'
 import InstanceForm from '@/components/InstanceForm.vue'
 import { emptyForm } from '@/lib/instanceForm'
-import type { Meta } from '@/api/types'
+import type { Meta, NodeSummary } from '@/api/types'
 
 const meta = {
   backends: ['native', 'codex'],
@@ -49,5 +50,45 @@ describe('InstanceForm 浏览器校验', () => {
   it('超出后端范围的值被拦下', () => {
     expect(formValid({ memory_mb: 32 })).toBe(false)
     expect(formValid({ pids: 8 })).toBe(false)
+  })
+})
+
+const node = (id: string, available: boolean, base_systems: string[]): NodeSummary => ({
+  id,
+  name: id === 'local' ? '本机' : id,
+  kind: id === 'local' ? 'local' : 'remote',
+  status: 'active',
+  available,
+  problem: available ? null : 'node_offline：未连接',
+  arch: 'x86_64',
+  version: '0',
+  base_systems,
+  instances: 0,
+  last_seen_at: null,
+  created_at: '2026-12-18T00:00:00Z',
+  revoked_at: null,
+})
+
+describe('InstanceForm 所属节点', () => {
+  it('新建时只列可用节点，换节点后基础系统跟着换', async () => {
+    const form = reactive({ ...emptyForm(meta), name: 'x' })
+    const nodes = [node('local', true, ['debian-13']), node('n1', true, ['ubuntu-24.04']), node('n2', false, [])]
+    const w = mount(InstanceForm, { props: { meta, accounts: [], nodes, modelValue: form } })
+    const sel = w.get('#f-node')
+    expect(sel.findAll('option').map((o) => o.attributes('value'))).toEqual(['local', 'n1'])
+    await sel.setValue('n1')
+    expect(form.node_id).toBe('n1')
+    expect(form.runtime.base_system).toBe('ubuntu-24.04')
+    w.unmount()
+  })
+
+  it('设置页只显示所属节点，不能修改', () => {
+    const form = { ...emptyForm(meta), name: 'x', node_id: 'n1' }
+    const w = mount(InstanceForm, {
+      props: { meta, accounts: [], nodes: [node('n1', true, ['debian-13'])], editing: true, modelValue: form },
+    })
+    expect(w.get('#f-node').element.tagName).toBe('INPUT')
+    expect(w.get('#f-node').attributes('disabled')).toBeDefined()
+    w.unmount()
   })
 })

@@ -13,6 +13,7 @@ use crate::store::{Inbound, RuntimeSettings};
 pub mod conn;
 pub mod launcher;
 pub mod network;
+pub mod nodes;
 pub mod oci;
 pub mod rootfs;
 pub mod runsc;
@@ -109,6 +110,13 @@ pub enum DriverError {
     Paused(String),
 }
 
+impl DriverError {
+    /// 实例所属节点当前不可用（18）。消息以 `node_offline` 开头。
+    pub fn is_node_offline(&self) -> bool {
+        matches!(self, DriverError::Unavailable(m) if m.starts_with("node_offline"))
+    }
+}
+
 #[async_trait]
 pub trait Supervisor: Send + Sync {
     fn name(&self) -> &'static str;
@@ -169,5 +177,10 @@ pub trait Supervisor: Send + Sync {
     /// 是否记录宿主 boot id，用来区分 `host_reboot` 与 `init_crash`（14）。
     fn tracks_boot_id(&self) -> bool {
         false
+    }
+    /// 实例所在节点当前的启动标识（18）。只在 `tracks_boot_id` 时有意义。
+    fn boot_id(&self, instance: &str) -> Option<String> {
+        let _ = instance;
+        host_boot_id()
     }
 }

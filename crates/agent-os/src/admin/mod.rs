@@ -23,6 +23,7 @@ mod codex;
 mod guard;
 mod instances;
 mod memory_api;
+mod nodes;
 pub(crate) mod timeline;
 pub(crate) mod validate;
 
@@ -145,6 +146,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/codex/accounts/{id}/login", post(codex::login))
         .route("/codex/accounts/{id}/logout", post(codex::logout))
+        .route("/nodes", get(nodes::list))
+        .route("/nodes/{id}", get(nodes::get))
         .route("/instances/{id}/backend", get(codex::backend))
         .route(
             "/instances/{id}/backend/sessions/{sid}/events",

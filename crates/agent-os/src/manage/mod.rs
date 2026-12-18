@@ -18,6 +18,7 @@ pub mod codex;
 pub mod events;
 pub mod instances;
 pub mod memory;
+pub mod nodes;
 pub mod peers;
 mod records;
 
@@ -32,6 +33,8 @@ pub struct Control {
         Arc<crate::backend::codex::Hub>,
         Arc<crate::runtime::backend_cli::Subs>,
     )>,
+    /// 节点路由（18）。模拟驱动不设置。
+    nodes: OnceLock<Arc<crate::supervisor::nodes::NodeRouter>>,
 }
 
 impl Control {
@@ -42,6 +45,7 @@ impl Control {
             config: RwLock::new(Arc::new(config)),
             mem_locks: crate::memory::Locks::default(),
             codex: OnceLock::new(),
+            nodes: OnceLock::new(),
         })
     }
 

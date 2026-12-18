@@ -351,6 +351,27 @@ ALTER TABLE outbox ADD COLUMN request_id INTEGER;
 CREATE UNIQUE INDEX outbox_auto_reply ON outbox(instance_id, reply_to, request_id, kind)
   WHERE request_id IS NOT NULL;
 "#,
+    // 6：执行节点与实例归属（docs/implementation/nodes.md 的“数据表”）。
+    r#"
+CREATE TABLE nodes (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  status TEXT NOT NULL,
+  public_key TEXT UNIQUE,
+  arch TEXT,
+  version TEXT,
+  report TEXT NOT NULL DEFAULT '{}',
+  last_seen_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  revoked_at TEXT
+);
+INSERT INTO nodes (id, name, kind, status, created_at, updated_at)
+  VALUES ('local', '本机', 'local', 'active',
+    strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+ALTER TABLE instances ADD COLUMN node_id TEXT NOT NULL DEFAULT 'local' REFERENCES nodes(id);
+"#,
 ];
 
 pub const POSTGRES: &[&str] = &[
@@ -673,5 +694,28 @@ CREATE TABLE backend_events (
 ALTER TABLE outbox ADD COLUMN request_id BIGINT;
 CREATE UNIQUE INDEX outbox_auto_reply ON outbox(instance_id, reply_to, request_id, kind)
   WHERE request_id IS NOT NULL;
+"#,
+    // 6：执行节点与实例归属。
+    r#"
+CREATE TABLE nodes (
+  id TEXT COLLATE "C" PRIMARY KEY,
+  name TEXT COLLATE "C" NOT NULL,
+  kind TEXT COLLATE "C" NOT NULL,
+  status TEXT COLLATE "C" NOT NULL,
+  public_key TEXT COLLATE "C" UNIQUE,
+  arch TEXT COLLATE "C",
+  version TEXT COLLATE "C",
+  report TEXT COLLATE "C" NOT NULL DEFAULT '{}',
+  last_seen_at TEXT COLLATE "C",
+  created_at TEXT COLLATE "C" NOT NULL,
+  updated_at TEXT COLLATE "C" NOT NULL,
+  revoked_at TEXT COLLATE "C"
+);
+INSERT INTO nodes (id, name, kind, status, created_at, updated_at)
+  VALUES ('local', '本机', 'local', 'active',
+    to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+    to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'));
+ALTER TABLE instances ADD COLUMN node_id TEXT COLLATE "C" NOT NULL DEFAULT 'local'
+  REFERENCES nodes(id);
 "#,
 ];

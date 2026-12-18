@@ -14,7 +14,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::protocol::{Frame, JobInfo, Msg, VERSION_MAX, VERSION_MIN, read_frame, write_frame};
 use crate::store::{Store, StoreError};
 
-use super::launcher::{Launcher, SandboxState};
+use super::launcher::Launcher;
 use super::{CallReply, DriverError, HostApi, SupEvent};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -274,7 +274,7 @@ pub async fn run(
         if link.stopping.load(Ordering::SeqCst) {
             break;
         }
-        if launcher.state(&link.runsc_id).await != SandboxState::Running {
+        if launcher.state(&link.runsc_id).await.is_gone() {
             tracing::warn!(instance = %link.instance, epoch = link.epoch, "沙箱已停止");
             link.mark_dead();
             let _ = events.send(SupEvent::Exited {

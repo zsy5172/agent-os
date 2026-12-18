@@ -23,6 +23,7 @@ use crate::runtime::host_api::Api;
 use crate::runtime::{Manager, Settings};
 use crate::store::Store;
 use crate::supervisor::launcher::Launcher;
+use crate::supervisor::nodes::NodeRouter;
 use crate::supervisor::runsc::RunscLauncher;
 use crate::supervisor::{SandboxSupervisor, SimSupervisor, Supervisor};
 use crate::tls::{self, SelfSigned};
@@ -69,21 +70,34 @@ pub struct Runtime {
 
 /// 打开数据库并建立驱动与生命周期。须在 Tokio 运行时内调用。
 pub fn open_runtime(cfg: &Config) -> Result<Runtime> {
-    let launcher: Option<Arc<dyn Launcher>> = match cfg.runtime.driver {
-        Driver::Runsc => Some(Arc::new(RunscLauncher::new(&cfg.runtime))),
-        Driver::Sim => None,
+    let sandbox = match cfg.runtime.driver {
+        // 本机执行关闭时不检查也不创建 runsc 启动器（18）。
+        Driver::Runsc => Sandbox::Real(
+            cfg.nodes
+                .local
+                .then(|| Arc::new(RunscLauncher::new(&cfg.runtime)) as Arc<dyn Launcher>),
+        ),
+        Driver::Sim => Sandbox::Sim,
     };
-    open_runtime_with(cfg, launcher)
+    open_runtime_inner(cfg, sandbox, default_spawner(cfg))
+}
+
+/// 沙箱驱动的选择。`Real` 带本机启动器，本机执行关闭时为空（18）。
+enum Sandbox {
+    Sim,
+    Real(Option<Arc<dyn Launcher>>),
+}
+
+fn default_spawner(cfg: &Config) -> Option<Arc<dyn Spawner>> {
+    cfg.codex
+        .clone()
+        .map(|c| Arc::new(ProcessSpawner::new(c)) as Arc<dyn Spawner>)
 }
 
 /// 同 [`open_runtime`]，沙箱驱动使用给定的启动器（测试用进程启动器）。
 /// `None` 表示模拟驱动。
 pub fn open_runtime_with(cfg: &Config, launcher: Option<Arc<dyn Launcher>>) -> Result<Runtime> {
-    let spawner = cfg
-        .codex
-        .clone()
-        .map(|c| Arc::new(ProcessSpawner::new(c)) as Arc<dyn Spawner>);
-    open_runtime_codex(cfg, launcher, spawner)
+    open_runtime_codex(cfg, launcher, default_spawner(cfg))
 }
 
 /// 同 [`open_runtime_with`]，Codex 账号进程用给定的启动方式（测试用模拟 app-server）。
@@ -91,6 +105,18 @@ pub fn open_runtime_with(cfg: &Config, launcher: Option<Arc<dyn Launcher>>) -> R
 pub fn open_runtime_codex(
     cfg: &Config,
     launcher: Option<Arc<dyn Launcher>>,
+    spawner: Option<Arc<dyn Spawner>>,
+) -> Result<Runtime> {
+    let sandbox = match launcher {
+        Some(l) => Sandbox::Real(Some(l)),
+        None => Sandbox::Sim,
+    };
+    open_runtime_inner(cfg, sandbox, spawner)
+}
+
+fn open_runtime_inner(
+    cfg: &Config,
+    sandbox: Sandbox,
     spawner: Option<Arc<dyn Spawner>>,
 ) -> Result<Runtime> {
     let data = &cfg.runtime.data_dir;
@@ -104,15 +130,31 @@ pub fn open_runtime_codex(
     let store = Arc::new(Store::new(conn, data));
     let api = Api::new(store.clone());
     let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (sup, sim): (Arc<dyn Supervisor>, _) = match launcher {
-        Some(l) => {
-            if let Some(p) = l.problem() {
-                tracing::error!("沙箱驱动不可用：{p}。实例无法启动");
-            }
-            let s = SandboxSupervisor::new(store.clone(), l, api.clone(), events_tx);
+    let mut router = None;
+    let (sup, sim): (Arc<dyn Supervisor>, _) = match sandbox {
+        Sandbox::Real(l) => {
+            // 本机执行关闭时不用本机启动器，本机实例报告 node_offline（18）。
+            let local = match l.filter(|_| cfg.nodes.local) {
+                Some(l) => {
+                    if let Some(p) = l.problem() {
+                        tracing::error!("沙箱驱动不可用：{p}。本机实例无法启动");
+                    }
+                    Some(l)
+                }
+                None => {
+                    tracing::info!("本机执行已关闭（[nodes] local = false）");
+                    None
+                }
+            };
+            let r = NodeRouter::new(store.clone(), local);
+            router = Some(r.clone());
+            let s = SandboxSupervisor::new(store.clone(), r, api.clone(), events_tx);
             (s as Arc<dyn Supervisor>, None)
         }
-        None => {
+        Sandbox::Sim => {
+            if !cfg.nodes.local {
+                bail!("模拟驱动只模拟本机节点，不能和 [nodes] local = false 同时使用");
+            }
             let s = Arc::new(SimSupervisor::new(&store, cfg.runtime.sim_echo));
             (s.clone() as Arc<dyn Supervisor>, Some(s))
         }
@@ -124,6 +166,9 @@ pub fn open_runtime_codex(
     );
     api.set_lifecycle(&life);
     let ctl = Control::new(store.clone(), life.clone(), cfg.clone());
+    if let Some(r) = router {
+        ctl.set_nodes(r);
+    }
     api.set_control(&ctl);
     life.listen(events_rx);
     let manager = Manager::new(

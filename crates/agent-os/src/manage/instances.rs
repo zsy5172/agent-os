@@ -34,6 +34,9 @@ pub struct CreateReq {
     pub codex_prompt: Option<String>,
     /// 创建后立即启用。
     pub start: Option<bool>,
+    /// 所属执行节点（18），默认 `local`。创建后不能修改。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -161,6 +164,7 @@ impl Control {
             "enabled": i.enabled,
             "archived": i.archived,
             "epoch": i.epoch,
+            "node_id": i.node_id,
             "last_activity_at": i.last_activity_at,
             "last_error": i.last_error,
             "operation": op,
@@ -262,6 +266,7 @@ impl Control {
             }
         }
         let name = validate::name(&req.name)?;
+        let (node_id, node_images) = self.create_node(req.node_id.as_deref())?;
         let description = validate::description(req.description.as_deref().unwrap_or(""))?;
         let backend = validate::backend(req.backend.as_deref().unwrap_or("native"))?;
         let codex_account = req.codex_account.clone().filter(|a| !a.is_empty());
@@ -301,9 +306,15 @@ impl Control {
         let prompt_text = req.prompt.clone().unwrap_or_else(prompt::default_prompt);
         validate::prompt(&prompt_text)?;
         let routes = validate::routes(&req.routes.clone().unwrap_or_default())?;
-        let runtime = validate::merge_runtime(
-            &cfg,
-            validate::default_runtime(&cfg),
+        let mut base = validate::default_runtime(&cfg);
+        if !node_images.contains(&base.base_system)
+            && let Some(first) = node_images.first()
+        {
+            base.base_system = first.clone();
+        }
+        let runtime = validate::merge_runtime_on(
+            &node_images,
+            base,
             req.runtime.clone().unwrap_or_default(),
         )?;
         let new = NewInstance {
@@ -318,6 +329,7 @@ impl Control {
             description,
             codex_account,
             codex_prompt,
+            node_id,
         };
         let params = json!({"kind": "create"});
         let record = |tx: &crate::db::Conn, id: &str| -> store::Result<()> {

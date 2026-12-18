@@ -100,6 +100,7 @@ async function resume(p: { id: number; a: string; b: string }) {
               <span v-if="needsAttention(i.state)" class="attn" title="需要处理">▲</span>
               {{ i.name }}
               <span v-if="i.can_manage" class="tag blue" title="管理 Agent">管理</span>
+              <span v-if="i.node_id !== 'local'" class="tag" :title="`所属节点 ${i.node_id}`">{{ i.node_id }}</span>
             </span>
             <StateBadge :state="i.state" short />
           </RouterLink>

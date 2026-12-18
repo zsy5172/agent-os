@@ -5,12 +5,17 @@ const base: InstanceFormState = {
   name: '日报', description: '', routes: 'mail', backend: 'native', model_connection: 'example', model: 'm1',
   codex_account: '', prompt: 'p', codex_prompt: '', auto_memory: true,
   runtime: { base_system: 'debian-13', cpu: 2, memory_mb: 4096, pids: 4096, network: 'lan' },
+  node_id: 'local',
 }
 const clone = (f: InstanceFormState): InstanceFormState => ({ ...f, runtime: { ...f.runtime } })
 
 describe('instanceForm', () => {
   it('拆分消息入口', () => {
     expect(parseRoutes(' a, b，c\nd ')).toEqual(['a', 'b', 'c', 'd'])
+  })
+  it('修改请求不带所属节点', () => {
+    const f = { ...clone(base), node_id: 'n1' }
+    expect(patchInput(base, f)).toEqual({})
   })
   it('PATCH 只带改过的字段', () => {
     const f = clone(base)

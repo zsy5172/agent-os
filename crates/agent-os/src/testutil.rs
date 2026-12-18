@@ -70,6 +70,7 @@ pub fn fixture() -> Fixture {
             },
             codex_account: None,
             codex_prompt: String::new(),
+            node_id: "local".into(),
         })
         .unwrap();
     let (epoch, runsc_id) = store.begin_boot(&inst.id).unwrap();
@@ -142,6 +143,7 @@ impl Fixture {
                 },
                 codex_account: None,
                 codex_prompt: String::new(),
+                node_id: "local".into(),
             })
             .unwrap();
         self.store.set_manager(&inst.id, true).unwrap();

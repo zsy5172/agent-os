@@ -87,6 +87,8 @@ export interface InstanceSummary {
   last_error: string | null
   operation: Operation | null
   pending_runtime: boolean
+  /** 所属执行节点（18），创建后不变。 */
+  node_id: string
 }
 
 export interface PeerPause {
@@ -160,6 +162,25 @@ export interface InstanceInput {
   codex_account?: string
   codex_prompt?: string
   start?: boolean
+  /** 只用于新建。 */
+  node_id?: string
+}
+
+/** 执行节点（18）。 */
+export interface NodeSummary {
+  id: string
+  name: string
+  kind: 'local' | 'remote'
+  status: 'active' | 'revoked'
+  available: boolean
+  problem: string | null
+  arch: string | null
+  version: string | null
+  base_systems: string[]
+  instances: number
+  last_seen_at: string | null
+  created_at: string
+  revoked_at: string | null
 }
 
 export interface ConfigRevision {

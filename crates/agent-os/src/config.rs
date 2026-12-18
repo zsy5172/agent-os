@@ -22,6 +22,8 @@ pub struct Config {
     pub database: DatabaseConfig,
     pub messages: MessagesConfig,
     pub manager: ManagerConfig,
+    /// `[nodes]`：执行节点（18）。
+    pub nodes: NodesConfig,
     /// `[codex]`：没有这一节时 Codex 后端不可用（13）。
     pub codex: Option<CodexConfig>,
 }
@@ -157,6 +159,25 @@ impl Default for ManagerConfig {
 
 fn default_max_instances() -> u64 {
     20
+}
+
+/// `[nodes]`：执行节点（18）。节名为自定，见 docs/implementation/nodes.md 的“配置”。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodesConfig {
+    /// 是否在本机运行实例（保留节点 `local`）。关闭后 Main 不需要 runsc 和 CNI。
+    #[serde(default = "default_true")]
+    pub local: bool,
+}
+
+impl Default for NodesConfig {
+    fn default() -> Self {
+        Self { local: true }
+    }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// `[database]`。不写时使用数据目录中的 SQLite。
@@ -784,6 +805,8 @@ struct RawFile {
     #[serde(default)]
     manager: ManagerConfig,
     #[serde(default)]
+    nodes: NodesConfig,
+    #[serde(default)]
     codex: Option<CodexConfig>,
 }
 
@@ -837,6 +860,7 @@ impl Config {
             database: raw.database,
             messages: raw.messages,
             manager: raw.manager,
+            nodes: raw.nodes,
             codex: raw.codex,
         })
     }

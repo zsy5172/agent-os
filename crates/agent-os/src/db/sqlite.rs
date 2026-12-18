@@ -84,17 +84,33 @@ impl Sqlite {
             .pragma_query_value(None, "user_version", |r| r.get(0))?)
     }
 
+    /// 迁移期间关闭外键检查（SQLite 不允许在开启时加带非空默认值的外键列），提交前
+    /// 用 `foreign_key_check` 核对全部外键，之后重新开启。
     pub fn apply_migration(&self, sql: &str, version: i64) -> anyhow::Result<()> {
+        self.conn.pragma_update(None, "foreign_keys", "OFF")?;
         self.conn.execute_batch("BEGIN")?;
         let res = self
             .conn
             .execute_batch(sql)
             .and_then(|_| self.conn.pragma_update(None, "user_version", version))
+            .and_then(|_| {
+                let mut st = self.conn.prepare("PRAGMA foreign_key_check")?;
+                let bad = st.query([])?.next()?.is_some();
+                if bad {
+                    return Err(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT),
+                        Some("迁移后外键不一致".into()),
+                    ));
+                }
+                Ok(())
+            })
             .and_then(|_| self.conn.execute_batch("COMMIT"));
         if let Err(e) = res {
             let _ = self.conn.execute_batch("ROLLBACK");
+            let _ = self.conn.pragma_update(None, "foreign_keys", "ON");
             return Err(e).with_context(|| format!("数据库迁移到版本 {version} 失败"));
         }
+        self.conn.pragma_update(None, "foreign_keys", "ON")?;
         Ok(())
     }
 }

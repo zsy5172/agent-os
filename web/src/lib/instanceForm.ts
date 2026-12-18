@@ -15,6 +15,8 @@ export interface InstanceFormState {
   codex_prompt: string
   auto_memory: boolean
   runtime: RuntimeSettings
+  /** 所属节点（18）。只在新建时可选，不参与修改和冲突比较。 */
+  node_id: string
 }
 
 export const ROUTE_NAME = /^[a-z0-9][a-z0-9._:-]{0,63}$/
@@ -40,6 +42,7 @@ export function emptyForm(meta: Meta): InstanceFormState {
     codex_prompt: '',
     auto_memory: true,
     runtime: { ...meta.default_runtime },
+    node_id: 'local',
   }
 }
 
@@ -56,6 +59,7 @@ export function formFromDetail(d: InstanceDetail): InstanceFormState {
     codex_prompt: d.codex_prompt,
     auto_memory: d.auto_memory,
     runtime: { ...d.runtime_pending },
+    node_id: d.node_id,
   }
 }
 
@@ -72,6 +76,7 @@ export function createInput(f: InstanceFormState, start: boolean): InstanceInput
     routes: parseRoutes(f.routes),
     runtime: { ...f.runtime },
     start,
+    node_id: f.node_id,
   }
   if (f.backend === 'codex') {
     body.codex_account = f.codex_account

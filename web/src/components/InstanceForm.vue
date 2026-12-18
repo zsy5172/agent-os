@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // 新建与设置共用的实例表单（16）。可选值来自 /api/meta，不显示也不接受密钥。
 import { computed } from 'vue'
-import type { CodexAccount, Meta } from '@/api/types'
+import type { CodexAccount, Meta, NodeSummary } from '@/api/types'
 import CodeEditor from '@/components/CodeEditor.vue'
 import { utf8Length } from '@/lib/format'
 import { ROUTE_NAME, parseRoutes, type InstanceFormState } from '@/lib/instanceForm'
@@ -14,6 +14,8 @@ const props = defineProps<{
   /** 设置页显示“重建后生效”与待应用差异。 */
   editing?: boolean
   pendingRuntime?: boolean
+  /** 新建时可选的执行节点（18）。为空时只有本机。 */
+  nodes?: NodeSummary[]
 }>()
 const form = defineModel<InstanceFormState>({ required: true })
 
@@ -29,6 +31,17 @@ const routeError = computed(() => {
   if (new Set(list).size !== list.length) return '入口重复。'
   return null
 })
+
+/** 新建时列出可用节点；设置页只显示所属节点。 */
+const nodeChoices = computed(() => (props.nodes ?? []).filter((n) => n.available))
+const node = computed(() => props.nodes?.find((n) => n.id === form.value.node_id))
+/** 所选节点公布的基础系统；没有节点信息时用配置里的列表。 */
+const baseSystems = computed(() => node.value?.base_systems ?? props.meta.base_systems)
+
+function onNode() {
+  const list = baseSystems.value
+  if (list.length && !list.includes(form.value.runtime.base_system)) form.value.runtime.base_system = list[0]!
+}
 
 const limits = computed(() => props.meta.limits)
 const promptBytes = computed(() => utf8Length(form.value.prompt))
@@ -196,9 +209,21 @@ defineExpose({ valid })
       <p v-if="editing && pendingRuntime" class="hint">有待应用的修改，下次重建系统时生效。</p>
       <div class="grid">
         <div class="field">
+          <label for="f-node">所属节点</label>
+          <select v-if="!editing" id="f-node" v-model="form.node_id" @change="onNode">
+            <option v-for="n in nodeChoices" :key="n.id" :value="n.id">{{ n.name }}（{{ n.id }}）</option>
+            <option v-if="!nodeChoices.some((n) => n.id === form.node_id)" :value="form.node_id">
+              {{ form.node_id }}
+            </option>
+          </select>
+          <input v-else id="f-node" :value="node ? `${node.name}（${node.id}）` : form.node_id" type="text" disabled />
+          <span class="hint">{{ editing ? '所属节点创建后不能修改。' : '实例的系统和工作区都在所选节点上。' }}</span>
+          <span v-if="err('node_id')" class="error">{{ err('node_id') }}</span>
+        </div>
+        <div class="field">
           <label for="f-base">基础系统</label>
           <select id="f-base" v-model="form.runtime.base_system">
-            <option v-for="b in meta.base_systems" :key="b" :value="b">{{ b }}</option>
+            <option v-for="b in baseSystems" :key="b" :value="b">{{ b }}</option>
           </select>
           <span v-if="err('runtime.base_system')" class="error">{{ err('runtime.base_system') }}</span>
         </div>

@@ -111,6 +111,8 @@ pub struct Instance {
     pub codex_prompt: String,
     /// 当前 L3 主会话（13）。
     pub main_session: Option<i64>,
+    /// 所属执行节点（18），创建后不变。
+    pub node_id: String,
 }
 
 impl Instance {
@@ -122,6 +124,46 @@ impl Instance {
     pub fn is_up(&self) -> bool {
         self.is_running() || self.state == "paused"
     }
+}
+
+/// `nodes` 表的一行（18）。
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeRow {
+    pub id: String,
+    pub name: String,
+    /// `local` 或 `remote`。
+    pub kind: String,
+    /// `active` 或 `revoked`。
+    pub status: String,
+    pub public_key: Option<String>,
+    pub arch: Option<String>,
+    pub version: Option<String>,
+    pub report: Value,
+    pub last_seen_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub revoked_at: Option<String>,
+}
+
+const NODE_COLS: &str = "SELECT id, name, kind, status, public_key, arch, version, report,
+    last_seen_at, created_at, updated_at, revoked_at FROM nodes";
+
+fn node_row(r: &db::Row) -> db::Result<NodeRow> {
+    let report: String = r.get(7)?;
+    Ok(NodeRow {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        kind: r.get(2)?,
+        status: r.get(3)?,
+        public_key: r.get(4)?,
+        arch: r.get(5)?,
+        version: r.get(6)?,
+        report: serde_json::from_str(&report).unwrap_or(Value::Null),
+        last_seen_at: r.get(8)?,
+        created_at: r.get(9)?,
+        updated_at: r.get(10)?,
+        revoked_at: r.get(11)?,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -137,6 +179,8 @@ pub struct NewInstance {
     pub description: String,
     pub codex_account: Option<String>,
     pub codex_prompt: String,
+    /// 所属执行节点（18）。
+    pub node_id: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -298,9 +342,9 @@ impl Store {
             tx.execute(
                 "INSERT INTO instances (id, state, workspace_id, prompt, config_rev, name, backend,
                    model_connection, model, auto_memory, runtime_applied, runtime_pending,
-                   created_at, updated_at, description, codex_account, codex_prompt)
+                   created_at, updated_at, description, codex_account, codex_prompt, node_id)
                  VALUES (?1, 'stopped', ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10, ?10, ?11,
-                   ?12, ?13)",
+                   ?12, ?13, ?14)",
                 params![
                     id,
                     workspace_id,
@@ -314,7 +358,8 @@ impl Store {
                     ts,
                     new.description,
                     new.codex_account,
-                    new.codex_prompt
+                    new.codex_prompt,
+                    new.node_id
                 ],
             )?;
             insert_config_rev(&tx, &id, 1)?;
@@ -719,6 +764,48 @@ impl Store {
                 row_to_timeline,
             )
             .optional()?)
+    }
+
+    // ---- 执行节点（18）----
+
+    pub fn list_nodes(&self) -> Result<Vec<NodeRow>> {
+        let conn = self.conn();
+        let rows = conn
+            .prepare(&format!(
+                "{NODE_COLS} ORDER BY kind = 'remote', created_at, id"
+            ))?
+            .query_map((), node_row)?
+            .collect::<db::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_node(&self, id: &str) -> Result<NodeRow> {
+        let conn = self.conn();
+        conn.query_row(&format!("{NODE_COLS} WHERE id=?1"), [id], node_row)
+            .optional()?
+            .ok_or(StoreError::NotFound)
+    }
+
+    /// 实例所属节点。归属创建后不变，调用方可以缓存。
+    pub fn instance_node(&self, instance: &str) -> Result<String> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT node_id FROM instances WHERE id=?1",
+            [instance],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(StoreError::NotFound)
+    }
+
+    /// 每个节点的实例：`(节点 ID, 实例 ID, 名称, 是否归档)`。
+    pub fn node_instances(&self) -> Result<Vec<(String, String, String, bool)>> {
+        let conn = self.conn();
+        let rows = conn
+            .prepare("SELECT node_id, id, name, archived FROM instances ORDER BY created_at, id")?
+            .query_map((), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<db::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     // ---- 消息 ----
@@ -1697,7 +1784,7 @@ fn load_instance(conn: &Conn, id: &str) -> Result<Option<Instance>> {
                config_rev, prompt, backend, model_connection, model, auto_memory,
                runtime_applied, runtime_pending, last_error, created_at, updated_at, started_at,
                last_activity_at, archived_at, can_manage, description, codex_account,
-               codex_prompt, main_session
+               codex_prompt, main_session, node_id
              FROM instances WHERE id=?1",
             [id],
             |r| {
@@ -1732,6 +1819,7 @@ fn load_instance(conn: &Conn, id: &str) -> Result<Option<Instance>> {
                         codex_account: r.get(25)?,
                         codex_prompt: r.get(26)?,
                         main_session: r.get(27)?,
+                        node_id: r.get(28)?,
                     },
                     r.get::<String>(15)?,
                     r.get::<String>(16)?,

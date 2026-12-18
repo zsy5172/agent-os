@@ -133,6 +133,7 @@ const FIELD: Record<string, string> = {
         <dt>模型</dt><dd>{{ d.model_connection }} / {{ d.model }}</dd>
         <dt v-if="d.codex_account">Codex 账号</dt><dd v-if="d.codex_account">{{ d.codex_account }}</dd>
         <dt>消息入口</dt><dd>console<template v-for="r in d.routes" :key="r">、{{ r }}</template></dd>
+        <dt>所属节点</dt><dd class="mono">{{ d.node_id }}</dd>
         <dt>基础系统</dt><dd>{{ d.runtime.base_system }} · 网络 {{ d.runtime.network }}</dd>
         <dt>配置修订</dt><dd>{{ d.config_rev }}</dd>
         <dt>创建时间</dt><dd>{{ dateTime(d.created_at) }}</dd>

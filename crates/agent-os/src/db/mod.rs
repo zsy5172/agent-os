@@ -485,6 +485,8 @@ pub(crate) fn migrate_all(conn: &Conn) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod v4_tests;
+#[cfg(test)]
+mod v6_tests;
 
 pub fn open_in_memory() -> anyhow::Result<Conn> {
     let conn = Conn {

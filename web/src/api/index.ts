@@ -5,6 +5,7 @@ import type {
   AuditEntry,
   BackendView,
   CodexAccount,
+  NodeSummary,
   CodexLogin,
   ConfigRevision,
   InstanceDetail,
@@ -102,6 +103,7 @@ export const api = {
   tidy: (id: string) => request<unknown>(`${inst(id)}/memory/tidy`, { method: 'POST' }),
 
   accounts: () => request<{ items: CodexAccount[] }>('/api/codex/accounts'),
+  nodes: () => request<{ items: NodeSummary[] }>('/api/nodes'),
   createAccount: (body: { id: string; name?: string; method: string; api_key_connection?: string }) =>
     request<CodexAccount>('/api/codex/accounts', { method: 'POST', body }),
   deleteAccount: (id: string) =>
