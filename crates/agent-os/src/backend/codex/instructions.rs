@@ -10,12 +10,14 @@ use crate::store::Instance;
 pub const MAIN_NOTE: &str = "这是一台 Linux 电脑，你是 root。工作目录是 /workspace，重建系统会还原 /workspace 以外的系统目录，对话保留。
 来信标明发送方、来源和消息 ID。回合中标有自动回复目标时，最终回答会发给该目标。
 没有自动回复目标时，最终回答仅留在记录里。需要单独回复或提问时，使用 agent reply 或 agent ask。
+执行环境断开导致命令失败或结果不明时，先查看命令是否已经生效，不要直接重跑。
 运行 agent help 查看本机命令。
 ";
 
 /// 子会话的环境说明（自定）。
 pub const SUB_NOTE: &str = "这是一台 Linux 电脑，你是 root。工作目录是 /workspace。
 你是这台电脑上的主 Agent 分派的子会话。完成交给你的任务，最终回答会交回主 Agent，不会发给其他人。
+执行环境断开导致命令失败或结果不明时，先查看命令是否已经生效，不要直接重跑。
 运行 agent help 查看本机命令。
 ";
 

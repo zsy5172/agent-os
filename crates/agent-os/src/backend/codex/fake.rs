@@ -101,6 +101,8 @@ struct State {
     out: Option<mpsc::UnboundedSender<String>>,
     /// 当前连接的读写任务，模拟进程退出时结束它们以断开连接。
     tasks: Vec<tokio::task::AbortHandle>,
+    /// `turn/interrupt` 只改回合状态、不发 `turn/completed`（模拟中断后通知送达前进程退出）。
+    mute_interrupt: bool,
 }
 
 /// 模拟 app-server 的共享状态：每次“启动进程”得到一条新连接，状态在重启之间保留
@@ -127,6 +129,7 @@ impl FakeCodex {
                 spawns: 0,
                 out: None,
                 tasks: Vec::new(),
+                mute_interrupt: false,
             }),
         })
     }
@@ -178,6 +181,10 @@ impl FakeCodex {
 
     pub fn fail_spawn(&self, why: Option<&str>) {
         self.st().fail_spawn = why.map(str::to_string);
+    }
+
+    pub fn mute_interrupt(&self, on: bool) {
+        self.st().mute_interrupt = on;
     }
 
     pub fn push_reply(&self, r: Reply) {
@@ -395,6 +402,7 @@ fn thread_method(
     notes: &mut Vec<Value>,
 ) -> Result<Value, String> {
     let tid = p["threadId"].as_str().unwrap_or("").to_string();
+    let mute = st.mute_interrupt;
     let Some(t) = st.threads.get_mut(&tid) else {
         return Err(format!("没有线程 {tid}"));
     };
@@ -467,6 +475,9 @@ fn thread_method(
                 return Err("回合 ID 不匹配".into());
             }
             t.turns[i].status = "interrupted".into();
+            if mute {
+                return Ok(json!({}));
+            }
             notes.push(json!({"method": "turn/completed",
                 "params": {"threadId": tid, "turn": t.turns[i].json(true)}}));
             Ok(json!({}))

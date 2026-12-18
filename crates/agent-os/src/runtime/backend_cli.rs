@@ -357,6 +357,7 @@ impl Subs {
             s.thread_id.as_deref(),
         ) {
             let conn = self.hub.conn(account).map_err(|e| (1, e))?;
+            self.store.mark_interrupt_sent(req.id).map_err(internal)?;
             conn.request(
                 "turn/interrupt",
                 json!({"threadId": thread, "turnId": turn}),
@@ -449,6 +450,7 @@ impl Subs {
             // 交接时随旧账号关闭：中断进行中的回合，未结算的请求结算为 `interrupted`。
             for r in self.store.open_backend_requests(sid).unwrap_or_default() {
                 if let (Some(b), Some(turn)) = (bound.as_ref(), &r.turn_id) {
+                    let _ = self.store.mark_interrupt_sent(r.id);
                     let _ = b
                         .conn
                         .request(
@@ -480,6 +482,7 @@ impl Subs {
                 && let Ok(Some(r)) = self.active(&s).map_err(|_| ())
                 && let Some(turn) = r.turn_id
             {
+                let _ = self.store.mark_interrupt_sent(r.id);
                 let _ = b
                     .conn
                     .request(
@@ -601,7 +604,7 @@ impl Subs {
                 Some(t) if t.terminal() => {
                     let mut m = Messages::default();
                     m.add_all(&t.items);
-                    self.settle(&req, t, &m, false);
+                    self.settle(&b.conn, &req, t, &m, false);
                 }
                 Some(t) if req.epoch == s.epoch => {
                     let _ = self
@@ -609,6 +612,7 @@ impl Subs {
                         .mark_backend_request(req.id, "running", Some(&t.id));
                 }
                 Some(t) => {
+                    let _ = self.store.mark_interrupt_sent(req.id);
                     let _ = b
                         .conn
                         .request(
@@ -640,6 +644,7 @@ impl Subs {
             None,
             &json!({"text": input}),
         );
+        let _ = self.store.mark_dispatched(req.id, &b.conn.tag());
         match b.conn.rpc.request("turn/start", params, RPC_WAIT).await {
             Ok(v) => {
                 let turn = v["turn"]["id"].as_str();
@@ -666,6 +671,8 @@ impl Subs {
     async fn wait_turn(&self, s: &BackendSession, b: &mut Bound, req: BackendRequest) -> Step {
         let mut msgs = Messages::default();
         let mut disconnected = false;
+        // 执行环境断开后已结算为 `unknown` 并中断回合。
+        let mut cut = false;
         let mut turn = req.turn_id.clone();
         loop {
             let n = tokio::select! {
@@ -717,6 +724,9 @@ impl Subs {
                             &json!({}),
                         );
                     }
+                    if disconnected && !cut {
+                        cut = self.cut(b, &req, turn.as_deref()).await;
+                    }
                 }
                 "item/completed" => {
                     let item = &p["item"];
@@ -740,6 +750,9 @@ impl Subs {
                 "thread/environment/disconnected" => {
                     if p["environmentId"].as_str() == Some(b.env.id.as_str()) {
                         disconnected = true;
+                        if !cut {
+                            cut = self.cut(b, &req, turn.as_deref()).await;
+                        }
                     }
                 }
                 "turn/completed" => {
@@ -757,7 +770,7 @@ impl Subs {
                     {
                         msgs.add_all(&full.items);
                     }
-                    self.settle(&req, &t, &msgs, disconnected);
+                    self.settle(&b.conn, &req, &t, &msgs, disconnected);
                     if t.status == "interrupted" {
                         let _ = b
                             .conn
@@ -774,13 +787,58 @@ impl Subs {
         }
     }
 
-    fn settle(&self, req: &BackendRequest, t: &TurnInfo, msgs: &Messages, disconnected: bool) {
+    /// 执行环境断开：结算为 `unknown`（只通知父会话一次），回合 ID 已知时中断回合。
+    /// 返回是否已中断（回合 ID 未知时等 `turn/started` 再来）。
+    async fn cut(&self, b: &Bound, req: &BackendRequest, turn: Option<&str>) -> bool {
+        let _ = self.store.settle(&super::store_backend::Settle {
+            request_id: req.id,
+            phase: "unknown".into(),
+            turn_id: turn.map(str::to_string),
+            disconnected: true,
+            peer_limit: self.peer_limit,
+            ..Default::default()
+        });
+        let Some(turn) = turn else { return false };
+        let _ = self.store.mark_interrupt_sent(req.id);
+        let _ = b
+            .conn
+            .request(
+                "turn/interrupt",
+                json!({"threadId": b.thread, "turnId": turn}),
+            )
+            .await;
+        true
+    }
+
+    fn settle(
+        &self,
+        conn: &Conn,
+        req: &BackendRequest,
+        t: &TurnInfo,
+        msgs: &Messages,
+        disconnected: bool,
+    ) {
+        // 请求上的“发过中断”可能是 `interrupt` 命令记的：按库里的值判断。
+        let fresh = self.store.backend_request(req.id).ok();
+        let restart = super::store_backend::interrupted_by_restart(
+            fresh.as_ref().unwrap_or(req),
+            &t.status,
+            &conn.tag(),
+        );
+        let (phase, diagnostic) = if restart {
+            (
+                "unknown".to_string(),
+                Some(super::store_backend::CONN_CHANGED.to_string()),
+            )
+        } else {
+            (t.phase().to_string(), t.error.clone())
+        };
         let r = self.store.settle(&super::store_backend::Settle {
             request_id: req.id,
-            phase: t.phase().to_string(),
+            phase,
             turn_id: Some(t.id.clone()),
             final_answers: msgs.final_answers(),
-            diagnostic: t.error.clone(),
+            diagnostic,
             disconnected,
             peer_limit: self.peer_limit,
         });

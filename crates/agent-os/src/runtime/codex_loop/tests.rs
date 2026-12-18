@@ -117,6 +117,20 @@ fn phases(t: &T) -> Vec<(String, String)> {
         .unwrap()
 }
 
+/// 实例的第一个本地请求。
+fn first_request(t: &T) -> BackendRequest {
+    let id: i64 =
+        t.fx.store
+            .conn()
+            .query_row(
+                "SELECT MIN(id) FROM backend_requests WHERE instance_id=?1",
+                [&t.fx.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+    t.fx.store.backend_request(id).unwrap()
+}
+
 fn starts(t: &T) -> Vec<Value> {
     t.fake.calls("turn/start")
 }
@@ -238,11 +252,14 @@ async fn app_server_crash_reconciles_the_open_request() {
     .await;
     let thread = main_thread(&t);
     t.fake.crash();
-    // 重启后对账：模拟 app-server 把崩溃时的回合记为中断。
+    // 重启后对账：模拟 app-server 把崩溃时的回合记为中断，但 Runtime 没发过中断、连接换过，
+    // 结果无法核实，记 unknown。
     until("对账结算", || {
-        phases(&t) == vec![("turn".into(), "interrupted".into())]
+        phases(&t).first() == Some(&("turn".to_string(), "unknown".to_string()))
     })
     .await;
+    let req = first_request(&t);
+    assert_eq!(req.diagnostic.as_deref(), Some(CONN_CHANGED));
     assert!(outbox(&t).is_empty());
     // 线程被恢复，新来信照常派发。
     t.fx.message("e2", "还在吗");
@@ -262,15 +279,20 @@ async fn disconnect_during_turn_settles_unknown() {
     .await;
     let env = crate::backend::codex::env_id(&t.fx.id, t.fx.epoch);
     t.fake.disconnect_env(&env);
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(
-        t.fake
-            .finish(&main_thread(&t), Reply::Answer("完成".into()))
-    );
     until("结果未知", || {
         phases(&t).first() == Some(&("turn".to_string(), "unknown".to_string()))
     })
     .await;
+    // 断开后立即中断回合，模型不会在同一回合重跑结果未知的命令。
+    until("断开后中断回合", || {
+        t.fake.calls("turn/interrupt").len() == 1
+    })
+    .await;
+    assert!(
+        !t.fake
+            .finish(&main_thread(&t), Reply::Answer("完成".into()))
+    );
+    assert!(first_request(&t).interrupt_sent);
     // 结果未知写一条唤醒的系统事件，模型下一回合会看到；它没有自动回复目标。
     until("系统事件回合结束", || {
         phases(&t).len() == 2 && phases(&t)[1].1 == "completed"
@@ -378,8 +400,9 @@ async fn runtime_restart_reconciles_without_replay() {
     );
     t.hub.start_all();
     start(&mut t);
+    // Codex 推断的 interrupted 不可信：Runtime 没发过中断，连接换过，记 unknown。
     until("对账结算", || {
-        phases(&t) == vec![("turn".into(), "interrupted".into())]
+        phases(&t).first() == Some(&("turn".to_string(), "unknown".to_string()))
     })
     .await;
     // 不重放、不回复；新来信照常派发到原线程、原会话。

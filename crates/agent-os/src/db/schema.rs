@@ -372,6 +372,11 @@ INSERT INTO nodes (id, name, kind, status, created_at, updated_at)
     strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
 ALTER TABLE instances ADD COLUMN node_id TEXT NOT NULL DEFAULT 'local' REFERENCES nodes(id);
 "#,
+    // 7：本地请求的派发连接标记与“发过中断”（agent-backends.md 的“结算”）。
+    r#"
+ALTER TABLE backend_requests ADD COLUMN conn_tag TEXT;
+ALTER TABLE backend_requests ADD COLUMN interrupt_sent INTEGER NOT NULL DEFAULT 0;
+"#,
 ];
 
 pub const POSTGRES: &[&str] = &[
@@ -717,5 +722,10 @@ INSERT INTO nodes (id, name, kind, status, created_at, updated_at)
     to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'));
 ALTER TABLE instances ADD COLUMN node_id TEXT COLLATE "C" NOT NULL DEFAULT 'local'
   REFERENCES nodes(id);
+"#,
+    // 7：本地请求的派发连接标记与“发过中断”（agent-backends.md 的“结算”）。
+    r#"
+ALTER TABLE backend_requests ADD COLUMN conn_tag TEXT COLLATE "C";
+ALTER TABLE backend_requests ADD COLUMN interrupt_sent BIGINT NOT NULL DEFAULT 0;
 "#,
 ];

@@ -57,7 +57,7 @@ crates/agent-os/src/
 
 ## 数据表
 
-迁移版本 5，SQLite 和 PostgreSQL 同时增加，内容相同。
+迁移版本 5，SQLite 和 PostgreSQL 同时增加，内容相同。版本 7 给 `backend_requests` 加 `conn_tag` 和 `interrupt_sent` 两列（见[结算](#结算)）。
 
 | 表或字段 | 用途 |
 | --- | --- |
@@ -65,7 +65,7 @@ crates/agent-os/src/
 | `instances.codex_account`、`instances.codex_prompt`、`instances.main_session` | 实例选用的账号、管理员为 Codex 写的补充要求、当前 L3 主会话 |
 | `instance_configs.codex_account`、`instance_configs.codex_prompt` | 配置修订同时保存，恢复修订时一起恢复 |
 | `backend_sessions` | 本地会话：实例、角色（`main` 或 `sub`）、父会话、后端名和版本、账号与账号身份、Codex 线程 ID、工作目录、状态（`idle`、`running`、`blocked`、`detached`、`closed`、`handed_off`）、绑定代次、开发者说明摘要、交接摘要、下一个事件序号 `next_event`、时间 |
-| `backend_requests` | 本地请求：会话、实例、代次、决策代号、类型（`turn` 或 `steer`）、本批消息 `batch`（会话记录序号的 JSON 数组）、交付上界 `upto`、L2 的输入正文 `input`、`auto_reply_to`、原路由、客户端消息 ID（唯一）、Codex 回合 ID、阶段（`pending`、`submitted`、`running`、`completed`、`interrupted`、`failed`、`unknown`）、最终回答、诊断、是否已通知父会话、时间 |
+| `backend_requests` | 本地请求：会话、实例、代次、决策代号、类型（`turn` 或 `steer`）、本批消息 `batch`（会话记录序号的 JSON 数组）、交付上界 `upto`、L2 的输入正文 `input`、`auto_reply_to`、原路由、客户端消息 ID（唯一）、Codex 回合 ID、阶段（`pending`、`submitted`、`running`、`completed`、`interrupted`、`failed`、`unknown`）、最终回答、诊断、是否已通知父会话、派发时的账号连接标记 `conn_tag`、是否发过 `turn/interrupt` 的 `interrupt_sent`、时间 |
 | `backend_events` | 会话内递增序号、请求、类型（`started`、`progress`、`output`、`completed`、`interrupted`、`failed`、`blocked`、`unknown`）、Codex 回合与项 ID、内容（JSON）、时间。每个会话保留最近 2000 条（自定） |
 | `outbox.request_id` | 自动回复对应的本地请求。部分唯一索引 `outbox_auto_reply ON outbox(instance_id, reply_to, request_id, kind) WHERE request_id IS NOT NULL` 保证重复终态和重启对账只写一条 |
 
@@ -180,9 +180,9 @@ L2 和 L3 共用。
 
 ### 开发者说明
 
-`codex::instructions::developer_instructions(inst)` 依次拼接：提案中的四行环境说明（最后一行是“运行 agent help 查看本机命令。”）；实例有管理权时附 [17](main-agent.md#管理-agent-看到什么) 的管理说明；管理员的 `codex_prompt`。不沿用原生后端的提示词。子会话的环境说明改为说明自己是主 Agent 分派的子会话、最终回答交回主 Agent（自定）。
+`codex::instructions::developer_instructions(inst)` 依次拼接：提案中的五行环境说明（最后一行是“运行 agent help 查看本机命令。”）；实例有管理权时附 [17](main-agent.md#管理-agent-看到什么) 的管理说明；管理员的 `codex_prompt`。不沿用原生后端的提示词。子会话的环境说明改为说明自己是主 Agent 分派的子会话、最终回答交回主 Agent（自定）。主会话和子会话的环境说明都多一行：“执行环境断开导致命令失败或结果不明时，先查看命令是否已经生效，不要直接重跑。”（2026-12-18 加，见[结算](#结算)）。
 
-文本的 SHA-256 存在会话上。0.178.0 的 `thread/settings/update` 不能改开发者说明，所以说明变化（改补充要求、授予或收回管理权）后，下一回合开始前按交接新建主线程。宿主对每个 `agent admin` 请求按当时的管理权判断，收回立即生效。
+文本的 SHA-256 存在会话上。升级到改过环境说明的版本后，已有会话在下一回合开始前按交接换新线程。0.178.0 的 `thread/settings/update` 不能改开发者说明，所以说明变化（改补充要求、授予或收回管理权）后，下一回合开始前按交接新建主线程。宿主对每个 `agent admin` 请求按当时的管理权判断，收回立即生效。
 
 ## L3 主后端循环
 
@@ -197,7 +197,7 @@ L2 和 L3 共用。
 
 ### 派发
 
-`turn/start {threadId, clientUserMessageId: "<实例 ID>:r<请求 ID>", input, environments}`。收到回执后请求为 `running` 并记下回合 ID。回执是错误时请求为 `failed`，写一条系统事件说明原因。回执丢失（连接断开、超时 60 秒）时请求为 `submitted`，交给对账。同一线程有进行中的回合时不发 `turn/start`（该版本对进行中的线程会把它当作追加）。
+发送前在请求上记下当前账号连接的标记 `conn_tag`（本进程启动时生成的随机标识加连接序号，app-server 或 Runtime 重启后都会变，自定）。然后 `turn/start {threadId, clientUserMessageId: "<实例 ID>:r<请求 ID>", input, environments}`。收到回执后请求为 `running` 并记下回合 ID。回执是错误时请求为 `failed`，写一条系统事件说明原因。回执丢失（连接断开、超时 60 秒）时请求为 `submitted`，交给对账。同一线程有进行中的回合时不发 `turn/start`（该版本对进行中的线程会把它当作追加）。
 
 ### 追加
 
@@ -207,7 +207,7 @@ L2 和 L3 共用。
 
 ### 取消
 
-`POST /api/instances/{id}/backend/interrupt` 或停机、换代时发 `turn/interrupt {threadId, turnId}`。回执只表示已提交，按匹配的 `turn/completed` 结算，取消与自然结束竞争时以实际终态为准。中断后调用 `thread/backgroundTerminals/clean`，结束回合留下的后台命令。
+`POST /api/instances/{id}/backend/interrupt` 或停机、换代、执行环境断开时发 `turn/interrupt {threadId, turnId}`。发送前在请求上记 `interrupt_sent`。回执只表示已提交，按匹配的 `turn/completed` 结算，取消与自然结束竞争时以实际终态为准。中断后调用 `thread/backgroundTerminals/clean`，结束回合留下的后台命令。
 
 ### 结算
 
@@ -215,7 +215,9 @@ L2 和 L3 共用。
 
 1. 请求阶段改为终态。已是终态的请求不再改变（重复终态只认第一次）。
 2. 收集该回合的 `agentMessage`：通知收到的完整项与 `thread/read` 的项按项 ID 合并，增量只用于显示。
-3. 回合在派发后发生过本环境的 `thread/environment/disconnected`，或核对不到执行会话时，请求为 `unknown`，不投递（自定：断线期间的命令结果无法核实）。
+3. 以下情况请求为 `unknown`，不投递，写唤醒的系统事件：
+   - 回合在派发后发生过本环境的 `thread/environment/disconnected`，或核对不到执行会话（自定：断线期间的命令结果无法核实）。
+   - 回合终态是 `interrupted`，Runtime 没有为这个请求发过 `turn/interrupt`，而且当前账号连接的标记与请求上的 `conn_tag` 不同（含没有标记的旧请求）。这表示 app-server 或 Runtime 在回合中重启过，`interrupted` 是 Codex 推断的，命令是否执行完无法核实。诊断为“派发后账号连接变过（app-server 或 Runtime 重启），回合被中断，结果无法核实”。终态是 `completed` 或 `failed` 的照常结算；管理员或停机发过中断的，仍记 `interrupted`。
 4. 只有同时满足以下条件才自动回复：状态 `completed`；该回合恰好一条 `phase` 为 `final_answer` 且正文非空的 `agentMessage`；请求的代次、决策代号与实例当前值一致；会话仍是当前主会话；`auto_reply_to` 非空；本实例 `outbox` 中没有指向目标或已并入的追加消息、类型为 `reply` 或 `ask` 的显式出站记录（含 `held`）。满足时按原路由写出站记录（类型 `reply`，`request_id` 为本请求），实例间消息沿用 [17](main-agent.md#投递) 的投递和暂停规则。
 5. 写一条会话记录 `backend.turn`（不唤醒、不交给模型），载荷含请求、终态、最终回答、是否已投递与原因。
 
@@ -229,6 +231,10 @@ L2 和 L3 共用。
 - 读不到线程：记 `unknown`。
 
 `unknown` 的请求不自动重发，本批消息不再交付，会话记录里写一条唤醒的系统事件说明哪些消息的结果未知（自定）。
+
+### 执行环境断开
+
+回合进行中收到本代环境的 `thread/environment/disconnected` 时，立即把请求结算为 `unknown`（诊断同上，写唤醒的系统事件），在请求上记 `interrupt_sent` 并发 `turn/interrupt`。0.178.0 不会因此结束回合，不中断的话模型会在同一回合重跑结果未知的命令。之后到达的 `turn/completed` 不再改变请求。回合 ID 还不知道时（回执未到）先结算，`turn/started` 到达后再中断。L2 子会话同样处理，终态只通知父会话一次。
 
 ### 换代与停机
 
@@ -342,7 +348,7 @@ Runtime 每次读状态时检查这个路径是不是可执行的普通文件（
 | A25 | 不在 CI：需要 gVisor 与真实 Codex，见[实现记录](#实现记录) |
 | A53 | `tests/a53_codex_peers.rs`：两个 Codex 主后端实例，模拟 app-server 给固定回答；委派后自动回复一次即停止，回合中 `ask` 抑制自动回复，对方的回答送回 |
 | A60 | 模拟部分在 `tests/a53_codex_peers.rs`：同账号两实例各自的线程与环境、工作目录、记忆关闭、来信不串；版本核对见 `backend/codex` 的单元测试。真实 Codex 下读各自的 `AGENTS.md` 不在 CI，按[本地验证真实 Codex](#本地验证真实-codex)，结果见[真实 Codex 验证记录](#真实-codex-验证记录) |
-| A61、A62 | `tests/a61_rebind.rs`：换代后新环境、沿用原线程、旧回合中断且不回复新来信；中继断开记 `unknown` 不重放；app-server 崩溃后对账并恢复原线程；正常停服务时不暂停、不写系统记录、不唤醒管理 Agent，账号进程真的起不来时照旧记录。Runtime 重启见 `runtime/codex_loop` 的单元测试。runsc 下的停启、原地接管、中继断开和断网在[真实 Codex 验证记录](#真实-codex-验证记录)里手工验证；重建、归档恢复与宿主重启不在 CI，也没有手工验证 |
+| A61、A62 | `tests/a61_rebind.rs`：换代后新环境、沿用原线程、旧回合中断且不回复新来信；中继断开记 `unknown`、立即中断回合、不重放；app-server 崩溃后进行中的请求记 `unknown`（Runtime 没发过中断），对账并恢复原线程；管理端发过中断后再崩溃仍记 `interrupted`；正常停服务时不暂停、不写系统记录、不唤醒管理 Agent，账号进程真的起不来时照旧记录。Runtime 重启见 `runtime/codex_loop` 的单元测试。runsc 下的停启、原地接管、中继断开和断网在[真实 Codex 验证记录](#真实-codex-验证记录)里手工验证；重建、归档恢复与宿主重启不在 CI，也没有手工验证 |
 | A63、A64、A65 | `tests/a63_auto_reply.rs`：同批的 `send`、`progress` 与控制台来信分两回合按原路回复，启动事件和单独的 `reply` 不自动发信；其余细节见 `runtime/codex_loop` 与 `runtime/store_backend` 的单元测试 |
 | A66 | `tests/a66_handoff.rs`：预览、预检失败保留原会话、进行中的请求返回 409、交接摘要、换账号关闭子会话、恢复修订、管理 Agent 新建 Codex 实例；旧线程迟到事件只归档见 `runtime/codex_loop` 的单元测试 |
 | A67 | 中继的分帧、超长消息、断流在 `backend/codex/relay` 的单元测试；arm64 与替代方案对照未做 |
@@ -391,7 +397,7 @@ L2 子会话（第五批，`runtime/backend_cli.rs`）：
 - `tests/a18_backends.rs`、`a53_codex_peers.rs`、`a61_rebind.rs`、`a63_auto_reply.rs` 用进程驱动：真实的 `agent` init、bridge 和中继进程，账号进程换成按账号分开的模拟 app-server。实例内的 `codex` 换成测试写的脚本，`--version` 输出固定版本，作为执行服务时原样回显（模拟 app-server 不经中继执行命令）。实例里的 `agent` 命令经宿主接口直接调用。
 - 测试中发现并修正：主循环换代时可能先把子会话标为 `detached`，子会话驱动见到 `detached` 就退出，进行中的回合没有被中断，`resume` 后驱动还沿用旧绑定一直等它。现在 `detached` 与换代同样中断进行中的回合；绑定记下代次，`resume` 换代后重新绑定并对账。
 - 测试环境：Ubuntu 24.04 x86_64 容器，Rust stable，SQLite 与 PostgreSQL 16 各跑一遍全部测试。runsc、真实 Codex 与 OpenAI 不在其中。
-- 验证后的修正（2026-12-18）：测试的 `Harness::restart` 像服务收到 `SIGTERM` 一样先调 `Hub::shutdown`，进程驱动启动时先核对实例（与 `service::run` 相同）。进程驱动不能原地接管，重启后实例重新开机；原地接管只在 runsc 下手工验证。模拟 app-server 没有子进程，测试在关掉账号进程后用 `crash` 让连接断开。缺 `codex-code-mode-host` 的检查见 `backend/codex/account` 的单元测试和 `tests/a68_accounts.rs`。
+- 验证后的修正（2026-12-18）：测试的 `Harness::restart` 像服务收到 `SIGTERM` 一样先调 `Hub::shutdown`，进程驱动启动时先核对实例（与 `service::run` 相同）。进程驱动不能原地接管，重启后实例重新开机；原地接管只在 runsc 下手工验证。模拟 app-server 没有子进程，测试在关掉账号进程后用 `crash` 让连接断开。缺 `codex-code-mode-host` 的检查见 `backend/codex/account` 的单元测试和 `tests/a68_accounts.rs`。回合中重启记 `unknown`、执行环境断开后中断回合，主会话见 `tests/a61_rebind.rs` 与 `runtime/codex_loop` 的单元测试，子会话见 `runtime/backend_cli` 的单元测试。模拟 app-server 的 `mute_interrupt` 让 `turn/interrupt` 不发终态通知，用来模拟中断后通知送达前进程退出。
 
 ### 本地验证真实 Codex
 
@@ -426,15 +432,14 @@ L2 子会话（第五批，`runtime/backend_cli.rs`）：
 
 - 真实 Codex 0.178.0 会发出 `thread/environment/disconnected`；模型的消息分 `commentary` 和 `final_answer` 两个阶段。两者都与模拟 app-server 的假设一致。
 - 直接结束宿主上执行服务的 `runsc exec` 进程断不开中继：标准流由沙箱持有，回合照常完成。
-- 发现的问题记在[限制](#限制)。其中正常停服务误标 `paused`、缺 `codex-code-mode-host` 不报原因两项已修正（见[主后端循环](#实现记录)与[配置](#配置)），真实宿主上还没有复验。
+- 发现的问题记在[限制](#限制)。其中正常停服务误标 `paused`、缺 `codex-code-mode-host` 不报原因、回合中重启误记 `interrupted`、中继断开后回合继续四项已修正（见[主后端循环](#实现记录)、[配置](#配置)、[结算](#结算)与[执行环境断开](#执行环境断开)），真实宿主上还没有复验。
 
 ## 限制
 
 - 没有在 x86_64 以外的架构上测试，没有对照 `stdio-mux` 和 `environments.toml` 的 `program` 方式（A67 的后半部分）。
 - 真实 Codex 只在一台 x86_64 宿主上用 ChatGPT 账号验证过（[验证记录](#真实-codex-验证记录)）。没有验证：官方地址的 `api_key` 账号、真实限流、A25 的逐项能力、重建、归档恢复与宿主重启。
 - 缺少 `codex-code-mode-host` 时（0.178.0）只在 `/api/meta` 和账号详情里报告，不拒绝启动，账号状态仍按登录情况显示 `ready`（见[配置](#配置)）。`app_server` 是包装脚本又没写 `code_mode_host` 时，检查的是脚本所在目录，可能误报。
-- 回合中重启 Runtime 时，进行中的请求按 Codex 线程历史记为 `interrupted`，不是 [13](../proposals/13-agent-backends.md) 要求的 `unknown`，也不写唤醒事件。`tests/a61_rebind.rs` 目前也按 `interrupted` 断言。
-- 中继断开时请求记为 `unknown`，但 Codex 不结束回合，模型可能在同一回合重跑结果未知的命令。Codex 的开发者说明里也没有“结果未知时先查询”的要求。
+- 执行环境断开后中断回合，靠的是 0.178.0 接受 `turn/interrupt`。中断回执到达前模型已经发出的命令仍可能重跑一次；之后由开发者说明要求先查询。
 - 断网期间 Codex 的重试通知（`error`）不记录，控制台只看到 `running`。
 - 发行包里还没有放 `codex` 二进制，管理员需要自己把同一版本放到宿主路径和工具目录。
 - 管理页前端后来另做，Codex 账号页见[管理端前端](admin-frontend.md)。

@@ -279,6 +279,14 @@ pub struct Conn {
 }
 
 impl Conn {
+    /// 连接标记：本进程启动时生成的随机标识加连接编号。app-server 或 Runtime 重启后都会变，
+    /// 用来判断请求派发后账号连接是否换过（13 实现记录的“结算”）。
+    pub fn tag(&self) -> String {
+        static BOOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let boot = BOOT.get_or_init(|| crate::util::random_token(8));
+        format!("{boot}:{}", self.serial)
+    }
+
     /// 启动进程、初始化、核对版本与生效配置。失败时进程已结束。
     pub async fn open(
         spawner: &dyn Spawner,

@@ -101,17 +101,23 @@ async fn a62_disconnect_is_unknown_and_app_server_restart_resumes() {
     let fake = h.fake("a1");
     let thread = h.main_thread(&id).unwrap();
 
-    // 回合中中继断开：结果无法核实，记为 unknown，不重放、不回复。
+    // 回合中中继断开：结果无法核实，立即记为 unknown 并中断回合（模型不会在同一回合
+    // 重跑结果未知的命令），不重放、不回复。
     fake.push_reply(Reply::Hold);
     let _m1 = console(&c, &id, "c1", "跑一个命令").await;
     running(&h, &id).await;
+    let interrupts = fake.calls("turn/interrupt").len();
     fake.disconnect_env(&env_id(&id, h.epoch(&id)));
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(fake.finish(&thread, Reply::Answer("完成".into())));
     wait("结果未知", || async {
         h.requests(&id)[1].1 == "unknown"
     })
     .await;
+    wait("断开后中断回合", || async {
+        fake.calls("turn/interrupt").len() > interrupts
+    })
+    .await;
+    assert!(!fake.finish(&thread, Reply::Answer("完成".into())));
+    assert_eq!(diagnostic(&h, &id, 1).as_deref(), Some(DISCONNECTED));
     // 结果未知写一条唤醒的系统事件，下一回合没有自动回复目标。
     settled(&h, &id, 3).await;
     let inputs = h.turn_inputs("a1", &thread);
@@ -125,15 +131,26 @@ async fn a62_disconnect_is_unknown_and_app_server_restart_resumes() {
     );
     assert!(h.auto_replies(&id).is_empty());
 
-    // app-server 崩溃重启：进行中的回合对账结算，原线程恢复后照常回复。
+    // app-server 崩溃重启：Codex 把进行中的回合推断为 interrupted，但 Runtime 没发过
+    // 中断、连接换过，命令是否执行完无法核实，记 unknown 并写唤醒事件；原线程恢复后
+    // 照常回复。
     fake.push_reply(Reply::Hold);
     let _m2 = console(&c, &id, "c2", "长任务").await;
     running(&h, &id).await;
+    let mark = last_seq(&h, &id);
     fake.crash();
     wait("对账结算", || async {
-        h.requests(&id)[3].1 == "interrupted"
+        h.requests(&id)[3].1 == "unknown"
     })
     .await;
+    assert_eq!(diagnostic(&h, &id, 3).as_deref(), Some(CONN_CHANGED));
+    assert!(
+        wake_events(&h, &id, mark)
+            .iter()
+            .any(|p| p.contains("result unknown")),
+        "{:?}",
+        wake_events(&h, &id, mark)
+    );
     let m3 = console(&c, &id, "c3", "还在吗").await;
     wait("恢复后回复", || async {
         h.auto_replies(&id).len() == 1
@@ -145,6 +162,76 @@ async fn a62_disconnect_is_unknown_and_app_server_restart_resumes() {
     );
     assert_eq!(h.main_thread(&id).as_deref(), Some(thread.as_str()));
     assert!(!fake.calls("thread/resume").is_empty());
+}
+
+/// 管理端中断后、终态通知送达前 app-server 退出：对账读到 interrupted，Runtime 发过中断，
+/// 仍记 interrupted，不当作结果未知。
+#[tokio::test(flavor = "multi_thread")]
+async fn a62_admin_interrupt_then_restart_stays_interrupted() {
+    let h = harness().await;
+    let c = h.admin().await;
+    account(&h, &c, "a1", "one@example.com").await;
+    let id = codex_instance(&c, "助手", "a1").await;
+    settled(&h, &id, 1).await;
+    let fake = h.fake("a1");
+
+    fake.push_reply(Reply::Hold);
+    let _m = console(&c, &id, "c1", "长任务").await;
+    running(&h, &id).await;
+    fake.mute_interrupt(true);
+    let r = c
+        .post(&format!("/api/instances/{id}/backend/interrupt"), json!({}))
+        .await;
+    assert_eq!(r.status, reqwest::StatusCode::OK, "{:?}", r.body);
+    assert_eq!(h.requests(&id)[1].1, "running");
+    fake.mute_interrupt(false);
+    fake.crash();
+    wait("对账结算", || async {
+        h.requests(&id)[1].1 == "interrupted"
+    })
+    .await;
+    assert_eq!(diagnostic(&h, &id, 1), None);
+    // 恢复后照常回复。
+    let m2 = console(&c, &id, "c2", "还在吗").await;
+    wait("恢复后回复", || async {
+        h.auto_replies(&id).len() == 1
+    })
+    .await;
+    assert_eq!(
+        h.auto_replies(&id),
+        vec![(Some(seq(&m2)), "好的".to_string())]
+    );
+}
+
+const DISCONNECTED: &str = "派发后执行环境断开过，结果无法核实";
+const CONN_CHANGED: &str = agent_os::runtime::store_backend::CONN_CHANGED;
+
+/// 实例第 `n` 个本地请求（按 ID）的诊断。
+fn diagnostic(h: &Harness, id: &str, n: usize) -> Option<String> {
+    let conn = h.state.store.conn();
+    let st = conn
+        .prepare("SELECT diagnostic FROM backend_requests WHERE instance_id=?1 ORDER BY id")
+        .unwrap();
+    let all: Vec<Option<String>> = st
+        .query_map(agent_os::db::params![id], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    all[n].clone()
+}
+
+/// `after` 之后交给模型、唤醒的系统事件。
+fn wake_events(h: &Harness, id: &str, after: i64) -> Vec<String> {
+    let conn = h.state.store.conn();
+    let st = conn
+        .prepare(
+            "SELECT payload FROM timeline WHERE instance_id=?1 AND seq>?2 AND wake=1 ORDER BY seq",
+        )
+        .unwrap();
+    st.query_map(agent_os::db::params![id, after], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
 }
 
 /// 实例时间线上的系统记录（正文 JSON），按序号。

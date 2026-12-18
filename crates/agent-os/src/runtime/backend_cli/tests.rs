@@ -204,6 +204,75 @@ async fn send_queues_or_steers_and_interrupt_waits_for_the_end() {
     assert!(err.contains("没有进行中的回合"));
 }
 
+/// 执行环境断开：立即结算为 `unknown` 并中断回合，父会话只收到一次通知。
+#[tokio::test]
+async fn disconnect_settles_unknown_and_interrupts_the_turn() {
+    let t = setup(true).await;
+    t.fake.push_reply(Reply::Hold);
+    let (_, out, _) = run(&t, &["start", "codex"], "跑命令").await;
+    let label = out.trim().to_string();
+    let sid: i64 = label[1..].parse().unwrap();
+    until("回合进行中", || phase(&t, sid) == ["running"]).await;
+    let env = crate::backend::codex::env_id(&t.fx.id, t.fx.epoch);
+    t.fake.disconnect_env(&env);
+    until("结果未知", || phase(&t, sid) == ["unknown"]).await;
+    until("断开后中断回合", || {
+        t.fake.calls("turn/interrupt").len() == 1
+    })
+    .await;
+    let thread = t.fx.store.backend_session(sid).unwrap().thread_id.unwrap();
+    assert!(!t.fake.finish(&thread, Reply::Answer("完成".into())));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(phase(&t, sid), ["unknown"]);
+    let notes: Vec<String> = system_texts(&t)
+        .into_iter()
+        .filter(|x| x.starts_with(&format!("backend s{sid} ")))
+        .collect();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("unknown"), "{notes:?}");
+}
+
+/// app-server 在子会话回合中崩溃：Codex 推断的 `interrupted` 记为 `unknown`。
+#[tokio::test]
+async fn app_server_crash_during_turn_is_unknown() {
+    let t = setup(true).await;
+    t.fake.push_reply(Reply::Hold);
+    let (_, out, _) = run(&t, &["start", "codex"], "长任务").await;
+    let sid: i64 = out.trim()[1..].parse().unwrap();
+    until("回合进行中", || phase(&t, sid) == ["running"]).await;
+    t.fake.crash();
+    // 账号进程还没起来时重新绑定失败，会话为 `blocked`，`resume` 后对账。
+    until("重新绑定", || {
+        phase(&t, sid) != ["running"] || status(&t, sid) == "blocked"
+    })
+    .await;
+    if phase(&t, sid) == ["running"] {
+        until("账号就绪", || {
+            t.fx.store.codex_account("a1").unwrap().status == "ready"
+        })
+        .await;
+        let label = format!("s{sid}");
+        let (code, _, err) = run(&t, &["resume", &label], "").await;
+        assert_eq!(code, 0, "{err}");
+    }
+    until("对账结算", || phase(&t, sid) == ["unknown"]).await;
+    let req = t.fx.store.open_backend_requests(sid).unwrap();
+    assert!(req.is_empty());
+    let diag: Option<String> =
+        t.fx.store
+            .conn()
+            .query_row(
+                "SELECT diagnostic FROM backend_requests WHERE session_id=?1",
+                [sid],
+                |r| r.get(0),
+            )
+            .unwrap();
+    assert_eq!(
+        diag.as_deref(),
+        Some(crate::runtime::store_backend::CONN_CHANGED)
+    );
+}
+
 #[tokio::test]
 async fn epoch_change_detaches_until_resume() {
     let t = setup(true).await;

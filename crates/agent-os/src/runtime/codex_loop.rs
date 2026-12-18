@@ -18,7 +18,8 @@ use crate::store::{Notice, Store, StoreError};
 
 use super::agent_loop::is_loop_state;
 use super::store_backend::{
-    BackendRequest, NewSession, QueueSteer, QueueTurn, Settle, TurnBatch, steerable,
+    BackendRequest, CONN_CHANGED, NewSession, QueueSteer, QueueTurn, Settle, TurnBatch,
+    interrupted_by_restart, steerable,
 };
 
 /// 派发回执的等待时间（自定）。
@@ -45,6 +46,8 @@ struct Active {
     turn: Option<String>,
     msgs: Messages,
     disconnected: bool,
+    /// 执行环境断开后已结算为 `unknown` 并中断回合。
+    cut: bool,
     /// 自动回复目标的来源与发送方（追加的条件）。
     target: Option<(String, String)>,
     /// 已尝试追加的最后一条记录。
@@ -233,6 +236,7 @@ impl CodexLoop {
     /// 中断回合并在几秒内等它的终态结算。
     async fn stop_turn(&self, b: &mut Bound, a: Active) {
         let Some(turn) = a.turn.clone() else { return };
+        let _ = self.store.mark_interrupt_sent(a.req.id);
         let _ = b
             .conn
             .request(
@@ -457,7 +461,7 @@ impl CodexLoop {
                 (Some(t), _) if t.terminal() => {
                     let mut msgs = Messages::default();
                     msgs.add_all(&t.items);
-                    self.settle(&req, t, &msgs, false);
+                    self.settle(&b.conn, &req, t, &msgs, false);
                 }
                 (Some(t), _) if req.epoch == self.epoch && keep.is_none() => {
                     let mut msgs = Messages::default();
@@ -472,9 +476,11 @@ impl CodexLoop {
                         turn: Some(t.id.clone()),
                         msgs,
                         disconnected: false,
+                        cut: false,
                     });
                 }
                 (Some(t), _) => {
+                    let _ = self.store.mark_interrupt_sent(req.id);
                     let _ = b
                         .conn
                         .request(
@@ -506,13 +512,29 @@ impl CodexLoop {
         });
     }
 
-    fn settle(&self, req: &BackendRequest, turn: &TurnInfo, msgs: &Messages, disconnected: bool) {
+    fn settle(
+        &self,
+        conn: &Conn,
+        req: &BackendRequest,
+        turn: &TurnInfo,
+        msgs: &Messages,
+        disconnected: bool,
+    ) {
+        // 请求上的“发过中断”可能是别处（管理端）记的：按库里的值判断。
+        let fresh = self.store.backend_request(req.id).ok();
+        let restart =
+            interrupted_by_restart(fresh.as_ref().unwrap_or(req), &turn.status, &conn.tag());
+        let (phase, diagnostic) = if restart {
+            ("unknown".to_string(), Some(CONN_CHANGED.to_string()))
+        } else {
+            (turn.phase().to_string(), turn.error.clone())
+        };
         let r = self.store.settle(&Settle {
             request_id: req.id,
-            phase: turn.phase().to_string(),
+            phase,
             turn_id: Some(turn.id.clone()),
             final_answers: msgs.final_answers(),
-            diagnostic: turn.error.clone(),
+            diagnostic,
             disconnected,
             peer_limit: self.peer_limit,
         });
@@ -558,6 +580,7 @@ impl CodexLoop {
     ) -> Option<Active> {
         let input = req.input.clone().unwrap_or_default();
         let params = proto::turn_start(&b.thread, &req.client_id, &input, &b.env.id, &b.env.cwd);
+        let _ = self.store.mark_dispatched(req.id, &b.conn.tag());
         match b
             .conn
             .rpc
@@ -575,6 +598,7 @@ impl CodexLoop {
                     turn,
                     msgs: Messages::default(),
                     disconnected: false,
+                    cut: false,
                     target,
                 })
             }
@@ -604,6 +628,7 @@ impl CodexLoop {
                     turn: None,
                     msgs: Messages::default(),
                     disconnected: false,
+                    cut: false,
                     target,
                 })
             }
@@ -665,6 +690,9 @@ impl CodexLoop {
                             &json!({}),
                         );
                     }
+                    if a.disconnected {
+                        self.cut(b, a).await;
+                    }
                 }
             }
             "item/completed" => {
@@ -695,6 +723,7 @@ impl CodexLoop {
                     && let Some(a) = active.as_mut()
                 {
                     a.disconnected = true;
+                    self.cut(b, a).await;
                 }
             }
             "turn/completed" => {
@@ -717,6 +746,32 @@ impl CodexLoop {
         }
     }
 
+    /// 执行环境断开：结算为 `unknown`（写唤醒事件），回合 ID 已知时中断回合，免得模型在
+    /// 同一回合重跑结果未知的命令（实现记录“执行环境断开”）。之后的终态只归档。
+    async fn cut(&self, b: &Bound, a: &mut Active) {
+        if a.cut {
+            return;
+        }
+        let _ = self.store.settle(&Settle {
+            request_id: a.req.id,
+            phase: "unknown".into(),
+            turn_id: a.turn.clone(),
+            disconnected: true,
+            peer_limit: self.peer_limit,
+            ..Default::default()
+        });
+        let Some(turn) = a.turn.clone() else { return };
+        a.cut = true;
+        let _ = self.store.mark_interrupt_sent(a.req.id);
+        let _ = b
+            .conn
+            .request(
+                "turn/interrupt",
+                json!({"threadId": b.thread, "turnId": turn}),
+            )
+            .await;
+    }
+
     async fn finish(&self, b: &Bound, mut a: Active, turn: TurnInfo) {
         a.msgs.add_all(&turn.items);
         // 通知里的项可能不全：再读一次线程，按项 ID 合并。
@@ -725,7 +780,7 @@ impl CodexLoop {
         {
             a.msgs.add_all(&full.items);
         }
-        self.settle(&a.req, &turn, &a.msgs, a.disconnected);
+        self.settle(&b.conn, &a.req, &turn, &a.msgs, a.disconnected);
         if turn.status == "interrupted" {
             let _ = b
                 .conn
@@ -745,7 +800,7 @@ impl CodexLoop {
             if turn.has_client_message(&req.client_id) {
                 let mut msgs = Messages::default();
                 msgs.add_all(&turn.items);
-                self.settle(&req, turn, &msgs, false);
+                self.settle(&b.conn, &req, turn, &msgs, false);
                 return;
             }
         }
@@ -843,13 +898,17 @@ pub async fn interrupt_main(store: &Store, hub: &Hub, instance: &str) -> Result<
     let open = store
         .open_backend_requests(s.id)
         .map_err(|e| e.to_string())?;
-    let Some(turn) = open.iter().find_map(|r| r.turn_id.clone()) else {
+    let Some((req, turn)) = open
+        .iter()
+        .find_map(|r| r.turn_id.clone().map(|t| (r.id, t)))
+    else {
         return Ok(false);
     };
     let (Some(account), Some(thread)) = (s.account.as_deref(), s.thread_id.as_deref()) else {
         return Ok(false);
     };
     let conn = hub.conn(account)?;
+    store.mark_interrupt_sent(req).map_err(|e| e.to_string())?;
     conn.request(
         "turn/interrupt",
         json!({"threadId": thread, "turnId": turn}),

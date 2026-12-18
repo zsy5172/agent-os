@@ -17,6 +17,16 @@ use crate::util::now;
 pub const EVENT_KEEP: i64 = 2000;
 /// 请求的终态。
 pub const TERMINAL: &[&str] = &["completed", "interrupted", "failed", "unknown"];
+
+/// 回合中账号连接变过时的诊断（13 实现记录“结算”第 3 步）。
+pub const CONN_CHANGED: &str =
+    "派发后账号连接变过（app-server 或 Runtime 重启），回合被中断，结果无法核实";
+
+/// 终态 `interrupted` 是否来自回合中的重启：Runtime 没为这个请求发过中断，派发时的
+/// 连接标记与当前连接不同（没有标记的旧请求也算）。是则应记 `unknown`。
+pub fn interrupted_by_restart(req: &BackendRequest, status: &str, conn_tag: &str) -> bool {
+    status == "interrupted" && !req.interrupt_sent && req.conn_tag.as_deref() != Some(conn_tag)
+}
 /// 一批最多看多少条会话记录。
 const BATCH_SCAN: i64 = 500;
 
@@ -86,6 +96,10 @@ pub struct BackendRequest {
     pub notified: bool,
     pub created_at: String,
     pub updated_at: String,
+    /// 派发时账号连接的标记（`Conn::tag`），见实现记录的“结算”。
+    pub conn_tag: Option<String>,
+    /// Runtime 是否为这个请求发过 `turn/interrupt`。
+    pub interrupt_sent: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -265,7 +279,7 @@ fn row_to_session(r: &Row) -> db::Result<BackendSession> {
 
 const REQUEST_COLS: &str = "id, session_id, instance_id, epoch, decision, kind, batch, upto, \
      input, auto_reply_to, route, client_id, turn_id, phase, final_answer, diagnostic, \
-     notified, created_at, updated_at";
+     notified, created_at, updated_at, conn_tag, interrupt_sent";
 
 fn row_to_request(r: &Row) -> db::Result<BackendRequest> {
     let batch: String = r.get(6)?;
@@ -289,6 +303,8 @@ fn row_to_request(r: &Row) -> db::Result<BackendRequest> {
         notified: r.get(16)?,
         created_at: r.get(17)?,
         updated_at: r.get(18)?,
+        conn_tag: r.get(19)?,
+        interrupt_sent: r.get(20)?,
     })
 }
 
@@ -954,6 +970,24 @@ impl Store {
              WHERE id=?1 AND phase IN ('pending','submitted','running')",
             params![id, phase, turn_id, now()],
         )? == 1)
+    }
+
+    /// 派发前记下当前账号连接的标记。
+    pub fn mark_dispatched(&self, id: i64, conn_tag: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE backend_requests SET conn_tag=?2, updated_at=?3 WHERE id=?1",
+            params![id, conn_tag, now()],
+        )?;
+        Ok(())
+    }
+
+    /// 发 `turn/interrupt` 前记下“发过中断”。
+    pub fn mark_interrupt_sent(&self, id: i64) -> Result<()> {
+        self.conn().execute(
+            "UPDATE backend_requests SET interrupt_sent=1, updated_at=?2 WHERE id=?1",
+            params![id, now()],
+        )?;
+        Ok(())
     }
 
     /// 追加：写一条 `steer` 请求（阶段 `submitted`）。交付位置之后、这条来信之前还有要交
