@@ -56,8 +56,8 @@ session_max_hours = 168
 - **没有默认密码**。`username` 或 `password_hash` 缺失、哈希无法解析时，服务照常运行实例，管理端只监听并返回“未配置管理员”页面，不接受登录。
 - **默认远程可访问**。管理端默认监听所有地址的 7700 端口，装好后可以直接从其他电脑访问。只想本机使用时把 `listen` 改为 `127.0.0.1:7700`。[19](19-node-connection.md) 的节点连接也走这个端口。实例网络始终不能访问管理端，见 [05](05-root-and-gateway.md)。
 - **默认启用 TLS**。`tls = "self-signed"` 时，服务首次启动在 `/var/lib/agent-os/admin-tls/` 生成私钥（`0600`）和自签名证书，证书包含本机主机名和各网卡地址，有效期一年，到期前 30 天自动更换。日志和 `agent-os admin tls-fingerprint` 输出证书的 SHA-256 指纹，管理员首次访问时在浏览器中核对。有域名和正式证书时用 `tls = "files"` 指定证书与私钥路径，重新加载配置时一并重新读取。
-- **明文 HTTP 只在两种情况下允许**。`tls = "off"` 时，`listen` 必须全部是回环地址，或者设置了 `trusted_proxies`，由反向代理终止 TLS 并转交 `X-Forwarded-Proto: https`。其他组合下服务记录错误，不启动管理端，实例照常运行。
-- **Host 与 Origin**。请求的 `Host` 和修改请求的 `Origin` 必须与 `public_origin` 中的某一项一致。`public_origin` 留空时，只接受以 IP 地址访问，`Origin` 必须等于本次请求的协议、IP 和端口。这样以域名发起的 DNS 重绑定请求会被拒绝。只有来自 `trusted_proxies` 的连接才采信转发头。
+- **明文 HTTP 只在两种情况下允许**。`tls = "off"` 时，`listen` 必须全部是回环地址，或者设置了 `trusted_proxies`，由反向代理终止 TLS 并转交 `X-Forwarded-Proto: https`。这时节点经同一代理使用 [19](19-node-connection.md) 的 WSS 入口。其他组合下服务记录错误，不启动管理端，实例照常运行。
+- **Host 与 Origin**。请求的 `Host` 和修改请求的 `Origin` 必须与 `public_origin` 中的某一项一致。`public_origin` 留空时，只接受以 IP 地址访问，`Origin` 必须等于本次请求的协议、IP 和端口。这样以域名发起的 DNS 重绑定请求会被拒绝。只有来自 `trusted_proxies` 的连接才采信转发头。[19](19-node-connection.md) 的节点 WSS 路径不用 Cookie，认证在内层 mTLS 完成，不做这两项检查。
 - **生效时机**。修改配置后执行 `systemctl reload agent-os` 或发送 `SIGHUP`，服务重新读取 `[admin]`。`listen` 的变化需要重启服务。密码哈希变化后，所有已有会话立即失效。
 
 ### 登录与会话

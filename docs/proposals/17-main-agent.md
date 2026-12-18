@@ -68,7 +68,7 @@ status_reviewed: 2026-12-18
 | --- | --- |
 | `agent admin list`、`agent admin show ID` | 实例列表与详情 |
 | `agent admin nodes`、`agent admin node info NODE_ID` | 查看节点、资源和可用镜像 |
-| `agent admin node invite` | 创建一份待领取邀请并通知管理页。仅返回邀请 ID、期限和交付状态，不接受目标地址、收件人或回调参数 |
+| `agent admin node invite` | 创建一份待领取邀请并通知管理页。仅返回邀请 ID、领取期限和交付状态，不接受目标地址、收件人或回调参数 |
 | `agent admin models` | 可引用的模型连接、Codex 账号和模型名 |
 | `agent admin create --name NAME [--node NODE_ID] --connection REF --model MODEL [--description TEXT] [--prompt-file PATH] [--start]` | 新建实例。原生默认使用 [01](01-shell-protocol.md) 的文本。Codex 主后端用 `--backend codex --account ACCOUNT` 代替 `--connection`，提示词文件仅提供 [13](13-agent-backends.md) 的补充要求 |
 | `agent admin config get ID`、`agent admin config set ID --rev N [选项…]` | 读取和修改配置。运行设置按 [14](14-sandboxes.md) 存为待应用 |
@@ -211,7 +211,7 @@ Runtime 不解释这些文件。分工、汇报关系和何时新建或归档实
 - **审计**。审计记录增加操作者：网页操作记为 `admin:<会话>`，管理 Agent 的操作记为 `agent:<实例 ID>` 并附代次。每个 `agent admin` 修改命令写一条，包括动作、目标、结果和幂等键。实例间消息已在双方会话里，不另写审计。
 - **配置和提示词**。每个修订都已保存。管理页的设置页显示修订历史，任何旧修订都可以作为新修订恢复，恢复时按修订号检测冲突，不改写历史。修订保存各后端的提示词、主后端、模型连接或账号引用、模型和自动记忆，不保存登录凭据。恢复涉及后端或账号变更时先按 [13](13-agent-backends.md) 预检和交接，引用失效时保留当前配置。名称、简介、运行设置、路由和管理权不随修订恢复。
 - **记忆**。[16](16-admin-console.md) 规定审计不记录文件内容。操作者是管理 Agent 时，宿主在写入或删除前另存旧内容，保留 30 天。删除条目会同时改写索引，两个文件的旧内容都保存。记忆页显示“之前的版本”，每个文件分别恢复，恢复按一次普通的带版本写入处理。
-- **归档**。归档保留数据，见 [14](14-sandboxes.md)。管理页增加“恢复归档”，用原 ID、固定地址、工作区和配置重新启用。消息路由已被占用时提示冲突。
+- **归档**。归档保留数据，见 [14](14-sandboxes.md)。管理页增加“恢复归档”，用原 ID、工作区和配置重新启用，固定地址未被 [20](20-instance-network.md) 回收时沿用。消息路由已被占用时提示冲突。
 - **无法撤回的**。已经结束的进程和已经发出的消息无法撤回。系统重建会清除自定义 unit，恢复方式见 [06](06-system-images.md)。
 
 ## 第三方 Agent
