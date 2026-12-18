@@ -32,7 +32,7 @@ systemctl status agent-os
 journalctl -u agent-os
 ```
 
-同一个 `agent-os` 二进制也提供 [19](19-node-connection.md) 的 `node join` 和 `node serve`。加入只启用本机的 `agent-os-node.service`，不启用管理 Web。常规安装仍可先安装文件再由管理员决定启动方式。内嵌 Tailscale 为可选构建功能，普通发行包使用直连或系统网络。
+同一个 `agent-os` 二进制也提供 [19](19-node-connection.md) 的 `node join` 和 `node serve`。加入只启用本机的 `agent-os-node.service`，不启用管理 Web。常规安装仍可先安装文件再由管理员决定启动方式。发行包不内置 VPN 客户端，跨节点网络使用系统内核的 WireGuard。
 
 Main 和 Node 各自由机器所有者更新，先协商节点协议，再核对实例 IPC 和执行工具版本。不兼容时保留已有数据和进程，报告具体缺项，禁止绕过节点执行。
 

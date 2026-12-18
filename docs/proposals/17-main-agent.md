@@ -38,7 +38,7 @@ status_reviewed: 2026-12-18
 | 能力 | 管理 Agent |
 | --- | --- |
 | 列出、查看实例，预览下一次请求 | 能 |
-| 节点 | 列出节点、查看详情、发起邀请及撤销其他远端节点。不能撤销自身所在节点或 `local`，不能改变节点信任、Main 地址或登录配置，不能领取邀请明文 |
+| 节点 | 列出节点、查看详情，新建实例时选择节点。不能添加、撤销或修改节点，不能改变 Main 地址或登录配置 |
 | 新建实例 | 能。未归档的实例达到 `max_instances`（默认 20）时拒绝，网页管理员不受此限 |
 | 修改其他实例的配置和系统提示词 | 能，带修订号 |
 | 启动、停止、重启、重建、归档其他实例 | 能。重建和归档要求确认参数 |
@@ -68,8 +68,6 @@ status_reviewed: 2026-12-18
 | --- | --- |
 | `agent admin list`、`agent admin show ID` | 实例列表与详情 |
 | `agent admin nodes`、`agent admin node info NODE_ID` | 查看节点、资源和可用镜像 |
-| `agent admin node invite` | 在管理页交付一次性加入命令。CLI 和 `--json` 只返回邀请 ID、期限和交付状态 |
-| `agent admin node revoke NODE_ID --confirm NODE_ID` | 撤销远端节点，保留实例归属和数据 |
 | `agent admin models` | 可引用的模型连接、Codex 账号和模型名 |
 | `agent admin create --name NAME [--node NODE_ID] --connection REF --model MODEL [--description TEXT] [--prompt-file PATH] [--start]` | 新建实例。原生默认使用 [01](01-shell-protocol.md) 的文本。Codex 主后端用 `--backend codex --account ACCOUNT` 代替 `--connection`，提示词文件仅提供 [13](13-agent-backends.md) 的补充要求 |
 | `agent admin config get ID`、`agent admin config set ID --rev N [选项…]` | 读取和修改配置。运行设置按 [14](14-sandboxes.md) 存为待应用 |
@@ -87,7 +85,7 @@ status_reviewed: 2026-12-18
 - **输出**。默认输出便于阅读的表格和文本。所有命令都支持 `--json`，只返回操作者有权查看的字段，例如新建后返回的实例 ID。管理 Agent 可以自己写脚本做批量管理和巡检。
 - **文件参数**。`--prompt-file` 和从 stdin 读入的内容都由实例里的 CLI 读取，随请求发送。宿主不按路径读取文件。
 - **来源**。管理命令发出的来信，例如 `memory tidy` 的整理请求，以 `agent` 入口和管理实例的身份送达，与 `agent send` 相同。网页上的同一操作仍以 `console` 送达。
-- **节点**。`NODE_ID` 是 [18](18-execution-nodes.md) 的稳定节点 ID。新建时省略 `--node` 则使用已启用的 `local`。邀请按 [19](19-node-connection.md) 交付，不经模型、普通消息或命令输出。相同幂等键只返回原邀请的非敏感状态。
+- **节点**。`NODE_ID` 是 [18](18-execution-nodes.md) 的稳定节点 ID。新建时省略 `--node` 则使用已启用的 `local`。添加和撤销节点只在管理页进行，见 [19](19-node-connection.md)。
 - **目标**。`ID` 是实例 ID。显示名可以修改，不能作为目标。
 - **并发修改**。配置和提示词带 `--rev`，记忆带 `--etag`，与管理页使用同一套修订号和 SHA-256 版本。不一致时以 3 退出，输出当前修订号或版本，不覆盖。
 - **确认参数**。重建和归档要求 `--confirm` 再写一遍目标 ID，防止参数写错。不另设人工审批。
@@ -111,9 +109,9 @@ agent admin list --json |
 
 ```text
 root@device:/workspace# agent peers
-ID                  名称  状态       网络  虚拟 IP      内部域名                              简介
-inst-n4wd8r2vfc6e   新闻  waiting    可达  10.88.2.2    inst-n4wd8r2vfc6e.agent.internal      每天整理新闻摘要
-inst-d8p3s6hy2j5b   开发  executing  可达  10.88.3.2    inst-d8p3s6hy2j5b.agent.internal      维护日报程序
+ID                  名称  状态       网络  地址         简介
+inst-n4wd8r2vfc6e   新闻  waiting    可达  10.90.2.2    每天整理新闻摘要
+inst-d8p3s6hy2j5b   开发  executing  可达  10.90.3.2    维护日报程序
 root@device:/workspace# agent send inst-n4wd8r2vfc6e <<'TEXT'
 试做一次今天的新闻摘要，每条附来源链接，完成后回复我。
 TEXT
@@ -141,7 +139,7 @@ Message from 新闻@inst-n4wd8r2vfc6e on agent at 13:31 ...
 EOF
 ```
 
-- **地址**。`agent send ID` 的目标是实例 ID。`agent peers` 列出其他未归档实例的 ID、名称、状态、简介、虚拟 IP、内部域名和网络状态，所有实例都能使用。离线实例不提供网络地址。简介由管理员或管理 Agent 在实例配置里填写，说明这个实例负责什么。
+- **地址**。`agent send ID` 的目标是实例 ID。`agent peers` 列出其他未归档实例的 ID、名称、状态、简介、固定地址和网络状态，所有实例都能使用。离线实例不提供网络地址。简介由管理员或管理 Agent 在实例配置里填写，说明这个实例负责什么。
 - **来源**。宿主根据 bridge 绑定写入发送方，入口固定为 `agent`，显示为 `<名称>@<实例 ID>`。正文不能改变显示的发送方。实例不能以 `console`、网关入口或其他实例的身份发消息。
 - **编号**。每个实例只看到自己的编号：发送方拿到出站编号 `r57`，接收方看到入站编号 `m12`。回复送回时带 `[reply to r57]`，进度和提问分别带 `[progress on r57]`、`[question on r57]`，发送方按自己的出站编号对应。
 - **回复**。接收方用 `agent reply`、`agent progress` 或 `agent ask --to m12`，按原来信的入口送回发送方。发送方可以继续用 `agent reply --to m208`，形成一条往来链。
@@ -153,7 +151,7 @@ EOF
 - **停机与归档**。对方停用时消息按顺序保留，下次启动后与启动通知一起交付。对方已归档时以 1 退出。不能发给自己。
 - **大小**。正文上限 64 KB。大量数据通过网络服务传递，消息里写明位置。
 
-同节点走网桥，跨节点由 [20](20-instance-network.md) 自动转发。两种情况下都可直接用内部域名或虚拟 IP，访问范围见 [05](05-root-and-gateway.md)。消息用来交代事情和唤醒对方，对方停机也能收到，发送方身份由宿主保证。传输数据和长期运行的服务仍走网络。
+同节点走网桥，跨节点由 [20](20-instance-network.md) 经 WireGuard 转发。两种情况下都用 `agent peers` 给出的地址访问，访问范围见 [05](05-root-and-gateway.md)。消息用来交代事情和唤醒对方，对方停机也能收到，发送方身份由宿主保证。传输数据和长期运行的服务仍走网络。
 
 ### 防止往来不停
 

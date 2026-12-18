@@ -54,7 +54,7 @@ session_max_hours = 168
 - **只存哈希**。配置不接受明文密码字段。`agent-os admin hash-password` 关闭回显读入两次密码，输出 PHC 格式的 Argon2id 字符串，参数取 [OWASP 建议](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html)的 m=19 MiB、t=2、p=1。密码不出现在命令行参数、环境变量、日志和数据库中。
 - **文件权限**。配置文件属于 root，模式不宽于 `0640`。权限过宽时服务记录警告，照常启动。
 - **没有默认密码**。`username` 或 `password_hash` 缺失、哈希无法解析时，服务照常运行实例，管理端只监听并返回“未配置管理员”页面，不接受登录。
-- **默认远程可访问**。管理端默认监听所有地址的 7700 端口，装好后可以直接从其他电脑访问。只想本机使用时把 `listen` 改为 `127.0.0.1:7700`。实例网络始终不能访问管理端，见 [05](05-root-and-gateway.md)。
+- **默认远程可访问**。管理端默认监听所有地址的 7700 端口，装好后可以直接从其他电脑访问。只想本机使用时把 `listen` 改为 `127.0.0.1:7700`。[19](19-node-connection.md) 的节点连接也走这个端口。实例网络始终不能访问管理端，见 [05](05-root-and-gateway.md)。
 - **默认启用 TLS**。`tls = "self-signed"` 时，服务首次启动在 `/var/lib/agent-os/admin-tls/` 生成私钥（`0600`）和自签名证书，证书包含本机主机名和各网卡地址，有效期一年，到期前 30 天自动更换。日志和 `agent-os admin tls-fingerprint` 输出证书的 SHA-256 指纹，管理员首次访问时在浏览器中核对。有域名和正式证书时用 `tls = "files"` 指定证书与私钥路径，重新加载配置时一并重新读取。
 - **明文 HTTP 只在两种情况下允许**。`tls = "off"` 时，`listen` 必须全部是回环地址，或者设置了 `trusted_proxies`，由反向代理终止 TLS 并转交 `X-Forwarded-Proto: https`。其他组合下服务记录错误，不启动管理端，实例照常运行。
 - **Host 与 Origin**。请求的 `Host` 和修改请求的 `Origin` 必须与 `public_origin` 中的某一项一致。`public_origin` 留空时，只接受以 IP 地址访问，`Origin` 必须等于本次请求的协议、IP 和端口。这样以域名发起的 DNS 重绑定请求会被拒绝。只有来自 `trusted_proxies` 的连接才采信转发头。
@@ -72,11 +72,11 @@ session_max_hours = 168
 
 ## 节点管理
 
-[18](18-execution-nodes.md) 的节点页列出节点 ID、名称、在线状态、版本、架构、资源、运行能力、最后心跳和所属实例。点击节点筛选现有实例列表。管理员可按优先级填写多个 Main 地址、调整顺序、查看各节点确认的修订号。默认只使用已有网络，可选 [19](19-node-connection.md) 的内嵌 Tailscale。
+[18](18-execution-nodes.md) 的节点页列出节点 ID、名称、在线状态、版本、架构、资源、运行能力、最后心跳和所属实例。点击节点筛选现有实例列表。管理员可按优先级填写多个 Main 地址、调整顺序，查看各节点是否已同步当前列表，见 [19](19-node-connection.md)。
 
-“添加节点”显示一次性加入命令、剩余有效期、复制与撤销按钮。管理 Agent 发起的邀请显示在同一页面，只有已登录管理员可以一次性领取明文。响应禁用缓存，普通列表、审计和事件流只含邀请 ID 与状态。节点注册后默认不能承载管理实例，管理员可单独授予资格。撤销前列出受影响实例并说明远端进程可能仍在运行。
+“添加节点”显示一次性邀请、加入命令、剩余有效期、复制与撤销按钮。邀请只在这次响应中出现，响应禁用缓存，普通列表、审计和事件流只含邀请 ID 与状态。添加和撤销节点只在管理页进行。撤销前列出受影响实例并说明远端进程可能仍在运行。
 
-启用 [20](20-instance-network.md) 时，节点页同时显示分配的子网、DNS、网络连接状态、地址冲突和最后失败阶段。网络流中断与节点离线分开显示。管理员可以查看候选地址池和存量实例切换范围，页面不接受自定义宿主路由或防火墙规则。
+节点页同时显示 [20](20-instance-network.md) 的子网、WireGuard 传输（UDP 或封装）、最近握手时间、地址冲突和失败原因。跨节点网络中断与节点离线分开显示。页面不接受自定义宿主路由或防火墙规则。
 
 浏览器只访问 Main。节点离线时标明实例状态和统计的最后确认时间，保留历史查看、发消息和中心配置编辑。需要节点执行的按钮显示不可用原因，不能将失联显示为已停止。
 
@@ -99,7 +99,7 @@ session_max_hours = 168
 
 颜色之外始终显示文字，不只靠颜色区分。
 
-详情页显示实例 ID、当前代次、运行时长、虚拟 IP、内部域名、网络状态、主后端、模型、CPU 与内存用量、进程数、工作区用量、作业列表、最近的启动通知和诊断。待应用配置与实际配置不同时，按 [14](14-sandboxes.md) 列出差异。
+详情页显示实例 ID、当前代次、运行时长、实例地址、网络状态、主后端、模型、CPU 与内存用量、进程数、工作区用量、作业列表、最近的启动通知和诊断。待应用配置与实际配置不同时，按 [14](14-sandboxes.md) 列出差异。
 
 ### 新建与修改
 
@@ -208,10 +208,10 @@ L3 主后端按 [13](13-agent-backends.md) 运行时，会话视图显示来信�
 | `GET /api/accounts`、`POST /api/accounts` | Codex 账号列表、新建 |
 | `POST /api/accounts/{id}/login`、`DELETE /api/accounts/{id}/login` | 发起登录（仅向发起者返回设备码，或使用已校验的 OpenAI 官方连接引用）、退出登录 |
 | `GET /api/nodes`、`GET /api/nodes/{id}` | 节点列表和详情 |
-| `GET /api/node-endpoints`、`PUT /api/node-endpoints` | 读取与按修订号更新有序地址列表 |
-| `POST /api/node-invitations`、`GET /api/node-invitations` | 创建邀请、列出邀请状态 |
-| `POST /api/node-invitations/{id}/claim`、`DELETE /api/node-invitations/{id}` | 一次性领取、撤销邀请 |
-| `PATCH /api/nodes/{id}`、`POST /api/nodes/{id}/revoke` | 管理员修改名称或托管资格。撤销节点也向管理 Agent 开放，限制见 [17](17-main-agent.md) |
+| `GET /api/node-endpoints`、`PUT /api/node-endpoints` | 读取与更新有序地址列表 |
+| `POST /api/node-invitations`、`GET /api/node-invitations` | 创建邀请（仅在本次响应中返回邀请）、列出邀请状态 |
+| `DELETE /api/node-invitations/{id}` | 撤销邀请 |
+| `PATCH /api/nodes/{id}`、`POST /api/nodes/{id}/revoke` | 修改名称、撤销节点。不向管理 Agent 开放 |
 | `GET /api/audit?before=N` | 管理员操作审计 |
 
 接口不接受宿主路径、OCI 配置、runsc 参数或命令。`{file}` 只能取上表中的值，服务把它映射为工作区内的固定相对路径。
@@ -326,7 +326,7 @@ L3 主后端按 [13](13-agent-backends.md) 运行时，会话视图显示来信�
 
 ### 概览与作业
 
-概览页上半部分是状态卡片：实际状态、运行时长、代次、虚拟 IP、内部域名、网络状态、CPU、内存、进程数、工作区用量。下半部分是最近的启动通知、诊断和操作历史。
+概览页上半部分是状态卡片：实际状态、运行时长、代次、实例地址、网络状态、CPU、内存、进程数、工作区用量。下半部分是最近的启动通知、诊断和操作历史。
 
 作业页是表格，列为作业号、命令、状态、开始时间、退出码、操作。点击一行在右侧抽屉中显示增量输出，支持取消。
 
@@ -380,7 +380,7 @@ L3 主后端按 [13](13-agent-backends.md) 运行时，会话视图显示来信�
 
 ## 验收
 
-见 [12](12-implementation-plan.md) 的 A38–A43、A69–A80 及 [20](20-instance-network.md) 的 A81–A90。
+见 [12](12-implementation-plan.md) 的 A38–A43、A69–A80 及 [20](20-instance-network.md) 的 A81–A85。
 
 ---
 
