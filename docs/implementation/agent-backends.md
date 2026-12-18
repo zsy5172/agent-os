@@ -394,4 +394,4 @@ L2 子会话（第五批，`runtime/backend_cli.rs`）：
 - 没有在 x86_64 以外的架构上测试，没有对照 `stdio-mux` 和 `environments.toml` 的 `program` 方式（A67 的后半部分）。
 - 云端开发环境连不上 OpenAI，没有用真实账号做设备码登录、真实限流和真实模型的 `phase` 字段。这些只用模拟服务和模拟 app-server 验证。
 - 发行包里还没有放 `codex` 二进制，管理员需要自己把同一版本放到宿主路径和工具目录。
-- 仓库没有管理页前端，新增内容只有后端接口。前端按 [16](../proposals/16-admin-console.md) 另做。
+- 管理页前端后来另做，Codex 账号页见[管理端前端](admin-frontend.md)。
