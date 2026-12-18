@@ -49,6 +49,10 @@ async fn console_message_gets_model_reply() {
     let h = harness(&base).await;
     let c = h.admin().await;
     let id = start(&c).await;
+    // 详情带协商出的协议版本（A23）。测试启动器不挂工具目录，没有工具版本。
+    let st = &c.get(&format!("/api/instances/{id}")).await.body["stats"];
+    assert_eq!(st["protocol"], agent_os::protocol::VERSION_MAX, "{st}");
+    assert!(st["tools"].is_null(), "{st}");
     let r = c
         .post(
             &format!("/api/instances/{id}/messages"),

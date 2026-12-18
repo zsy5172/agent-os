@@ -2,7 +2,7 @@
 # 安装或更新 agent-os（09）。在解开的发行包目录里以 root 运行，可重复执行。
 # 不启用、不启动、不重启服务，不覆盖已有配置。见 docs/implementation/release.md。
 #
-# 用法：./install.sh [--root DIR] [--rootfs FILE [--rootfs-name NAME]] [--images-dir DIR]
+# 用法：./install.sh [--root DIR] [--rootfs FILE [--rootfs-name NAME]] [--images-dir DIR] [--data-dir DIR]
 set -euo pipefail
 src="$(cd "$(dirname "$0")" && pwd)"
 version="$(cat "$src/VERSION")"
@@ -10,6 +10,7 @@ root=/
 rootfs=
 rootfs_name="debian-13-$version"
 images_dir=/var/lib/agent-os/images
+data_dir=/var/lib/agent-os
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -17,6 +18,7 @@ while [ $# -gt 0 ]; do
         --rootfs) rootfs="$2"; shift 2 ;;
         --rootfs-name) rootfs_name="$2"; shift 2 ;;
         --images-dir) images_dir="$2"; shift 2 ;;
+        --data-dir) data_dir="$2"; shift 2 ;;
         -h|--help) sed -n '2,5p' "$0"; exit 0 ;;
         *) echo "未知选项：$1" >&2; exit 2 ;;
     esac
@@ -46,12 +48,25 @@ tools="$root/opt/agent-os"
 etc="$root/etc/agent-os"
 unit_dir="$root/usr/lib/systemd/system"
 
+# 早于工具版本目录的沙箱直接挂载 /opt/agent-os，替换后它们用的是 .prev。
+# 这样的沙箱还在时不能删除 .prev，在改动任何文件之前拒绝（runtime.md 的“工具版本”）。
+if [ -d "$tools.prev" ]; then
+    legacy="$(grep -lsF '"source": "/opt/agent-os"' "$root$data_dir"/instances/*/bundles/*/config.json || true)"
+    if [ -n "$legacy" ]; then
+        echo "以下沙箱仍直接挂载 /opt/agent-os（早于工具版本目录的版本启动），更新会删除它们正在使用的 $tools.prev：" >&2
+        echo "$legacy" >&2
+        echo "请先在管理页停止再启动这些实例，然后重新安装" >&2
+        exit 1
+    fi
+fi
+
 # 1. 宿主服务：先写新文件再改名，运行中的服务继续用旧文件。
 install -d -m 0755 "$bin"
 install -m 0755 "$src/bin/agent-os" "$bin/agent-os.new"
 mv -f "$bin/agent-os.new" "$bin/agent-os"
 
-# 2. 工具目录：运行中的实例挂载的是旧目录本身，改名不影响它们。
+# 2. 工具目录：实例挂载的是服务启动沙箱时复制的版本目录，替换不影响它们。
+#    .prev 只为回退保留。
 rm -rf -- "$tools.new"
 install -d -m 0755 "$tools.new/bin"
 install -m 0755 "$src/tools/bin/agent" "$src/tools/bin/bash" "$tools.new/bin/"

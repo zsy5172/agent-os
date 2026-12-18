@@ -18,6 +18,7 @@ pub mod rootfs;
 pub mod runsc;
 mod sandbox;
 mod sim;
+pub mod tools;
 
 pub use sandbox::{SandboxSupervisor, host_boot_id};
 pub use sim::SimSupervisor;
@@ -89,6 +90,10 @@ pub struct Stats {
     pub memory_bytes: Option<u64>,
     pub pids: Option<u64>,
     pub lan_address: Option<String>,
+    /// 本代挂载的工具版本（runtime.md 的“工具版本”）。
+    pub tools: Option<String>,
+    /// 与本代 daemon 协商出的协议版本。
+    pub protocol: Option<u32>,
 }
 
 #[derive(Debug, thiserror::Error)]

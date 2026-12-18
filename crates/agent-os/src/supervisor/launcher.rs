@@ -79,6 +79,8 @@ impl ExecIo {
 #[derive(Debug, Clone, Default)]
 pub struct Launched {
     pub lan_address: Option<String>,
+    /// 本代挂载的工具版本。
+    pub tools: Option<String>,
 }
 
 #[async_trait]

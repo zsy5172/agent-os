@@ -115,6 +115,8 @@ export interface Stats {
   memory_bytes: number | null
   pids: number | null
   lan_address: string | null
+  tools: string | null
+  protocol: number | null
 }
 
 export interface InstanceDetail extends InstanceSummary {

@@ -72,7 +72,9 @@ u32 总长度（大端，不含自身） | u32 头长度 | 头：JSON | 负载�
 
 - 总长度上限 1 MiB（自定）。超长或无法解析的帧视为协议错误，关闭连接，不跳过。
 - 头是带 `t` 字段的 JSON 对象，`t` 是消息类型。请求带 `req`，作业相关消息带 `job`。脚本原文和输出数据放在负载里，不经 JSON 转义。
-- 当前协议为 v3，宿主与 daemon 只接受同一版本，旧工具和基础镜像不能混用。升级前停用旧实例，备份系统、工作区和数据库，再构建新工具和镜像并重建实例系统。工作区启动脚本不再运行，它启动的程序需要改为 systemd unit，或由 Agent 收到 `system.booted` 后自行恢复。
+- 协议按版本范围协商（[03](../proposals/03-rust-runtime.md)、A23）。宿主在 `hello` 里给出自己支持的最低和最高版本，daemon 选双方共同支持的最高版本放进 `hello_ok`，没有交集时回 `hello_err` 并附上自己的范围。宿主核对选中的版本在自己的范围内，否则按协议错误断开；成功后按连接记下这个版本，协议以后改动时按它决定发送哪些帧。当前双方都只支持 v3。
+- 每次启动沙箱，宿主把当时的工具目录固定为一个版本目录挂进实例（[工具版本](#工具版本)）。运行中的实例一直使用启动时的 daemon 和 bridge，宿主升级后靠协商接回，相隔多个发行版也一样；没有交集时实例暂停，见[暂停](#暂停)。
+- 从协议 v3 之前的版本升级时，旧工具和基础镜像不能混用：先停用旧实例，备份系统、工作区和数据库，再构建新工具和镜像并重建实例系统。工作区启动脚本不再运行，它启动的程序需要改为 systemd unit，或由 Agent 收到 `system.booted` 后自行恢复。
 
 | 方向 | 消息 | 用途 |
 | --- | --- | --- |
@@ -161,6 +163,7 @@ CLI 连接 `/run/agent-os/cli.sock`，发送一帧请求，读取一帧结果，
   workspaces/<workspace_id>/      工作区，挂到 /workspace
   instances/<id>/system/          实例系统目录，挂为根目录
   instances/<id>/bundles/<runsc_id>/config.json
+  tools/<工具版本>/                 启动时固定的工具目录副本，只读挂到 /opt/agent-os
   instances/<id>/logs/            runsc 的诊断输出，实例服务日志见 journalctl
   netns/                          每代实例的网络命名空间挂载点
 ```
@@ -176,9 +179,21 @@ CLI 连接 `/run/agent-os/cli.sock`，发送一帧请求，读取一帧结果，
 - 进程为 `/sbin/init`，环境变量 `container=agent-os`、`AGENT_OS_INSTANCE`、`AGENT_OS_EPOCH`。unit 接收实例 ID 和代次，启动工具目录中的 `agent daemon`。
 - 能力集：Docker 默认的 14 项能力（自定，提案只要求默认关闭原始套接字）。
 - 根目录：系统目录，可写。
-- 挂载：`/proc`、`/dev`、`/dev/pts`、`/dev/shm`、`/sys`（只读）；`/run` 为 tmpfs（`0755`）；`/tmp` 为 tmpfs（`1777`）；`/workspace` 绑定工作区（`nosuid,nodev`）；`/opt/agent-os` 只读绑定工具目录（`nosuid,nodev`）。
+- 挂载：`/proc`、`/dev`、`/dev/pts`、`/dev/shm`、`/sys`（只读）；`/run` 为 tmpfs（`0755`）；`/tmp` 为 tmpfs（`1777`）；`/workspace` 绑定工作区（`nosuid,nodev`）；`/opt/agent-os` 只读绑定本次启动的工具版本目录（`nosuid,nodev`）。
 - 命名空间包括 pid、ipc、uts、mount、network、cgroup。联网实例的 network 指向本代的命名空间文件。runsc 提供实例私有的可写 cgroup v2，`/run/lock` 单独挂 tmpfs。
 - 资源：`cgroupsPath` 为 `/agent-os/<runsc ID>`，CPU 配额按核数乘 100 毫秒周期，内存上限，进程数上限。
+
+### 工具版本
+
+[03](../proposals/03-rust-runtime.md) 要求宿主按版本保存工具目录，每次启动绑定当时的版本，被引用的目录不能删除。配置的 `tools_dir` 只是安装位置，不直接挂进实例。
+
+- **版本号**。每次启动沙箱时，宿主按相对路径排序遍历 `tools_dir`，逐项把路径、类型、权限位和内容（符号链接为目标）写进 SHA-256，取前 16 个十六进制字符作为版本号（自定）。
+- **固定**。`<data_dir>/tools/<版本号>/` 已存在就直接使用；不存在时先复制到同级的临时目录 `.tmp-<版本号>-<随机>`，再改名。只复制普通文件、目录和符号链接，遇到其他类型时启动失败。目录权限 0755，文件保留权限位。
+- **同一版本**。bundle 的 `config.json` 把 `/opt/agent-os` 只读绑定到版本目录。bridge 由 `runsc exec` 运行挂载中的 `/opt/agent-os/bin/agent`，所以同一代的 bridge 与 daemon 必然来自同一版本。
+- **引用**。现存 bundle 的 `config.json` 里 `/opt/agent-os` 的来源就是引用。沙箱删除时 bundle 一起删除；服务重启后接回的沙箱 bundle 仍在，引用不断。
+- **清理**。驱动初始化时和每次删除沙箱后，删除 `<data_dir>/tools/` 下没有被引用的版本目录和残留的临时目录。固定与清理共用一把锁，清理不会删掉刚复制、还没写进 `config.json` 的目录。当前工具也可能被删掉，下次启动时重新复制。
+- **旧沙箱**。本功能之前启动的沙箱直接挂载 `tools_dir`，清理不会动它。安装脚本在这样的沙箱还存在时拒绝更新工具目录，避免删除它们仍在使用的 `/opt/agent-os.prev`（[发行与升级](release.md)）。
+- 实例详情的 `stats` 带本代的工具版本 `tools` 和协商出的协议版本 `protocol`，管理页概览显示。
 
 ### runsc 调用
 
@@ -225,7 +240,7 @@ CLI 连接 `/run/agent-os/cli.sock`，发送一帧请求，读取一帧结果，
 
 | 进入 | 原因文字 | 离开 |
 | --- | --- | --- |
-| 服务重启后接回运行中的沙箱，握手在 10 秒内没有完成（[03](../proposals/03-rust-runtime.md)） | daemon 拒绝握手时为它给的原因和双方支持的协议范围，例如 `没有共同的协议版本（daemon 1–1，宿主 2–3）`；否则为 `沙箱未完成握手` | 连接任务照常退避重试，之后握手成功即改回 `waiting` |
+| 服务重启后接回运行中的沙箱，握手在 10 秒内没有完成（[03](../proposals/03-rust-runtime.md)） | daemon 拒绝握手时为它给的原因和双方支持的协议范围，例如 `没有共同的协议版本（daemon 1–1，宿主 2–3），重启实例后换用当前工具`；否则为 `沙箱未完成握手` | 连接任务照常退避重试，之后握手成功即改回 `waiting` |
 | Codex 主后端注册执行环境或核对线程失败（[13](../proposals/13-agent-backends.md) 的“核对”） | `Codex 核对失败：…` | 主后端循环照常重试，下一次绑定成功即改回 `waiting` |
 
 - 模型循环只在 `waiting`、`thinking`、`executing` 运行，所以原生循环在暂停期间不派发。Codex 主后端循环在自己造成的暂停期间继续运行并重试，服务重启后也为这样的实例启动循环；握手造成的暂停期间它的绑定同样失败，状态不变。
@@ -465,6 +480,25 @@ cni_bin_dir = "/usr/lib/cni"
 - 在实例内向 PID 1 发 `SIGRTMIN+4`，systemd 按顺序停止服务（服务的 `ExecStop` 执行了），沙箱约 2 秒内停止。`systemctl --no-block poweroff` 结果相同。
 - 按上面的 unit 设置，用 `SIGKILL` 杀掉服务主进程（`FailureAction`）和用 `SIGTERM` 让它正常退出（`SuccessAction`），沙箱都在约 2 秒内停止。
 - 用同一根目录按 `build-rootfs.sh` 的步骤装入 `agent.service` 打包成镜像，`a45_runsc` 通过：强杀 daemon 后实例关机，宿主以 `init_crash` 启动第 2 代，被打断的脚本记为中断，工作区只有一次写入；正常停启和归档照常完成。
+
+## 跨版本协商与工具版本（A23）
+
+按 [03](../proposals/03-rust-runtime.md) 的“工具目录的版本”补齐 A23：
+
+- 宿主按内容把工具目录固定成 `<data_dir>/tools/<版本号>/`，挂进实例的是这个副本，bundle 引用的版本不删除（`supervisor/tools.rs`，见[工具版本](#工具版本)）。
+- 宿主核对 daemon 选的协议版本并按连接记下；daemon 选了宿主范围之外的版本时按协议错误断开。暂停原因末尾提示重启实例后换用当前工具。
+- 实例详情的 `stats` 增加 `tools` 和 `protocol`，概览页显示。
+- 安装脚本在仍有直接挂载 `/opt/agent-os` 的旧沙箱时拒绝更新（`--data-dir` 指定数据目录），`check-package.sh` 加了这一步。本环境装不了 `bash-static`，打不出发行包，所以只用模拟的发行包目录手工跑过安装脚本：首次安装、再次安装保留 `.prev`、有旧沙箱时拒绝、只有版本目录引用时照常更新。
+- 测试夹具修正：13 号第六批（50c1d77）起，非进程启动器的测试夹具一律建模拟驱动，`a45_runsc` 实际没有用 runsc，设置环境变量后也会在第一条断言失败。现在按配置的驱动选择启动器。
+
+测试：
+
+- 单元测试：`supervisor::tools` 两个（同内容只复制一次、内容或权限位变化得到新版本、被引用的和非本库的目录保留、临时目录和未引用版本被清理、不支持的文件类型启动失败）；`protocol::negotiation` 补充相隔多个发行版的范围组合；`lifecycle` 新增 daemon 选了宿主不支持的版本时暂停，原有的拒绝握手测试检查协商版本记录和提示文字。
+- `a44_model_loop` 检查详情里的协议版本。
+- `a45_runsc` 新增 `runsc_upgrade_keeps_pinned_tools_until_restart`：在 runsc `release-20261207.4` 上，用本次构建的 musl `agent` 和 Ubuntu 24.04 根目录（打包成 `debian-13.tar`），`AGENT_OS_TEST_RUNSC=/srv/a45 AGENT_OS_TEST_RUNSC_BIN=/opt/gvisor/runsc cargo test --test a45_runsc -- --test-threads=1` 两条都通过，约 17 秒。升级场景依次验证：运行中替换宿主工具目录后实例里仍是旧版本；断开 bridge 后重连照常派发，作业看到的仍是旧版本和系统目录里装的程序；停止后旧版本被清理；再启动后换用新版本，系统目录里装的程序和工作区都在；归档后版本目录清空。
+- 全部测试在 SQLite 与 PostgreSQL 上通过，`cargo fmt`、`clippy -D warnings` 干净；前端类型检查、42 个单元测试和构建通过。
+
+未覆盖：服务重启后接回旧版本沙箱的协商只在单元测试里用假 bridge 验证；真实的服务重启接管仍按 A17 由本地环境验证。目前只有协议 v3，按版本选择帧的分支还没有实际用处。
 
 ## 限制
 

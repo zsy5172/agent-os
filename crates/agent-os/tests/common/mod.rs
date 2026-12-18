@@ -272,8 +272,17 @@ impl Harness {
             }
             rt
         } else {
-            let rt = service::open_runtime_codex(&cfg, None, fakes.as_ref().map(|f| f.spawner()))
-                .expect("runtime");
+            // 按配置选驱动：`runsc` 用真实启动器（a45），否则是模拟驱动。
+            let launcher = match cfg.runtime.driver {
+                agent_os::config::Driver::Runsc => Some(Arc::new(
+                    agent_os::supervisor::runsc::RunscLauncher::new(&cfg.runtime),
+                )
+                    as Arc<dyn agent_os::supervisor::launcher::Launcher>),
+                agent_os::config::Driver::Sim => None,
+            };
+            let rt =
+                service::open_runtime_codex(&cfg, launcher, fakes.as_ref().map(|f| f.spawner()))
+                    .expect("runtime");
             if rt.sim.is_none() {
                 rt.manager.spawn();
             } else if let Some(h) = &rt.hub {

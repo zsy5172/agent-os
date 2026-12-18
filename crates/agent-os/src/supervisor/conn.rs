@@ -4,7 +4,7 @@
 //! 连接中断后按退避重建；沙箱已经停止且不是宿主要求的，报告沙箱意外停止。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,6 +25,8 @@ pub struct Link {
     pub instance: String,
     pub epoch: i64,
     pub runsc_id: String,
+    /// 启动或接回时启动器报告的信息（网络地址、工具版本）。
+    pub launched: super::launcher::Launched,
     store: Arc<Store>,
     out: Mutex<Option<mpsc::UnboundedSender<Frame>>>,
     pending: Mutex<HashMap<u64, oneshot::Sender<Msg>>>,
@@ -35,14 +37,23 @@ pub struct Link {
     alive: AtomicBool,
     /// 最近一次握手被拒绝的原因。
     refused: Mutex<Option<String>>,
+    /// 当前连接协商出的协议版本，未连接时为 0。
+    protocol: AtomicU32,
 }
 
 impl Link {
-    pub fn new(instance: &str, epoch: i64, runsc_id: &str, store: Arc<Store>) -> Arc<Self> {
+    pub fn new(
+        instance: &str,
+        epoch: i64,
+        runsc_id: &str,
+        launched: super::launcher::Launched,
+        store: Arc<Store>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             instance: instance.into(),
             epoch,
             runsc_id: runsc_id.into(),
+            launched,
             store,
             out: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
@@ -51,7 +62,16 @@ impl Link {
             stopping: AtomicBool::new(false),
             alive: AtomicBool::new(true),
             refused: Mutex::new(None),
+            protocol: AtomicU32::new(0),
         })
+    }
+
+    /// 与 daemon 协商出的协议版本。
+    pub fn protocol(&self) -> Option<u32> {
+        match self.protocol.load(Ordering::SeqCst) {
+            0 => None,
+            v => Some(v),
+        }
     }
 
     /// daemon 拒绝握手时的原因，含双方支持的协议范围。
@@ -83,6 +103,7 @@ impl Link {
 
     fn disconnect(&self) {
         *self.out.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.protocol.store(0, Ordering::SeqCst);
         self.state.send_replace(false);
         // 丢弃发送端，等待中的请求得到“连接中断”。
         self.pending
@@ -294,18 +315,30 @@ async fn session(
         let _ = child.kill().await;
         return false;
     }
-    match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame(&mut r)).await {
+    let version = match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame(&mut r)).await {
         Ok(Ok(Some(Frame {
-            msg: Msg::HelloOk { epoch, .. },
+            msg: Msg::HelloOk { epoch, version },
             ..
-        }))) if epoch == link.epoch => {}
+        }))) if epoch == link.epoch && (VERSION_MIN..=VERSION_MAX).contains(&version) => version,
+        Ok(Ok(Some(Frame {
+            msg: Msg::HelloOk { version, .. },
+            ..
+        }))) if !(VERSION_MIN..=VERSION_MAX).contains(&version) => {
+            // daemon 选了宿主不支持的版本：按协议错误断开（runtime.md 帧协议）。
+            tracing::warn!(instance = %link.instance, version, "daemon 选择了宿主不支持的协议版本");
+            *link.refused.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!(
+                "daemon 选择了宿主不支持的协议版本 {version}（宿主 {VERSION_MIN}–{VERSION_MAX}），重启实例后换用当前工具"
+            ));
+            let _ = child.kill().await;
+            return false;
+        }
         Ok(Ok(Some(Frame {
             msg: Msg::HelloErr { reason, min, max },
             ..
         }))) => {
             tracing::warn!(instance = %link.instance, "握手被拒绝：{reason}");
             *link.refused.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!(
-                "{reason}（daemon {min}–{max}，宿主 {VERSION_MIN}–{VERSION_MAX}）"
+                "{reason}（daemon {min}–{max}，宿主 {VERSION_MIN}–{VERSION_MAX}），重启实例后换用当前工具"
             ));
             let _ = child.kill().await;
             return false;
@@ -318,12 +351,13 @@ async fn session(
     let (tx, mut rx) = mpsc::unbounded_channel::<Frame>();
     *link.out.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx.clone());
     *link.refused.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    link.protocol.store(version, Ordering::SeqCst);
     link.state.send_replace(true);
     // 接回时握手未完成而暂停的实例，握手成功后恢复派发。
     if let Err(e) = store.resume_paused(&link.instance, Some(link.epoch)) {
         tracing::warn!(instance = %link.instance, "恢复暂停的实例失败：{e}");
     }
-    tracing::info!(instance = %link.instance, epoch = link.epoch, conn = conn_no, "已连接 daemon");
+    tracing::info!(instance = %link.instance, epoch = link.epoch, conn = conn_no, protocol = version, "已连接 daemon");
     tokio::spawn(redispatch(link.clone(), store.clone()));
 
     let writer = tokio::spawn(async move {

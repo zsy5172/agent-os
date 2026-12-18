@@ -12,7 +12,7 @@ use crate::protocol::JobInfo;
 use crate::store::{Inbound, Store};
 
 use super::conn::{self, Link};
-use super::launcher::{Launcher, SandboxState};
+use super::launcher::{Launched, Launcher, SandboxState};
 use super::{BootInfo, DriverError, HostApi, StartRequest, Stats, SupEvent, Supervisor};
 
 const READY_TIMEOUT: Duration = if cfg!(test) {
@@ -66,8 +66,8 @@ impl SandboxSupervisor {
             .cloned()
     }
 
-    fn attach(&self, instance: &str, epoch: i64, runsc_id: &str, lan: Option<String>) -> Arc<Link> {
-        let link = Link::new(instance, epoch, runsc_id, self.store.clone());
+    fn attach(&self, instance: &str, epoch: i64, runsc_id: &str, launched: Launched) -> Arc<Link> {
+        let link = Link::new(instance, epoch, runsc_id, launched, self.store.clone());
         let old = self
             .links
             .lock()
@@ -88,7 +88,7 @@ impl SandboxSupervisor {
         tokio::spawn(async move {
             while l2.is_alive() {
                 if let Some(mut s) = launcher.stats(&l2.runsc_id).await {
-                    s.lan_address = lan.clone();
+                    s.lan_address = l2.launched.lan_address.clone();
                     stats
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -145,12 +145,7 @@ impl Supervisor for SandboxSupervisor {
             self.detach(&req.instance, &old);
         }
         let launched = self.launcher.launch(&req).await?;
-        let link = self.attach(
-            &req.instance,
-            req.epoch,
-            &req.runsc_id,
-            launched.lan_address.clone(),
-        );
+        let link = self.attach(&req.instance, req.epoch, &req.runsc_id, launched.clone());
         if !link.connected(READY_TIMEOUT).await {
             link.begin_stop();
             let _ = self.launcher.kill(&req.runsc_id, true).await;
@@ -216,11 +211,23 @@ impl Supervisor for SandboxSupervisor {
     }
 
     fn stats(&self, instance: &str) -> Option<Stats> {
-        self.stats
+        let link = self.link(instance).filter(|l| l.is_alive());
+        let sampled = self
+            .stats
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(instance)
-            .cloned()
+            .cloned();
+        let Some(link) = link else {
+            return sampled;
+        };
+        let mut s = sampled.unwrap_or_else(|| Stats {
+            lan_address: link.launched.lan_address.clone(),
+            ..Default::default()
+        });
+        s.tools = link.launched.tools.clone();
+        s.protocol = link.protocol();
+        Some(s)
     }
 
     fn supports_dispatch(&self) -> bool {
@@ -275,7 +282,7 @@ impl Supervisor for SandboxSupervisor {
             self.launcher.destroy(instance, runsc_id).await;
             return Ok(false);
         };
-        let link = self.attach(instance, epoch, runsc_id, launched.lan_address);
+        let link = self.attach(instance, epoch, runsc_id, launched);
         if !link.connected(READY_TIMEOUT).await {
             // 业务服务可能仍在运行。保留连接任务和停机入口，避免并发启动第二个沙箱；
             // 实例暂停，连接任务之后握手成功时恢复（runtime.md 暂停）。

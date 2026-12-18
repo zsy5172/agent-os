@@ -535,7 +535,9 @@ mod tests {
             why.starts_with("没有共同的协议版本（daemon 9–9，宿主 "),
             "{why}"
         );
+        assert!(why.ends_with("，重启实例后换用当前工具"), "{why}");
         assert!(sup.is_alive(&fx.id), "link kept for retries");
+        assert_eq!(sup.stats(&fx.id).unwrap().protocol, None);
         let notes = fx.notices(&mgr);
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(
@@ -559,10 +561,43 @@ mod tests {
         let inst = fx.store.get_instance(&fx.id).unwrap();
         assert_eq!(inst.state, "waiting");
         assert_eq!(inst.last_error, None);
+        // 宿主按连接记下协商出的版本，管理页从 stats 读取（A23）。
+        assert_eq!(
+            sup.stats(&fx.id).unwrap().protocol,
+            Some(crate::protocol::VERSION_MAX)
+        );
         let notes = fx.notices(&mgr);
         assert_eq!(notes.len(), 2, "{notes:?}");
         assert!(notes[1].0.ends_with(&format!("{} resumed", fx.id)));
         assert!(!notes[1].1, "resume does not wake");
+    }
+
+    /// daemon 回了宿主范围之外的版本：按协议错误断开，接回的实例暂停（runtime.md 帧协议）。
+    #[tokio::test]
+    async fn adopt_with_unsupported_version_pauses() {
+        use crate::protocol::Msg;
+        let fx = fixture();
+        let _mgr = fx.manager();
+        let launcher = Arc::new(FakeLauncher::default());
+        launcher
+            .sandboxes
+            .lock()
+            .unwrap()
+            .insert(fx.runsc_id.clone(), SandboxState::Running);
+        let bad = Msg::HelloOk {
+            version: crate::protocol::VERSION_MAX + 1,
+            epoch: fx.epoch,
+        };
+        *launcher.frames.lock().unwrap() = Some(frames_file(fx.dir.path(), "bad", bad));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let sup = SandboxSupervisor::new(fx.store.clone(), launcher.clone(), Arc::new(NoApi), tx);
+        let lc = Lifecycle::new(fx.store.clone(), sup.clone(), Duration::from_secs(5));
+        lc.reconcile().await.unwrap();
+        let inst = fx.store.get_instance(&fx.id).unwrap();
+        assert_eq!(inst.state, "paused");
+        let why = inst.last_error.unwrap();
+        assert!(why.contains("宿主不支持的协议版本"), "{why}");
+        assert_eq!(sup.stats(&fx.id).unwrap().protocol, None);
     }
 
     /// 只有循环状态能被模型循环暂停；恢复只认 `paused` 和给定代次。

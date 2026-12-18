@@ -75,6 +75,17 @@ cmp -s "$work/config.copy" "$r/etc/agent-os/agent-os.toml" || fail "更新改动
 [ -e "$r/opt/agent-os.new" ] && fail "残留 agent-os.new"
 [ "$before" = "$(sha256sum < "$r/var/lib/agent-os/agent-os.db")" ] || fail "安装改动了数据库"
 
+# 早于工具版本目录的沙箱仍直接挂载 /opt/agent-os 时拒绝更新，不动任何文件。
+legacy="$r/var/lib/agent-os/instances/inst-legacy/bundles/inst-legacy-e1"
+mkdir -p "$legacy"
+printf '{"mounts": [{"destination": "/opt/agent-os", "source": "/opt/agent-os"}]}' > "$legacy/config.json"
+tools_before="$(ls -i -d "$r/opt/agent-os.prev")"
+if "$pkg/install.sh" --root "$r" >/dev/null 2>&1; then
+    fail "仍有直接挂载工具目录的沙箱时应拒绝更新"
+fi
+[ "$tools_before" = "$(ls -i -d "$r/opt/agent-os.prev")" ] || fail "拒绝更新时改动了上一份工具目录"
+rm -rf "$r/var/lib/agent-os/instances/inst-legacy"
+
 serve
 stop
 echo "发行包检查通过：$(basename "$tarball")"

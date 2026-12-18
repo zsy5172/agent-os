@@ -32,6 +32,16 @@ fn env() -> Option<Env> {
 }
 
 async fn harness(e: &Env, base: &str, network_subnet: &str) -> Harness {
+    harness_with(e, base, network_subnet, &e.dir.join("tools"), "aostest0").await
+}
+
+async fn harness_with(
+    e: &Env,
+    base: &str,
+    network_subnet: &str,
+    tools: &std::path::Path,
+    bridge: &str,
+) -> Harness {
     let key = e.dir.join("model-key");
     std::fs::write(&key, "synthetic-test-key\n").unwrap();
     Harness::with(Opts {
@@ -39,9 +49,9 @@ async fn harness(e: &Env, base: &str, network_subnet: &str) -> Harness {
         sim_echo: false,
         base_systems: r#"["debian-13"]"#,
         runtime_extra: format!(
-            "runsc = \"{}\"\ntools_dir = \"{}\"\nimages_dir = \"{}\"\n\n[runtime.network]\nbridge = \"aostest0\"\nsubnet = \"{network_subnet}\"\n",
+            "runsc = \"{}\"\ntools_dir = \"{}\"\nimages_dir = \"{}\"\n\n[runtime.network]\nbridge = \"{bridge}\"\nsubnet = \"{network_subnet}\"\n",
             e.runsc,
-            e.dir.join("tools").display(),
+            tools.display(),
             e.dir.join("images").display(),
         ),
         extra: format!(
@@ -231,4 +241,157 @@ async fn runsc_sandbox_runs_model_scripts() {
         .output()
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "");
+}
+
+/// 在唯一运行中的沙箱里执行一段 Bash，返回标准输出。
+fn sandbox_exec(e: &Env, data: &std::path::Path, command: &str) -> String {
+    let root = data.join("runsc");
+    let out = std::process::Command::new(&e.runsc)
+        .arg("--root")
+        .arg(&root)
+        .args(["list", "-quiet"])
+        .output()
+        .unwrap();
+    let sandbox = String::from_utf8(out.stdout).unwrap();
+    let out = std::process::Command::new(&e.runsc)
+        .arg("--root")
+        .arg(root)
+        .args(["exec", sandbox.trim(), "/bin/bash", "-ec", command])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn tool_versions(data: &std::path::Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(data.join("tools"))
+        .map(|d| {
+            d.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// A23：升级工具目录后，运行中的实例继续用启动时固定的版本（bridge 重连也一样），
+/// 作业照常；停启后换用新版本，工作区和系统目录里装的软件保留，旧版本被清理。
+#[tokio::test(flavor = "multi_thread")]
+async fn runsc_upgrade_keeps_pinned_tools_until_restart() {
+    let Some(e) = env() else {
+        eprintln!("跳过：未设置 AGENT_OS_TEST_RUNSC");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let tools = tmp.path().join("tools");
+    std::fs::create_dir_all(tools.join("bin")).unwrap();
+    for f in ["agent", "bash"] {
+        std::fs::copy(e.dir.join("tools/bin").join(f), tools.join("bin").join(f)).unwrap();
+    }
+    std::fs::write(tools.join("release"), "v1\n").unwrap();
+
+    let (fake, base) = fake_model().await;
+    let h = harness_with(&e, &base, "10.90.0.0/24", &tools, "aostest1").await;
+    let c = h.admin().await;
+    let v = c
+        .create(
+            "upgrade",
+            json!({"start": true, "model_connection": "fake", "model": "fake-model",
+                   "runtime": {"network": "offline"}}),
+        )
+        .await;
+    let id = v["id"].as_str().unwrap().to_string();
+    let done = c.wait_op(v["operation"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["phase"], "succeeded", "{done}");
+    let data = h.dir.path().to_path_buf();
+    let ws = h.workspace(&id);
+
+    let st = c.get(&format!("/api/instances/{id}")).await.body["stats"].clone();
+    let detail = c.get(&format!("/api/instances/{id}")).await.text;
+    let v1 = st["tools"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{detail}"))
+        .to_string();
+    assert_eq!(st["protocol"], 3, "{st}");
+    assert_eq!(tool_versions(&data), vec![v1.clone()]);
+    assert_eq!(sandbox_exec(&e, &data, "cat /opt/agent-os/release"), "v1\n");
+    // 管理员在实例里装的软件放在系统目录。
+    sandbox_exec(
+        &e,
+        &data,
+        "printf '#!/bin/sh\\necho installed\\n' > /usr/local/bin/mytool; chmod +x /usr/local/bin/mytool",
+    );
+
+    // 升级：替换宿主的工具目录（install.sh 的做法是改名替换）。
+    let next = tmp.path().join("tools.new");
+    std::fs::create_dir_all(next.join("bin")).unwrap();
+    for f in ["agent", "bash"] {
+        std::fs::copy(tools.join("bin").join(f), next.join("bin").join(f)).unwrap();
+    }
+    std::fs::write(next.join("release"), "v2\n").unwrap();
+    std::fs::rename(&tools, tmp.path().join("tools.prev")).unwrap();
+    std::fs::rename(&next, &tools).unwrap();
+    std::fs::remove_dir_all(tmp.path().join("tools.prev")).unwrap();
+
+    // 运行中的实例不受影响；断开 bridge 后重连用的仍是挂载中的同一版本。
+    assert_eq!(sandbox_exec(&e, &data, "cat /opt/agent-os/release"), "v1\n");
+    sandbox_exec(
+        &e,
+        &data,
+        "for p in /proc/[0-9]*; do \
+           if [ \"$(tr '\\0' ' ' < $p/cmdline 2>/dev/null)\" = '/opt/agent-os/bin/agent bridge ' ]; then kill ${p#/proc/}; fi; \
+         done",
+    );
+    *fake.before.lock().unwrap() =
+        "cat /opt/agent-os/release > /workspace/seen\nmytool >> /workspace/seen\n".into();
+    let r = c
+        .post(
+            &format!("/api/instances/{id}/messages"),
+            json!({"client_msg_id": "u-1", "body": "升级后的作业"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+    eventually_for(Duration::from_secs(60), || async {
+        std::fs::read_to_string(ws.join("seen")).is_ok_and(|s| s.lines().count() == 2)
+    })
+    .await;
+    assert_eq!(
+        std::fs::read_to_string(ws.join("seen")).unwrap(),
+        "v1\ninstalled\n"
+    );
+    let st = c.get(&format!("/api/instances/{id}")).await.body["stats"].clone();
+    assert_eq!(st["tools"], v1.as_str(), "{st}");
+
+    // 停启：新一代换用新版本，系统目录和工作区保留，旧版本被清理。
+    *fake.before.lock().unwrap() = String::new();
+    let op = c.operate(&id, "stop-u", json!({"kind": "stop"})).await;
+    let done = c.wait_op(op.body["id"].as_str().unwrap()).await;
+    assert_eq!(done["phase"], "succeeded", "{done}");
+    assert!(
+        tool_versions(&data).is_empty(),
+        "{:?}",
+        tool_versions(&data)
+    );
+    let op = c.operate(&id, "start-u", json!({"kind": "start"})).await;
+    let done = c.wait_op(op.body["id"].as_str().unwrap()).await;
+    assert_eq!(done["phase"], "succeeded", "{done}");
+    let st = c.get(&format!("/api/instances/{id}")).await.body["stats"].clone();
+    let v2 = st["tools"].as_str().expect("工具版本").to_string();
+    assert_ne!(v1, v2);
+    assert_eq!(tool_versions(&data), vec![v2]);
+    assert_eq!(sandbox_exec(&e, &data, "cat /opt/agent-os/release"), "v2\n");
+    assert_eq!(sandbox_exec(&e, &data, "mytool"), "installed\n");
+    assert!(ws.join("seen").exists());
+
+    let op = c
+        .operate(
+            &id,
+            "archive-u",
+            json!({"kind": "archive", "force": true, "confirm_name": "upgrade"}),
+        )
+        .await;
+    let done = c.wait_op(op.body["id"].as_str().unwrap()).await;
+    assert_eq!(done["phase"], "succeeded", "{done}");
+    assert!(tool_versions(&data).is_empty());
 }

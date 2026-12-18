@@ -58,11 +58,13 @@ agent-os-<版本>-<架构>/
 | `--root DIR` | `/` | 安装到这个根目录下 |
 | `--rootfs FILE` | 无 | 同时安装一份基础系统归档 |
 | `--rootfs-name NAME` | `debian-13-<版本>` | 归档安装为 `<images_dir>/<NAME>.tar.zst` |
+| `--data-dir DIR` | `/var/lib/agent-os` | 服务的数据目录，用来检查仍直接挂载旧工具目录的沙箱 |
 
 步骤：
 
 1. **宿主服务**。新文件先写到 `/usr/local/bin/agent-os.new`，再改名替换。正在运行的服务继续使用旧文件，重启后才用新版本。
-2. **工具目录**。写到 `/opt/agent-os.new`，然后把现有的 `/opt/agent-os` 改名为 `/opt/agent-os.prev`（只保留上一份），再把新目录改名为 `/opt/agent-os`。运行中的实例挂载的是旧目录本身，不受改名影响，停启或重建后才用新工具（09）。
+2. **工具目录**。写到 `/opt/agent-os.new`，然后把现有的 `/opt/agent-os` 改名为 `/opt/agent-os.prev`（只保留上一份，供回退），再把新目录改名为 `/opt/agent-os`。实例挂载的是服务启动沙箱时复制的版本目录（[Runtime](runtime.md#工具版本)），不受替换影响，停启或重建后才用新工具（09）。
+   早于版本目录的沙箱直接挂载 `/opt/agent-os`，改名后它们用的是 `/opt/agent-os.prev`。所以脚本在改动任何文件之前检查数据目录里的 bundle：有 `config.json` 仍以 `/opt/agent-os` 为来源、且 `/opt/agent-os.prev` 已存在时拒绝安装，提示先停启这些实例。
 3. **配置**。`/etc/agent-os/agent-os.toml` 不存在时从示例复制，属主 root，权限 0640；已存在时不改动。示例另存为 `/etc/agent-os/agent-os.example.toml` 供对照，每次覆盖。
 4. **systemd unit**。写到 `/usr/lib/systemd/system/agent-os.service`。目标根目录是 `/` 且有 `systemctl` 时执行 `systemctl daemon-reload`。脚本不启用、不启动、不重启服务。
 5. **基础系统**（给了 `--rootfs` 时）。目标文件已存在且内容不同就拒绝，不覆盖已绑定实例可能还在用的归档（09）。内容相同时跳过。安装后提示把名字加入 `base_systems`。
@@ -95,7 +97,7 @@ RestartSec=5
 服务启动时：
 
 - 数据库按迁移版本升级。数据库比程序新时拒绝启动，说明双方版本（[存储](storage.md)）。
-- 仍启用的实例逐个接回。宿主与 daemon 的协议有交集时按最高共同版本继续；没有交集时实例进入 `paused`，原因里有双方支持的范围，作业保留，不强制重建（[Runtime](runtime.md#暂停)）。管理员停启该实例后，新一代换用新的工具目录，系统目录里已安装的软件保留。
+- 仍启用的实例逐个接回。宿主与 daemon 的协议有交集时按最高共同版本继续；没有交集时实例进入 `paused`，原因里有双方支持的范围，作业保留，不强制重建（[Runtime](runtime.md#暂停)）。管理员停启该实例后，新一代换用新的工具版本，系统目录里已安装的软件保留。
 - 新的基础系统归档只给新建实例或管理员改选后重建的实例使用。
 
 ## 发布工作流

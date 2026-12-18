@@ -256,11 +256,16 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, f: &Frame) -> std::io
     w.flush().await
 }
 
-/// 选择双方共同支持的最高版本。
-pub fn negotiate(min: u32, max: u32) -> Option<u32> {
-    let lo = min.max(VERSION_MIN);
-    let hi = max.min(VERSION_MAX);
+/// 选择双方共同支持的最高版本：`ours` 是本方范围，`theirs` 是对方在 `hello` 中给出的范围。
+pub fn negotiate_between(ours: (u32, u32), theirs: (u32, u32)) -> Option<u32> {
+    let lo = theirs.0.max(ours.0);
+    let hi = theirs.1.min(ours.1);
     (lo <= hi).then_some(hi)
+}
+
+/// 本程序与对方范围的最高共同版本。
+pub fn negotiate(min: u32, max: u32) -> Option<u32> {
+    negotiate_between((VERSION_MIN, VERSION_MAX), (min, max))
 }
 
 #[cfg(test)]
@@ -295,5 +300,13 @@ mod tests {
     fn negotiation() {
         assert_eq!(negotiate(1, 5), Some(3));
         assert_eq!(negotiate(1, 2), None);
+        // 相隔多个发行版（A23）：宿主 3–7、老 daemon 3–3 时用 3；
+        // 宿主 5–7 与 daemon 3–6 用 6；宿主 5–7 与 daemon 3–4 没有交集。
+        assert_eq!(negotiate_between((3, 3), (3, 7)), Some(3));
+        assert_eq!(negotiate_between((3, 6), (5, 7)), Some(6));
+        assert_eq!(negotiate_between((5, 7), (3, 6)), Some(6));
+        assert_eq!(negotiate_between((3, 4), (5, 7)), None);
+        assert_eq!(negotiate_between((7, 9), (5, 7)), Some(7));
+        assert_eq!(negotiate_between((2, 1), (1, 9)), None, "范围无效");
     }
 }

@@ -114,6 +114,11 @@ const FIELD: Record<string, string> = {
         <span class="muted small">上限 {{ d.runtime.pids }}</span>
       </div>
       <div class="card stat">
+        <span class="label">工具版本</span>
+        <span class="mono">{{ d.stats?.tools ?? '—' }}</span>
+        <span class="muted small">协议 {{ d.stats?.protocol != null ? `v${d.stats.protocol}` : '—' }}</span>
+      </div>
+      <div class="card stat">
         <span class="label">后台作业</span>
         <span>{{ d.jobs_running }} 个运行中</span>
       </div>

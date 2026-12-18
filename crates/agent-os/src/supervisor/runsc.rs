@@ -17,6 +17,7 @@ use super::launcher::{BridgeIo, ExecIo, Launched, Launcher, SandboxState};
 use super::network::Network;
 use super::oci::{self, OciParams, TOOLS_MOUNT};
 use super::rootfs;
+use super::tools::ToolStore;
 use super::{DriverError, StartRequest, Stats};
 use crate::config::RuntimeConfig;
 use crate::store::Network as NetMode;
@@ -27,6 +28,7 @@ pub struct RunscLauncher {
     images_dir: PathBuf,
     data_dir: PathBuf,
     network: Network,
+    tools: ToolStore,
     problem: Option<String>,
     /// 上一次的 CPU 用量样本，用来计算百分比。
     cpu: Mutex<HashMap<String, (u64, Instant)>>,
@@ -56,10 +58,14 @@ impl RunscLauncher {
             images_dir: cfg.images_dir.clone(),
             data_dir: cfg.data_dir.clone(),
             network: Network::new(&cfg.network, &cfg.data_dir),
+            tools: ToolStore::new(&cfg.tools_dir, &cfg.data_dir),
             problem: None,
             cpu: Mutex::new(HashMap::new()),
         };
         me.problem = me.check();
+        if me.problem.is_none() {
+            me.tools.gc();
+        }
         me
     }
 
@@ -201,23 +207,38 @@ impl Launcher for RunscLauncher {
             ),
             NetMode::Offline => None,
         };
-        let cfg = oci::config(&OciParams {
-            instance: &req.instance,
-            epoch: req.epoch,
-            runsc_id: &req.runsc_id,
-            system: &system,
-            workspace: &req.workspace,
-            tools_dir: &self.tools_dir,
-            cpu: req.runtime.cpu,
-            memory_mb: req.runtime.memory_mb,
-            pids: req.runtime.pids,
-            netns: net.as_ref().map(|n| n.netns.as_path()),
-        });
-        std::fs::write(
-            bundle.join("config.json"),
-            serde_json::to_vec_pretty(&cfg).map_err(fail)?,
-        )
-        .map_err(fail)?;
+        // 固定本次启动的工具版本并写进 bundle；写入之前清理不会删除它。版本锁不能
+        // 跨越 await，所以整段同步完成。
+        let written = (|| -> Result<String, DriverError> {
+            let pinned = self.tools.pin().map_err(|e| fail(format!("{e:#}")))?;
+            let cfg = oci::config(&OciParams {
+                instance: &req.instance,
+                epoch: req.epoch,
+                runsc_id: &req.runsc_id,
+                system: &system,
+                workspace: &req.workspace,
+                tools_dir: &pinned.dir,
+                cpu: req.runtime.cpu,
+                memory_mb: req.runtime.memory_mb,
+                pids: req.runtime.pids,
+                netns: net.as_ref().map(|n| n.netns.as_path()),
+            });
+            std::fs::write(
+                bundle.join("config.json"),
+                serde_json::to_vec_pretty(&cfg).map_err(fail)?,
+            )
+            .map_err(fail)?;
+            Ok(pinned.id.clone())
+        })();
+        let tools = match written {
+            Ok(id) => id,
+            Err(e) => {
+                if net.is_some() {
+                    self.network.teardown(&req.runsc_id).await;
+                }
+                return Err(e);
+            }
+        };
         if let Some(n) = &net {
             let _ = std::fs::write(
                 self.net_state_path(&req.instance, &req.runsc_id),
@@ -267,6 +288,7 @@ impl Launcher for RunscLauncher {
         }
         Ok(Launched {
             lan_address: net.and_then(|n| n.address),
+            tools: Some(tools),
         })
     }
 
@@ -335,6 +357,7 @@ impl Launcher for RunscLauncher {
             .unwrap_or_else(|e| e.into_inner())
             .remove(runsc_id);
         let _ = std::fs::remove_dir_all(self.bundle_dir(instance, runsc_id));
+        self.tools.gc();
     }
 
     async fn stats(&self, runsc_id: &str) -> Option<Stats> {
@@ -358,7 +381,7 @@ impl Launcher for RunscLauncher {
             cpu_percent,
             memory_bytes: d["memory"]["usage"]["usage"].as_u64(),
             pids: d["pids"]["current"].as_u64(),
-            lan_address: None,
+            ..Default::default()
         })
     }
 
@@ -375,8 +398,11 @@ impl Launcher for RunscLauncher {
             .ok()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
             .and_then(|v| v["address"].as_str().map(str::to_string));
+        let tools = super::tools::mounted_tools(&bundle.join("config.json"))
+            .and_then(|d| self.tools.id_of(&d));
         Some(Launched {
             lan_address: address,
+            tools,
         })
     }
 }
