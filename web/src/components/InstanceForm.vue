@@ -204,12 +204,12 @@ defineExpose({ valid })
         </div>
         <div class="field">
           <label for="f-cpu">CPU（核）</label>
-          <input id="f-cpu" v-model.number="form.runtime.cpu" type="number" min="0.1" max="256" step="0.5" />
+          <input id="f-cpu" v-model.number="form.runtime.cpu" type="number" min="0" max="256" step="any" />
           <span v-if="err('runtime.cpu')" class="error">{{ err('runtime.cpu') }}</span>
         </div>
         <div class="field">
           <label for="f-mem">内存（MB）</label>
-          <input id="f-mem" v-model.number="form.runtime.memory_mb" type="number" min="64" step="256" />
+          <input id="f-mem" v-model.number="form.runtime.memory_mb" type="number" min="64" max="1048576" step="1" />
           <span v-if="err('runtime.memory_mb')" class="error">{{ err('runtime.memory_mb') }}</span>
         </div>
         <div class="field">

@@ -163,7 +163,7 @@ scripts/build-web.sh    pnpm install --frozen-lockfile 与 pnpm build，输出 w
 | 层次 | 内容 |
 | --- | --- |
 | 类型检查 | `vue-tsc --noEmit` |
-| 单元（Vitest，jsdom） | 请求封装的 CSRF、幂等键与错误转换；会话分组；去重与按序合并；Markdown 的安全处理；状态文字；快照截断位置；记忆条目名称校验；消息组件的发送行为 |
+| 单元（Vitest，jsdom） | 请求封装的 CSRF、幂等键与错误转换；会话分组；去重与按序合并；Markdown 的安全处理；状态文字；快照截断位置；记忆条目名称校验；消息组件的发送行为；配置表单的字段比较、冲突合并与浏览器原生校验 |
 | 端到端（Playwright，Chromium） | 启动 `driver = "sim"`、`sim_echo = true` 的 `agent-os`（带 `embed-web`），走 A38–A43 的页面路径：登录失败与成功、新建并启动实例、发消息后看到已送达的回复、终端视图与 `timeline` 接口的拼接逐字节一致、HTML 和控制字符按文本显示、记忆条目新建、修改、冲突与删除、停止与归档的确认、页面没有内容安全策略违规和外部请求 |
 
 端到端测试需要下载 Chromium，在 CI 中运行。
@@ -185,10 +185,11 @@ scripts/build-web.sh    pnpm install --frozen-lockfile 与 pnpm build，输出 w
 
 环境：Ubuntu 24.04 x86_64，Node 22，pnpm 10.28.0，Rust 1.97.0。
 
-- `scripts/build-web.sh` 通过：`pnpm install --frozen-lockfile`、`vue-tsc` 类型检查、Vite 构建、Vitest 7 个文件 37 项单元测试。`tsconfig.node.json`（Vite、Vitest、Playwright 配置与端到端测试代码）也通过类型检查。
+- `scripts/build-web.sh` 通过：`pnpm install --frozen-lockfile`、`vue-tsc` 类型检查、Vite 构建、Vitest 8 个文件 40 项单元测试。`tsconfig.node.json`（Vite、Vitest、Playwright 配置与端到端测试代码）也通过类型检查。
 - 产物的 `index.html` 只引用同源的模块脚本和样式文件，没有内联脚本或样式。最大的分块是编辑器（CodeMirror 与合并视图），约 614 kB，按需加载，只在记忆页和设置页用到。
 - `cargo build --features embed-web` 与 `cargo clippy --features embed-web --all-targets -- -D warnings` 通过。用 `sim` 驱动冒烟：`/` 返回 HTML、`Cache-Control: no-cache` 和 16 的内容安全策略头；`/assets/*.js` 为 `text/javascript` 并长期缓存；`/i/...` 等前端路径回退到 `index.html`；未知的 `/api/...` 仍返回 JSON 404。
 - `tests/e2e/serve.sh` 的配置在本地能启动，管理员 `admin` / `secret123` 能登录。
+- 第一次在 CI 跑端到端测试时，新建实例的“创建”按钮点了没有反应：CPU 和内存输入框的 `min`/`step` 让默认值（2 核、4096 MB）不满足浏览器的步长校验，表单被原生校验拦下。改为 CPU `min=0 step=any`、内存 `min=64 max=1048576 step=1`，与后端范围一致，并加了在 jsdom 中检查表单原生校验的单元测试。
 - 本环境无法下载 Playwright 的 Chromium，端到端测试只在 GitHub CI 的 `e2e` 任务中运行。为了在合入 `main` 前跑 CI，`ci.yml` 的推送触发加上了 `wip/**` 分支。
 
 限制：
