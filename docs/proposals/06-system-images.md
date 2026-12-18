@@ -8,7 +8,7 @@ status_reviewed: 2026-12-18
 
 ## 安装在现有 Linux 上
 
-下表按单机部署列出。[多节点部署](18-execution-nodes.md)时，运行环境、资源和实例网络要求适用于每个执行节点。只做管理的 Main 无需 runsc 或 CNI，启用跨节点网络时需要内核 WireGuard。数据库和模型连接只在 Main 配置。
+下表按单机部署列出。[多节点部署](18-execution-nodes.md)时，运行环境、资源和实例网络要求适用于每个执行节点。只做管理的 Main 无需 runsc 或 CNI。数据库和模型连接只在 Main 配置。
 
 | 项目 | 首版要求 |
 | --- | --- |
@@ -17,7 +17,7 @@ status_reviewed: 2026-12-18
 | 资源 | cgroup v2，可为实例设置 CPU、内存和进程上限。磁盘可容纳实例的系统目录和工作区 |
 | 应用 | 一个 Rust 服务，包含管理页和数据库支持（默认内置 SQLite，可选连接远端 PostgreSQL），另附实例工具目录。模型和消息由宿主连接 |
 | 数据库（可选） | 使用远端 PostgreSQL 时需 PostgreSQL 14 及以上（首版在 16 上验证），实例网络不能访问该数据库，见 [04](04-state-and-replay.md) |
-| 网络 | 联网实例默认互访。固定地址需 CNI `bridge` 和 `static`，跨节点另需内核 WireGuard 和 IP 转发，见 [20](20-instance-network.md)。可单独配置为离线实例 |
+| 网络 | 联网实例默认互访。固定地址需 CNI `bridge` 和 `static`，跨节点 TCP 由节点截获转发，见 [20](20-instance-network.md)。可单独配置为离线实例 |
 
 启动前以一次性目录测试 runsc、工作区读写、脚本执行和 CLI 双向流。报告版本和失败环节。检查未通过时保留管理页，禁止把脚本转到宿主执行。
 
@@ -43,7 +43,7 @@ OCI 模板为 `/run` 和 `/tmp` 分别挂载实例私有的 tmpfs，根目录权
 
 ## 联网和资源
 
-联网实例各有独立网络命名空间及局域网地址。每个节点可用[现有 CNI 插件](https://gvisor.dev/docs/tutorials/cni/)将它们接入同一网桥，写入 OCI 网络配置，使用 `--network=sandbox`。同一网桥内直接通信。跨节点时，Node 按 [20](20-instance-network.md) 建立 WireGuard 接口并配置路由，密钥经 [19](19-node-connection.md) 的认证连接交换。实例间的流量保留源 IP，普通出网仍按节点网段做地址转换。默认可达范围见 [05](05-root-and-gateway.md)。每次建立网络时只为本项目的网桥配置转发与访问边界，保留已有宿主网络规则。停止后清理该代接口，保留实例的固定地址。初始化失败时不借用宿主网络。离线实例用 `--network=none`，仍可通过 bridge 使用本机 CLI。
+联网实例各有独立网络命名空间及局域网地址。每个节点可用[现有 CNI 插件](https://gvisor.dev/docs/tutorials/cni/)将它们接入同一网桥，写入 OCI 网络配置，使用 `--network=sandbox`。同一网桥内直接通信。跨节点时，Node 按 [20](20-instance-network.md) 截获发往其他节点的 TCP 连接，经 [19](19-node-connection.md) 的节点会话转发。同节点实例间的流量保留源 IP，普通出网仍按节点网段做地址转换。默认可达范围见 [05](05-root-and-gateway.md)。每次建立网络时只为本项目的网桥配置转发与访问边界，保留已有宿主网络规则。停止后清理该代接口，保留实例的固定地址。初始化失败时不借用宿主网络。离线实例用 `--network=none`，仍可通过 bridge 使用本机 CLI。
 
 宿主 cgroup 约束整个实例。沙箱内单独使用 runsc 提供的可写 cgroup v2，禁止绑定宿主 cgroup 目录。
 
