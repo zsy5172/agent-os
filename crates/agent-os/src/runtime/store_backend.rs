@@ -1100,6 +1100,34 @@ impl Store {
         Ok(seq)
     }
 
+    /// 请求的自动回复目标来信的来源与发送方（追加的条件），从本批会话记录里找。
+    /// 没有目标或找不到时返回 `None`。
+    pub fn reply_target(&self, req: &BackendRequest) -> Result<Option<(String, String)>> {
+        let Some(target) = req.auto_reply_to else {
+            return Ok(None);
+        };
+        let conn = self.conn();
+        for seq in &req.batch {
+            let payload: Option<String> = conn
+                .query_row(
+                    "SELECT payload FROM timeline WHERE instance_id=?1 AND seq=?2
+                       AND type='message.in'",
+                    params![req.instance_id, seq],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(p) = payload.and_then(|p| serde_json::from_str::<Value>(&p).ok()) else {
+                continue;
+            };
+            if p["event_seq"].as_i64() == Some(target)
+                && let (Some(source), Some(from)) = (p["source"].as_str(), p["from"].as_str())
+            {
+                return Ok(Some((source.to_string(), from.to_string())));
+            }
+        }
+        Ok(None)
+    }
+
     /// 请求最近一条事件是 `retry` 时返回其原因和时间（13 实现记录“重试与错误通知”）。
     pub fn retrying(&self, request: i64) -> Result<Option<(String, String)>> {
         let last: Option<(String, String, String)> = self

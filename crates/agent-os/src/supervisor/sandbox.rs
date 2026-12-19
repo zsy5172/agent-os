@@ -89,10 +89,12 @@ impl SandboxSupervisor {
             while l2.is_alive() {
                 if let Some(mut s) = launcher.stats(&l2.runsc_id).await {
                     s.lan_address = l2.launched.lan_address.clone();
-                    stats
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(l2.instance.clone(), s);
+                    // 取样期间实例可能已停止或换代：持锁核对本连接仍有效再写，`detach`
+                    // 先标记失效再删用量，不会留下旧代的数据。
+                    let mut g = stats.lock().unwrap_or_else(|e| e.into_inner());
+                    if l2.is_alive() {
+                        g.insert(l2.instance.clone(), s);
+                    }
                 }
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }

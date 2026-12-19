@@ -172,7 +172,7 @@ L2 和 L3 共用。
 1. **注册**：上节的中继与 `environment/add`。
 2. **选定**：
    - 新线程：`thread/start`，`cwd` 为工作目录（主线程 `/workspace`），`approvalPolicy: "never"`，`sandbox: "danger-full-access"`，`developerInstructions` 见[开发者说明](#开发者说明)，`environments: [{environmentId, cwd}]`。随后 `thread/memoryMode/set {mode: "disabled"}`。
-   - 已有线程：核对会话的账号和账号身份与当前一致。`thread/read` 看线程是否已载入，未载入时 `thread/resume`。确认没有进行中的回合后，`thread/settings/update {environments: [本代环境]}` 选回唯一环境。
+   - 已有线程：核对会话的账号和账号身份与当前一致。`thread/read` 看线程是否已载入，未载入时 `thread/resume`。确认没有进行中的回合后，`thread/settings/update {environments: [本代环境]}` 选回唯一环境。线程还有进行中的回合时先不选回、不核对：对账接上本会话的回合，等它结束后重新走选定和核对；不是本会话的回合时等它结束，期间不派发。
 3. **核对**：`thread/read {includeTurns: false}` 的 `thread.environments` 必须恰好一项，环境 ID 与工作目录都与登记一致。连接状态用 `environment/status` 单独核对，`ready` 才派发。
 4. **派发**：每次 `turn/start` 都带 `environments: [本代环境]`。派发前在同一事务核对会话仍是该实例的当前会话、代次和决策代号未变。
 
@@ -227,7 +227,7 @@ L2 和 L3 共用。
 
 循环启动（Runtime 重启、app-server 重启、新代次）时，对本会话所有 `pending`、`submitted`、`running` 的请求：
 
-- 能读到线程：按客户端消息 ID 找到回合。回合已终止就按上节结算（旧代次的请求只归档，不投递）；仍在进行且代次一致就继续等待；代次不同就中断它并记 `unknown`。找不到回合：`pending` 视为未提交，`submitted` 记 `unknown`。
+- 能读到线程：按客户端消息 ID 找到回合。回合已终止就按上节结算（旧代次的请求只归档，不投递）；仍在进行且代次一致就继续等待，并从本批会话记录里找回自动回复目标的来源与发送方，追加照常可用；代次不同就中断它并记 `unknown`。找不到回合：`pending` 视为未提交，`submitted` 记 `unknown`。
 - 读不到线程：记 `unknown`。
 
 `unknown` 的请求不自动重发，本批消息不再交付，会话记录里写一条唤醒的系统事件说明哪些消息的结果未知（自定）。
@@ -242,7 +242,7 @@ L2 和 L3 共用。
 
 ### 换代与停机
 
-实例停止、重启、重建或归档时，循环收到代次变化：中断进行中的回合，撤销中继绑定，L2 子会话标为 `detached`。下一代启动时分配新环境 ID，保留线程，重新走绑定四步。旧代回合的迟到事件只写进 `backend_events` 并归档。
+实例停止、重启、重建或归档时，循环收到代次变化：中断进行中的回合，撤销中继绑定，L2 子会话标为 `detached`。`runtime::Manager` 为新代次启动新循环时不强行中止旧的 Codex 循环，旧循环自己退出并完成这些收尾。下一代启动时分配新环境 ID，保留线程，重新走绑定四步。旧代回合的迟到事件只写进 `backend_events` 并归档。
 
 ## L2 受管子会话
 

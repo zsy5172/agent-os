@@ -509,19 +509,20 @@ impl AgentLoop {
         }
         .unwrap_or_else(|| context::fallback_summary(previous, &rows, &open));
         let text = format!("seq {a}–{b} 已压缩，原文: agent history --after {}", a - 1);
-        if self
-            .store
-            .record_system(
-                &self.id,
-                json!({"kind": "compacted", "text": text, "from": a, "to": b, "summary": summary}),
-                false,
-                false,
-            )
-            .is_ok()
-        {
-            // 新窗口从 b 之后开始：摘要请求期间写入的记录（序号在 b 与压缩记录之间）
-            // 仍在窗口里。
-            let _ = self.store.start_window(&self.id, b, None, Some(&summary));
+        // 压缩记录与新窗口起点在一个事务里写入，并且只在实例仍是本代、窗口起点没变时
+        // 写入：摘要请求期间实例可能已停机、换代或改了后端。新窗口从 b 之后开始，摘要
+        // 请求期间写入的记录（序号在 b 与压缩记录之间）仍在窗口里。
+        match self.store.record_compaction(
+            &self.id,
+            self.epoch,
+            st.window_start,
+            json!({"kind": "compacted", "text": text, "from": a, "to": b, "summary": summary}),
+            b,
+            &summary,
+        ) {
+            Ok(true) => {}
+            Ok(false) => tracing::info!(instance = %self.id, "实例已变化，丢弃这次压缩"),
+            Err(e) => tracing::warn!(instance = %self.id, "写入压缩结果失败：{e}"),
         }
     }
 }

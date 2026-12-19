@@ -193,6 +193,41 @@ async fn dispatches_batch_and_replies_once() {
     assert_eq!(t.fake.threads().len(), 1);
 }
 
+/// Runtime 重启时 app-server 还在跑这个回合：对账恢复进行中的回合和自动回复目标，
+/// 同一发送方的新来信照常追加；线程忙时先不核对环境，回合结束后再核对。
+#[tokio::test]
+async fn runtime_restart_mid_turn_keeps_steering() {
+    let mut t = setup().await;
+    t.fake.push_reply(Reply::Hold);
+    t.fx.message("e1", "第一句");
+    until("请求进行中", || {
+        phases(&t) == vec![("turn".into(), "running".into())]
+    })
+    .await;
+    // 只重启循环，账号进程照常运行。
+    t.task.take().unwrap().abort();
+    start(&mut t);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(phases(&t), vec![("turn".into(), "running".into())]);
+    t.fx.message("e2", "补充一句");
+    until("追加", || t.fake.calls("turn/steer").len() == 1).await;
+    until("追加并入", || {
+        phases(&t)
+            .iter()
+            .any(|(k, p)| k == "steer" && p != "submitted")
+    })
+    .await;
+    let thread = main_thread(&t);
+    // 重启后线程忙，没有选回环境。
+    let selects = t.fake.calls("thread/settings/update").len();
+    assert!(t.fake.finish(&thread, Reply::Answer("好".into())));
+    until("回复", || outbox(&t).len() == 1).await;
+    // 回合结束后重新绑定：选回本代环境并核对，再派发新回合。
+    t.fx.message("e3", "再问一句");
+    until("新回合回复", || outbox(&t).len() == 2).await;
+    assert!(t.fake.calls("thread/settings/update").len() > selects);
+}
+
 #[tokio::test]
 async fn same_sender_is_steered_into_the_running_turn() {
     let t = setup().await;

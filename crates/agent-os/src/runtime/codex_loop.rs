@@ -61,6 +61,9 @@ struct Bound {
     session: i64,
     thread: String,
     notes: broadcast::Receiver<Notification>,
+    /// 线程已选回本代环境并核对过。线程还有进行中的回合时先不核对（`BindError::Busy`），
+    /// 等回合结束后重新绑定。
+    verified: bool,
 }
 
 /// Codex 核对失败造成的暂停，原因以此开头。
@@ -386,6 +389,7 @@ impl CodexLoop {
             && b.session == session.id
             && !b.conn.rpc.is_closed()
             && session.status != "blocked"
+            && (b.verified || active.is_some())
         {
             return Ok(());
         }
@@ -402,7 +406,7 @@ impl CodexLoop {
                 Hold::Pause(format!("{PAUSE_PREFIX}{e}"))
             })?;
         let notes = conn.rpc.subscribe();
-        let thread = match binding::bind_thread(
+        let (thread, verified) = match binding::bind_thread(
             &conn,
             &envb.env,
             session.thread_id.as_deref(),
@@ -410,9 +414,13 @@ impl CodexLoop {
         )
         .await
         {
-            Ok(sel) => sel.thread().to_string(),
-            // 线程还有进行中的回合（多半是本会话的请求）：先对账，等它结束。
-            Err(BindError::Busy) => session.thread_id.clone().unwrap_or_default(),
+            Ok(sel) => (sel.thread().to_string(), true),
+            // 线程还有进行中的回合（多半是本会话的请求）：先对账，等它结束后再选回环境、
+            // 核对，核对前不派发新回合。只有已有线程会返回 `Busy`。
+            Err(BindError::Busy) => match session.thread_id.clone() {
+                Some(t) => (t, false),
+                None => return Err(Hold::Wait("线程还有进行中的回合".into())),
+            },
             Err(BindError::Failed(e)) => {
                 if !self.hub.closing() {
                     let _ = self.store.set_backend_session_status(session.id, "blocked");
@@ -440,8 +448,13 @@ impl CodexLoop {
             session: session.id,
             thread,
             notes,
+            verified,
         };
         *active = self.reconcile(&mut b).await;
+        if !verified && active.is_none() {
+            // 进行中的回合不是本会话在等的：等它结束，先不派发。
+            return Err(Hold::Wait(format!("线程 {} 还有进行中的回合", b.thread)));
+        }
         *bound = Some(b);
         Ok(())
     }
@@ -469,8 +482,10 @@ impl CodexLoop {
                     let _ = self
                         .store
                         .mark_backend_request(req.id, "running", Some(&t.id));
+                    // 对账后恢复追加的条件：自动回复目标的来源与发送方。
+                    let target = self.store.reply_target(&req).ok().flatten();
                     keep = Some(Active {
-                        target: None,
+                        target,
                         steered_upto: 0,
                         req,
                         turn: Some(t.id.clone()),

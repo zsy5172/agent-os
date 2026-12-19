@@ -136,8 +136,15 @@ impl Manager {
             {
                 continue;
             }
-            if let Some((_, _, old)) = loops.remove(&inst.id) {
-                old.abort();
+            if let Some((_, backend, old)) = loops.remove(&inst.id) {
+                if backend == "codex" {
+                    // 不强行中止 Codex 循环：它自己发现换代或改后端后退出，退出前中断回合、
+                    // 撤销本代中继、脱离子会话（agent-backends.md“换代与停机”）。中止会跳过
+                    // 这些收尾。
+                    drop(old);
+                } else {
+                    old.abort();
+                }
             }
             let task = if inst.backend == "codex" {
                 // 没有配置 `[codex]` 时不启动任何循环；交接预检会拒绝这种配置。

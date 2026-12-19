@@ -248,6 +248,40 @@ impl Store {
         Ok(())
     }
 
+    /// 上下文压缩：在一个事务里写入压缩记录并推进窗口起点。实例代次或窗口起点已经
+    /// 变化（停机、换代、改后端或别处已压缩）时不写，返回 `false`。
+    pub fn record_compaction(
+        &self,
+        id: &str,
+        epoch: i64,
+        window_start: i64,
+        payload: Value,
+        start: i64,
+        summary: &str,
+    ) -> Result<bool> {
+        let seq = {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            let n = tx.execute(
+                "UPDATE instances SET window_start=?4, window_snapshot=NULL, window_summary=?5,
+                   compact_warn=0
+                 WHERE id=?1 AND epoch=?2 AND window_start=?3 AND enabled=1 AND backend='native'",
+                params![id, epoch, window_start, start, summary],
+            )?;
+            if n != 1 {
+                return Ok(false);
+            }
+            let seq = crate::store::insert_system(&tx, id, &payload, false, false)?;
+            tx.commit()?;
+            seq
+        };
+        self.notify(Notice::Item {
+            instance: id.into(),
+            seq,
+        });
+        Ok(true)
+    }
+
     pub fn set_window_snapshot(&self, id: &str, snapshot: i64) -> Result<()> {
         self.conn().execute(
             "UPDATE instances SET window_snapshot=?2 WHERE id=?1",
@@ -988,6 +1022,61 @@ fn merge_gaps(mut v: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 压缩只在实例仍是本代、窗口起点没变时写入，记录和新窗口一起写。
+    #[test]
+    fn compaction_is_atomic_and_conditional() {
+        let fx = crate::testutil::fixture();
+        let st = fx.store.loop_state(&fx.id).unwrap();
+        let rows = |fx: &crate::testutil::Fixture| {
+            fx.store
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM timeline WHERE instance_id=?1 AND type='system'",
+                    [&fx.id],
+                    |r| r.get::<i64>(0),
+                )
+                .unwrap()
+        };
+        let before = rows(&fx);
+        let payload = json!({"kind": "compacted", "text": "x"});
+        // 代次已变：不写。
+        assert!(
+            !fx.store
+                .record_compaction(
+                    &fx.id,
+                    st.epoch + 1,
+                    st.window_start,
+                    payload.clone(),
+                    5,
+                    "s"
+                )
+                .unwrap()
+        );
+        // 窗口起点已被别处推进：不写。
+        assert!(
+            !fx.store
+                .record_compaction(
+                    &fx.id,
+                    st.epoch,
+                    st.window_start + 1,
+                    payload.clone(),
+                    5,
+                    "s"
+                )
+                .unwrap()
+        );
+        assert_eq!(rows(&fx), before);
+        assert!(
+            fx.store
+                .record_compaction(&fx.id, st.epoch, st.window_start, payload, 5, "摘要")
+                .unwrap()
+        );
+        assert_eq!(rows(&fx), before + 1);
+        let st = fx.store.loop_state(&fx.id).unwrap();
+        assert_eq!(st.window_start, 5);
+        assert_eq!(st.window_summary.as_deref(), Some("摘要"));
+    }
 
     #[test]
     fn truncation_keeps_head_and_tail() {

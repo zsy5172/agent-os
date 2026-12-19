@@ -10,6 +10,9 @@ use tokio::sync::mpsc;
 use crate::store::{Instance, Notice, OpConflict, Operation, Store, StoreError};
 use crate::supervisor::{DriverError, StartRequest, SupEvent, Supervisor};
 
+/// 启动核对时同时核对的实例数（自定）。
+const RECONCILE_PARALLEL: usize = 8;
+
 /// 30 分钟内 沙箱意外退出超过这么多次后不再自动恢复。
 const CRASH_LIMIT: usize = 5;
 const CRASH_WINDOW_SECS: i64 = 30 * 60;
@@ -279,13 +282,21 @@ impl Lifecycle {
         if n > 0 {
             tracing::warn!("{n} 个操作因服务重启中断");
         }
-        for inst in self.store.list_instances(false)? {
-            if self.sup.is_alive(&inst.id) {
-                continue;
-            }
-            self.reconcile_one(&inst).await?;
-        }
-        Ok(())
+        // 各实例互不拖累：并行核对，最多同时 8 个（自定）。一个实例握手超时不再
+        // 推迟其他实例。
+        use futures::StreamExt;
+        let list: Vec<_> = self
+            .store
+            .list_instances(false)?
+            .into_iter()
+            .filter(|i| !self.sup.is_alive(&i.id))
+            .collect();
+        let results: Vec<anyhow::Result<()>> = futures::stream::iter(list)
+            .map(|inst| async move { self.reconcile_one(&inst).await })
+            .buffer_unordered(RECONCILE_PARALLEL)
+            .collect()
+            .await;
+        results.into_iter().collect()
     }
 
     /// 核对一个实例（服务启动和节点会话建立时）。
