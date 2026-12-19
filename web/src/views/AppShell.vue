@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import LiveCall from '@/components/LiveCall.vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '@/api'
@@ -69,6 +70,7 @@ async function resume(p: { id: number; a: string; b: string }) {
         ☰<span class="visually-hidden">实例列表</span>
       </button>
       <RouterLink to="/" class="brand">Agent OS</RouterLink>
+      <LiveCall v-if="session.info?.live" entry="home" :target="store.items.find(i => i.can_manage)" />
       <span class="spacer" />
       <span class="service" :class="{ bad: store.error }" role="status">
         {{ store.error ? `服务无响应：${store.error}` : '服务正常' }}
