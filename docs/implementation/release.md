@@ -1,7 +1,7 @@
 ---
 doc_status: implemented
 doc_owner: agent-os
-status_reviewed: 2026-12-18
+status_reviewed: 2026-12-19
 ---
 
 # 发行包、安装与更新
@@ -25,6 +25,7 @@ status_reviewed: 2026-12-18
 ```text
 scripts/package.sh              构建并打包一种架构（本机架构）
 scripts/install.sh              随包分发的安装脚本
+scripts/install-node.sh         发行页提供的独立节点安装与加入脚本
 scripts/agent-os.service        宿主上的 systemd unit
 scripts/agent-os-node.service   执行节点上的 systemd unit（19，见 nodes.md）
 scripts/check-package.sh        解包、安装、启动、再安装、再启动的冒烟检查
@@ -73,6 +74,18 @@ agent-os-<版本>-<架构>/
 6. 打印版本、安装的路径和下一步要执行的命令。
 
 安装脚本不检查远端版本，不下载任何东西（09）。
+
+## 安装执行节点
+
+在装有 systemd、runsc、CNI 的 `bridge` 和 `static` 插件、iptables、curl 和校验工具的 Linux 上，从对应版本的 Release 取回 `install-node.sh`，核对脚本来源后运行。把示例版本换成 Main 的发布标签。
+
+```sh
+sudo bash install-node.sh v1.2.3
+```
+
+脚本按 `uname -m` 选择 x86_64 或 aarch64，从项目的 GitHub Release 下载 `SHA256SUMS`、发行包和 Debian 13 基础系统。校验两个归档后调用包内安装脚本，镜像名为 `debian-13`。安装成功后用 `node join` 提示输入邀请并启动节点服务。也可把邀请从标准输入传入。邀请不会决定下载地址或安装参数。
+
+离线安装时，第二个参数可指定包含上述三个文件的本地发行目录。校验清单和产物来自同一发布源，仍需信任该来源。脚本用于首次安装，已有同名但内容不同的镜像会中止安装。升级沿用下文的手工流程。打包时把发行版本传给编译器，节点协商与 `agent-os --version` 使用同一版本。
 
 ## 宿主 unit
 

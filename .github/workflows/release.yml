@@ -70,6 +70,9 @@ jobs:
         run: scripts/build-web.sh
       - name: Package
         run: scripts/package.sh "$GITHUB_REF_NAME" dist
+      - name: Include standalone node installer
+        if: matrix.arch == 'x86_64'
+        run: install -m755 scripts/install-node.sh dist/
       - name: Check package
         run: scripts/check-package.sh "dist/agent-os-$GITHUB_REF_NAME-${{ matrix.arch }}.tar.gz"
       - name: Build base system

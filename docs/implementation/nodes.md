@@ -266,6 +266,8 @@ CREATE TABLE main_settings (
 
 ### Node 端命令
 
+首次安装可用[节点安装脚本](release.md#安装执行节点)。已安装的机器直接运行 `sudo agent-os node join`。
+
 Node 机器使用同一个程序和同一种配置文件，只读取 `[runtime]`（数据目录、runsc、工具目录、镜像目录、基础系统、CNI 目录），其他节不使用（自定）。同一个数据目录不能同时用于 `agent-os serve`。
 
 | 命令 | 行为 |
