@@ -8,6 +8,7 @@ pub mod invite;
 pub mod mux;
 pub mod netcheck;
 pub mod procstream;
+pub mod relay;
 pub mod remote;
 pub mod rpc;
 pub mod serve;

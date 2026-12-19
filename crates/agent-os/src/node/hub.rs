@@ -33,6 +33,8 @@ pub const ENDPOINTS_KEY: &str = "node_endpoints";
 enum Out {
     Msg(Msg),
     Close(&'static str),
+    /// 受管子网表可能变了：重算，变了就发（第 5 批）。
+    Tables,
 }
 
 struct Session {
@@ -41,6 +43,7 @@ struct Session {
     launcher: Arc<super::remote::RemoteLauncher>,
     /// 本次会话已收到第一份上报（之前不算可用）。
     reported: bool,
+    mux: Mux,
 }
 
 /// 节点会话的变化，由服务接到启动器路由和实例核对（第 3 批）。
@@ -64,6 +67,8 @@ pub struct NodeHub {
     events: std::sync::OnceLock<Arc<dyn NodeEvents>>,
     /// 节点子网的地址池（20）。
     pool: ipnet::IpNet,
+    /// 跨节点 TCP 的对接端（第 5 批）。
+    relay: std::sync::OnceLock<Arc<super::relay::Relay>>,
 }
 
 impl NodeHub {
@@ -80,6 +85,7 @@ impl NodeHub {
             digests: Mutex::new(HashMap::new()),
             events: std::sync::OnceLock::new(),
             pool,
+            relay: std::sync::OnceLock::new(),
         }))
     }
 
@@ -165,6 +171,35 @@ impl NodeHub {
         }
     }
 
+    pub fn set_relay(&self, r: Arc<super::relay::Relay>) {
+        let _ = self.relay.set(r);
+    }
+
+    pub fn relay(&self) -> Option<&Arc<super::relay::Relay>> {
+        self.relay.get()
+    }
+
+    /// 在线节点的会话连接（对接端向目标节点开流）。
+    pub fn mux(&self, node: &str) -> Option<Mux> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(node)
+            .map(|s| s.mux.clone())
+    }
+
+    /// 受管子网表可能变了：各会话重算，本机截获端也重取（第 5 批）。
+    pub fn nudge_tables(&self) {
+        for s in self.sessions.lock().unwrap().values() {
+            let _ = s.tx.send(Out::Tables);
+        }
+        if let Some(r) = self.relay.get().cloned()
+            && let Ok(h) = tokio::runtime::Handle::try_current()
+        {
+            h.spawn(async move { r.refresh_local().await });
+        }
+    }
+
     /// 关闭节点的当前会话（撤销时）。
     pub fn close_node(&self, node: &str, code: &'static str) {
         let removed = self.sessions.lock().unwrap().remove(node);
@@ -175,6 +210,10 @@ impl NodeHub {
             }
         }
         self.digests.lock().unwrap().remove(node);
+        if let Some(r) = self.relay.get() {
+            r.close_node(node);
+        }
+        self.nudge_tables();
     }
 
     pub fn shutdown(&self) {
@@ -506,6 +545,7 @@ impl NodeHub {
                 tx,
                 launcher: launcher.clone(),
                 reported: false,
+                mux: mux.clone(),
             },
         );
         if let Some(old) = old {
@@ -519,6 +559,11 @@ impl NodeHub {
         let (mut rd, mut wr) = tokio::io::split(ctl);
         // 节点还没有确认的网段：提出候选（20，第 4 批）。
         if let Some(m) = self.next_offer(&node) {
+            let _ = wire::write(&mut wr, &m).await;
+        }
+        // 受管子网表（第 5 批）。
+        let mut sent_rev = String::new();
+        if let Some(m) = self.table_msg(&mut sent_rev) {
             let _ = wire::write(&mut wr, &m).await;
         }
         // 读循环单独运行，写慢不阻塞读。
@@ -551,7 +596,7 @@ impl NodeHub {
                                 }
                                 self.seen(&node, None);
                             }
-                            Msg::Report { version, arch, boot_id: b, base_systems, checks, instances } => {
+                            Msg::Report { version, arch, boot_id: b, base_systems, checks, instances, relay } => {
                                 if !b.is_empty() {
                                     *boot_id.lock().unwrap() = Some(b.clone());
                                 }
@@ -560,6 +605,7 @@ impl NodeHub {
                                     "base_systems": base_systems,
                                     "checks": checks,
                                     "instances": instances,
+                                    "relay": relay,
                                     "reported_at": now(),
                                 });
                                 self.seen(&node, Some((&version, &arch, &report)));
@@ -576,10 +622,15 @@ impl NodeHub {
                                 }
                             }
                             Msg::SubnetResult { subnet, ok, reason } => {
-                                if let Some(m) = self.subnet_result(&node, &subnet, ok, &reason)
+                                let m = self.subnet_result(&node, &subnet, ok, &reason);
+                                let confirmed = matches!(m, Some(Msg::Subnet { .. }));
+                                if let Some(m) = m
                                     && wire::write(&mut wr, &m).await.is_err()
                                 {
                                     break None;
+                                }
+                                if confirmed {
+                                    self.nudge_tables();
                                 }
                             }
                             Msg::Leave {} => {
@@ -606,6 +657,13 @@ impl NodeHub {
                             break None;
                         }
                     }
+                    Some(Out::Tables) => {
+                        if let Some(m) = self.table_msg(&mut sent_rev)
+                            && wire::write(&mut wr, &m).await.is_err()
+                        {
+                            break None;
+                        }
+                    }
                     Some(Out::Close(code)) => {
                         let _ = tokio::time::timeout(
                             Duration::from_secs(2),
@@ -616,10 +674,20 @@ impl NodeHub {
                     None => break None,
                 },
                 s = inbound.recv() => {
-                    // 第 2 批没有其他用途的流：立即关闭。
-                    drop(s);
+                    // 节点打开的流只用于跨节点 TCP（第 5 批），其他立即关闭。
+                    match (s, self.relay.get()) {
+                        (Some(s), Some(r)) => {
+                            tokio::spawn(r.clone().serve(node.clone(), s));
+                        }
+                        (s, _) => drop(s),
+                    }
                 }
                 _ = beat.tick() => {
+                    if let Some(m) = self.table_msg(&mut sent_rev)
+                        && wire::write(&mut wr, &m).await.is_err()
+                    {
+                        break None;
+                    }
                     if last.elapsed() >= DEAD_AFTER {
                         tracing::warn!("节点 {node} {} 秒没有消息，关闭会话", DEAD_AFTER.as_secs());
                         break None;
@@ -648,10 +716,24 @@ impl NodeHub {
         if ended && let Some(e) = self.events.get() {
             e.disconnected(&node);
         }
+        if ended && let Some(r) = self.relay.get() {
+            r.close_node(&node);
+        }
         tracing::info!(
             "节点 {node} 的会话 {session} 已结束{}",
             end_code.map(|c| format!("（{c}）")).unwrap_or_default()
         );
+    }
+
+    /// 表的修订号与上次发给这个会话的不同时，给出 `subnets`。
+    fn table_msg(&self, sent: &mut String) -> Option<Msg> {
+        let r = self.relay.get()?;
+        let (revision, subnets) = r.table();
+        if revision == *sent {
+            return None;
+        }
+        *sent = revision.clone();
+        Some(Msg::Subnets { revision, subnets })
     }
 
     /// 给还没有网段的节点挑下一个候选。

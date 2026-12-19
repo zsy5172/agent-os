@@ -611,11 +611,37 @@ podman 的网桥（如 `10.88.0.0/16`）、公司 VPN 推送的同网段路由�
 3. 新建两个联网实例，停启、重置、归档再恢复后，`agent peers` 显示的地址都不变。
 4. 节点加入后，节点页的检查项 `subnet` 显示分到的网段。在节点上加一条与它重叠的路由（如 `ip route add 10.90.2.0/24 dev lo`），一分钟内检查项变为不通过、节点不可用；删掉路由后恢复。
 
+### 第 5 批
+
+- 代码：`relay/`（截获端、受管子网表、宿主规则、分帧搬运）、`node/relay.rs`（Main 的对接端、本机来源和本机目标）、`node/serve.rs` 的 `connect` 和实例地址记录、`node/agent.rs` 的 `subnets` 和拨号器、`node/hub.rs` 的表下发和节点开的流、`supervisor/nodes.rs` 的换代和停止时关闭流、`supervisor/network.rs` 的原子替换和跳转。
+- 截获端之间的流分帧（4 字节长度加数据，长度 0 是正常关闭写方向）。yamux 连接断开时流读到的也是结束，分不出正常关闭，不分帧时实例会看到正常结束而不是重置。Main 只在两条流之间原样搬运，不解析帧。
+- 本机目标在 Main 进程里用一对内存管道接到本机截获端，和节点上的目标走同一段代码。
+- 节点会话的拨号器在会话结束（含任务被中止）时撤下，否则它持有的连接句柄会让会话连接不关闭。
+- 节点被撤销、会话结束时，Main 关闭经过该节点的流。
+- 节点能否截获：Main 发表后节点会立即回一份上报，Main 以上报里的修订号和截获列表为准。Main 本机的截获端每 15 秒取一次表，节点确认网段、撤销或退出时立即取。
+- 结果：`cargo test --locked` 在 SQLite 和 PostgreSQL 上通过（`a18_backends` 在 PostgreSQL 全量运行时偶尔超时一次，单独连跑和不带本批改动时都通过，与本批无关）；`cargo fmt --check`、`cargo clippy -D warnings` 通过；前端类型检查、单元测试和构建通过。规则的两个测试在本环境以 root 在新的网络命名空间里实际跑过，没有权限的环境自动跳过。
+- 真实网桥上的截获（REDIRECT、`SO_ORIGINAL_DST`、INPUT 放行）没有在本环境跑过：这里没有 runsc 和 CNI 插件。
+
+### 本地验证跨节点 TCP
+
+需要两台装好 runsc 和 CNI 插件（`bridge`、`static`）的 Linux 机器，A 跑 Main 和本机实例，B 加入为节点；或者再加一台只跑 Main 的机器（`[nodes] local = false`）。
+
+1. 两边都升级后，节点页的“跨节点转发”分别列出对方的网段（最多等 15 秒）。在 A 上 `iptables-save | grep AOS-RELAY`：`AOS-RELAY-FORWARD` 有对 B 网段的 DROP，`AOS-RELAY-INPUT` 有一条带 `--ctstate DNAT --ctorigdst` 的 ACCEPT，nat 表 `AOS-RELAY-PRE` 有一条 REDIRECT 到 7790。B 上对称。`ss -ltn | grep 7790` 看到监听在网桥地址上。
+2. 在 B 的实例里 `python3 -m http.server 8080 --bind 0.0.0.0`，在 A 的实例里 `agent peers` 找到它的地址，`curl http://<地址>:8080/` 成功；反过来也一样。大文件：`dd if=/dev/urandom of=/tmp/big bs=1M count=200` 后用 `curl -o` 取回，比对 `sha256sum`。
+3. 同节点的两个实例互访时 A 的 Main 日志和 `ss -tn | grep 7790` 没有新连接（同节点不经过 Main）。
+4. 目标端口没有监听时，`curl` 报连接被重置（不是拒绝）。`ping` 和 UDP（如 `nc -u`）跨节点不通，抓包确认没有从物理网卡发出（`tcpdump -ni <物理网卡> net <对方网段>` 没有包）。
+5. 在实例里直接连 `<网关>:7790`：连不上（被 `AOS-INPUT` 拒绝）。
+6. 停止 B 上的实例：A 上正在进行的 `curl` 立即失败；启动后地址不变、可以再连。`systemctl restart agent-os-node` 或断网再恢复：已有连接被重置，节点重新上线后新连接可用，实例代次不变。撤销 B：A 上的连接立即中断。
+7. 停掉 B 的截获端口（如先占用 7790 再重启节点）：节点页显示“跨节点转发不可用”及原因，B 上同节点实例互访正常，发往 A 网段的流量仍被 `AOS-RELAY-FORWARD` 拒绝。
+8. 在 B 上加一条与 A 网段重叠的路由（如 `ip route add <A 网段> dev lo`），一分钟内节点页显示该网段冲突、不转发；删掉后恢复。
+
 ## 限制
 
 - [14](../proposals/14-sandboxes.md) 的系统目录标识在本机和远端都还没有实现。节点上报只有绑定的最大代次和它是否在运行，A78 里“已写标识但未启动”的场景没有覆盖。
 - 远端节点首版要求与 Main 同一版本。
 - 远端实例不能用 `agent-os backup` 和 `restore`。
-- 跨节点 TCP 见第 5 批；第 4 批里不同节点的实例之间不通。
+- 跨节点只通 TCP（20）。每个节点会话最多同时转发 192 条连接。跨节点流量都经过 Main，吞吐受 Main 带宽限制。
+- 受管子网表靠心跳周期（15 秒）和节点确认、撤销时的即时通知更新；宿主路由变化随上报（60 秒）复查。
+- 截获端口固定一个（`relay_port`），被占用时该节点不截获，只保留拒绝规则。
 - 冲突检查只看 IPv4 接口和路由表，不看策略路由和其他路由表。
 - WSS 入口的“文本消息视为违规”和 15 秒认证期限没有专门的测试。

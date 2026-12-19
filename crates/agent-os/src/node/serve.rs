@@ -23,6 +23,9 @@ use crate::supervisor::{DriverError, StartRequest};
 pub struct Bound {
     pub workspace_id: String,
     pub max_epoch: i64,
+    /// 最近一次启动请求带的固定地址（20，第 5 批：截获时认来源，连接时核对目标）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<std::net::Ipv4Addr>,
 }
 
 pub struct Executor {
@@ -110,6 +113,7 @@ impl Executor {
         let entry = next.entry(instance.to_string()).or_insert(Bound {
             workspace_id: ws.to_string(),
             max_epoch: 0,
+            address: None,
         });
         if let Some(e) = epoch {
             entry.max_epoch = entry.max_epoch.max(e);
@@ -119,6 +123,45 @@ impl Executor {
             *g = next;
         }
         Ok(fresh)
+    }
+
+    /// 记下实例的固定地址（启动请求成功校验后）。
+    fn set_address(
+        &self,
+        instance: &str,
+        address: Option<std::net::Ipv4Addr>,
+    ) -> Result<(), String> {
+        let mut g = self.bound.lock().unwrap();
+        let Some(b) = g.get(instance) else {
+            return Err("节点上没有这个实例".into());
+        };
+        if b.address == address {
+            return Ok(());
+        }
+        let mut next = g.clone();
+        if let Some(b) = next.get_mut(instance) {
+            b.address = address;
+        }
+        self.save(&next)?;
+        *g = next;
+        Ok(())
+    }
+
+    fn mesh(&self) -> Arc<crate::relay::Mesh> {
+        crate::relay::Mesh::for_dir(&self.data_dir)
+    }
+
+    /// 关闭以这个实例地址为一端的跨节点连接（停止、换代、销毁时）。
+    fn close_flows(&self, instance: &str) {
+        if let Some(a) = self
+            .bound
+            .lock()
+            .unwrap()
+            .get(instance)
+            .and_then(|b| b.address)
+        {
+            self.mesh().close_address(a);
+        }
     }
 
     fn check_bound(&self, instance: &str) -> Result<Bound, String> {
@@ -227,6 +270,32 @@ impl Executor {
                     }
                 }
             }
+            Req::Connect {
+                instance,
+                epoch,
+                address,
+                port,
+            } => {
+                if !rpc::valid_id("inst-", &instance) {
+                    let _ = rpc::write_json(&mut s, &invalid("实例 ID 无效")).await;
+                    return;
+                }
+                let mesh = self.mesh();
+                let dst = std::net::SocketAddrV4::new(address, port);
+                match mesh.connect(&instance, epoch, dst).await {
+                    Ok((tcp, permit)) => {
+                        if rpc::write_json(&mut s, &ok(Value::Null)).await.is_ok() {
+                            mesh.pipe(address, tcp, crate::relay::Link::plain(Box::new(s)), permit)
+                                .await;
+                        }
+                    }
+                    Err(e) => {
+                        let _ =
+                            rpc::write_json(&mut s, &Reply::driver(DriverError::Unavailable(e)))
+                                .await;
+                    }
+                }
+            }
             other => {
                 let reply = self.call(other).await;
                 if let Reply::Error(e) = &reply {
@@ -239,6 +308,7 @@ impl Executor {
 
     async fn call(&self, req: Req) -> Reply {
         match req {
+            Req::Dial { .. } | Req::Connect { .. } => invalid("这个请求不能在这里处理"),
             Req::Launch {
                 instance,
                 epoch,
@@ -248,11 +318,11 @@ impl Executor {
                 reset_system,
                 address,
             } => {
-                if let Some(a) = &address
-                    && a.parse::<std::net::Ipv4Addr>().is_err()
-                {
-                    return invalid("实例地址无效");
-                }
+                let addr = match address.as_deref().map(str::parse::<std::net::Ipv4Addr>) {
+                    None => None,
+                    Some(Ok(a)) => Some(a),
+                    Some(Err(_)) => return invalid("实例地址无效"),
+                };
                 if !rpc::valid_id("inst-", &instance) || !rpc::valid_id("ws-", &workspace_id) {
                     return invalid("实例或工作区 ID 无效");
                 }
@@ -265,6 +335,11 @@ impl Executor {
                 let ws = self.workspace_path(&workspace_id);
                 if let Err(e) = self.bind(&instance, &workspace_id, Some(epoch)) {
                     return invalid(&e);
+                }
+                // 新的一代：旧代的跨节点连接关闭。
+                self.close_flows(&instance);
+                if let Err(e) = self.set_address(&instance, addr) {
+                    return Reply::driver(DriverError::Failed(e));
                 }
                 // 缺失的工作区只在第一次绑定时创建，不把丢失的工作区当作空目录（18）。
                 if !ws.exists() {
@@ -305,8 +380,12 @@ impl Executor {
                 let Some(inst) = crate::supervisor::nodes::instance_of(&runsc_id) else {
                     return invalid("沙箱 ID 无效");
                 };
-                if let Err(e) = self.check_sandbox(inst, &runsc_id) {
-                    return invalid(&e);
+                let epoch = match self.check_sandbox(inst, &runsc_id) {
+                    Ok(e) => e,
+                    Err(e) => return invalid(&e),
+                };
+                if self.check_bound(inst).is_ok_and(|b| b.max_epoch == epoch) {
+                    self.close_flows(inst);
                 }
                 match self.launcher.kill(&runsc_id, force).await {
                     Ok(()) => ok(Value::Null),
@@ -314,8 +393,15 @@ impl Executor {
                 }
             }
             Req::Destroy { instance, runsc_id } => {
-                if let Err(e) = self.check_sandbox(&instance, &runsc_id) {
-                    return invalid(&e);
+                let epoch = match self.check_sandbox(&instance, &runsc_id) {
+                    Ok(e) => e,
+                    Err(e) => return invalid(&e),
+                };
+                if self
+                    .check_bound(&instance)
+                    .is_ok_and(|b| b.max_epoch == epoch)
+                {
+                    self.close_flows(&instance);
                 }
                 self.launcher.destroy(&instance, &runsc_id).await;
                 ok(Value::Null)
@@ -422,6 +508,42 @@ impl Executor {
             }));
         }
         out
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::relay::Owners for Executor {
+    async fn owner(&self, addr: std::net::Ipv4Addr) -> Option<(String, i64)> {
+        let hit = self
+            .bound
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(_, b)| b.address == Some(addr) && b.max_epoch > 0)
+            .map(|(i, b)| (i.clone(), b.max_epoch));
+        let (inst, epoch) = hit?;
+        let rid = format!("aos-{inst}-e{epoch}");
+        (self.launcher.state(&rid).await == SandboxState::Running).then_some((inst, epoch))
+    }
+
+    async fn verify(
+        &self,
+        instance: &str,
+        epoch: i64,
+        addr: std::net::Ipv4Addr,
+    ) -> Result<(), String> {
+        let b = self.check_bound(instance)?;
+        if b.max_epoch != epoch {
+            return Err(format!("代次 {epoch} 不是节点上的当前代次"));
+        }
+        if b.address != Some(addr) {
+            return Err("地址与实例不符".into());
+        }
+        let rid = format!("aos-{instance}-e{epoch}");
+        if self.launcher.state(&rid).await != SandboxState::Running {
+            return Err("实例没有运行".into());
+        }
+        Ok(())
     }
 }
 

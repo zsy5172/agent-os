@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { endpointProblem, endpointsProblem, problemText, splitEndpoints } from '@/lib/nodes'
+import { endpointProblem, endpointsProblem, problemText, relayLines, splitEndpoints } from '@/lib/nodes'
 
 describe('节点地址', () => {
   it('合法的地址', () => {
@@ -25,5 +25,23 @@ describe('节点地址', () => {
     expect(problemText('node_offline：节点未连接')).toBe('节点未连接')
     expect(problemText('其他')).toBe('其他')
     expect(problemText(null)).toBe('')
+  })
+})
+
+describe('跨节点转发', () => {
+  it('截获、冲突和问题', () => {
+    expect(relayLines(null)).toEqual([])
+    expect(relayLines({ revision: 'r', intercept: [], conflicts: [], problem: null })).toEqual([])
+    expect(
+      relayLines({
+        revision: 'r',
+        intercept: ['10.90.2.0/24'],
+        conflicts: [{ subnet: '10.90.3.0/24', reason: '路由 10.90.3.0/24 经 tun0' }],
+        problem: null,
+      }),
+    ).toEqual(['跨节点转发：10.90.2.0/24', '网段 10.90.3.0/24 冲突，不转发：路由 10.90.3.0/24 经 tun0'])
+    expect(relayLines({ revision: 'r', intercept: ['10.90.2.0/24'], conflicts: [], problem: '端口被占用' })).toEqual([
+      '跨节点转发不可用：端口被占用',
+    ])
   })
 })

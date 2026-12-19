@@ -5,7 +5,7 @@ import { errorText } from '@/api/client'
 import type { NodeEndpoints, NodeInvite, NodeInviteText, NodeSummary } from '@/api/types'
 import AppModal from '@/components/AppModal.vue'
 import { dateTime } from '@/lib/format'
-import { endpointsProblem, inviteStatusText, problemText, splitEndpoints } from '@/lib/nodes'
+import { endpointsProblem, inviteStatusText, problemText, relayLines, splitEndpoints } from '@/lib/nodes'
 
 // 节点页（19）：Main 地址、添加节点、邀请、节点。邀请文本只在对话框里显示一次，不写进本地存储或地址栏。
 
@@ -226,6 +226,7 @@ function failedChecks(n: NodeSummary): string {
               <span class="tag" :class="n.available ? 'green' : 'yellow'">{{ n.available ? '可用' : '不可用' }}</span>
               <div v-if="n.problem" class="small">{{ problemText(n.problem) }}</div>
               <div v-if="failedChecks(n)" class="small error">检查未通过：{{ failedChecks(n) }}</div>
+              <div v-for="line in relayLines(n.relay)" :key="line" class="small muted">{{ line }}</div>
             </td>
             <td class="small">{{ n.arch ?? '—' }} / {{ n.version ?? '—' }}</td>
             <td>{{ n.kind === 'local' ? '—' : n.endpoints_synced ? '已同步' : '未同步' }}</td>

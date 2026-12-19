@@ -96,3 +96,20 @@ export function problemText(p: string | null): string {
   const i = p.indexOf('：')
   return i > 0 && /^[a-z_]+$/.test(p.slice(0, i)) ? p.slice(i + 1) : p
 }
+
+export interface RelayState {
+  revision: string
+  intercept: string[]
+  conflicts: { subnet: string; reason: string }[]
+  problem: string | null
+}
+
+/** 跨节点转发的状态，一行一项（20）。没有远端网段时为空。 */
+export function relayLines(r: RelayState | null | undefined): string[] {
+  if (!r) return []
+  const out: string[] = []
+  if (r.problem) out.push(`跨节点转发不可用：${r.problem}`)
+  else if (r.intercept.length) out.push(`跨节点转发：${r.intercept.join('、')}`)
+  for (const c of r.conflicts) out.push(`网段 ${c.subnet} 冲突，不转发：${c.reason}`)
+  return out
+}

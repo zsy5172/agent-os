@@ -54,6 +54,20 @@ pub enum Req {
         #[serde(flatten)]
         action: WsAction,
     },
+    /// 节点打开的流：把截获的连接交给 Main 对接（20，第 5 批）。
+    Dial {
+        instance: String,
+        epoch: i64,
+        address: std::net::Ipv4Addr,
+        port: u16,
+    },
+    /// Main 打开的流：连接本机实例的端口（第 5 批）。
+    Connect {
+        instance: String,
+        epoch: i64,
+        address: std::net::Ipv4Addr,
+        port: u16,
+    },
 }
 
 impl Req {
@@ -68,6 +82,8 @@ impl Req {
             Req::Bridge { .. } => "bridge",
             Req::Exec { .. } => "exec",
             Req::Workspace { .. } => "workspace",
+            Req::Dial { .. } => "dial",
+            Req::Connect { .. } => "connect",
         }
     }
 }

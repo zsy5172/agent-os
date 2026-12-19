@@ -117,6 +117,20 @@ impl Control {
         self.node_view(n, instances)
     }
 
+    /// 跨节点转发的状态（20，第 5 批）：截获的子网、冲突和问题。
+    fn relay_view(&self, n: &NodeRow) -> Value {
+        if n.kind == "local" {
+            return self
+                .node_hub
+                .get()
+                .and_then(|h| h.relay())
+                .and_then(|r| r.local_mesh())
+                .map(|m| m.report())
+                .unwrap_or(Value::Null);
+        }
+        n.report.get("relay").cloned().unwrap_or(Value::Null)
+    }
+
     fn node_view(&self, n: &NodeRow, instances: &[(String, String, String, bool)]) -> Value {
         let avail = if n.status == "revoked" {
             Err("node_revoked：节点已撤销".to_string())
@@ -161,6 +175,7 @@ impl Control {
             "arch": arch,
             "version": version,
             "base_systems": self.node_images(n),
+            "relay": self.relay_view(n),
             "instances": count,
             "last_seen_at": n.last_seen_at,
             "created_at": n.created_at,

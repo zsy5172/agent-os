@@ -22,6 +22,8 @@ pub struct NodeRouter {
     remote: RwLock<HashMap<String, Arc<dyn Launcher>>>,
     /// 实例 → 节点。归属创建后不变。
     owners: RwLock<HashMap<String, String>>,
+    /// 跨节点 TCP 的对接端：实例换代、停止、清理时关闭经过 Main 的旧流（20，第 5 批）。
+    relay: std::sync::OnceLock<Arc<crate::node::relay::Relay>>,
 }
 
 /// 从 `aos-<实例 ID>-e<代次>` 解出实例 ID。
@@ -39,7 +41,22 @@ impl NodeRouter {
             local,
             remote: RwLock::new(HashMap::new()),
             owners: RwLock::new(HashMap::new()),
+            relay: std::sync::OnceLock::new(),
         })
+    }
+
+    pub fn set_relay(&self, r: Arc<crate::node::relay::Relay>) {
+        let _ = self.relay.set(r);
+    }
+
+    /// 关闭实例代次满足 `pred` 的跨节点流。
+    fn close_flows(&self, runsc_id: &str, pred: impl Fn(i64, i64) -> bool) {
+        let (Some(r), Some(inst)) = (self.relay.get(), instance_of(runsc_id)) else {
+            return;
+        };
+        if let Some(e) = crate::node::rpc::runsc_epoch(inst, runsc_id) {
+            r.close(inst, |flow| pred(flow, e));
+        }
     }
 
     pub fn local(&self) -> Option<&Arc<dyn Launcher>> {
@@ -137,6 +154,8 @@ impl Launcher for NodeRouter {
         let l = self
             .for_instance(&req.instance)
             .map_err(DriverError::Unavailable)?;
+        // 新的一代：旧代的流关闭。
+        self.close_flows(&req.runsc_id, |flow, new| flow != new);
         l.launch(req).await
     }
 
@@ -167,11 +186,13 @@ impl Launcher for NodeRouter {
     }
 
     async fn kill(&self, runsc_id: &str, force: bool) -> Result<(), DriverError> {
+        self.close_flows(runsc_id, |flow, e| flow == e);
         let l = self.for_runsc(runsc_id).map_err(DriverError::Unavailable)?;
         l.kill(runsc_id, force).await
     }
 
     async fn destroy(&self, instance: &str, runsc_id: &str) {
+        self.close_flows(runsc_id, |flow, e| flow == e);
         match self.for_instance(instance) {
             Ok(l) => l.destroy(instance, runsc_id).await,
             Err(e) => tracing::warn!(instance, runsc_id, "无法清理沙箱：{e}"),

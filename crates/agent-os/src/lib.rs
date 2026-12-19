@@ -14,6 +14,7 @@ pub mod memory;
 pub mod node;
 pub mod prompt;
 pub mod protocol;
+pub mod relay;
 pub mod render;
 pub mod replay;
 pub mod runtime;

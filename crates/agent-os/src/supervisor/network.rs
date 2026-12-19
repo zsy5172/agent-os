@@ -11,6 +11,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use crate::config::NetworkConfig;
+use crate::relay::rules as relay_rules;
 use ipnet::IpNet;
 
 /// CNI 网络名。旧版本由插件建立的地址转换规则在注释里带着它。
@@ -21,6 +22,7 @@ pub struct Network {
     netns_dir: PathBuf,
     ipam_dir: PathBuf,
     subnet_file: PathBuf,
+    data_dir: PathBuf,
     /// 宿主规则是按哪个网段建立的（网段确定或改变后重建）。
     rules: tokio::sync::Mutex<Option<IpNet>>,
 }
@@ -58,8 +60,15 @@ impl Network {
             netns_dir: data_dir.join("netns"),
             ipam_dir: data_dir.join("cni-ipam"),
             subnet_file: subnet_file(data_dir),
+            data_dir: data_dir.to_path_buf(),
             rules: tokio::sync::Mutex::new(None),
         }
+        .with_relay_port()
+    }
+
+    fn with_relay_port(self) -> Self {
+        crate::relay::Mesh::for_dir(&self.data_dir).set_port(self.cfg.relay_port);
+        self
     }
 
     /// 当前的实例网段：配置写了就用配置，否则读记录文件。
@@ -145,45 +154,26 @@ impl Network {
         Ok(serde_json::from_slice(&out.stdout).unwrap_or(Value::Null))
     }
 
-    /// 建立宿主访问边界（同一网段只做一次）。
+    /// 建立宿主访问边界（同一网段只做一次），之后交给截获端建立跨节点转发的规则（20）。
+    /// 每条链用 `iptables-restore --noflush` 整条替换，替换期间没有规则缺失的间隙。
     async fn ensure_rules(&self, net: &IpNet) -> Result<()> {
         let mut built = self.rules.lock().await;
         if built.as_ref() == Some(net) {
             return Ok(());
         }
-        {
-            {
-                let subnet = net.to_string();
-                let input: Vec<Vec<String>> = vec![
-                    args(&[
-                        "-s",
-                        &subnet,
-                        "-m",
-                        "conntrack",
-                        "--ctstate",
-                        "ESTABLISHED,RELATED",
-                        "-j",
-                        "ACCEPT",
-                    ]),
-                    args(&["-s", &subnet, "-p", "udp", "--dport", "67", "-j", "ACCEPT"]),
-                    args(&["-s", &subnet, "-p", "udp", "--dport", "53", "-j", "ACCEPT"]),
-                    args(&["-s", &subnet, "-p", "tcp", "--dport", "53", "-j", "ACCEPT"]),
-                    args(&["-s", &subnet, "-j", "DROP"]),
-                ];
-                let forward: Vec<Vec<String>> =
-                    vec![args(&["-s", &subnet, "-d", "169.254.0.0/16", "-j", "DROP"])];
-                // 与插件的 ipMasq 相同：网段内不转换，组播不转换，其余伪装成宿主地址。
-                let nat: Vec<Vec<String>> = vec![
-                    args(&["-s", &subnet, "-d", &subnet, "-j", "ACCEPT"]),
-                    args(&["-s", &subnet, "!", "-d", "224.0.0.0/4", "-j", "MASQUERADE"]),
-                ];
-                chain("filter", "INPUT", "AOS-INPUT", &input).await?;
-                chain("filter", "FORWARD", "AOS-FORWARD", &forward).await?;
-                chain("nat", "POSTROUTING", "AOS-POSTROUTING", &nat).await?;
-                // 网段规则建好之后再删，仍在运行的旧沙箱出网不中断。
-                remove_legacy_masq().await;
-            }
+        for c in [relay_rules::FORWARD, relay_rules::INPUT] {
+            relay_rules::ensure_chain("filter", c).await?;
         }
+        relay_rules::restore(&filter_payload(net)).await?;
+        relay_rules::restore(&nat_payload(net)).await?;
+        relay_rules::ensure_jump("filter", "INPUT", "AOS-INPUT").await?;
+        relay_rules::ensure_jump("filter", "FORWARD", "AOS-FORWARD").await?;
+        relay_rules::ensure_jump("nat", "POSTROUTING", "AOS-POSTROUTING").await?;
+        // 网段规则建好之后再删，仍在运行的旧沙箱出网不中断。
+        remove_legacy_masq().await;
+        crate::relay::Mesh::for_dir(&self.data_dir)
+            .enable(&self.cfg.bridge, *net)
+            .await?;
         *built = Some(*net);
         Ok(())
     }
@@ -223,6 +213,12 @@ impl Network {
         }
         // DEL 用与 ADD 相同的配置；升级前用 host-local 建立的接口按旧配置删除。
         let addr_file = self.netns_dir.join(format!("{runsc_id}.address"));
+        // 这一代的跨节点连接先关闭（20）。
+        if let Ok(a) = std::fs::read_to_string(&addr_file)
+            && let Ok(ip) = a.trim().parse()
+        {
+            crate::relay::Mesh::for_dir(&self.data_dir).close_address(ip);
+        }
         let ipam = match (std::fs::read_to_string(&addr_file), self.subnet()) {
             (Ok(a), Ok(net)) => Self::static_ipam(&net, a.trim()).ok(),
             _ => None,
@@ -275,30 +271,37 @@ async fn iptables_output(a: &[String]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// 在 `table` 表里建立（或清空后重建）本项目的链，并确保上级链跳转到它。
-async fn chain(table: &str, parent: &str, name: &str, rules: &[Vec<String>]) -> Result<()> {
-    let t = |a: &[&str]| {
-        let mut v = args(&["-t", table]);
-        v.extend(args(a));
-        v
-    };
-    let _ = iptables(&t(&["-N", name])).await?;
-    if !iptables(&t(&["-F", name])).await? {
-        bail!("无法清空 iptables 链 {table}/{name}");
-    }
-    for r in rules {
-        let mut a = t(&["-A", name]);
-        a.extend(r.iter().cloned());
-        if !iptables(&a).await? {
-            bail!("无法添加 iptables 规则到 {table}/{name}");
-        }
-    }
-    if !iptables(&t(&["-C", parent, "-j", name])).await?
-        && !iptables(&t(&["-I", parent, "1", "-j", name])).await?
-    {
-        bail!("无法把 {table}/{parent} 接到 {name}");
-    }
-    Ok(())
+/// filter 表：宿主访问边界。来自实例的流量先经截获端的链（20）。
+fn filter_payload(net: &IpNet) -> String {
+    format!(
+        "*filter
+:AOS-INPUT - [0:0]
+:AOS-FORWARD - [0:0]
+-A AOS-INPUT -s {net} -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+-A AOS-INPUT -s {net} -p udp -m udp --dport 67 -j ACCEPT
+-A AOS-INPUT -s {net} -p udp -m udp --dport 53 -j ACCEPT
+-A AOS-INPUT -s {net} -p tcp -m tcp --dport 53 -j ACCEPT
+-A AOS-INPUT -s {net} -j {input}
+-A AOS-INPUT -s {net} -j DROP
+-A AOS-FORWARD -s {net} -j {forward}
+-A AOS-FORWARD -s {net} -d 169.254.0.0/16 -j DROP
+COMMIT
+",
+        input = relay_rules::INPUT,
+        forward = relay_rules::FORWARD,
+    )
+}
+
+/// nat 表：与插件的 ipMasq 相同，网段内不转换，组播不转换，其余伪装成宿主地址。
+fn nat_payload(net: &IpNet) -> String {
+    format!(
+        "*nat
+:AOS-POSTROUTING - [0:0]
+-A AOS-POSTROUTING -s {net} -d {net} -j ACCEPT
+-A AOS-POSTROUTING -s {net} ! -d 224.0.0.0/4 -j MASQUERADE
+COMMIT
+"
+    )
 }
 
 /// 旧版本由 CNI ipMasq 为某一代建立的一条 POSTROUTING 规则。
@@ -449,5 +452,44 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// 宿主边界的两张表能被 iptables-restore 接受，反复应用不重复（需要 root、unshare
+    /// 和 iptables，否则跳过）。
+    #[test]
+    fn host_rules_apply_in_a_fresh_netns() {
+        let ok = std::process::Command::new("unshare")
+            .args(["-n", "iptables", "-S"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !ok {
+            eprintln!("跳过：没有 unshare 或 iptables 权限");
+            return;
+        }
+        let net: IpNet = "10.90.1.0/24".parse().unwrap();
+        let script = format!(
+            "set -e
+iptables -N {i}; iptables -N {f}
+for n in 1 2; do printf '%s' \"$F\" | iptables-restore --noflush; printf '%s' \"$N\" | iptables-restore --noflush; done
+iptables-save",
+            i = relay_rules::INPUT,
+            f = relay_rules::FORWARD
+        );
+        let out = std::process::Command::new("unshare")
+            .args(["-n", "sh", "-c", &script])
+            .env("F", filter_payload(&net))
+            .env("N", nat_payload(&net))
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{text}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(text.matches("-j MASQUERADE").count(), 1, "{text}");
+        assert_eq!(text.matches("-A AOS-INPUT").count(), 6, "{text}");
+        assert_eq!(text.matches("-j AOS-RELAY-INPUT").count(), 1, "{text}");
+        assert_eq!(text.matches("-j AOS-RELAY-FORWARD").count(), 1, "{text}");
     }
 }

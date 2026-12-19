@@ -52,6 +52,11 @@ pub enum Msg {
     Subnet {
         subnet: String,
     },
+    /// 受管子网表（20，第 5 批）。
+    Subnets {
+        revision: String,
+        subnets: Vec<crate::relay::Managed>,
+    },
     Report {
         version: String,
         arch: String,
@@ -59,6 +64,9 @@ pub enum Msg {
         base_systems: Vec<String>,
         checks: Vec<Check>,
         instances: Vec<Value>,
+        /// 跨节点转发的状态（第 5 批）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relay: Option<Value>,
     },
     Heartbeat {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -108,6 +116,7 @@ impl Msg {
             Msg::SubnetOffer { .. } => "subnet_offer",
             Msg::SubnetResult { .. } => "subnet_result",
             Msg::Subnet { .. } => "subnet",
+            Msg::Subnets { .. } => "subnets",
             Msg::Leave {} => "leave",
             Msg::Left {} => "left",
             Msg::Closing { .. } => "closing",

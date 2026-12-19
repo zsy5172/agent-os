@@ -63,6 +63,40 @@ impl Store {
         Ok(v.flatten().and_then(|s| s.parse().ok()))
     }
 
+    /// 受管子网表：未撤销、未退出、已确认子网的节点（20，第 5 批）。
+    pub fn managed_subnets(&self, include_local: bool) -> Result<Vec<crate::relay::Managed>> {
+        let rows: Vec<(String, String)> = self
+            .conn()
+            .prepare(
+                "SELECT id, subnet FROM nodes WHERE subnet IS NOT NULL AND status='active' ORDER BY id",
+            )?
+            .query_map((), |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<crate::db::Result<_>>()?;
+        let mut v: Vec<crate::relay::Managed> = rows
+            .into_iter()
+            .filter(|(id, _)| include_local || id != crate::supervisor::nodes::LOCAL)
+            .filter_map(|(node, s)| {
+                s.parse()
+                    .ok()
+                    .map(|subnet| crate::relay::Managed { node, subnet })
+            })
+            .collect();
+        v.sort_by_key(|m| m.subnet);
+        Ok(v)
+    }
+
+    /// 固定地址属于哪个实例。
+    pub fn instance_by_address(&self, address: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT id FROM instances WHERE address=?1",
+                [address],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     /// 所有已确认的子网（节点 ID，子网）。
     pub fn node_subnets(&self) -> Result<Vec<(String, IpNet)>> {
         let rows: Vec<(String, String)> = self

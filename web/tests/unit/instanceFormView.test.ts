@@ -67,6 +67,7 @@ const node = (id: string, available: boolean, base_systems: string[]): NodeSumma
   arch: 'x86_64',
   version: '0',
   base_systems,
+  relay: null,
   instances: 0,
   last_seen_at: null,
   created_at: '2026-12-18T00:00:00Z',

@@ -1,4 +1,5 @@
 // 接口的响应结构，取自后端实际返回的 JSON（见 admin-backend.md）。
+import type { RelayState } from '@/lib/nodes'
 
 export type InstanceState =
   | 'stopped'
@@ -184,6 +185,7 @@ export interface NodeSummary {
   arch: string | null
   version: string | null
   base_systems: string[]
+  relay: RelayState | null
   instances: number
   last_seen_at: string | null
   created_at: string

@@ -98,7 +98,16 @@ impl NodeEnv {
             None => Arc::new(crate::supervisor::runsc::RunscLauncher::new(&self.rt))
                 as Arc<dyn crate::supervisor::launcher::Launcher>,
         };
-        super::serve::Executor::new(&self.rt, launcher)
+        let exec = super::serve::Executor::new(&self.rt, launcher)?;
+        let mesh = self.mesh();
+        mesh.set_port(self.rt.network.relay_port);
+        mesh.set_owners(exec.clone());
+        Ok(exec)
+    }
+
+    /// 本机的截获端（20，第 5 批）。
+    pub fn mesh(&self) -> Arc<crate::relay::Mesh> {
+        crate::relay::Mesh::for_dir(&self.rt.data_dir)
     }
 
     pub fn dir(&self) -> PathBuf {
@@ -380,6 +389,16 @@ async fn session(
             }
         }
     });
+    // 会话结束（含任务被中止）时撤下拨号器，不让它拖住会话连接。
+    struct ClearDialer(Arc<crate::relay::Mesh>);
+    impl Drop for ClearDialer {
+        fn drop(&mut self) {
+            self.0.set_dialer(None);
+        }
+    }
+    let mesh = env.mesh();
+    mesh.set_dialer(Some(Arc::new(MuxDialer { mux: mux.clone() })));
+    let _clear = ClearDialer(mesh);
     let digest = |env: &NodeEnv| {
         env.binding()
             .ok()
@@ -432,6 +451,13 @@ async fn session(
                             if let Err(e) = save_subnet(env, &subnet) {
                                 tracing::warn!("保存实例网段失败：{e:#}");
                             }
+                            let m = build_report(&env.rt, exec, env).await;
+                            if wire::write(&mut wr, &m).await.is_err() {
+                                break Ok(());
+                            }
+                        }
+                        Msg::Subnets { revision, subnets } => {
+                            apply_table(env, revision, subnets).await;
                             let m = build_report(&env.rt, exec, env).await;
                             if wire::write(&mut wr, &m).await.is_err() {
                                 break Ok(());
@@ -659,6 +685,12 @@ fn executable(p: &Path) -> bool {
 async fn build_report(rt: &RuntimeConfig, exec: &super::serve::Executor, env: &NodeEnv) -> Msg {
     let (mut checks, base_systems) = checks(rt).await;
     checks.push(subnet_check(env).await);
+    let mesh = env.mesh();
+    let t = mesh.table();
+    if !t.revision.is_empty() {
+        // 随上报重新核对远端子网的冲突（20：路由变化后复查）。
+        apply_table(env, t.revision.clone(), t.remote).await;
+    }
     Msg::Report {
         version: version(),
         arch: arch().to_string(),
@@ -666,6 +698,78 @@ async fn build_report(rt: &RuntimeConfig, exec: &super::serve::Executor, env: &N
         base_systems,
         checks,
         instances: exec.report().await,
+        relay: Some(env.mesh().report()),
+    }
+}
+
+/// 应用 Main 发来的受管子网表：除本节点外的都是远端子网，逐个核对冲突。
+async fn apply_table(env: &NodeEnv, revision: String, subnets: Vec<crate::relay::Managed>) {
+    let me = env
+        .binding()
+        .ok()
+        .flatten()
+        .map(|b| b.node_id)
+        .unwrap_or_default();
+    let mine = env.binding().ok().flatten().and_then(|b| b.subnet);
+    let remote: Vec<crate::relay::Managed> = subnets
+        .into_iter()
+        .filter(|m| m.node != me && Some(m.subnet.to_string()) != mine)
+        .collect();
+    let mut conflicts = Vec::new();
+    for m in &remote {
+        let v = verdict(env, &m.subnet).await;
+        if !v.conflicts.is_empty() {
+            conflicts.push(crate::relay::Conflict {
+                subnet: m.subnet,
+                reason: v.conflicts.join("；"),
+            });
+        }
+    }
+    let changed = env
+        .mesh()
+        .set_table(crate::relay::Table {
+            revision,
+            remote,
+            conflicts,
+        })
+        .await;
+    if changed {
+        tracing::info!("跨节点转发：{}", env.mesh().report());
+    }
+}
+
+/// 经节点会话把截获的连接交给 Main（第 5 批）。
+struct MuxDialer {
+    mux: Mux,
+}
+
+#[async_trait::async_trait]
+impl crate::relay::Dialer for MuxDialer {
+    async fn dial(
+        &self,
+        instance: &str,
+        epoch: i64,
+        dst: std::net::SocketAddrV4,
+    ) -> std::result::Result<crate::relay::Link, String> {
+        let mut s = self.mux.open().await.map_err(|e| e.to_string())?;
+        let req = super::rpc::Req::Dial {
+            instance: instance.to_string(),
+            epoch,
+            address: *dst.ip(),
+            port: dst.port(),
+        };
+        super::rpc::write_json(&mut s, &req)
+            .await
+            .map_err(|e| e.to_string())?;
+        let reply: super::rpc::Reply =
+            tokio::time::timeout(crate::relay::DIAL_TIMEOUT, super::rpc::read_json(&mut s))
+                .await
+                .map_err(|_| "Main 没有及时答复".to_string())?
+                .map_err(|e| e.to_string())?;
+        match reply {
+            super::rpc::Reply::Ok(_) => Ok(crate::relay::Link::plain(Box::new(s))),
+            super::rpc::Reply::Error(e) => Err(format!("{e:?}")),
+        }
     }
 }
 

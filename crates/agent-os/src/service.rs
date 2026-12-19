@@ -178,6 +178,7 @@ fn open_runtime_inner(
         }
     }
     let node_hub = crate::node::hub::NodeHub::open(store.clone(), data, cfg.nodes.address_pool)?;
+    wire_relay(&store, cfg, ctl_router(&ctl), &node_hub);
     node_hub.set_events(Arc::new(NodeWiring {
         router: ctl_router(&ctl),
         life: Arc::downgrade(&life),
@@ -498,6 +499,49 @@ impl crate::memory::WorkspaceOpener for NodeWorkspaces {
 }
 
 /// 本机节点的实例网段（20）：配置的 `subnet` > 数据库记录 > 从地址池分配。
+/// 跨节点 TCP（20，第 5 批）：Main 的对接端；本机执行开启时还有本机的截获端。
+fn wire_relay(
+    store: &Arc<Store>,
+    cfg: &Config,
+    router: Option<Arc<NodeRouter>>,
+    hub: &Arc<crate::node::hub::NodeHub>,
+) {
+    use crate::node::relay::{LocalDialer, LocalOwners, Relay};
+    let local = router.as_ref().and_then(|r| r.local().cloned());
+    let mesh = local
+        .as_ref()
+        .map(|_| crate::relay::Mesh::for_dir(&cfg.runtime.data_dir));
+    let relay = Relay::new(store.clone(), mesh.clone(), &cfg.runtime.network.bridge);
+    relay.set_hub(Arc::downgrade(hub));
+    if let (Some(m), Some(l)) = (&mesh, local) {
+        m.set_port(cfg.runtime.network.relay_port);
+        m.set_owners(Arc::new(LocalOwners {
+            store: store.clone(),
+            launcher: l,
+        }));
+        m.set_dialer(Some(Arc::new(LocalDialer {
+            relay: Arc::downgrade(&relay),
+        })));
+        if let Ok(h) = tokio::runtime::Handle::try_current() {
+            let weak = Arc::downgrade(&relay);
+            h.spawn(async move {
+                let mut t = tokio::time::interval(crate::node::hub::HEARTBEAT);
+                loop {
+                    t.tick().await;
+                    match weak.upgrade() {
+                        Some(r) => r.refresh_local().await,
+                        None => break,
+                    }
+                }
+            });
+        }
+    }
+    if let Some(r) = router {
+        r.set_relay(relay.clone());
+    }
+    hub.set_relay(relay);
+}
+
 fn resolve_local_subnet(store: &Store, cfg: &Config) -> Result<ipnet::IpNet> {
     use crate::supervisor::nodes::LOCAL;
     let recorded = store.node_subnet(LOCAL)?;

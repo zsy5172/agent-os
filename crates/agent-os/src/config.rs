@@ -405,6 +405,9 @@ pub struct NetworkConfig {
     pub subnet: Option<IpNet>,
     #[serde(default = "default_cni_bin_dir")]
     pub cni_bin_dir: PathBuf,
+    /// 跨节点 TCP 的截获端口，监听在网桥地址上（20，自定）。
+    #[serde(default = "default_relay_port")]
+    pub relay_port: u16,
 }
 
 impl Default for NetworkConfig {
@@ -413,6 +416,7 @@ impl Default for NetworkConfig {
             bridge: default_bridge(),
             subnet: None,
             cni_bin_dir: default_cni_bin_dir(),
+            relay_port: default_relay_port(),
         }
     }
 }
@@ -432,6 +436,10 @@ fn default_foreground_timeout() -> u64 {
 fn default_message_grace() -> u64 {
     10
 }
+fn default_relay_port() -> u16 {
+    7790
+}
+
 fn default_bridge() -> String {
     "aos0".into()
 }
