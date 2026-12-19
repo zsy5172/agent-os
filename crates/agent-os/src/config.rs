@@ -26,6 +26,17 @@ pub struct Config {
     pub nodes: NodesConfig,
     /// `[codex]`：没有这一节时 Codex 后端不可用（13）。
     pub codex: Option<CodexConfig>,
+    pub live: Option<LiveConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveConfig {
+    pub api_key_env: Option<String>,
+    pub api_key_file: Option<PathBuf>,
+    pub voice: Option<String>,
+    pub instructions: Option<String>,
+    pub url: Option<String>,
 }
 
 /// `[codex]`：Codex 后端（13），见 docs/implementation/agent-backends.md 的“配置”。
@@ -852,6 +863,7 @@ struct RawFile {
     nodes: NodesConfig,
     #[serde(default)]
     codex: Option<CodexConfig>,
+    live: Option<LiveConfig>,
 }
 
 impl Config {
@@ -881,6 +893,12 @@ impl Config {
             },
         };
         raw.database.validate()?;
+        if let Some(live) = &raw.live
+            && live.api_key_file.is_some()
+            && live.api_key_env.is_some()
+        {
+            bail!("[live] 只能指定 api_key_env 和 api_key_file 其中之一");
+        }
         if raw.runtime.ready_timeout_secs == 0 {
             bail!("[runtime] ready_timeout_secs 必须大于零");
         }
@@ -912,6 +930,7 @@ impl Config {
                 raw.nodes
             },
             codex: raw.codex,
+            live: raw.live,
         })
     }
 }

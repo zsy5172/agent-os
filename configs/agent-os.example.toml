@@ -69,3 +69,10 @@ username = "admin"
 password_hash = "$argon2id$v=19$m=19456,t=2,p=1$ZXhhbXBsZXNhbHQwMDAw$REPLACE+ME+WITH+YOUR+OWN+HASH+0000000000"
 session_idle_minutes = 720
 session_max_hours = 168
+
+# 可选语音通话（21）。启用后管理员在页面上拨打，密钥仅由 Main 读取。
+# [live]
+# api_key_env = "OPENAI_API_KEY"
+# api_key_file = "/etc/agent-os/keys/live"  # 与 api_key_env 二选一
+# voice = "marin"
+# instructions = "用简短自然的中文交谈。需要查询或操作时委派给后台助手。听不清就追问。只有收到执行结果后才能说事情已经办好。"
