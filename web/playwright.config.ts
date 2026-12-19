@@ -18,7 +18,10 @@ export default defineConfig({
     locale: 'zh-CN',
     trace: 'retain-on-failure',
   },
-  projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }],
+  projects: [{ name: 'chromium', use: {
+    ...devices['Desktop Chrome'],
+    launchOptions: { args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] },
+  } }],
   webServer: {
     command: `bash tests/e2e/serve.sh ${port}`,
     url: `${baseURL}/api/session`,

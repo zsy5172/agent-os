@@ -19,6 +19,10 @@ stop_timeout_secs = 5
 name = "example"
 models = ["example-model"]
 
+[live]
+api_key_env = "AGENT_OS_E2E_FAKE_KEY"
+url = "ws://127.0.0.1:1/live"
+
 [admin]
 listen = "127.0.0.1:$port"
 tls = "off"

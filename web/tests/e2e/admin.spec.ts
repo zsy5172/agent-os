@@ -72,6 +72,55 @@ test('新建并启动实例，发消息后看到回复', async ({ page, baseURL 
   expect(problems).toEqual([])
 })
 
+test('语音通话按接听实例拨号，静音和断线后停止采集', async ({ page, context, baseURL }) => {
+  await context.grantPermissions(['microphone'])
+  const problems = watch(page, baseURL!)
+  const controls: string[] = []
+  let bytes = 0
+  let closeUpstream: (() => void) | undefined
+  await page.routeWebSocket('**/api/live', (ws) => {
+    closeUpstream = () => { void ws.close() }
+    ws.onMessage((raw) => {
+      if (typeof raw !== 'string') {
+        expect(raw.length).toBe(960)
+        bytes += raw.length
+        return
+      }
+      const msg = JSON.parse(raw)
+      controls.push(msg.type)
+      if (msg.type === 'start') {
+        expect(msg.instance_id).toBe(instanceId)
+        expect(msg.entry).toBe('instance')
+        expect(msg.csrf).toBeTruthy()
+        ws.send(JSON.stringify({ type: 'ready' }))
+        ws.send(JSON.stringify({ type: 'caption', role: 'assistant', delta: '今天要做什么' }))
+        ws.send(Buffer.alloc(960))
+      }
+    })
+  })
+  await login(page)
+  await page.goto('/i/' + instanceId)
+  const click = (name: string) => page.getByRole('button', { name, exact: true }).click()
+  await click('语音通话')
+  await click('开始通话')
+  await expect(page.getByText('今天要做什么', { exact: false })).toBeVisible()
+  await expect.poll(() => bytes).toBeGreaterThan(0)
+  await click('静音')
+  await expect.poll(() => controls).toContain('mute')
+  const stopped = bytes
+  await page.waitForTimeout(150)
+  expect(bytes).toBe(stopped)
+  await click('解除静音')
+  await expect.poll(() => bytes).toBeGreaterThan(stopped)
+  closeUpstream!()
+  await expect(page.getByText('连接已断开，请重新拨打。')).toBeVisible()
+  await click('开始通话')
+  await expect(page.getByText('通话中', { exact: true })).toBeVisible()
+  await click('挂断')
+  await expect.poll(() => controls).toEqual(['start', 'mute', 'unmute', 'start', 'hangup'])
+  expect(problems).toEqual([])
+})
+
 test('终端视图与 timeline 拼接一致', async ({ page, baseURL }) => {
   const problems = watch(page, baseURL!)
   await login(page)
