@@ -76,6 +76,31 @@ async fn a18_main_session_is_unique_and_replies_once() {
     assert_eq!(h.main_thread(&id).as_deref(), Some(thread.as_str()));
 }
 
+async fn start_held_turn(h: &Harness, id: &str, s: &str, previous: &str, input: &str) -> String {
+    // 模拟账号的回复队列由主、子线程共享，等主线程消费上一条通知。
+    let main = h.main_thread(id).unwrap();
+    let notification = format!("backend {s} {previous}");
+    wait("主线程处理通知", || async {
+        h.turn_inputs("a1", &main)
+            .iter()
+            .any(|t| t.contains(&notification))
+    })
+    .await;
+    h.fake("a1").push_reply(Reply::Hold);
+    let r = h.cli(id, &["backend", "send", s], input).await;
+    assert_eq!(r.code, 0, "{r:?}");
+    let req = r.out.split_whitespace().next().unwrap().to_string();
+    // 会话在派发前就变为 running，收到 turn/start 回执后请求才可中断。
+    wait("子会话收到回合 ID", || async {
+        h.cli(id, &["backend", "status", s], "")
+            .await
+            .out
+            .contains(&format!("request {req} running turn "))
+    })
+    .await;
+    req
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a18_sub_session_progress_cancel_and_resume() {
     let h = harness().await;
@@ -116,31 +141,16 @@ async fn a18_sub_session_progress_cancel_and_resume() {
     assert!(h.outbox(&id).is_empty());
 
     // 取消：进行中的回合被中断。
-    fake.push_reply(Reply::Hold);
-    let r = h.cli(&id, &["backend", "send", &s], "第二步").await;
-    assert_eq!(r.code, 0, "{r:?}");
-    let req = r.out.split_whitespace().next().unwrap().to_string();
-    wait("回合进行中", || async {
-        h.cli(&id, &["backend", "status", &s], "")
-            .await
-            .out
-            .contains("status running")
-    })
-    .await;
+    let req = start_held_turn(&h, &id, &s, "completed", "第二步").await;
     let r = h.cli(&id, &["backend", "interrupt", &s], "").await;
-    assert_eq!((r.code, r.out.clone()), (0, format!("{req} interrupted\n")));
+    assert_eq!(
+        (r.code, r.out.clone()),
+        (0, format!("{req} interrupted\n")),
+        "{r:?}"
+    );
 
     // 恢复：实例换代后子会话脱离，resume 后对账并继续。
-    fake.push_reply(Reply::Hold);
-    let r = h.cli(&id, &["backend", "send", &s], "第三步").await;
-    assert_eq!(r.code, 0, "{r:?}");
-    wait("回合进行中", || async {
-        h.cli(&id, &["backend", "status", &s], "")
-            .await
-            .out
-            .contains("status running")
-    })
-    .await;
+    start_held_turn(&h, &id, &s, "interrupted", "第三步").await;
     let old = h.epoch(&id);
     let r = c
         .operate(&id, "restart-1", json!({"kind": "restart"}))
