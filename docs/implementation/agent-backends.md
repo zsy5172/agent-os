@@ -66,7 +66,7 @@ crates/agent-os/src/
 | `instance_configs.codex_account`、`instance_configs.codex_prompt` | 配置修订同时保存，恢复修订时一起恢复 |
 | `backend_sessions` | 本地会话：实例、角色（`main` 或 `sub`）、父会话、后端名和版本、账号与账号身份、Codex 线程 ID、工作目录、状态（`idle`、`running`、`blocked`、`detached`、`closed`、`handed_off`）、绑定代次、开发者说明摘要、交接摘要、下一个事件序号 `next_event`、时间 |
 | `backend_requests` | 本地请求：会话、实例、代次、决策代号、类型（`turn` 或 `steer`）、本批消息 `batch`（会话记录序号的 JSON 数组）、交付上界 `upto`、L2 的输入正文 `input`、`auto_reply_to`、原路由、客户端消息 ID（唯一）、Codex 回合 ID、阶段（`pending`、`submitted`、`running`、`completed`、`interrupted`、`failed`、`unknown`）、最终回答、诊断、是否已通知父会话、派发时的账号连接标记 `conn_tag`、是否发过 `turn/interrupt` 的 `interrupt_sent`、时间 |
-| `backend_events` | 会话内递增序号、请求、类型（`started`、`progress`、`output`、`completed`、`interrupted`、`failed`、`blocked`、`unknown`）、Codex 回合与项 ID、内容（JSON）、时间。每个会话保留最近 2000 条（自定） |
+| `backend_events` | 会话内递增序号、请求、类型（`started`、`progress`、`output`、`retry`、`error`、`completed`、`interrupted`、`failed`、`blocked`、`unknown`）、Codex 回合与项 ID、内容（JSON）、时间。每个会话保留最近 2000 条（自定） |
 | `outbox.request_id` | 自动回复对应的本地请求。部分唯一索引 `outbox_auto_reply ON outbox(instance_id, reply_to, request_id, kind) WHERE request_id IS NOT NULL` 保证重复终态和重启对账只写一条 |
 
 本地会话 ID 显示为 `s<id>`。
@@ -236,6 +236,10 @@ L2 和 L3 共用。
 
 回合进行中收到本代环境的 `thread/environment/disconnected` 时，立即把请求结算为 `unknown`（诊断同上，写唤醒的系统事件），在请求上记 `interrupt_sent` 并发 `turn/interrupt`。0.178.0 不会因此结束回合，不中断的话模型会在同一回合重跑结果未知的命令。之后到达的 `turn/completed` 不再改变请求。回合 ID 还不知道时（回执未到）先结算，`turn/started` 到达后再中断。L2 子会话同样处理，终态只通知父会话一次。
 
+### 重试与错误通知
+
+0.178.0 在模型请求出错时发 `error` 通知：`{error: {message, codexErrorInfo, additionalDetails}, willRetry, threadId, turnId}`。`willRetry` 为真表示 Codex 会自己重试，回合不结束（断网时按 5、10、20、40 秒再每 60 秒重试）。主会话和子会话收到属于当前回合的 `error` 时写一条后端事件：`willRetry` 为真记 `retry`，否则记 `error`，内容为 `message`、`details`（`additionalDetails`）和 `info`（`codexErrorInfo`）（自定）。不改请求阶段，不交给模型，回合照常按终态结算。管理页和 `agent backend status` 在未结算请求的最近一条事件是 `retry` 时显示“正在重试：原因”；网络恢复后有新的进度事件，提示随之消失。
+
 ### 换代与停机
 
 实例停止、重启、重建或归档时，循环收到代次变化：中断进行中的回合，撤销中继绑定，L2 子会话标为 `detached`。下一代启动时分配新环境 ID，保留线程，重新走绑定四步。旧代回合的迟到事件只写进 `backend_events` 并归档。
@@ -248,7 +252,7 @@ L2 和 L3 共用。
 | --- | --- |
 | `agent backend list` | 实例设置了 Codex 账号时列出 `codex`、版本、账号状态和能力，否则输出空列表 |
 | `agent backend start codex [--cwd DIR]` | stdin 为任务。持久化会话（角色 `sub`，父会话为调用方实例当前主会话或原生会话）和第一条请求，返回 `s4`，后台新建线程并派发 |
-| `agent backend status sN` | 后端版本、会话状态、活动请求、能力 |
+| `agent backend status sN` | 后端版本、会话状态、活动请求、能力。活动请求最近一条事件是 `retry` 时多一行 `retrying <原因>` |
 | `agent backend send sN [--steer]` | stdin 追加一条消息。忙时排队，当前回合结束后作为下一回合派发；带 `--steer` 时实时追加，回合已结束则返回 1 |
 | `agent backend events sN [--after K]` | 按本地事件序号读取，最多 200 条；日志被截断时先输出缺失范围 |
 | `agent backend interrupt sN` | 中断当前请求，等待终态最多 30 秒，超时输出 `unknown` |
@@ -279,7 +283,7 @@ L2 和 L3 共用。
 | `POST /api/codex/accounts/{id}/login`、`POST .../logout` | 登录（ChatGPT 返回 `verification_url`、`user_code`）、退出 |
 | `POST`、`PATCH /api/instances` | 主后端可选 `codex`，增加 `codex_account`、`codex_prompt`（0 到 20000 字符，自定）。主后端为 `codex` 时必须有账号 |
 | `GET /api/instances/{id}/prompt-preview` | 主后端为 `codex` 时返回待使用的开发者说明 |
-| `GET /api/instances/{id}/backend` | 主会话、子会话、最近的请求 |
+| `GET /api/instances/{id}/backend` | 主会话、子会话、最近的请求。未结算的请求最近一条事件是 `retry` 时带 `retrying: {message, at}` |
 | `GET /api/instances/{id}/backend/sessions/{sid}/events?after=` | 会话事件 |
 | `POST /api/instances/{id}/backend/interrupt` | 中断主线程当前回合 |
 
@@ -440,6 +444,5 @@ L2 子会话（第五批，`runtime/backend_cli.rs`）：
 - 真实 Codex 只在一台 x86_64 宿主上用 ChatGPT 账号验证过（[验证记录](#真实-codex-验证记录)）。没有验证：官方地址的 `api_key` 账号、真实限流、A25 的逐项能力、重建、归档恢复与宿主重启。
 - 缺少 `codex-code-mode-host` 时（0.178.0）只在 `/api/meta` 和账号详情里报告，不拒绝启动，账号状态仍按登录情况显示 `ready`（见[配置](#配置)）。`app_server` 是包装脚本又没写 `code_mode_host` 时，检查的是脚本所在目录，可能误报。
 - 执行环境断开后中断回合，靠的是 0.178.0 接受 `turn/interrupt`。中断回执到达前模型已经发出的命令仍可能重跑一次；之后由开发者说明要求先查询。
-- 断网期间 Codex 的重试通知（`error`）不记录，控制台只看到 `running`。
 - 发行包里还没有放 `codex` 二进制，管理员需要自己把同一版本放到宿主路径和工具目录。
 - 管理页前端后来另做，Codex 账号页见[管理端前端](admin-frontend.md)。

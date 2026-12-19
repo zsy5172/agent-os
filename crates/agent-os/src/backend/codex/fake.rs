@@ -261,6 +261,26 @@ impl FakeCodex {
         true
     }
 
+    /// 进行中的回合收到一条 `error` 通知（模型请求出错；`will_retry` 时 Codex 会自己重试）。
+    /// 没有进行中的回合时返回 false。
+    pub fn notify_error(&self, thread: &str, message: &str, will_retry: bool) -> bool {
+        let st = self.st();
+        let Some(t) = st.threads.get(thread) else {
+            return false;
+        };
+        let Some(i) = t.active() else {
+            return false;
+        };
+        let turn = t.turns[i].id.clone();
+        send(
+            &st,
+            json!({"method": "error", "params": {
+                "error": {"message": message, "codexErrorInfo": null, "additionalDetails": null},
+                "willRetry": will_retry, "threadId": thread, "turnId": turn}}),
+        );
+        true
+    }
+
     /// 执行环境断开：状态改为 `disconnected`，选了它的线程收到通知。
     pub fn disconnect_env(&self, env: &str) {
         let mut st = self.st();

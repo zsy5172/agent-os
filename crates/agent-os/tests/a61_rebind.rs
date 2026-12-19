@@ -164,6 +164,34 @@ async fn a62_disconnect_is_unknown_and_app_server_restart_resumes() {
     assert!(!fake.calls("thread/resume").is_empty());
 }
 
+/// 断网时 Codex 自己重试：管理接口的请求带 `retrying`，网络恢复、回合完成后消失。
+#[tokio::test(flavor = "multi_thread")]
+async fn a62_retry_notice_shown_in_backend_view() {
+    let h = harness().await;
+    let c = h.admin().await;
+    account(&h, &c, "a1", "one@example.com").await;
+    let id = codex_instance(&c, "助手", "a1").await;
+    settled(&h, &id, 1).await;
+    let fake = h.fake("a1");
+    let thread = h.main_thread(&id).unwrap();
+
+    fake.push_reply(Reply::Hold);
+    let m = console(&c, &id, "c1", "查天气").await;
+    running(&h, &id).await;
+    assert!(fake.notify_error(&thread, "stream disconnected before completion", true));
+    let path = format!("/api/instances/{id}/backend");
+    wait("显示重试", || async {
+        c.get(&path).await.body["recent_requests"][0]["retrying"]["message"]
+            == "stream disconnected before completion"
+    })
+    .await;
+    assert!(fake.finish(&thread, Reply::Answer("晴".into())));
+    wait("回复", || async { h.auto_replies(&id).len() == 1 }).await;
+    assert_eq!(h.auto_replies(&id), vec![(Some(seq(&m)), "晴".to_string())]);
+    let v = c.get(&path).await.body;
+    assert!(v["recent_requests"][0].get("retrying").is_none(), "{v}");
+}
+
 /// 管理端中断后、终态通知送达前 app-server 退出：对账读到 interrupted，Runtime 发过中断，
 /// 仍记 interrupted，不当作结果未知。
 #[tokio::test(flavor = "multi_thread")]

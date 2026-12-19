@@ -261,6 +261,24 @@ pub fn item_event(item: &Value) -> (&'static str, Value) {
     ("progress", v)
 }
 
+/// `error` 通知对应的后端事件：会重试的记 `retry`，否则记 `error`。
+pub fn error_event(params: &Value) -> (&'static str, Value) {
+    let kind = if params["willRetry"] == true {
+        "retry"
+    } else {
+        "error"
+    };
+    let e = &params["error"];
+    (
+        kind,
+        serde_json::json!({
+            "message": e["message"].as_str().unwrap_or(""),
+            "details": e["additionalDetails"],
+            "info": e["codexErrorInfo"],
+        }),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

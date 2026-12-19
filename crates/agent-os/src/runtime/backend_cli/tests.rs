@@ -204,6 +204,36 @@ async fn send_queues_or_steers_and_interrupt_waits_for_the_end() {
     assert!(err.contains("没有进行中的回合"));
 }
 
+/// 重试通知：`status` 显示 `retrying <原因>`，回合照常完成。
+#[tokio::test]
+async fn status_shows_retrying() {
+    let t = setup(true).await;
+    t.fake.push_reply(Reply::Hold);
+    let (_, out, _) = run(&t, &["start", "codex"], "查资料").await;
+    let label = out.trim().to_string();
+    let sid: i64 = label[1..].parse().unwrap();
+    until("回合进行中", || phase(&t, sid) == ["running"]).await;
+    let thread = t.fx.store.backend_session(sid).unwrap().thread_id.unwrap();
+    assert!(
+        t.fake
+            .notify_error(&thread, "stream disconnected\n第二行", true)
+    );
+    for _ in 0..200 {
+        let (_, st, _) = run(&t, &["status", &label], "").await;
+        if st.contains("retrying") {
+            assert!(st.contains("retrying stream disconnected\n"), "{st}");
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (_, st, _) = run(&t, &["status", &label], "").await;
+    assert!(st.contains("retrying stream disconnected"), "{st}");
+    assert!(t.fake.finish(&thread, Reply::Answer("找到了".into())));
+    until("完成", || phase(&t, sid) == ["completed"]).await;
+    let (_, st, _) = run(&t, &["status", &label], "").await;
+    assert!(!st.contains("retrying"), "{st}");
+}
+
 /// 执行环境断开：立即结算为 `unknown` 并中断回合，父会话只收到一次通知。
 #[tokio::test]
 async fn disconnect_settles_unknown_and_interrupts_the_turn() {

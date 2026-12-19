@@ -1100,6 +1100,25 @@ impl Store {
         Ok(seq)
     }
 
+    /// 请求最近一条事件是 `retry` 时返回其原因和时间（13 实现记录“重试与错误通知”）。
+    pub fn retrying(&self, request: i64) -> Result<Option<(String, String)>> {
+        let last: Option<(String, String, String)> = self
+            .conn()
+            .query_row(
+                "SELECT kind, content, at FROM backend_events WHERE request_id=?1
+                 ORDER BY session_id DESC, seq DESC LIMIT 1",
+                [request],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        Ok(last.and_then(|(kind, content, at)| {
+            (kind == "retry").then(|| {
+                let v: Value = serde_json::from_str(&content).unwrap_or_default();
+                (v["message"].as_str().unwrap_or("").to_string(), at)
+            })
+        }))
+    }
+
     /// 序号大于 `after` 的事件，最多 `limit` 条；另返回最早保留的序号（日志被截断时
     /// 用来输出缺失范围）。
     pub fn backend_events(

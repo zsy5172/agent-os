@@ -338,13 +338,27 @@ impl Control {
             Some(s) => self.store.recent_backend_requests(s.id, 20)?,
             None => Vec::new(),
         };
+        // 未结算的请求在重试时带上原因（实现记录“重试与错误通知”）。
+        let mut items = Vec::with_capacity(requests.len());
+        for r in requests {
+            let retrying = if crate::runtime::store_backend::is_terminal(&r.phase) {
+                None
+            } else {
+                self.store.retrying(r.id)?
+            };
+            let mut v = serde_json::to_value(&r).unwrap_or_default();
+            if let Some((message, at)) = retrying {
+                v["retrying"] = json!({"message": message, "at": at});
+            }
+            items.push(v);
+        }
         Ok(json!({
             "backend": inst.backend,
             "codex_account": inst.codex_account,
             "main_session": main,
             "previous_main_sessions": previous,
             "sub_sessions": subs,
-            "recent_requests": requests,
+            "recent_requests": items,
         }))
     }
 

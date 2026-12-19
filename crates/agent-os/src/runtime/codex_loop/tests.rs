@@ -302,6 +302,48 @@ async fn disconnect_during_turn_settles_unknown() {
     assert!(outbox(&t).is_empty());
 }
 
+/// Codex 的重试与错误通知只记后端事件，不改请求；回合照常结算和回复。
+#[tokio::test]
+async fn retry_notices_are_recorded_without_settling() {
+    let t = setup().await;
+    t.fake.push_reply(Reply::Hold);
+    t.fx.message("e1", "查天气");
+    until("请求进行中", || {
+        phases(&t) == vec![("turn".into(), "running".into())]
+    })
+    .await;
+    let req = first_request(&t).id;
+    let thread = main_thread(&t);
+    assert!(t.fake.notify_error(&thread, "stream disconnected", true));
+    until("记下重试", || {
+        t.fx.store
+            .retrying(req)
+            .unwrap()
+            .is_some_and(|(m, _)| m == "stream disconnected")
+    })
+    .await;
+    assert_eq!(phases(&t), vec![("turn".into(), "running".into())]);
+    assert!(t.fake.notify_error(&thread, "rate limited", false));
+    until("记下错误", || {
+        t.fx.store.retrying(req).unwrap().is_none()
+    })
+    .await;
+    assert!(t.fake.finish(&thread, Reply::Answer("晴".into())));
+    until("回复", || outbox(&t).len() == 1).await;
+    assert_eq!(phases(&t), vec![("turn".into(), "completed".into())]);
+    let session = t.fx.store.main_backend_session(&t.fx.id).unwrap().unwrap();
+    let (events, _) = t.fx.store.backend_events(session.id, 0, 200).unwrap();
+    let kinds: Vec<_> = events
+        .iter()
+        .filter(|e| e.request_id == Some(req))
+        .map(|e| e.kind.as_str())
+        .collect();
+    assert!(
+        kinds.contains(&"retry") && kinds.contains(&"error"),
+        "{kinds:?}"
+    );
+}
+
 #[tokio::test]
 async fn epoch_change_interrupts_and_stops() {
     let mut t = setup().await;

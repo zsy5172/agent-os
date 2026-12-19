@@ -253,12 +253,17 @@ impl Subs {
         );
         let open = self.store.open_backend_requests(s.id).map_err(internal)?;
         match open.iter().find(|r| r.phase != "pending") {
-            Some(r) => out.push_str(&format!(
-                "request r{} {} turn {}\n",
-                r.id,
-                r.phase,
-                r.turn_id.as_deref().unwrap_or("-")
-            )),
+            Some(r) => {
+                out.push_str(&format!(
+                    "request r{} {} turn {}\n",
+                    r.id,
+                    r.phase,
+                    r.turn_id.as_deref().unwrap_or("-")
+                ));
+                if let Some((why, _)) = self.store.retrying(r.id).map_err(internal)? {
+                    out.push_str(&format!("retrying {}\n", one_line(&why)));
+                }
+            }
             None => out.push_str("request none\n"),
         }
         let queued = open.iter().filter(|r| r.phase == "pending").count();
@@ -747,6 +752,20 @@ impl Subs {
                         &content,
                     );
                 }
+                "error" => {
+                    // Codex 的重试与错误通知：只记事件，不改请求。
+                    if turn.is_some() && turn.as_deref() == p["turnId"].as_str() {
+                        let (kind, content) = proto::error_event(p);
+                        let _ = self.store.append_backend_event(
+                            s.id,
+                            Some(req.id),
+                            kind,
+                            turn.as_deref(),
+                            None,
+                            &content,
+                        );
+                    }
+                }
                 "thread/environment/disconnected" => {
                     if p["environmentId"].as_str() == Some(b.env.id.as_str()) {
                         disconnected = true;
@@ -933,3 +952,8 @@ fn event_line(e: &super::store_backend::BackendEvent) -> String {
 
 #[cfg(test)]
 mod tests;
+
+/// 原因只取第一行，供 `status` 输出。
+fn one_line(s: &str) -> &str {
+    s.lines().next().unwrap_or("")
+}

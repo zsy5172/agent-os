@@ -718,6 +718,21 @@ impl CodexLoop {
                     &content,
                 );
             }
+            "error" => {
+                // Codex 的重试与错误通知：只记事件，不改请求（实现记录“重试与错误通知”）。
+                let turn = p["turnId"].as_str();
+                if let Some(a) = active.as_ref().filter(|a| a.turn.as_deref() == turn) {
+                    let (kind, content) = proto::error_event(p);
+                    let _ = self.store.append_backend_event(
+                        b.session,
+                        Some(a.req.id),
+                        kind,
+                        turn,
+                        None,
+                        &content,
+                    );
+                }
+            }
             "thread/environment/disconnected" => {
                 if p["environmentId"].as_str() == Some(b.env.id.as_str())
                     && let Some(a) = active.as_mut()

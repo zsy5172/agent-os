@@ -188,7 +188,11 @@ const FIELD: Record<string, string> = {
           <tbody>
             <tr v-for="r in backend.recent_requests" :key="r.id">
               <td>{{ r.id }}</td><td>{{ r.kind }}</td><td>{{ r.phase }}</td>
-              <td>{{ r.diagnostic ?? '' }}</td><td>{{ dateTime(r.updated_at) }}</td>
+              <td>
+                <span v-if="r.retrying" class="tag blue" :title="dateTime(r.retrying.at)">正在重试：{{ r.retrying.message }}</span>
+                {{ r.diagnostic ?? '' }}
+              </td>
+              <td>{{ dateTime(r.updated_at) }}</td>
             </tr>
           </tbody>
         </table>

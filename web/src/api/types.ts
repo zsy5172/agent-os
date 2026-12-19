@@ -465,6 +465,8 @@ export interface BackendView {
     diagnostic: string | null
     created_at: string
     updated_at: string
+    /** 未结算且最近一条事件是重试时才有（agent-backends.md“重试与错误通知”）。 */
+    retrying?: { message: string; at: string }
   }[]
 }
 
