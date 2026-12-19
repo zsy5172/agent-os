@@ -319,7 +319,7 @@ async fn a74_remote_lifecycle_messages_and_memory() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a76_node_and_main_restart_keep_the_generation() {
-    let (_fake, base) = fake_model().await;
+    let (fake, base) = fake_model().await;
     let h = harness(&base).await;
     let c = h.admin().await;
     let nd = tempfile::tempdir().unwrap();
@@ -339,8 +339,31 @@ async fn a76_node_and_main_restart_keep_the_generation() {
     eventually(|| async { node_view(&c, &nid).await["online"] == false }).await;
     let st = c.get(&format!("/api/instances/{id}")).await.body;
     assert_ne!(st["state"], "error", "{st}");
+    eventually(|| async { !h.state.ctl.life.sup.is_connected(&id) }).await;
+    let count = fake.requests.lock().unwrap().len();
+    let queued = c
+        .post(
+            &format!("/api/instances/{id}/messages"),
+            json!({"client_msg_id":"offline","body":"离线来信"}),
+        )
+        .await;
+    assert_eq!(queued.body["delivery"], "after_start", "{}", queued.text);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(fake.requests.lock().unwrap().len(), count);
     let serve = spawn_serve(nd.path(), l.clone());
     eventually(|| async { node_view(&c, &nid).await["online"] == true }).await;
+    eventually(|| async {
+        c.get(&path).await.body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| {
+                i["type"] == "message.out"
+                    && i.to_string()
+                        .contains(queued.body["message_id"].as_str().unwrap())
+            })
+    })
+    .await;
     send_and_wait(&c, &id, "c-2").await;
     assert_eq!(h.state.store.get_instance(&id).unwrap().epoch, epoch);
     assert_eq!(booted(&c.get(&path).await.body), boots);

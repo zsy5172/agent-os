@@ -213,6 +213,10 @@ impl Supervisor for SandboxSupervisor {
         self.link(instance).is_some_and(|l| l.is_alive())
     }
 
+    fn is_connected(&self, instance: &str) -> bool {
+        self.link(instance).is_some_and(|l| l.is_connected())
+    }
+
     fn stats(&self, instance: &str) -> Option<Stats> {
         let link = self.link(instance).filter(|l| l.is_alive());
         let sampled = self

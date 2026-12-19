@@ -132,6 +132,10 @@ pub trait Supervisor: Send + Sync {
     /// 新来信已入库。等待中的实例应被唤醒。
     fn wake(&self, instance: &str, inbound: &Inbound, source: &str, body: &str);
     fn is_alive(&self, instance: &str) -> bool;
+    /// 保留中的代次可能暂时失联，重连前不发起新推理。
+    fn is_connected(&self, instance: &str) -> bool {
+        self.is_alive(instance)
+    }
     fn stats(&self, instance: &str) -> Option<Stats>;
     /// 是否能派发脚本（模型循环只在支持派发的驱动上运行）。
     fn supports_dispatch(&self) -> bool {

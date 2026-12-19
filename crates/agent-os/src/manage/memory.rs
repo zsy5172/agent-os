@@ -598,7 +598,7 @@ impl Control {
         let inbound = self
             .store
             .insert_inbound(id, store::CONSOLE, sender, client_id, body)?;
-        let alive = self.life.sup.is_alive(id);
+        let alive = self.life.sup.is_connected(id);
         if !inbound.duplicate && alive {
             self.life.wake(id, &inbound, store::CONSOLE, body);
         }

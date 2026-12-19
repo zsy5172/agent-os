@@ -144,6 +144,10 @@ impl AgentLoop {
                 self.next_notice(&mut rx, Duration::from_secs(30)).await;
                 continue;
             }
+            if !self.sup.is_connected(&self.id) {
+                self.next_notice(&mut rx, Duration::from_secs(1)).await;
+                continue;
+            }
             limit_noted = false;
             match self.think(&mut rx).await {
                 Some(r) => {
