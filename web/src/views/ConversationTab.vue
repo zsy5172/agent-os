@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import LiveCall from '@/components/LiveCall.vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import type { SendResult, TimelineItem } from '@/api/types'
@@ -132,6 +133,7 @@ function genText(g: Extract<TimelineItem, { type: 'generation' }>): string {
   <div class="conv">
     <div class="conv-bar">
       <h2 class="visually-hidden">会话</h2>
+      <LiveCall v-if="session.info?.live && ctx.detail.value" entry="instance" :target="ctx.detail.value" />
       <span v-if="!tl.connected.value && !tl.loading.value" class="muted small">实时更新已断开，正在重连…</span>
       <span class="spacer" />
       <div class="seg" role="group" aria-label="视图">

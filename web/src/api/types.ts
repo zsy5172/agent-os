@@ -13,6 +13,7 @@ export type InstanceState =
   | 'error'
 
 export interface SessionInfo {
+  live?: boolean
   configured: boolean
   authenticated: boolean
   problem?: string | null

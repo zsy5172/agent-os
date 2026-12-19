@@ -22,7 +22,11 @@ export default defineConfig({
       '/api': {
         target,
         changeOrigin: true,
+        ws: true,
         configure: (proxy) => {
+          proxy.on('proxyReqWs', (req) => {
+            if (req.getHeader('origin')) req.setHeader('origin', target)
+          })
           proxy.on('proxyReq', (req) => {
             if (req.getHeader('origin')) req.setHeader('origin', target)
           })
