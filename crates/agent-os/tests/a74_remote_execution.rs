@@ -422,6 +422,46 @@ async fn a78_newer_generation_on_node_pauses_and_forged_requests_rejected() {
     let done = c.wait_op(&op).await;
     assert_eq!(done["phase"], "succeeded", "{done}");
     assert!(h.state.store.get_instance(&id).unwrap().epoch > epoch);
+
+    // 14：节点上已写系统目录标识、还没启动的更高代次（只在现场，不在绑定里）。
+    let r = c.operate(&id, "stop-2", json!({"kind": "stop"})).await;
+    let op = r.body["operation"]["id"]
+        .as_str()
+        .or(r.body["id"].as_str())
+        .unwrap()
+        .to_string();
+    c.wait_op(&op).await;
+    let cur = h.state.store.get_instance(&id).unwrap().epoch;
+    agent_os::supervisor::rootfs::write_marker(
+        &nd.path().join("data/instances").join(&id),
+        &agent_os::supervisor::rootfs::Marker {
+            epoch: cur + 3,
+            digest: "0".repeat(64),
+            base_system: "debian-13".into(),
+        },
+    )
+    .unwrap();
+    h.state
+        .store
+        .conn()
+        .execute("UPDATE instances SET enabled=1 WHERE id=?1", [&id])
+        .unwrap();
+    serve.abort();
+    eventually(|| async { node_view(&c, &nid).await["online"] == false }).await;
+    let serve = spawn_serve(nd.path(), l.clone());
+    eventually(|| async { c.get(&format!("/api/instances/{id}")).await.body["state"] == "paused" })
+        .await;
+    let r = c
+        .operate(&id, "start-after-2", json!({"kind": "start"}))
+        .await;
+    let op = r.body["operation"]["id"]
+        .as_str()
+        .or(r.body["id"].as_str())
+        .unwrap()
+        .to_string();
+    let done = c.wait_op(&op).await;
+    assert_eq!(done["phase"], "succeeded", "{done}");
+    assert!(h.state.store.get_instance(&id).unwrap().epoch > cur + 3);
     serve.abort();
 }
 

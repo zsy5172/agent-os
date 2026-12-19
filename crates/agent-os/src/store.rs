@@ -852,7 +852,11 @@ impl Store {
             .iter()
             .find(|i| i["instance"] == instance)?
             .clone();
-        let mut e = item["max_epoch"].as_i64().unwrap_or(0);
+        // 节点的绑定代次和现场代次（14：系统目录标识、现存 bundle）取较大值。
+        let mut e = item["max_epoch"]
+            .as_i64()
+            .unwrap_or(0)
+            .max(item["on_disk_epoch"].as_i64().unwrap_or(0));
         for r in item["running"].as_array().into_iter().flatten() {
             if let Some(x) = r
                 .as_str()

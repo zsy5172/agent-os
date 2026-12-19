@@ -493,10 +493,17 @@ impl Executor {
     pub async fn report(&self) -> Vec<Value> {
         let mut out = Vec::new();
         for (inst, b) in self.bindings() {
+            // 现场代次（14）：系统目录标识和实例目录里现存的 bundle。
+            let on_disk = crate::supervisor::rootfs::on_disk_epoch(
+                &self.data_dir.join("instances").join(&inst),
+            );
             let mut running = Vec::new();
-            if b.max_epoch > 0 {
-                let rid = format!("aos-{inst}-e{}", b.max_epoch);
-                if self.launcher.state(&rid).await == SandboxState::Running {
+            for e in [b.max_epoch, on_disk] {
+                let rid = format!("aos-{inst}-e{e}");
+                if e > 0
+                    && !running.contains(&rid)
+                    && self.launcher.state(&rid).await == SandboxState::Running
+                {
                     running.push(rid);
                 }
             }
@@ -504,6 +511,7 @@ impl Executor {
                 "instance": inst,
                 "workspace_id": b.workspace_id,
                 "max_epoch": b.max_epoch,
+                "on_disk_epoch": on_disk,
                 "running": running,
             }));
         }
