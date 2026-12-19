@@ -144,15 +144,26 @@ impl Lifecycle {
                 let _ = self.sup.stop(&inst.id, true, self.stop_timeout).await;
                 self.store.bump_decision(&inst.id)?;
                 self.store.settle_jobs(&inst.id)?;
-                let n = self.store.record_crash(&inst.id, CRASH_WINDOW_SECS)?;
-                if n > CRASH_LIMIT {
-                    let msg = format!("沙箱在 30 分钟内意外退出 {n} 次，已停止自动恢复");
-                    self.store.set_state(&inst.id, "error", Some(&msg))?;
-                    return Err(OpError::Failed(msg));
+                // Main 持续运行时，远端 Linux 重启也会由旧 bridge 的退出触发恢复。
+                let rebooted = self.sup.tracks_boot_id()
+                    && matches!((self.store.boot_id(&inst.id)?, self.sup.boot_id(&inst.id)),
+                        (Some(old), Some(now)) if old != now);
+                if !rebooted {
+                    let n = self.store.record_crash(&inst.id, CRASH_WINDOW_SECS)?;
+                    if n > CRASH_LIMIT {
+                        let msg = format!("沙箱在 30 分钟内意外退出 {n} 次，已停止自动恢复");
+                        self.store.set_state(&inst.id, "error", Some(&msg))?;
+                        return Err(OpError::Failed(msg));
+                    }
                 }
                 self.store.set_operation_phase(op, "starting")?;
                 let inst = self.store.get_instance(&inst.id)?;
-                self.boot(&inst, "init_crash", false).await?;
+                let reason = if rebooted {
+                    "host_reboot"
+                } else {
+                    "init_crash"
+                };
+                self.boot(&inst, reason, false).await?;
                 Ok("recovered".into())
             }
             "archive" => {

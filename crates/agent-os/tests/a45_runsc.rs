@@ -217,6 +217,19 @@ async fn runsc_sandbox_runs_model_scripts() {
     );
     assert!(ws.join("dmesg.txt").exists());
 
+    // 保持 Main 运行，模拟节点换了 Linux boot_id，旧 bridge 随沙箱一起消失。
+    h.state
+        .store
+        .set_boot_id(&id, Some("previous-boot"))
+        .unwrap();
+    exec("kill -KILL $(systemctl show agent -p MainPID --value)");
+    eventually_for(Duration::from_secs(45), || async {
+        let inst = c.get(&format!("/api/instances/{id}")).await.body;
+        inst["last_boot"]["boot"]["reason"] == "host_reboot"
+            && inst["last_boot"]["boot"]["lan_address"] == lan
+    })
+    .await;
+
     // 收尾：强制停止并归档，释放沙箱和网络。
     let op = c
         .operate(
