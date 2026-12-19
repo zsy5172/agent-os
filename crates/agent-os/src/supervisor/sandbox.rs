@@ -15,17 +15,12 @@ use super::conn::{self, Link};
 use super::launcher::{Launched, Launcher, SandboxState};
 use super::{BootInfo, DriverError, HostApi, StartRequest, Stats, SupEvent, Supervisor};
 
-const READY_TIMEOUT: Duration = if cfg!(test) {
-    Duration::from_secs(4)
-} else {
-    Duration::from_secs(30)
-};
-
 pub struct SandboxSupervisor {
     store: Arc<Store>,
     launcher: Arc<dyn Launcher>,
     api: Arc<dyn HostApi>,
     events: mpsc::UnboundedSender<SupEvent>,
+    ready_timeout: Duration,
     links: Mutex<HashMap<String, Arc<Link>>>,
     stats: Arc<Mutex<HashMap<String, Stats>>>,
 }
@@ -43,12 +38,14 @@ impl SandboxSupervisor {
         launcher: Arc<dyn Launcher>,
         api: Arc<dyn HostApi>,
         events: mpsc::UnboundedSender<SupEvent>,
+        ready_timeout: Duration,
     ) -> Arc<Self> {
         Arc::new(Self {
             store,
             launcher,
             api,
             events,
+            ready_timeout,
             links: Mutex::new(HashMap::new()),
             stats: Arc::new(Mutex::new(HashMap::new())),
         })
@@ -148,7 +145,7 @@ impl Supervisor for SandboxSupervisor {
         }
         let launched = self.launcher.launch(&req).await?;
         let link = self.attach(&req.instance, req.epoch, &req.runsc_id, launched.clone());
-        if !link.connected(READY_TIMEOUT).await {
+        if !link.connected(self.ready_timeout).await {
             link.begin_stop();
             let _ = self.launcher.kill(&req.runsc_id, true).await;
             self.wait_stopped(&req.runsc_id, Duration::from_secs(10))
@@ -297,7 +294,7 @@ impl Supervisor for SandboxSupervisor {
             return Ok(false);
         };
         let link = self.attach(instance, epoch, runsc_id, launched);
-        if !link.connected(READY_TIMEOUT).await {
+        if !link.connected(self.ready_timeout).await {
             // 业务服务可能仍在运行。保留连接任务和停机入口，避免并发启动第二个沙箱；
             // 实例暂停，连接任务之后握手成功时恢复（runtime.md 暂停）。
             let why = link.refused().unwrap_or_else(|| "沙箱未完成握手".into());

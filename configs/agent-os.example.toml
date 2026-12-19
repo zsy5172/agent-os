@@ -10,6 +10,7 @@ driver = "sim"
 sim_echo = true
 base_systems = ["debian-13"]
 stop_timeout_secs = 30
+# ready_timeout_secs = 30   # Main 等待 agent.service 就绪的时间，慢速虚拟机可调大
 # 以下仅 runsc 使用，取值为默认值。
 # runsc = "/usr/local/bin/runsc"
 # tools_dir = "/opt/agent-os"            # scripts/build-tools.sh 的输出

@@ -371,6 +371,9 @@ pub struct RuntimeConfig {
     pub driver: Driver,
     #[serde(default = "default_base_systems")]
     pub base_systems: Vec<String>,
+    /// Main 等待实例内 agent.service 就绪的秒数。
+    #[serde(default = "default_ready_timeout")]
+    pub ready_timeout_secs: u64,
     /// 管理员停止实例时等待回执的秒数，超时后页面可以强制停止。
     #[serde(default = "default_stop_timeout")]
     pub stop_timeout_secs: u64,
@@ -455,6 +458,7 @@ impl Default for RuntimeConfig {
             data_dir: default_data_dir(),
             driver: Driver::default(),
             base_systems: default_base_systems(),
+            ready_timeout_secs: default_ready_timeout(),
             stop_timeout_secs: default_stop_timeout(),
             sim_echo: false,
             runsc: default_runsc(),
@@ -472,6 +476,9 @@ fn default_data_dir() -> PathBuf {
 }
 fn default_base_systems() -> Vec<String> {
     vec!["debian-13".into()]
+}
+fn default_ready_timeout() -> u64 {
+    30
 }
 fn default_stop_timeout() -> u64 {
     30
@@ -874,6 +881,9 @@ impl Config {
             },
         };
         raw.database.validate()?;
+        if raw.runtime.ready_timeout_secs == 0 {
+            bail!("[runtime] ready_timeout_secs 必须大于零");
+        }
         if let Some(c) = &raw.codex {
             c.validate()?;
         }

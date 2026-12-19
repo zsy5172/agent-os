@@ -692,7 +692,13 @@ mod tests {
             .unwrap()
             .insert(fx.runsc_id.clone(), SandboxState::Running);
         let (tx, _rx) = mpsc::unbounded_channel();
-        let sup = SandboxSupervisor::new(fx.store.clone(), launcher.clone(), Arc::new(NoApi), tx);
+        let sup = SandboxSupervisor::new(
+            fx.store.clone(),
+            launcher.clone(),
+            Arc::new(NoApi),
+            tx,
+            Duration::from_secs(4),
+        );
         let lc = Lifecycle::new(fx.store.clone(), sup, Duration::from_secs(5));
         lc.reconcile().await.unwrap();
         assert_eq!(
@@ -739,7 +745,13 @@ mod tests {
         };
         *launcher.frames.lock().unwrap() = Some(frames_file(fx.dir.path(), "refuse", refuse));
         let (tx, _rx) = mpsc::unbounded_channel();
-        let sup = SandboxSupervisor::new(fx.store.clone(), launcher.clone(), Arc::new(NoApi), tx);
+        let sup = SandboxSupervisor::new(
+            fx.store.clone(),
+            launcher.clone(),
+            Arc::new(NoApi),
+            tx,
+            Duration::from_secs(4),
+        );
         let lc = Lifecycle::new(fx.store.clone(), sup.clone(), Duration::from_secs(5));
         lc.reconcile().await.unwrap();
 
@@ -806,7 +818,13 @@ mod tests {
         };
         *launcher.frames.lock().unwrap() = Some(frames_file(fx.dir.path(), "bad", bad));
         let (tx, _rx) = mpsc::unbounded_channel();
-        let sup = SandboxSupervisor::new(fx.store.clone(), launcher.clone(), Arc::new(NoApi), tx);
+        let sup = SandboxSupervisor::new(
+            fx.store.clone(),
+            launcher.clone(),
+            Arc::new(NoApi),
+            tx,
+            Duration::from_secs(4),
+        );
         let lc = Lifecycle::new(fx.store.clone(), sup.clone(), Duration::from_secs(5));
         lc.reconcile().await.unwrap();
         let inst = fx.store.get_instance(&fx.id).unwrap();

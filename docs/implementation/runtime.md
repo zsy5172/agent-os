@@ -393,6 +393,8 @@ agent schedule add --cron "0 9 * * *" --tz Asia/Shanghai --message "生成日报
 
 ## 配置
 
+`[runtime] ready_timeout_secs` 控制 Main 等待实例内 agent.service 就绪的时间，启动和接回均使用此值，默认 30 秒。慢速虚拟机可调大。断线期间保留实例代次和已收到的来信，原生和 Codex 主循环等待执行环境重连后才开始新一轮推理。远端 Linux 重启导致旧连接退出时核对 boot ID，确认发生系统重启后按 `host_reboot` 恢复，不计入频繁崩溃次数。
+
 数据库在 `[database]` 中选择，默认是数据目录中的 SQLite，见 [storage](storage.md)。
 
 `[runtime]` 增加下列字段：

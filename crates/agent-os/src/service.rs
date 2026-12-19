@@ -148,7 +148,13 @@ fn open_runtime_inner(
             };
             let r = NodeRouter::new(store.clone(), local);
             router = Some(r.clone());
-            let s = SandboxSupervisor::new(store.clone(), r, api.clone(), events_tx);
+            let s = SandboxSupervisor::new(
+                store.clone(),
+                r,
+                api.clone(),
+                events_tx,
+                std::time::Duration::from_secs(cfg.runtime.ready_timeout_secs),
+            );
             (s as Arc<dyn Supervisor>, None)
         }
         Sandbox::Sim => {
