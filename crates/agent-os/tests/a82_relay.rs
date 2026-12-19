@@ -37,7 +37,12 @@ fn node_env(dir: &Path, launcher: Arc<dyn agent_os::supervisor::launcher::Launch
     exe(&dir.join("cni/bridge"), "#!/bin/sh\n");
     exe(&dir.join("cni/static"), "#!/bin/sh\n");
     std::fs::create_dir_all(dir.join("images")).unwrap();
-    std::fs::write(dir.join("images/debian-13.tar"), b"").unwrap();
+    let mut image =
+        tar::Builder::new(std::fs::File::create(dir.join("images/debian-13.tar")).unwrap());
+    image
+        .append_path_with_name("/bin/bash", "usr/bin/bash")
+        .unwrap();
+    image.finish().unwrap();
     let mut rt = agent_os::config::RuntimeConfig {
         data_dir: dir.join("data"),
         runsc: dir.join("bin/runsc"),

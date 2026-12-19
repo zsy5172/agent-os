@@ -657,7 +657,12 @@ pub async fn checks(rt: &RuntimeConfig) -> (Vec<Check>, Vec<String>) {
     });
     let mut bases = Vec::new();
     for name in &rt.base_systems {
-        match crate::supervisor::rootfs::archive_path(&rt.images_dir, name) {
+        let archive = crate::supervisor::rootfs::archive_path(&rt.images_dir, name);
+        match tokio::task::spawn_blocking(move || crate::supervisor::rootfs::check_arch(&archive?))
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|r| r)
+        {
             Ok(_) => {
                 bases.push(name.clone());
                 out.push(ok(&format!("base_system:{name}"), String::new()));
