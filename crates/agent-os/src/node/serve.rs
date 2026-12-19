@@ -447,9 +447,12 @@ impl Executor {
                 error: MemoryError::Unavailable("节点上的工作区不存在".into()).into(),
             });
         }
+        let dir = self.data_dir.join("instances").join(&instance);
         let lock = self.locks.get(&instance);
         let res = tokio::task::spawn_blocking(move || -> Result<Value, MemoryError> {
             let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _ops = crate::backup::lock_instance(&dir)
+                .map_err(|e| MemoryError::Unavailable(e.to_string()))?;
             let w = Workspace::open(&path)?;
             let file = |f: &str| MemoryFile::parse(f).ok_or(MemoryError::NotFound);
             Ok(match action {

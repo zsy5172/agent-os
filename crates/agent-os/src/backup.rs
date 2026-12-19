@@ -660,34 +660,59 @@ pub fn check_idle(inst: &crate::store::Instance) -> Result<()> {
 }
 
 struct Ctx {
-    inst: crate::store::Instance,
+    id: String,
+    name: String,
+    workspace_id: String,
     workspace: PathBuf,
     system: PathBuf,
-    inst_dir: PathBuf,
+    _lock: File,
 }
 
 fn context(config: &Path, instance: &str) -> Result<Ctx> {
-    let cfg = crate::config::Config::load(config)?;
-    let data_dir = cfg.runtime.data_dir.clone();
-    let conn = crate::db::open(&cfg.database.target(&data_dir)?)?;
-    let store = crate::store::Store::new(conn, &data_dir);
-    let inst = store
-        .get_instance(instance)
-        .map_err(|e| anyhow::anyhow!("找不到实例 {instance}：{e}"))?;
-    // 只备份本机节点的实例，其他节点的工作区不在本机（18）。
-    if inst.node_id != crate::supervisor::nodes::LOCAL {
-        bail!(
-            "实例 {} 属于节点 {}，本机只能备份和恢复本机节点的实例",
-            inst.id,
-            inst.node_id
-        );
+    use crate::node::{agent, rpc, serve};
+    let rt = agent::load_runtime(config)?;
+    let data = &rt.data_dir;
+    let mut bindings = serve::load_bindings(data)?;
+    let bound = bindings.remove(instance);
+    if bound.is_none() && (!bindings.is_empty() || data.join("node/binding.json").exists()) {
+        bail!("节点上找不到实例 {instance}");
     }
-    let inst_dir = data_dir.join("instances").join(&inst.id);
+    let (name, workspace_id) = if let Some(b) = &bound {
+        if !rpc::valid_id("inst-", instance) || !rpc::valid_id("ws-", &b.workspace_id) {
+            bail!("节点实例绑定无效");
+        }
+        // 实例的显示名只在 Main 上，节点的备份清单以实例 ID 标识。
+        (instance.to_owned(), b.workspace_id.clone())
+    } else {
+        let cfg = crate::config::Config::load(config)?;
+        let conn = crate::db::open(&cfg.database.target(data)?)?;
+        let store = crate::store::Store::new(conn, data);
+        let inst = store
+            .get_instance(instance)
+            .map_err(|e| anyhow::anyhow!("找不到实例 {instance}：{e}"))?;
+        if inst.node_id != crate::supervisor::nodes::LOCAL {
+            bail!("请在实例所属的执行节点 {} 上运行该命令", inst.node_id);
+        }
+        check_idle(&inst)?;
+        (inst.name, inst.workspace_id)
+    };
+    let dir = data.join("instances").join(instance);
+    let lock = lock_instance(&dir)?;
+    // 与 launch 持同一把锁，先锁再查询，避免检查结束后又开机。
+    if bound.is_some()
+        && agent::running(&rt)?
+            .iter()
+            .any(|id| rpc::runsc_epoch(instance, id).is_some())
+    {
+        bail!("请先在 Main 上停止实例 {instance}");
+    }
     Ok(Ctx {
-        workspace: store.workspace_path(&inst.workspace_id),
-        system: inst_dir.join("system"),
-        inst_dir,
-        inst,
+        id: instance.to_owned(),
+        name,
+        workspace: data.join("workspaces").join(&workspace_id),
+        workspace_id,
+        system: dir.join("system"),
+        _lock: lock,
     })
 }
 
@@ -711,8 +736,6 @@ fn print_summary(file: &Path, sum: &Summary) -> Result<()> {
 /// `agent-os backup`。
 pub fn run_backup(config: &Path, instance: &str, out: &Path, only: Option<Part>) -> Result<()> {
     let c = context(config, instance)?;
-    check_idle(&c.inst)?;
-    let _lock = lock_instance(&c.inst_dir)?;
     let mut parts = Vec::new();
     for p in [Part::Workspace, Part::System] {
         if only.is_some_and(|o| o != p) {
@@ -734,9 +757,9 @@ pub fn run_backup(config: &Path, instance: &str, out: &Path, only: Option<Part>)
     let sum = write_archive(
         out,
         &Identity {
-            instance: &c.inst.id,
-            name: &c.inst.name,
-            workspace_id: &c.inst.workspace_id,
+            instance: &c.id,
+            name: &c.name,
+            workspace_id: &c.workspace_id,
         },
         &parts,
     )?;
@@ -746,18 +769,16 @@ pub fn run_backup(config: &Path, instance: &str, out: &Path, only: Option<Part>)
 /// `agent-os restore`。
 pub fn run_restore(config: &Path, instance: &str, from: &Path, only: Option<Part>) -> Result<()> {
     let c = context(config, instance)?;
-    check_idle(&c.inst)?;
-    let _lock = lock_instance(&c.inst_dir)?;
     let m = read_manifest(from)?;
-    if m.workspace_id != c.inst.workspace_id {
+    if m.workspace_id != c.workspace_id {
         bail!(
             "备份的工作区 {} 与实例当前的工作区 {} 不同",
             m.workspace_id,
-            c.inst.workspace_id
+            c.workspace_id
         );
     }
     let parts: Vec<Part> = only.into_iter().collect();
-    let sum = restore(from, &c.inst.id, &parts, &|p| match p {
+    let sum = restore(from, &c.id, &parts, &|p| match p {
         Part::Workspace => c.workspace.clone(),
         Part::System => c.system.clone(),
     })?;
