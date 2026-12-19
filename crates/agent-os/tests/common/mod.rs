@@ -233,6 +233,10 @@ impl Harness {
     /// 模拟服务重启：停掉当前监听，用同一个数据目录和配置重新启动。
     pub async fn restart(self) -> Self {
         self.handle.shutdown();
+        // 与服务退出时一样关闭节点会话（19）。
+        if let Some(nh) = self.state.ctl.node_hub() {
+            nh.shutdown();
+        }
         // 与服务收到 SIGTERM 时一样关掉账号进程（service::run）。
         if let Some(hub) = &self.hub {
             hub.shutdown().await;

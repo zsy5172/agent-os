@@ -10,7 +10,6 @@ use crate::admin::validate::{self, RuntimeInput};
 use crate::admin::{ApiError, ApiResult};
 use crate::db::params;
 use crate::lifecycle::{CancelError, KINDS};
-use crate::memory::Workspace;
 use crate::prompt;
 use crate::store::{
     self, Instance, InstancePatch, NewInstance, NewOp, OpConflict, Operation, StoreError,
@@ -370,6 +369,16 @@ impl Control {
             "success",
             json!({"key": key}),
         );
+        // 远端实例的工作区在所属节点上创建（18）。尽力而为：首次启动时节点也会创建。
+        if inst.node_id != crate::supervisor::nodes::LOCAL {
+            let store = self.store.clone();
+            let i = inst.clone();
+            tokio::task::spawn_blocking(move || {
+                if let Err(e) = store.open_workspace(&i).and_then(|w| w.list().map(|_| ())) {
+                    tracing::warn!(instance = %i.id, "在节点上创建工作区失败：{e}");
+                }
+            });
+        }
         if !actor.is_agent() {
             self.store.notice_admin_op("created", &inst);
         }
@@ -806,10 +815,11 @@ impl Control {
                 json!({"source": "window", "digest": digest, "text": text, "created_at": at})
             }
             None => {
-                let ws = self.store.workspace_path(&inst.workspace_id);
                 let auto = inst.auto_memory;
+                let store = self.store.clone();
+                let i2 = inst.clone();
                 let s = tokio::task::spawn_blocking(move || {
-                    Workspace::open(&ws).map(|w| w.snapshot(auto))
+                    store.open_workspace(&i2).and_then(|w| w.snapshot(auto))
                 })
                 .await
                 .map_err(ApiError::internal)?;

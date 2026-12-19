@@ -76,6 +76,8 @@ pub fn load_runtime(path: &Path) -> Result<RuntimeConfig> {
 pub struct NodeEnv {
     pub rt: RuntimeConfig,
     pub roots: Arc<rustls::RootCertStore>,
+    /// 本机启动器。为空时按配置用 runsc（测试注入进程启动器）。
+    pub launcher: Option<Arc<dyn crate::supervisor::launcher::Launcher>>,
 }
 
 impl NodeEnv {
@@ -83,7 +85,17 @@ impl NodeEnv {
         Self {
             rt,
             roots: Arc::new(endpoint::system_roots()),
+            launcher: None,
         }
+    }
+
+    fn executor(&self) -> Result<Arc<super::serve::Executor>> {
+        let launcher = match &self.launcher {
+            Some(l) => l.clone(),
+            None => Arc::new(crate::supervisor::runsc::RunscLauncher::new(&self.rt))
+                as Arc<dyn crate::supervisor::launcher::Launcher>,
+        };
+        super::serve::Executor::new(&self.rt, launcher)
     }
 
     pub fn dir(&self) -> PathBuf {
@@ -282,6 +294,7 @@ fn jitter(d: Duration) -> Duration {
 /// `agent-os node serve`。只在被明确拒绝或出错时返回。
 pub async fn serve(env: &NodeEnv) -> Result<()> {
     let id = env.identity()?;
+    let exec = env.executor()?;
     let mut backoff = Duration::from_secs(1);
     loop {
         let Some(b) = env.binding()? else {
@@ -309,7 +322,7 @@ pub async fn serve(env: &NodeEnv) -> Result<()> {
                     tracing::info!("已连接 Main：{ep}");
                     connected = true;
                     backoff = Duration::from_secs(1);
-                    match session(env, conn).await {
+                    match session(env, &exec, conn).await {
                         Ok(()) => tracing::warn!("与 Main 的连接中断，重新连接"),
                         Err(r) => return Err(r.into()),
                     }
@@ -333,7 +346,11 @@ pub async fn serve(env: &NodeEnv) -> Result<()> {
 }
 
 /// 保持一次会话。连接中断返回 `Ok`，被撤销或已退出返回 `Rejected`。
-async fn session(env: &NodeEnv, conn: Conn) -> Result<(), Rejected> {
+async fn session(
+    env: &NodeEnv,
+    exec: &Arc<super::serve::Executor>,
+    conn: Conn,
+) -> Result<(), Rejected> {
     let Conn {
         mux,
         mut inbound,
@@ -363,7 +380,7 @@ async fn session(env: &NodeEnv, conn: Conn) -> Result<(), Rejected> {
     let result = loop {
         tokio::select! {
             _ = report.tick() => {
-                let m = build_report(&env.rt).await;
+                let m = build_report(&env.rt, exec).await;
                 if wire::write(&mut wr, &m).await.is_err() {
                     break Ok(());
                 }
@@ -415,7 +432,13 @@ async fn session(env: &NodeEnv, conn: Conn) -> Result<(), Rejected> {
                 }
                 _ => break Ok(()),
             },
-            s = inbound.recv() => drop(s),
+            s = inbound.recv() => match s {
+                // Main 打开的流：每个请求单独处理（第 3 批）。
+                Some(s) => {
+                    tokio::spawn(exec.clone().handle(s));
+                }
+                None => break Ok(()),
+            },
             _ = &mut task => break Ok(()),
         }
     };
@@ -531,7 +554,7 @@ fn executable(p: &Path) -> bool {
     std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
-async fn build_report(rt: &RuntimeConfig) -> Msg {
+async fn build_report(rt: &RuntimeConfig, exec: &super::serve::Executor) -> Msg {
     let (checks, base_systems) = checks(rt).await;
     Msg::Report {
         version: version(),
@@ -539,7 +562,7 @@ async fn build_report(rt: &RuntimeConfig) -> Msg {
         boot_id: boot_id(),
         base_systems,
         checks,
-        instances: Vec::new(),
+        instances: exec.report().await,
     }
 }
 

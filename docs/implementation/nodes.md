@@ -18,7 +18,7 @@ status_reviewed: 2026-12-18
 | 2 | 节点身份、邀请、`node join`、mTLS + yamux 会话、WSS 入口、地址列表、撤销与退出 | A70–A73、A80 |
 | 3 | 远端 Node 执行：生命周期、bridge、工作区、Codex 执行流、断线核对 | A74–A79 |
 
-本篇写到第 2 批。第 3 批开工前补写对应章节。
+本篇写到第 3 批。第 4 批开工前补写对应章节。
 
 ## 节点接口落在启动器一层
 
@@ -154,7 +154,7 @@ local = true
 
 - TLS 之上用 yamux（`yamux` 0.13），Node 为客户端，Main 为服务端，最多 256 个流（自定）。
 - 每个流上的消息是 4 字节大端长度加 UTF-8 JSON，单条不超过 1 MiB（自定）。超限、无法解析或类型不对时关闭连接。
-- Node 打开的第一个流是控制流，第一条消息必须是 `join` 或 `hello`。认证前收到其他流、其他消息或超时都关闭连接。第 2 批没有其他用途的流：认证后 Node 再开的流被立即关闭，Main 不开流。
+- Node 打开的第一个流是控制流，第一条消息必须是 `join` 或 `hello`。认证前收到其他流、其他消息或超时都关闭连接。认证后 Node 再开的流被立即关闭。第 2 批 Main 不开流，第 3 批起 Main 为每次调用开流，见“Main 打开的流”。
 
 | 方向 | 消息 | 字段 |
 | --- | --- | --- |
@@ -260,7 +260,7 @@ CREATE TABLE main_settings (
 
 ### 节点视图的新字段
 
-`GET /api/nodes` 的每项增加 `online`（Main 是否有它的当前会话；本机节点恒为真）、`endpoints_digest`（节点最后报告的摘要）、`endpoints_synced`、`checks`（最后一次上报的检查项）。远端节点的 `available` 在第 2 批恒为 `false`，`problem` 依次为“节点已撤销”“节点已退出”“节点未连接”“节点缺少：…”“这个版本还不能在远端节点上运行实例”，与第 1 批一样以错误码开头（`node_revoked：`、`node_left：`，其余为 `node_offline：`），页面显示时去掉错误码。检查项的名称为 `runsc`、`tools`、`cni`、`data_dir` 和 `base_system:<名称>`（自定）。
+`GET /api/nodes` 的每项增加 `online`（Main 是否有它的当前会话；本机节点恒为真）、`endpoints_digest`（节点最后报告的摘要）、`endpoints_synced`、`checks`（最后一次上报的检查项）。远端节点的 `available` 在第 2 批恒为 `false`（第 3 批的条件见“可用性和版本”），`problem` 依次为“节点已撤销”“节点已退出”“节点未连接”“节点缺少：…”“这个版本还不能在远端节点上运行实例”，与第 1 批一样以错误码开头（`node_revoked：`、`node_left：`，其余为 `node_offline：`），页面显示时去掉错误码。检查项的名称为 `runsc`、`tools`、`cni`、`data_dir` 和 `base_system:<名称>`（自定）。
 
 ### Node 端命令
 
@@ -289,6 +289,94 @@ Node 机器使用同一个程序和同一种配置文件，只读取 `[runtime]`
 
 页面不把邀请文本写进本地存储或地址栏。
 
+## 远端执行（第 3 批）
+
+第 3 批让实例在远端节点上运行：生命周期、bridge、Codex 执行流和工作区都经节点会话转发，Main 的模型循环、作业协议、权限和审计不变。对应 [18](../proposals/18-execution-nodes.md) 的“Rust 实现边界”和“断线与恢复”、验收 A74–A79。[14](../proposals/14-sandboxes.md) 的系统目录标识在本机也还没有实现，第 3 批不做（见“限制”）。
+
+### 进程适配
+
+`BridgeIo` 和 `ExecIo` 不再直接持有 Tokio 子进程：
+
+- 标准流改为 `Box<dyn AsyncRead/AsyncWrite + Send + Unpin>`。
+- 进程句柄改为 `Box<dyn Proc>`，提供 `kill`（结束并等待）、`start_kill`（只发出结束）和 `wait`（返回退出码，没有时为空）。
+- 本机实现包装 `tokio::process::Child`。远端实现包装一个流，见下文。
+
+`conn.rs`、Codex 中继和版本核对只用这些方法，行为不变。
+
+### Main 打开的流
+
+第 2 批里 Main 不开流。第 3 批起，Main 为每次调用打开一个 yamux 流，第一帧是请求，第二帧是答复。请求都带 `op`：
+
+| `op` | 字段 | 答复 |
+| --- | --- | --- |
+| `launch` | `instance`、`epoch`、`runsc_id`、`workspace_id`、`runtime`、`reset_system` | `lan_address`、`tools` |
+| `state` | `runsc_id` | `state`：`running`、`stopped` 或 `missing` |
+| `kill` | `runsc_id`、`force` | 空 |
+| `destroy` | `instance`、`runsc_id` | 空 |
+| `stats` | `runsc_id` | 统计或空 |
+| `adopt` | `instance`、`runsc_id` | `lan_address`、`tools`，或不能接回时为空 |
+| `bridge` | `instance`、`runsc_id` | 空，之后转为进程流 |
+| `exec` | `instance`、`runsc_id`、`purpose` 及其参数 | 空，之后转为进程流 |
+| `workspace` | `instance`、`workspace_id`、`action` 及其参数 | 按动作 |
+
+答复是 `{"ok": ...}` 或 `{"error": {"kind": "failed" | "unavailable" | "invalid", "message": ...}}`。`unavailable` 和 `failed` 对应 `DriverError` 的同名变体，`invalid` 是校验失败（按 `failed` 处理，消息以 `invalid_request` 开头）。
+
+`state` 在会话不存在、流打不开或超时时由 Main 记为 `Unknown`（18：连接失败不能折算成 `Missing`）。其余调用在节点离线时返回 `node_offline`。答复的等待时间：`launch` 10 分钟（首次解包可能较慢，自定），`workspace` 30 秒，其余 30 秒（自定）。
+
+### 进程流
+
+`bridge` 和 `exec` 答复之后，同一个流改为进程流。每帧是 1 字节通道、4 字节大端长度和数据，单帧不超过 64 KiB（自定）：
+
+| 通道 | 方向 | 含义 |
+| --- | --- | --- |
+| 0 | M→N | 标准输入的数据 |
+| 1 | M→N | 关闭标准输入（无数据） |
+| 2 | N→M | 标准输出的数据 |
+| 3 | N→M | 标准错误的数据 |
+| 4 | N→M | 进程已结束，数据为 JSON `{"code": 整数或空}`，之后节点关闭流 |
+| 5 | M→N | 结束进程（无数据） |
+
+- Main 端把进程流拆成本地的读写管道（`tokio::io::duplex`，每个 64 KiB），对上表现为 `BridgeIo` 或 `ExecIo`。Main 关闭流等同于通道 5。
+- 有界：每个流的接收窗口是 yamux 的 256 KiB，节点只在流有空间时读子进程输出。Main 停止读一个 bridge 时只有这个流停住，控制流的心跳和其他流照常推进（A76）。daemon 一侧按 [03](../proposals/03-rust-runtime.md) 有界暂存。
+
+### 节点的校验
+
+节点把收到的每个请求当作不可信的：
+
+- `instance` 须为 `inst-` 加 12 位小写字母数字，`workspace_id` 须为 `ws-` 加 12 位，`runsc_id` 须为 `aos-<instance>-e<epoch>` 且与请求里的 `instance` 一致（自定，与 Main 的生成规则相同）。
+- 实例绑定：节点在 `<data_dir>/node/instances.json`（0600，原子写）保存每个实例的工作区 ID 和已用过的最大代次。第一次 `launch` 或 `workspace create` 记下工作区 ID，之后工作区 ID 不同的请求被拒绝。`launch` 的代次不能小于已记录的最大代次。
+- `runtime` 只取基础系统名称、CPU、内存、进程数和网络模式。基础系统须是节点已安装的归档；CPU、内存、进程数须在 [06](../proposals/06-system-images.md) 的范围内；网络只能是 `lan` 或 `offline`。工作区路径由节点从工作区 ID 拼出，Main 不传路径、挂载、OCI、可执行文件或运行时参数。
+- `exec` 只接受三种用途，命令行由节点组装：`codex_version`（`<exec_server> --version`）、`codex_exec`（`env AGENT_OS_RELAY=<tag> <exec_server> exec-server --listen stdio`）和 `codex_reap`（结束带标记的执行服务）。`exec_server` 须为实例内的绝对路径，只含字母、数字和 `/._-`；`tag` 只含字母、数字、`-` 和 `_`。命令都在沙箱里通过 `runsc exec` 运行，不在宿主运行。
+- `bridge` 和 `exec` 只作用于正在运行的、与绑定一致的沙箱。
+
+### 工作区
+
+`Control::with_ws` 不再拿到本地路径，而是拿到一个 `WsOps` 对象，记忆的读写逻辑（版本比较、索引追加、幂等记录）不变：
+
+- `WsOps` 提供 `list`、`read`、`write`（带 `IfMatch` 或 `IfNoneMatch`）、`delete`（带版本）和 `snapshot`。
+- 本机实例用现有的 `Workspace`。远端实例的每次调用是一个 `workspace` 请求，节点在本机按实例串行执行，版本比较和文件替换都在节点本地完成。远端实现在阻塞线程里等待异步答复。
+- 新建实例时工作区在所属节点创建（`workspace create`）。节点离线时新建本来就被拒绝。
+- 上下文构造的记忆快照、提示词预览、记忆接口都走 `WsOps`。实例停机但节点在线时可以读写；节点离线时返回 `node_offline`，上下文构造沿用窗口快照，没有快照时记忆为空并在日志里写明，不写空文件（A75）。
+- `agent-os backup` 和 `restore` 只处理本机节点的实例（第 1 批已如此），远端实例的工作区和系统目录在节点上，首版不提供远程备份。回放使用自己的临时数据库，不涉及节点。
+
+### 可用性和版本
+
+远端节点可用的条件：未撤销、未退出、在线、检查项全部通过、版本与 Main 相同（自定：首版要求同一版本，升级时先升 Main 再升节点）。不满足时 `problem` 依次为“节点已撤销”“节点已退出”“节点未连接”“节点缺少：…”“节点版本 X 与 Main 版本 Y 不一致”。基础系统只列节点上已有的归档，所以不会选到别的架构的镜像（A74）。
+
+### 会话和启动器
+
+- `NodeRouter` 在节点会话建立时登记一个 `RemoteLauncher`，会话结束时撤下。`RemoteLauncher` 实现 `Launcher`，把每个方法转成上表的请求；`boot_id` 取节点最后报告的值。
+- 会话建立后，Main 对该节点上所有启用的实例跑一次与服务启动相同的核对（`Lifecycle::reconcile_node`）：能接回同代沙箱就接回，不递增代次、不发开机事件；确实不在了才按 `boot_id` 区分 `host_reboot` 和 `init_crash` 重新启动（A77）。核对期间节点离线就停下，等下一次会话。
+- 节点断开时，正在进行的 bridge 断开，`conn.rs` 照常退避重连；重连期间 `state` 为 `Unknown`，不触发恢复，不换代。daemon 不因 bridge 断开退出，作业继续，重连后补读输出（A76）。
+
+### 节点上报的实例
+
+`report.instances` 列出节点绑定的每个实例：`instance`、`workspace_id`、`max_epoch`（绑定记录的最大代次）和 `running`（`runsc list` 里属于它的运行中沙箱 ID）。
+
+- 核对时，节点报告的代次（`max_epoch` 和运行中沙箱的代次）高于该实例记录的代次时，按现场不明处理：实例标为暂停，原因写明节点上的代次，不接回、不清理、不启动（A78，Main 数据库恢复到较早备份的场景）。管理员启动或重建时照常进行。
+- 分配代次时取数据库记录与节点报告的较大值再加一，同一实例不重复使用代次。
+- 节点上运行着不属于任何已知实例的沙箱时只记日志，不接管、不删除。
+
 ## 测试
 
 - `tests/a69_nodes.rs`：
@@ -305,6 +393,12 @@ Node 机器使用同一个程序和同一种配置文件，只读取 `[runtime]`
   - 未认证名额拿满时节点握手不能完成，释放后可以。
 - `node/` 单元测试：证书承载公钥、身份持久化、帧的往返和上限、yamux 双向开流、地址解析、邀请编解码；TLS 只认固定公钥、两端证书都“已过期”仍能握手，公钥不符时失败。
 - 前端单元测试：地址的拆分和校验、问题文字去掉错误码。
+- `tests/a74_remote_execution.rs`（第 3 批）：Main 用进程启动器和假模型，节点在同一进程里运行，启动器也是进程启动器（不隔离），检查项用测试目录满足。
+  - A74/A75：节点可用后只列出它的基础系统，别的基础系统被拒绝；在节点上新建、启动，控制台来信得到回复（脚本在节点上运行，回信经 Main 送达）；工作区在节点的数据目录里，Main 上没有；记忆的条件写入在节点上完成，读回的版本一致，版本不符返回 `version_conflict`；停机后仍能读写记忆；节点离线时记忆返回 `node_offline`、启动失败；节点回来后照常启动并收发消息。
+  - A76/A77：节点进程重启（沙箱留在同一个启动器里）后同一代继续收发消息，代次和开机事件数不变；Main 重启后节点重连，同一代被接回，代次和开机事件数不变。
+  - A78：Main 端拒绝不是 Codex 执行流的命令；节点拒绝格式不对的实例 ID、与实例不符的沙箱 ID 和带不符工作区的启动请求（`invalid_request`）；把实例的记录代次改回 0 后节点重连，实例暂停并写明节点上的代次，管理员启动后新代次高于节点上的代次。
+  - A79：同一 Codex 账号同时用于本机和远端实例，两个执行环境都按实例和代次注册（远端的执行服务经节点会话启动），两边都得到回复；节点目录里没有账号信息。
+- `node/` 单元测试（第 3 批）：进程流的输入输出、标准错误、退出码和结束；Codex 命令行与用途互转，非法参数被拒；实例 ID 和沙箱 ID 的校验。
 - 现有测试照常通过，SQLite 和 PostgreSQL 都跑。
 
 ## 实现记录
@@ -340,7 +434,32 @@ Node 机器使用同一个程序和同一种配置文件，只读取 `[runtime]`
 6. 另做一次加入，然后在节点上执行 `sudo agent-os node leave`：节点页显示“已退出”，节点上的绑定和身份被删除。
 7. 可选：在 Main 前加一个转发 WebSocket 的 HTTPS 反向代理，地址填 `wss://<域名>/node/v1/connect`，重复第 2–3 步。
 
+### 第 3 批
+
+- 代码：`node/procstream.rs`（进程流）、`node/rpc.rs`（请求和校验）、`node/serve.rs`（节点端执行，`Executor`）、`node/remote.rs`（`RemoteLauncher` 和 `RemoteWs`）；`supervisor/launcher.rs` 的 `Proc`；`memory.rs` 的 `WsOps`、`WorkspaceOpener` 和可传输的错误；`store.rs` 的 `open_workspace`、`begin_boot_after`、`reported_epoch`；`lifecycle.rs` 的 `reconcile_one`、`reconcile_node`；`service.rs` 的 `NodeWiring` 和 `NodeWorkspaces`。
+- 节点端用 `RunscLauncher`（或测试注入的启动器）执行 `launch` 等调用，本机和远端走同一套启动代码。节点在第一次绑定实例时建立工作区目录，之后工作区缺失时报错，不重建。
+- 远端工作区的阻塞调用用 `block_in_place` 加 `Handle::block_on` 等待，需要多线程运行时（服务和集成测试都是）。
+- 进程启动器的 `adopt` 改为：同一个启动器里 daemon 仍在运行时可以接回（只用于测试，模拟节点重连）。测试夹具的 `restart` 也像服务退出一样关闭节点会话。
+- 结果：`cargo test --locked` 在 SQLite 和 PostgreSQL 上全部通过，含 `tests/a74_remote_execution.rs` 4 项；`cargo fmt --check`、`cargo clippy -D warnings` 通过。
+- 没有在真实的两台机器上验证，也没有在 ARM64 节点上运行过。runsc 下的远端启动、接回和 `runsc exec` 与本机共用代码，没有专门的测试。验证步骤见下文。
+
+### 本地验证远端执行
+
+在“本地验证节点接入”之后（节点在线、检查项全部通过、版本相同）：
+
+1. 管理页新建实例，所属节点选远端节点，启动。节点上 `/var/lib/agent-os/workspaces/` 下出现工作区，Main 上没有。
+2. 给实例发一条消息，确认回复；让它执行 `hostname`，输出是节点的主机名。
+3. 在记忆页编辑一个条目，节点上对应文件随之改变；停止实例后再编辑一次。
+4. 实例运行时在节点上 `systemctl restart agent-os-node`：实例不重启，代次不变，之后照常回复。
+5. 在 Main 上 `systemctl restart agent-os`：节点重连后实例接回，代次不变。
+6. 节点断网一分钟：节点页显示离线，需要现场的操作返回 `node_offline`；恢复网络后照常。
+7. 如果有 Codex 账号：在节点上新建一个 Codex 主后端的实例，确认能回复；再在本机建一个用同一账号的实例。
+8. 可选：在 ARM64 机器上重复 1–2。
+
 ## 限制
 
-- 第 2 批远端节点能加入、连接和上报，但不能运行实例；远端执行见第 3 批。
+- [14](../proposals/14-sandboxes.md) 的系统目录标识在本机和远端都还没有实现。节点上报只有绑定的最大代次和它是否在运行，A78 里“已写标识但未启动”的场景没有覆盖。
+- 远端节点首版要求与 Main 同一版本。
+- 远端实例不能用 `agent-os backup` 和 `restore`。
+- 固定地址和跨节点 TCP 见第 4、5 批；远端实例目前用节点自己的 CNI 网络，地址由节点分配。
 - WSS 入口的“文本消息视为违规”和 15 秒认证期限没有专门的测试。

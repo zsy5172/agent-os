@@ -169,7 +169,16 @@ fn open_runtime_inner(
     if let Some(r) = router {
         ctl.set_nodes(r);
     }
-    ctl.set_node_hub(crate::node::hub::NodeHub::open(store.clone(), data)?);
+    let node_hub = crate::node::hub::NodeHub::open(store.clone(), data)?;
+    node_hub.set_events(Arc::new(NodeWiring {
+        router: ctl_router(&ctl),
+        life: Arc::downgrade(&life),
+    }));
+    store.set_workspaces(Arc::new(NodeWorkspaces {
+        store: Arc::downgrade(&store),
+        hub: Arc::downgrade(&node_hub),
+    }));
+    ctl.set_node_hub(node_hub);
     api.set_control(&ctl);
     life.listen(events_rx);
     let manager = Manager::new(
@@ -411,4 +420,71 @@ pub fn print_fingerprint(config_path: &Path) -> Result<()> {
         .with_context(|| format!("无法读取证书 {}（服务首次启动时生成）", cert.display()))?;
     println!("{}", tls::fingerprint(&pem)?);
     Ok(())
+}
+
+fn ctl_router(ctl: &Control) -> Option<Arc<NodeRouter>> {
+    ctl.node_router().cloned()
+}
+
+/// 节点会话到启动器路由和实例核对的连接（18、19 第 3 批）。
+struct NodeWiring {
+    router: Option<Arc<NodeRouter>>,
+    life: std::sync::Weak<Lifecycle>,
+}
+
+impl crate::node::hub::NodeEvents for NodeWiring {
+    fn connected(&self, node: &str, launcher: Arc<crate::node::remote::RemoteLauncher>) {
+        if let Some(r) = &self.router {
+            r.set_remote(node, Some(launcher));
+        }
+    }
+
+    fn ready(&self, node: &str) {
+        let Some(life) = self.life.upgrade() else {
+            return;
+        };
+        let node = node.to_string();
+        tokio::spawn(async move {
+            if let Err(e) = life.reconcile_node(&node).await {
+                tracing::warn!("核对节点 {node} 上的实例失败：{e:#}");
+            }
+        });
+    }
+
+    fn disconnected(&self, node: &str) {
+        if let Some(r) = &self.router {
+            r.set_remote(node, None);
+        }
+    }
+}
+
+/// 按实例所属节点打开工作区（18）。
+struct NodeWorkspaces {
+    store: std::sync::Weak<Store>,
+    hub: std::sync::Weak<crate::node::hub::NodeHub>,
+}
+
+impl crate::memory::WorkspaceOpener for NodeWorkspaces {
+    fn open(
+        &self,
+        inst: &crate::store::Instance,
+    ) -> std::result::Result<Box<dyn crate::memory::WsOps>, crate::memory::MemoryError> {
+        let store = self
+            .store
+            .upgrade()
+            .ok_or_else(|| crate::memory::MemoryError::Unavailable("服务正在停止".into()))?;
+        if inst.node_id == crate::supervisor::nodes::LOCAL {
+            return Ok(Box::new(crate::memory::Workspace::open(
+                &store.workspace_path(&inst.workspace_id),
+            )?));
+        }
+        let launcher = self.hub.upgrade().and_then(|h| h.launcher(&inst.node_id));
+        Ok(Box::new(crate::node::remote::RemoteWs {
+            launcher,
+            node: inst.node_id.clone(),
+            instance: inst.id.clone(),
+            workspace_id: inst.workspace_id.clone(),
+            handle: tokio::runtime::Handle::current(),
+        }))
+    }
 }

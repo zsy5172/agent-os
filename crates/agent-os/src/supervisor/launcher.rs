@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, Command};
 
 use super::{DriverError, StartRequest, Stats};
 
@@ -30,11 +30,38 @@ impl SandboxState {
     }
 }
 
+pub type BoxRead = Box<dyn tokio::io::AsyncRead + Send + Unpin>;
+pub type BoxWrite = Box<dyn tokio::io::AsyncWrite + Send + Unpin>;
+
+/// 一个可结束、可等待的进程（18：本机子进程或远端节点上的进程）。
+#[async_trait]
+pub trait Proc: Send {
+    /// 结束进程并等待它退出。
+    async fn kill(&mut self) -> std::io::Result<()>;
+    /// 只发出结束，不等待。
+    fn start_kill(&mut self) -> std::io::Result<()>;
+    /// 等待进程退出，返回退出码（被信号结束等没有退出码时为空）。
+    async fn wait(&mut self) -> std::io::Result<Option<i32>>;
+}
+
+#[async_trait]
+impl Proc for Child {
+    async fn kill(&mut self) -> std::io::Result<()> {
+        Child::kill(self).await
+    }
+    fn start_kill(&mut self) -> std::io::Result<()> {
+        Child::start_kill(self)
+    }
+    async fn wait(&mut self) -> std::io::Result<Option<i32>> {
+        Child::wait(self).await.map(|s| s.code())
+    }
+}
+
 /// 一条 bridge：宿主写入 `stdin`，从 `stdout` 读取。
 pub struct BridgeIo {
-    pub child: Child,
-    pub stdin: ChildStdin,
-    pub stdout: ChildStdout,
+    pub child: Box<dyn Proc>,
+    pub stdin: BoxWrite,
+    pub stdout: BoxRead,
 }
 
 impl BridgeIo {
@@ -49,19 +76,19 @@ impl BridgeIo {
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         Ok(Self {
-            child,
-            stdin,
-            stdout,
+            child: Box::new(child),
+            stdin: Box::new(stdin),
+            stdout: Box::new(stdout),
         })
     }
 }
 
 /// 实例内一个新进程的标准流（13：执行中继）。stderr 单独交给调用方。
 pub struct ExecIo {
-    pub child: Child,
-    pub stdin: ChildStdin,
-    pub stdout: ChildStdout,
-    pub stderr: ChildStderr,
+    pub child: Box<dyn Proc>,
+    pub stdin: BoxWrite,
+    pub stdout: BoxRead,
+    pub stderr: BoxRead,
 }
 
 impl ExecIo {
@@ -77,10 +104,10 @@ impl ExecIo {
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
         Ok(Self {
-            child,
-            stdin,
-            stdout,
-            stderr,
+            child: Box::new(child),
+            stdin: Box::new(stdin),
+            stdout: Box::new(stdout),
+            stderr: Box::new(stderr),
         })
     }
 }
@@ -295,7 +322,8 @@ impl Launcher for ProcessLauncher {
         None
     }
 
-    async fn adopt(&self, _instance: &str, _runsc_id: &str) -> Option<Launched> {
-        None
+    /// 同一个启动器里仍在运行的 daemon 可以接回（远端节点重连时，18）。
+    async fn adopt(&self, _instance: &str, runsc_id: &str) -> Option<Launched> {
+        (self.state(runsc_id).await == SandboxState::Running).then(Launched::default)
     }
 }

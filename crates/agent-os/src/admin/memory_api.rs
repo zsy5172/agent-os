@@ -31,7 +31,9 @@ pub async fn snapshot(
     let auto = inst.auto_memory;
     let disk = state
         .ctl
-        .with_ws(&id, move |ws| Ok(ws.snapshot(auto)))
+        .with_ws(&id, move |ws| {
+            ws.snapshot(auto).map_err(crate::manage::memory::mem_err)
+        })
         .await?;
     let window = state.store.latest_memory_snapshot(&id)?;
     Ok(Json(json!({

@@ -204,11 +204,16 @@ impl Lifecycle {
         self.store.set_enabled(&inst.id, true)?;
         self.store.clear_error(&inst.id)?;
         let interrupted = self.interrupted_jobs(&inst.id)?;
-        let (epoch, runsc_id) = self.store.begin_boot(&inst.id)?;
+        let floor = self
+            .store
+            .reported_epoch(&inst.node_id, &inst.id)
+            .unwrap_or(0);
+        let (epoch, runsc_id) = self.store.begin_boot_after(&inst.id, floor)?;
         let req = StartRequest {
             instance: inst.id.clone(),
             epoch,
             runsc_id,
+            workspace_id: inst.workspace_id.clone(),
             workspace: self.store.workspace_path(&inst.workspace_id),
             runtime: inst.runtime_applied.clone(),
             reset_system,
@@ -257,59 +262,90 @@ impl Lifecycle {
             if self.sup.is_alive(&inst.id) {
                 continue;
             }
-            if inst.enabled {
-                if let Some(rid) = inst.runsc_id.as_deref()
-                    && inst.epoch > 0
-                {
-                    match self.sup.adopt(&inst.id, inst.epoch, rid).await {
-                        Ok(true) => {
-                            if !inst.is_running() {
-                                self.store.set_state(&inst.id, "waiting", None)?;
-                            }
-                            continue;
+            self.reconcile_one(&inst).await?;
+        }
+        Ok(())
+    }
+
+    /// 核对一个实例（服务启动和节点会话建立时）。
+    async fn reconcile_one(self: &Arc<Self>, inst: &crate::store::Instance) -> anyhow::Result<()> {
+        if inst.enabled {
+            if let Some(rid) = inst.runsc_id.as_deref()
+                && inst.epoch > 0
+            {
+                match self.sup.adopt(&inst.id, inst.epoch, rid).await {
+                    Ok(true) => {
+                        if !inst.is_running() {
+                            self.store.set_state(&inst.id, "waiting", None)?;
                         }
-                        // 驱动已把实例标为暂停，连接任务继续重试握手。
-                        Err(DriverError::Paused(_)) => continue,
-                        // 所属节点不可用：查不到沙箱，保留实例当前状态，等节点回来（18）。
-                        Err(e) if e.is_node_offline() => {
-                            tracing::warn!(instance = %inst.id, "启动核对跳过：{e}");
-                            continue;
-                        }
-                        Err(e) => {
-                            self.store
-                                .set_state(&inst.id, "error", Some(&e.to_string()))?;
-                            continue;
-                        }
-                        Ok(false) => {}
+                        return Ok(());
                     }
-                }
-                self.store.settle_jobs(&inst.id)?;
-                let reason = match (self.sup.tracks_boot_id(), self.store.boot_id(&inst.id)?) {
-                    (true, Some(old)) if Some(&old) == self.sup.boot_id(&inst.id).as_ref() => {
-                        "init_crash"
+                    // 驱动已把实例标为暂停，连接任务继续重试握手。
+                    Err(DriverError::Paused(_)) => return Ok(()),
+                    // 所属节点不可用：查不到沙箱，保留实例当前状态，等节点回来（18）。
+                    Err(e) if e.is_node_offline() => {
+                        tracing::warn!(instance = %inst.id, "启动核对跳过：{e}");
+                        return Ok(());
                     }
-                    _ => "host_reboot",
-                };
-                if let Err(e) = self.boot(&inst, reason, false).await {
-                    tracing::warn!(instance = %inst.id, "恢复启动失败：{e}");
-                }
-            } else {
-                // 停用的实例：停机可能在保存意图之后、沙箱停止之前中断，旧沙箱仍在
-                // 运行，再次启动时会有两代访问同一工作区。先核对并清理。
-                if let Some(rid) = inst.runsc_id.as_deref()
-                    && inst.epoch > 0
-                    && let Err(e) = self.sup.reap(&inst.id, rid).await
-                {
-                    tracing::warn!(instance = %inst.id, "停用实例的旧沙箱无法清理：{e}");
-                    let msg = format!("停用实例的旧沙箱无法清理：{e}");
-                    self.store.set_state(&inst.id, "error", Some(&msg))?;
-                    continue;
-                }
-                if inst.state != "stopped" {
-                    self.store.settle_jobs(&inst.id)?;
-                    self.store.set_state(&inst.id, "stopped", None)?;
+                    Err(e) => {
+                        self.store
+                            .set_state(&inst.id, "error", Some(&e.to_string()))?;
+                        return Ok(());
+                    }
+                    Ok(false) => {}
                 }
             }
+            self.store.settle_jobs(&inst.id)?;
+            let reason = match (self.sup.tracks_boot_id(), self.store.boot_id(&inst.id)?) {
+                (true, Some(old)) if Some(&old) == self.sup.boot_id(&inst.id).as_ref() => {
+                    "init_crash"
+                }
+                _ => "host_reboot",
+            };
+            if let Err(e) = self.boot(inst, reason, false).await {
+                tracing::warn!(instance = %inst.id, "恢复启动失败：{e}");
+            }
+        } else {
+            // 停用的实例：停机可能在保存意图之后、沙箱停止之前中断，旧沙箱仍在
+            // 运行，再次启动时会有两代访问同一工作区。先核对并清理。
+            if let Some(rid) = inst.runsc_id.as_deref()
+                && inst.epoch > 0
+                && let Err(e) = self.sup.reap(&inst.id, rid).await
+            {
+                tracing::warn!(instance = %inst.id, "停用实例的旧沙箱无法清理：{e}");
+                let msg = format!("停用实例的旧沙箱无法清理：{e}");
+                self.store.set_state(&inst.id, "error", Some(&msg))?;
+                return Ok(());
+            }
+            if inst.state != "stopped" {
+                self.store.settle_jobs(&inst.id)?;
+                self.store.set_state(&inst.id, "stopped", None)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 节点会话建立、第一次上报入库后核对这个节点上的实例（18）。节点报告的代次高于
+    /// 记录时按现场不明暂停，不接回、不清理、不启动。
+    pub async fn reconcile_node(self: &Arc<Self>, node: &str) -> anyhow::Result<()> {
+        for inst in self.store.list_instances(false)? {
+            if inst.node_id != node || self.sup.is_alive(&inst.id) {
+                continue;
+            }
+            if let Some(e) = self.store.reported_epoch(node, &inst.id)
+                && e > inst.epoch
+            {
+                let why = format!(
+                    "节点上的代次 {e} 高于记录的代次 {}，现场不明，请确认后启动或重建",
+                    inst.epoch
+                );
+                tracing::warn!(instance = %inst.id, "{why}");
+                if inst.state != "paused" {
+                    self.store.set_state(&inst.id, "paused", Some(&why))?;
+                }
+                continue;
+            }
+            self.reconcile_one(&inst).await?;
         }
         Ok(())
     }

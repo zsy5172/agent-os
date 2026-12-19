@@ -1,0 +1,451 @@
+//! 远端执行（18、19 第 3 批，A74–A78）：实例在同一进程里的远端节点上运行（进程启动器，
+//! 不隔离），模型是本机回环地址上的假服务。只用合成数据。见 docs/implementation/nodes.md。
+
+mod common;
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use agent_os::node::agent::{self as node, NodeEnv};
+use common::fake::fake_model;
+use common::*;
+use reqwest::{Method, StatusCode};
+use serde_json::{Value, json};
+
+fn exe(p: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, body).unwrap();
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// 检查项全部通过的节点目录，启动器是进程启动器。
+fn node_env(dir: &Path, launcher: Arc<dyn agent_os::supervisor::launcher::Launcher>) -> NodeEnv {
+    exe(
+        &dir.join("bin/runsc"),
+        "#!/bin/sh\necho 'runsc version test'\n",
+    );
+    exe(&dir.join("tools/bin/agent"), "#!/bin/sh\n");
+    exe(&dir.join("tools/bin/bash"), "#!/bin/sh\n");
+    exe(&dir.join("cni/bridge"), "#!/bin/sh\n");
+    exe(&dir.join("cni/host-local"), "#!/bin/sh\n");
+    std::fs::create_dir_all(dir.join("images")).unwrap();
+    std::fs::write(dir.join("images/debian-13.tar"), b"").unwrap();
+    let mut rt = agent_os::config::RuntimeConfig {
+        data_dir: dir.join("data"),
+        runsc: dir.join("bin/runsc"),
+        tools_dir: dir.join("tools"),
+        images_dir: dir.join("images"),
+        base_systems: vec!["debian-13".into()],
+        ..Default::default()
+    };
+    rt.network.cni_bin_dir = dir.join("cni");
+    let mut env = NodeEnv::new(rt);
+    env.launcher = Some(launcher);
+    env
+}
+
+fn launcher(dir: &Path) -> Arc<dyn agent_os::supervisor::launcher::Launcher> {
+    Arc::new(agent_os::supervisor::launcher::ProcessLauncher::new(
+        Path::new(env!("CARGO_BIN_EXE_agent")),
+        Path::new("/bin/bash"),
+        &dir.join("data"),
+    ))
+}
+
+async fn harness(base: &str) -> Harness {
+    let tmp = tempfile::tempdir().unwrap();
+    let key = tmp.path().join("key");
+    std::fs::write(&key, "synthetic-test-key\n").unwrap();
+    let extra = format!(
+        "[[model_connections]]\nname = \"fake\"\nmodels = [\"fake-model\"]\nkind = \"openai\"\n\
+         base_url = \"{base}\"\napi_key_file = \"{}\"\n",
+        key.display()
+    );
+    std::mem::forget(tmp);
+    Harness::with(Opts {
+        process: true,
+        sim_echo: false,
+        tls: "self-signed",
+        extra,
+        ..Default::default()
+    })
+    .await
+}
+
+/// 加入节点并启动 `serve`，等到节点可用。
+async fn join(h: &Harness, c: &Client, env: &NodeEnv) -> String {
+    let r = c
+        .send(
+            c.req(Method::PUT, "/api/node-endpoints")
+                .json(&json!({"endpoints": [h.addr.to_string()]})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = c.post("/api/node-invites", json!({})).await;
+    let text = r.body["invite"].as_str().unwrap().to_string();
+    node::join(env, &text).await.expect("join").node_id
+}
+
+fn spawn_serve(
+    dir: &Path,
+    l: Arc<dyn agent_os::supervisor::launcher::Launcher>,
+) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+    let env = node_env(dir, l);
+    tokio::spawn(async move { node::serve(&env).await })
+}
+
+async fn node_view(c: &Client, id: &str) -> Value {
+    c.get(&format!("/api/nodes/{id}")).await.body
+}
+
+async fn create_on(c: &Client, nid: &str) -> String {
+    let v = c
+        .create(
+            "远端",
+            json!({"start": true, "model_connection": "fake", "model": "fake-model",
+                   "node_id": nid, "runtime": {"base_system": "debian-13"}}),
+        )
+        .await;
+    assert_eq!(v["node_id"], nid, "{v}");
+    let id = v["id"].as_str().unwrap().to_string();
+    let op = v["operation"]["id"].as_str().unwrap().to_string();
+    let done = c.wait_op(&op).await;
+    assert_eq!(done["phase"], "succeeded", "{done}");
+    id
+}
+
+async fn send_and_wait(c: &Client, id: &str, cid: &str) {
+    let r = c
+        .post(
+            &format!("/api/instances/{id}/messages"),
+            json!({"client_msg_id": cid, "body": "请记下示例任务"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+    let mid = r.body["message_id"].as_str().unwrap().to_string();
+    let path = format!("/api/instances/{id}/timeline");
+    eventually_for(Duration::from_secs(30), || async {
+        let tl = c.get(&path).await.body;
+        tl["items"].as_array().unwrap().iter().any(|i| {
+            i["type"] == "message.out" && i["status"] == "delivered" && i.to_string().contains(&mid)
+        })
+    })
+    .await;
+}
+
+fn booted(tl: &Value) -> usize {
+    tl["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i.to_string().contains("system.booted"))
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a74_remote_lifecycle_messages_and_memory() {
+    let (_fake, base) = fake_model().await;
+    let h = harness(&base).await;
+    let c = h.admin().await;
+    let nd = tempfile::tempdir().unwrap();
+    let l = launcher(nd.path());
+    let env = node_env(nd.path(), l.clone());
+    let nid = join(&h, &c, &env).await;
+    let serve = spawn_serve(nd.path(), l.clone());
+    eventually(|| async { node_view(&c, &nid).await["available"] == true }).await;
+    let v = node_view(&c, &nid).await;
+    assert_eq!(v["base_systems"], json!(["debian-13"]), "{v}");
+
+    // 基础系统不在节点列表中被拒绝。
+    let r = c
+        .post(
+            "/api/instances",
+            json!({"name": "错镜像", "node_id": nid, "runtime": {"base_system": "alpine-3"}}),
+        )
+        .await;
+    assert_eq!(r.code(), "invalid_field", "{}", r.text);
+
+    // 在节点上新建、启动、收发消息：脚本在节点上运行，回信经 Main 送达。
+    let id = create_on(&c, &nid).await;
+    let inst = c.get(&format!("/api/instances/{id}")).await.body;
+    let ws_id = inst["workspace_id"].as_str().map(str::to_string);
+    send_and_wait(&c, &id, "c-1").await;
+    // 工作区在节点上，不在 Main 上。
+    let ws = h.state.store.get_instance(&id).unwrap().workspace_id;
+    assert!(nd.path().join("data/workspaces").join(&ws).is_dir());
+    assert!(!h.state.store.workspace_path(&ws).exists());
+    let _ = ws_id;
+
+    // 记忆：条件写入在节点上完成，Main 看到同样的内容和版本。
+    let mem = format!("/api/instances/{id}/memory");
+    let r = c
+        .put(
+            &format!("{mem}/entries/demo"),
+            json!({"content": "---\nname: demo\ndescription: 示例\n---\n只用示例数据。\n"}),
+            ("if-none-match", "*"),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+    let sha = r.body["sha256"].as_str().unwrap().to_string();
+    let on_node = std::fs::read_to_string(
+        nd.path()
+            .join("data/workspaces")
+            .join(&ws)
+            .join(".agent/memory/demo.md"),
+    )
+    .unwrap();
+    assert!(on_node.contains("只用示例数据"));
+    let r = c.get(&format!("{mem}/entries/demo")).await;
+    assert_eq!(r.body["sha256"], sha, "{}", r.text);
+    let r = c
+        .put(
+            &format!("{mem}/entries/demo"),
+            json!({"content": "x"}),
+            ("if-match", &"0".repeat(64)),
+        )
+        .await;
+    assert_eq!(r.code(), "version_conflict", "{}", r.text);
+    let listing = c.get(&mem).await;
+    assert_eq!(listing.status, StatusCode::OK, "{}", listing.text);
+
+    // 停机后节点在线时仍可编辑记忆。
+    let r = c.operate(&id, "stop-1", json!({"kind": "stop"})).await;
+    let done = c
+        .wait_op(
+            r.body["operation"]["id"]
+                .as_str()
+                .unwrap_or(r.body["id"].as_str().unwrap_or("")),
+        )
+        .await;
+    assert_eq!(done["phase"], "succeeded", "{done}");
+    assert_eq!(
+        c.get(&format!("/api/instances/{id}")).await.body["state"],
+        "stopped"
+    );
+    assert_eq!(
+        c.get(&format!("{mem}/entries/demo")).await.status,
+        StatusCode::OK
+    );
+
+    // 节点离线：需要现场的操作返回 node_offline，记忆不可读但不会被覆盖。
+    serve.abort();
+    eventually(|| async { node_view(&c, &nid).await["online"] == false }).await;
+    let r = c.get(&format!("{mem}/entries/demo")).await;
+    assert_eq!(r.code(), "node_offline", "{}", r.text);
+    let r = c.operate(&id, "start-off", json!({"kind": "start"})).await;
+    let op = r.body["operation"]["id"]
+        .as_str()
+        .or(r.body["id"].as_str())
+        .unwrap_or("")
+        .to_string();
+    if !op.is_empty() {
+        let done = c.wait_op(&op).await;
+        assert_eq!(done["phase"], "failed", "{done}");
+    }
+
+    // 节点回来后照常启动。
+    let serve = spawn_serve(nd.path(), l.clone());
+    eventually(|| async { node_view(&c, &nid).await["available"] == true }).await;
+    let r = c.operate(&id, "start-2", json!({"kind": "start"})).await;
+    let op = r.body["operation"]["id"]
+        .as_str()
+        .or(r.body["id"].as_str())
+        .unwrap()
+        .to_string();
+    let done = c.wait_op(&op).await;
+    assert_eq!(done["phase"], "succeeded", "{done}");
+    send_and_wait(&c, &id, "c-2").await;
+    serve.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a76_node_and_main_restart_keep_the_generation() {
+    let (_fake, base) = fake_model().await;
+    let h = harness(&base).await;
+    let c = h.admin().await;
+    let nd = tempfile::tempdir().unwrap();
+    let l = launcher(nd.path());
+    let env = node_env(nd.path(), l.clone());
+    let nid = join(&h, &c, &env).await;
+    let serve = spawn_serve(nd.path(), l.clone());
+    eventually(|| async { node_view(&c, &nid).await["available"] == true }).await;
+    let id = create_on(&c, &nid).await;
+    send_and_wait(&c, &id, "c-1").await;
+    let epoch = h.state.store.get_instance(&id).unwrap().epoch;
+    let path = format!("/api/instances/{id}/timeline");
+    let boots = booted(&c.get(&path).await.body);
+
+    // 节点进程重启（沙箱留在同一个启动器里）：重连后同一代继续，没有新的开机事件。
+    serve.abort();
+    eventually(|| async { node_view(&c, &nid).await["online"] == false }).await;
+    let st = c.get(&format!("/api/instances/{id}")).await.body;
+    assert_ne!(st["state"], "error", "{st}");
+    let serve = spawn_serve(nd.path(), l.clone());
+    eventually(|| async { node_view(&c, &nid).await["online"] == true }).await;
+    send_and_wait(&c, &id, "c-2").await;
+    assert_eq!(h.state.store.get_instance(&id).unwrap().epoch, epoch);
+    assert_eq!(booted(&c.get(&path).await.body), boots);
+
+    // Main 重启：节点重连后接回同一代。测试里新的 Main 换了端口，节点用 set-endpoint 改地址。
+    let h = h.restart().await;
+    let c = h.admin().await;
+    node::set_endpoint(&node_env(nd.path(), l.clone()), &h.addr.to_string()).unwrap();
+    eventually_for(Duration::from_secs(30), || async {
+        node_view(&c, &nid).await["online"] == true
+    })
+    .await;
+    eventually_for(Duration::from_secs(30), || async {
+        h.state.ctl.life.sup.is_alive(&id)
+    })
+    .await;
+    send_and_wait(&c, &id, "c-3").await;
+    assert_eq!(h.state.store.get_instance(&id).unwrap().epoch, epoch);
+    assert_eq!(booted(&c.get(&path).await.body), boots);
+    serve.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a78_newer_generation_on_node_pauses_and_forged_requests_rejected() {
+    let (_fake, base) = fake_model().await;
+    let h = harness(&base).await;
+    let c = h.admin().await;
+    let nd = tempfile::tempdir().unwrap();
+    let l = launcher(nd.path());
+    let env = node_env(nd.path(), l.clone());
+    let nid = join(&h, &c, &env).await;
+    let serve = spawn_serve(nd.path(), l.clone());
+    eventually(|| async { node_view(&c, &nid).await["available"] == true }).await;
+    let id = create_on(&c, &nid).await;
+    let epoch = h.state.store.get_instance(&id).unwrap().epoch;
+
+    // 伪造的请求：节点拒绝路径、ID、代次和执行参数不符的请求，不在宿主运行命令。
+    let hub = h.state.ctl.node_hub().unwrap().clone();
+    let rl = hub.launcher(&nid).unwrap();
+    use agent_os::supervisor::launcher::Launcher;
+    let bad = format!("aos-{id}-e{}", epoch - 1 + 1000);
+    assert!(
+        rl.exec(
+            &id,
+            &format!("aos-{id}-e{epoch}"),
+            &["bash".into(), "-c".into(), "id".into()]
+        )
+        .await
+        .is_err()
+    );
+    assert!(rl.bridge("inst-../../etc", &bad).await.is_err());
+    assert!(rl.bridge(&id, "aos-inst-otherxxxxxxx-e1").await.is_err());
+    let req = agent_os::supervisor::StartRequest {
+        instance: id.clone(),
+        epoch: 1,
+        runsc_id: format!("aos-{id}-e1"),
+        workspace_id: "ws-aaaaaaaaaaaa".into(),
+        workspace: "/etc".into(),
+        runtime: h.state.store.get_instance(&id).unwrap().runtime_applied,
+        reset_system: false,
+    };
+    let e = rl.launch(&req).await.unwrap_err();
+    assert!(e.to_string().contains("invalid_request"), "{e}");
+
+    // 模拟 Main 数据库恢复到较早的备份：记录的代次低于节点上的代次。
+    let r = c.operate(&id, "stop-1", json!({"kind": "stop"})).await;
+    let op = r.body["operation"]["id"]
+        .as_str()
+        .or(r.body["id"].as_str())
+        .unwrap()
+        .to_string();
+    c.wait_op(&op).await;
+    h.state
+        .store
+        .conn()
+        .execute(
+            "UPDATE instances SET epoch=0, runsc_id=NULL, enabled=1 WHERE id=?1",
+            [&id],
+        )
+        .unwrap();
+    serve.abort();
+    eventually(|| async { node_view(&c, &nid).await["online"] == false }).await;
+    let serve = spawn_serve(nd.path(), l.clone());
+    eventually(|| async { c.get(&format!("/api/instances/{id}")).await.body["state"] == "paused" })
+        .await;
+    let st = c.get(&format!("/api/instances/{id}")).await.body;
+    assert!(st.to_string().contains("高于记录的代次"), "{st}");
+    // 管理员启动：新代次高于节点报告的代次。
+    let r = c
+        .operate(&id, "start-after", json!({"kind": "start"}))
+        .await;
+    let op = r.body["operation"]["id"]
+        .as_str()
+        .or(r.body["id"].as_str())
+        .unwrap()
+        .to_string();
+    let done = c.wait_op(&op).await;
+    assert_eq!(done["phase"], "succeeded", "{done}");
+    assert!(h.state.store.get_instance(&id).unwrap().epoch > epoch);
+    serve.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a79_codex_account_shared_by_local_and_remote() {
+    use agent_os::backend::codex::env_id;
+    use common::codex::{account, console};
+    let h = Harness::with(Opts {
+        process: true,
+        codex: true,
+        tls: "self-signed",
+        ..Default::default()
+    })
+    .await;
+    let c = h.admin().await;
+    account(&h, &c, "a1", "one@example.com").await;
+    let nd = tempfile::tempdir().unwrap();
+    let l = launcher(nd.path());
+    let env = node_env(nd.path(), l.clone());
+    let nid = join(&h, &c, &env).await;
+    let serve = spawn_serve(nd.path(), l.clone());
+    eventually(|| async { node_view(&c, &nid).await["available"] == true }).await;
+
+    let mut ids = Vec::new();
+    for (name, node) in [("本机", None), ("远端", Some(nid.clone()))] {
+        let mut body = json!({"start": true, "backend": "codex", "codex_account": "a1",
+            "runtime": {"base_system": "debian-13"}});
+        if let Some(n) = node {
+            body["node_id"] = json!(n);
+        }
+        let v = c.create(name, body).await;
+        let id = v["id"].as_str().unwrap().to_string();
+        let done = c.wait_op(v["operation"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["phase"], "succeeded", "{done}");
+        ids.push(id);
+    }
+    // 两个实例各自注册了按工作区和代次绑定的执行环境：远端的执行服务经节点会话启动。
+    let fake = h.fake("a1");
+    for id in &ids {
+        let e = env_id(id, h.epoch(id));
+        eventually_for(Duration::from_secs(30), || async {
+            fake.environment(&e).is_some()
+        })
+        .await;
+    }
+    // 两边都能收到回复。
+    for (i, id) in ids.iter().enumerate() {
+        console(&c, id, &format!("c-{i}"), "你好").await;
+        eventually_for(Duration::from_secs(30), || async {
+            !h.auto_replies(id).is_empty()
+        })
+        .await;
+    }
+    // 节点上没有中心的登录凭据。
+    let leaked = std::process::Command::new("grep")
+        .args(["-rl", "one@example.com"])
+        .arg(nd.path())
+        .output()
+        .unwrap();
+    assert!(
+        leaked.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&leaked.stdout)
+    );
+    serve.abort();
+}

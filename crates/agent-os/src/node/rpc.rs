@@ -1,0 +1,331 @@
+//! Main 打开的流上的请求和答复（18、19 第 3 批）。见 docs/implementation/nodes.md 的“Main 打开的流”。
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+use crate::memory::WireError as MemWire;
+use crate::store::RuntimeSettings;
+use crate::supervisor::DriverError;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Req {
+    Launch {
+        instance: String,
+        epoch: i64,
+        runsc_id: String,
+        workspace_id: String,
+        runtime: RuntimeSettings,
+        reset_system: bool,
+    },
+    State {
+        runsc_id: String,
+    },
+    Kill {
+        runsc_id: String,
+        force: bool,
+    },
+    Destroy {
+        instance: String,
+        runsc_id: String,
+    },
+    Stats {
+        runsc_id: String,
+    },
+    Adopt {
+        instance: String,
+        runsc_id: String,
+    },
+    Bridge {
+        instance: String,
+        runsc_id: String,
+    },
+    Exec {
+        instance: String,
+        runsc_id: String,
+        #[serde(flatten)]
+        purpose: Purpose,
+    },
+    Workspace {
+        instance: String,
+        workspace_id: String,
+        #[serde(flatten)]
+        action: WsAction,
+    },
+}
+
+impl Req {
+    pub fn op(&self) -> &'static str {
+        match self {
+            Req::Launch { .. } => "launch",
+            Req::State { .. } => "state",
+            Req::Kill { .. } => "kill",
+            Req::Destroy { .. } => "destroy",
+            Req::Stats { .. } => "stats",
+            Req::Adopt { .. } => "adopt",
+            Req::Bridge { .. } => "bridge",
+            Req::Exec { .. } => "exec",
+            Req::Workspace { .. } => "workspace",
+        }
+    }
+}
+
+/// `exec` 的用途。命令行由节点组装（自定：只有 Codex 执行流需要）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "purpose", rename_all = "snake_case")]
+pub enum Purpose {
+    CodexVersion { exec_server: String },
+    CodexExec { exec_server: String, tag: String },
+    CodexReap { tag: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum WsAction {
+    Create,
+    List,
+    Read {
+        file: String,
+    },
+    Write {
+        file: String,
+        content: String,
+        /// 为空时要求文件不存在。
+        if_match: Option<String>,
+    },
+    Delete {
+        file: String,
+        version: String,
+    },
+    Snapshot {
+        auto_memory: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ErrorBody {
+    Failed { message: String },
+    Unavailable { message: String },
+    Invalid { message: String },
+    Memory { error: MemWire },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reply {
+    Ok(Value),
+    Error(ErrorBody),
+}
+
+impl Reply {
+    pub fn invalid(m: impl Into<String>) -> Self {
+        Reply::Error(ErrorBody::Invalid {
+            message: format!("invalid_request：{}", m.into()),
+        })
+    }
+
+    pub fn driver(e: DriverError) -> Self {
+        Reply::Error(match e {
+            DriverError::Unavailable(m) => ErrorBody::Unavailable { message: m },
+            other => ErrorBody::Failed {
+                message: other.to_string(),
+            },
+        })
+    }
+}
+
+impl ErrorBody {
+    pub fn into_driver(self) -> DriverError {
+        match self {
+            ErrorBody::Unavailable { message } => DriverError::Unavailable(message),
+            ErrorBody::Failed { message } | ErrorBody::Invalid { message } => {
+                DriverError::Failed(message)
+            }
+            ErrorBody::Memory { error } => DriverError::Failed(format!("{error:?}")),
+        }
+    }
+}
+
+/// 一帧 JSON：4 字节大端长度加内容，不超过 1 MiB。
+pub async fn write_json<W: AsyncWrite + Unpin, T: Serialize>(
+    w: &mut W,
+    v: &T,
+) -> std::io::Result<()> {
+    let body = serde_json::to_vec(v).map_err(std::io::Error::other)?;
+    if body.len() > super::wire::MAX_FRAME {
+        return Err(std::io::Error::other("消息超过 1 MiB"));
+    }
+    let mut buf = Vec::with_capacity(4 + body.len());
+    buf.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    buf.extend_from_slice(&body);
+    w.write_all(&buf).await?;
+    w.flush().await
+}
+
+pub async fn read_json<R: AsyncRead + Unpin, T: for<'de> Deserialize<'de>>(
+    r: &mut R,
+) -> std::io::Result<T> {
+    let mut len = [0u8; 4];
+    r.read_exact(&mut len).await?;
+    let n = u32::from_be_bytes(len) as usize;
+    if n > super::wire::MAX_FRAME {
+        return Err(std::io::Error::other("消息超过 1 MiB"));
+    }
+    let mut body = vec![0u8; n];
+    r.read_exact(&mut body).await?;
+    serde_json::from_slice(&body)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// 实例 ID：`inst-` 加 12 位（与 `util::random_id` 相同的字母表）。
+pub fn valid_id(prefix: &str, s: &str) -> bool {
+    s.strip_prefix(prefix).is_some_and(|b| {
+        b.len() == 12
+            && b.bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+    })
+}
+
+/// 校验 `aos-<instance>-e<epoch>`，返回代次。
+pub fn runsc_epoch(instance: &str, runsc_id: &str) -> Option<i64> {
+    let rest = runsc_id.strip_prefix("aos-")?.strip_prefix(instance)?;
+    let e = rest.strip_prefix("-e")?;
+    if e.is_empty() || !e.bytes().all(|b| b.is_ascii_digit()) || e.starts_with('0') {
+        return None;
+    }
+    e.parse().ok()
+}
+
+/// 把 Codex 的命令行还原成用途；不是这三种形状时为空（远端不运行任意命令）。
+pub fn purpose_of(argv: &[String]) -> Option<Purpose> {
+    let a: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let var = crate::backend::codex::relay::TAG_VAR;
+    match a.as_slice() {
+        [exe, "--version"] => Some(Purpose::CodexVersion {
+            exec_server: exe.to_string(),
+        }),
+        ["env", t, exe, "exec-server", "--listen", "stdio"] => {
+            let tag = t.strip_prefix(var)?.strip_prefix('=')?;
+            Some(Purpose::CodexExec {
+                exec_server: exe.to_string(),
+                tag: tag.to_string(),
+            })
+        }
+        ["sh", "-c", script] => {
+            let tag = script
+                .lines()
+                .next()?
+                .strip_prefix(&format!("t='{var}="))?
+                .strip_suffix('\'')?;
+            (crate::backend::codex::relay::reap_script(tag) == *script).then(|| {
+                Purpose::CodexReap {
+                    tag: tag.to_string(),
+                }
+            })
+        }
+        _ => None,
+    }
+}
+
+fn valid_tag(t: &str) -> bool {
+    !t.is_empty()
+        && t.len() <= 64
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn valid_exe(p: &str) -> bool {
+    p.starts_with('/')
+        && p.len() <= 256
+        && !p.contains("/../")
+        && !p.ends_with("/..")
+        && p.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
+}
+
+impl Purpose {
+    /// 校验并组装实例内的命令行。
+    pub fn argv(&self) -> Result<Vec<String>, String> {
+        use crate::backend::codex::relay;
+        match self {
+            Purpose::CodexVersion { exec_server } if valid_exe(exec_server) => {
+                Ok(vec![exec_server.clone(), "--version".into()])
+            }
+            Purpose::CodexExec { exec_server, tag } if valid_exe(exec_server) && valid_tag(tag) => {
+                Ok(relay::tagged(
+                    tag,
+                    &[
+                        exec_server.clone(),
+                        "exec-server".into(),
+                        "--listen".into(),
+                        "stdio".into(),
+                    ],
+                ))
+            }
+            Purpose::CodexReap { tag } if valid_tag(tag) => {
+                Ok(vec!["sh".into(), "-c".into(), relay::reap_script(tag)])
+            }
+            _ => Err("执行参数无效".into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn purposes_round_trip() {
+        use crate::backend::codex::relay;
+        let exe = "/opt/agent-os/bin/codex".to_string();
+        for argv in [
+            vec![exe.clone(), "--version".into()],
+            relay::tagged(
+                "t-1_x",
+                &[
+                    exe.clone(),
+                    "exec-server".into(),
+                    "--listen".into(),
+                    "stdio".into(),
+                ],
+            ),
+            vec!["sh".into(), "-c".into(), relay::reap_script("t-1_x")],
+        ] {
+            let p = purpose_of(&argv).expect("purpose");
+            assert_eq!(p.argv().unwrap(), argv);
+        }
+        assert!(purpose_of(&["bash".into(), "-c".into(), "id".into()]).is_none());
+        assert!(
+            Purpose::CodexVersion {
+                exec_server: "codex".into()
+            }
+            .argv()
+            .is_err()
+        );
+        assert!(
+            Purpose::CodexExec {
+                exec_server: exe,
+                tag: "a;b".into()
+            }
+            .argv()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn ids() {
+        assert!(valid_id("inst-", "inst-abcdefgh2345"));
+        assert!(!valid_id("inst-", "inst-../etc/pass"));
+        assert_eq!(
+            runsc_epoch("inst-abcdefgh2345", "aos-inst-abcdefgh2345-e7"),
+            Some(7)
+        );
+        assert_eq!(runsc_epoch("inst-abcdefgh2345", "aos-inst-other-e7"), None);
+        assert_eq!(
+            runsc_epoch("inst-abcdefgh2345", "aos-inst-abcdefgh2345-e07"),
+            None
+        );
+    }
+}

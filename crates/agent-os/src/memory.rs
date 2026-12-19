@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, ResolveFlags};
 use rustix::io::Errno;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::util::{random_id, sha256_hex};
 
@@ -99,10 +99,99 @@ pub enum MemoryError {
     Exists,
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    /// 远端工作区暂时无法访问（18）。消息以 `node_offline` 开头时表示节点离线。
+    #[error("{0}")]
+    Unavailable(String),
+}
+
+/// 在节点会话上传输的记忆错误（18）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum WireError {
+    NotFound,
+    Problem { problem: Problem },
+    Conflict { current: Option<FileContent> },
+    TooLarge,
+    Exists,
+    Io { message: String },
+    Unavailable { message: String },
+}
+
+impl From<MemoryError> for WireError {
+    fn from(e: MemoryError) -> Self {
+        match e {
+            MemoryError::NotFound => WireError::NotFound,
+            MemoryError::Problem(p) => WireError::Problem { problem: p },
+            MemoryError::Conflict(c) => WireError::Conflict { current: *c },
+            MemoryError::TooLarge => WireError::TooLarge,
+            MemoryError::Exists => WireError::Exists,
+            MemoryError::Io(e) => WireError::Io {
+                message: e.to_string(),
+            },
+            MemoryError::Unavailable(m) => WireError::Unavailable { message: m },
+        }
+    }
+}
+
+impl From<WireError> for MemoryError {
+    fn from(e: WireError) -> Self {
+        match e {
+            WireError::NotFound => MemoryError::NotFound,
+            WireError::Problem { problem } => MemoryError::Problem(problem),
+            WireError::Conflict { current } => MemoryError::Conflict(Box::new(current)),
+            WireError::TooLarge => MemoryError::TooLarge,
+            WireError::Exists => MemoryError::Exists,
+            WireError::Io { message } => MemoryError::Io(std::io::Error::other(message)),
+            WireError::Unavailable { message } => MemoryError::Unavailable(message),
+        }
+    }
+}
+
+/// 一个实例工作区上的记忆操作（18）。本机实例是 [`Workspace`]，远端实例经所属节点。
+/// 方法都是阻塞的，在阻塞线程里调用。
+pub trait WsOps: Send {
+    fn list(&self) -> Result<Listing, MemoryError>;
+    fn read(&self, f: &MemoryFile) -> Result<FileContent, MemoryError>;
+    fn write(
+        &self,
+        f: &MemoryFile,
+        content: &str,
+        pre: Precondition<'_>,
+    ) -> Result<FileContent, MemoryError>;
+    fn delete(&self, f: &MemoryFile, if_match: &str) -> Result<(), MemoryError>;
+    fn snapshot(&self, auto_memory: bool) -> Result<Snapshot, MemoryError>;
+}
+
+impl WsOps for Workspace {
+    fn list(&self) -> Result<Listing, MemoryError> {
+        Ok(Workspace::list(self))
+    }
+    fn read(&self, f: &MemoryFile) -> Result<FileContent, MemoryError> {
+        Workspace::read(self, f)
+    }
+    fn write(
+        &self,
+        f: &MemoryFile,
+        content: &str,
+        pre: Precondition<'_>,
+    ) -> Result<FileContent, MemoryError> {
+        Workspace::write(self, f, content, pre)
+    }
+    fn delete(&self, f: &MemoryFile, if_match: &str) -> Result<(), MemoryError> {
+        Workspace::delete(self, f, if_match)
+    }
+    fn snapshot(&self, auto_memory: bool) -> Result<Snapshot, MemoryError> {
+        Ok(Workspace::snapshot(self, auto_memory))
+    }
+}
+
+/// 按实例打开工作区（18）。服务启动时设置；没有设置时只有本机工作区。
+pub trait WorkspaceOpener: Send + Sync {
+    fn open(&self, inst: &crate::store::Instance) -> Result<Box<dyn WsOps>, MemoryError>;
 }
 
 /// 无法作为普通文件读写的原因。
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Problem {
     Symlink,
@@ -126,7 +215,7 @@ impl std::fmt::Display for Problem {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileContent {
     pub file: String,
     pub path: String,
@@ -138,7 +227,7 @@ pub struct FileContent {
     pub modified_at: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EntryInfo {
     pub file: Option<String>,
     pub filename: String,
@@ -152,7 +241,7 @@ pub struct EntryInfo {
     pub problem: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileStatus {
     pub file: String,
     pub path: String,
@@ -164,7 +253,7 @@ pub struct FileStatus {
     pub snapshot_truncated: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Listing {
     pub agents: FileStatus,
     pub index: FileStatus,
@@ -173,7 +262,7 @@ pub struct Listing {
     pub directory_problem: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
     pub text: String,
     pub digest: String,

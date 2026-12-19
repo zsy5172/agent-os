@@ -1,0 +1,427 @@
+//! 节点端执行 Main 的请求（18、19 第 3 批）。所有请求都按不可信处理：校验 ID、
+//! 实例绑定和参数，路径由节点从本机目录拼出。见 docs/implementation/nodes.md 的“节点的校验”。
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::mux::Stream;
+use super::procstream;
+use super::rpc::{self, ErrorBody, Reply, Req, WsAction};
+use crate::memory::{MemoryError, MemoryFile, Precondition, Workspace, WsOps};
+use crate::store::RuntimeSettings;
+use crate::supervisor::launcher::{Launcher, SandboxState};
+use crate::supervisor::{DriverError, StartRequest};
+
+/// 节点上一个实例的绑定。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Bound {
+    pub workspace_id: String,
+    pub max_epoch: i64,
+}
+
+pub struct Executor {
+    pub data_dir: PathBuf,
+    pub base_systems: Vec<String>,
+    pub images_dir: PathBuf,
+    pub launcher: Arc<dyn Launcher>,
+    bound: Mutex<BTreeMap<String, Bound>>,
+    locks: crate::memory::Locks,
+}
+
+fn invalid(m: &str) -> Reply {
+    Reply::invalid(m)
+}
+
+fn ok(v: Value) -> Reply {
+    Reply::Ok(v)
+}
+
+impl Executor {
+    pub fn new(
+        rt: &crate::config::RuntimeConfig,
+        launcher: Arc<dyn Launcher>,
+    ) -> anyhow::Result<Arc<Self>> {
+        let me = Self {
+            data_dir: rt.data_dir.clone(),
+            base_systems: rt.base_systems.clone(),
+            images_dir: rt.images_dir.clone(),
+            launcher,
+            bound: Mutex::new(BTreeMap::new()),
+            locks: Default::default(),
+        };
+        let loaded = me.load()?;
+        *me.bound.lock().unwrap() = loaded;
+        Ok(Arc::new(me))
+    }
+
+    fn bound_path(&self) -> PathBuf {
+        self.data_dir.join("node").join("instances.json")
+    }
+
+    fn load(&self) -> anyhow::Result<BTreeMap<String, Bound>> {
+        match std::fs::read(self.bound_path()) {
+            Ok(b) => Ok(serde_json::from_slice(&b)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn save(&self, m: &BTreeMap<String, Bound>) -> Result<(), String> {
+        let data = serde_json::to_vec_pretty(m).map_err(|e| e.to_string())?;
+        super::identity::write_private_file(&self.bound_path(), &data).map_err(|e| format!("{e:#}"))
+    }
+
+    fn workspace_path(&self, ws: &str) -> PathBuf {
+        self.data_dir.join("workspaces").join(ws)
+    }
+
+    pub fn bindings(&self) -> BTreeMap<String, Bound> {
+        self.bound.lock().unwrap().clone()
+    }
+
+    /// 核对或建立实例与工作区的绑定。`epoch` 给出时不能小于已记录的最大代次，并记下。
+    fn bind(&self, instance: &str, ws: &str, epoch: Option<i64>) -> Result<bool, String> {
+        let mut g = self.bound.lock().unwrap();
+        let fresh = match g.get(instance) {
+            Some(b) if b.workspace_id != ws => {
+                return Err("实例已绑定到另一个工作区".into());
+            }
+            Some(b) => {
+                if let Some(e) = epoch
+                    && e < b.max_epoch
+                {
+                    return Err(format!("代次 {e} 早于节点上已用过的代次 {}", b.max_epoch));
+                }
+                false
+            }
+            None => true,
+        };
+        if fresh {
+            // 第一次绑定时建立工作区；之后缺失的工作区不重建（18）。
+            mkdir_private(&self.workspace_path(ws)).map_err(|e| format!("无法创建工作区：{e}"))?;
+        }
+        let mut next = g.clone();
+        let entry = next.entry(instance.to_string()).or_insert(Bound {
+            workspace_id: ws.to_string(),
+            max_epoch: 0,
+        });
+        if let Some(e) = epoch {
+            entry.max_epoch = entry.max_epoch.max(e);
+        }
+        if next != *g {
+            self.save(&next)?;
+            *g = next;
+        }
+        Ok(fresh)
+    }
+
+    fn check_bound(&self, instance: &str) -> Result<Bound, String> {
+        self.bound
+            .lock()
+            .unwrap()
+            .get(instance)
+            .cloned()
+            .ok_or_else(|| "节点上没有这个实例".into())
+    }
+
+    fn check_runtime(&self, r: &RuntimeSettings) -> Result<(), String> {
+        if !self.base_systems.contains(&r.base_system)
+            || crate::supervisor::rootfs::archive_path(&self.images_dir, &r.base_system).is_err()
+        {
+            return Err(format!("节点上没有基础系统 {}", r.base_system));
+        }
+        if !(r.cpu > 0.0 && r.cpu <= 256.0) || !r.cpu.is_finite() {
+            return Err("CPU 超出范围".into());
+        }
+        if !(64..=1_048_576).contains(&r.memory_mb) || !(16..=65_536).contains(&r.pids) {
+            return Err("内存或进程数超出范围".into());
+        }
+        Ok(())
+    }
+
+    /// 实例和沙箱 ID 一致且与绑定相符，返回代次。
+    fn check_sandbox(&self, instance: &str, runsc_id: &str) -> Result<i64, String> {
+        if !rpc::valid_id("inst-", instance) {
+            return Err("实例 ID 无效".into());
+        }
+        let epoch = rpc::runsc_epoch(instance, runsc_id).ok_or("沙箱 ID 与实例不符")?;
+        self.check_bound(instance)?;
+        Ok(epoch)
+    }
+
+    /// 处理一个 Main 打开的流。
+    pub async fn handle(self: Arc<Self>, mut s: Stream) {
+        let req: Req =
+            match tokio::time::timeout(Duration::from_secs(15), rpc::read_json(&mut s)).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
+                    let _ = rpc::write_json(&mut s, &invalid(&format!("请求无法解析：{e}"))).await;
+                    return;
+                }
+                Err(_) => return,
+            };
+        let op = req.op();
+        match req {
+            Req::Bridge { instance, runsc_id } => {
+                if let Err(e) = self.check_sandbox(&instance, &runsc_id) {
+                    let _ = rpc::write_json(&mut s, &invalid(&e)).await;
+                    return;
+                }
+                if self.launcher.state(&runsc_id).await != SandboxState::Running {
+                    let _ = rpc::write_json(
+                        &mut s,
+                        &Reply::driver(DriverError::Unavailable("沙箱没有运行".into())),
+                    )
+                    .await;
+                    return;
+                }
+                match self.launcher.bridge(&instance, &runsc_id).await {
+                    Ok(io) => {
+                        if rpc::write_json(&mut s, &ok(Value::Null)).await.is_ok() {
+                            procstream::serve(s, io.child, io.stdin, io.stdout, None).await;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = rpc::write_json(&mut s, &Reply::driver(e)).await;
+                    }
+                }
+            }
+            Req::Exec {
+                instance,
+                runsc_id,
+                purpose,
+            } => {
+                let argv = match self
+                    .check_sandbox(&instance, &runsc_id)
+                    .and_then(|_| purpose.argv())
+                {
+                    Ok(a) => a,
+                    Err(e) => {
+                        let _ = rpc::write_json(&mut s, &invalid(&e)).await;
+                        return;
+                    }
+                };
+                if self.launcher.state(&runsc_id).await != SandboxState::Running {
+                    let _ = rpc::write_json(
+                        &mut s,
+                        &Reply::driver(DriverError::Unavailable("沙箱没有运行".into())),
+                    )
+                    .await;
+                    return;
+                }
+                match self.launcher.exec(&instance, &runsc_id, &argv).await {
+                    Ok(io) => {
+                        if rpc::write_json(&mut s, &ok(Value::Null)).await.is_ok() {
+                            procstream::serve(s, io.child, io.stdin, io.stdout, Some(io.stderr))
+                                .await;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = rpc::write_json(&mut s, &Reply::driver(e)).await;
+                    }
+                }
+            }
+            other => {
+                let reply = self.call(other).await;
+                if let Reply::Error(e) = &reply {
+                    tracing::warn!("Main 的 {op} 请求失败：{e:?}");
+                }
+                let _ = rpc::write_json(&mut s, &reply).await;
+            }
+        }
+    }
+
+    async fn call(&self, req: Req) -> Reply {
+        match req {
+            Req::Launch {
+                instance,
+                epoch,
+                runsc_id,
+                workspace_id,
+                runtime,
+                reset_system,
+            } => {
+                if !rpc::valid_id("inst-", &instance) || !rpc::valid_id("ws-", &workspace_id) {
+                    return invalid("实例或工作区 ID 无效");
+                }
+                if rpc::runsc_epoch(&instance, &runsc_id) != Some(epoch) {
+                    return invalid("沙箱 ID 与实例或代次不符");
+                }
+                if let Err(e) = self.check_runtime(&runtime) {
+                    return invalid(&e);
+                }
+                let ws = self.workspace_path(&workspace_id);
+                if let Err(e) = self.bind(&instance, &workspace_id, Some(epoch)) {
+                    return invalid(&e);
+                }
+                // 缺失的工作区只在第一次绑定时创建，不把丢失的工作区当作空目录（18）。
+                if !ws.exists() {
+                    return Reply::driver(DriverError::Failed("工作区不存在".into()));
+                }
+                let req = StartRequest {
+                    instance,
+                    epoch,
+                    runsc_id,
+                    workspace_id,
+                    workspace: ws,
+                    runtime,
+                    reset_system,
+                };
+                match self.launcher.launch(&req).await {
+                    Ok(l) => ok(json!({"lan_address": l.lan_address, "tools": l.tools})),
+                    Err(e) => Reply::driver(e),
+                }
+            }
+            Req::State { runsc_id } => {
+                let Some(inst) = crate::supervisor::nodes::instance_of(&runsc_id) else {
+                    return invalid("沙箱 ID 无效");
+                };
+                if self.check_sandbox(inst, &runsc_id).is_err() {
+                    // 节点上没有这个实例：沙箱也不会存在。
+                    return ok(json!({"state": "missing"}));
+                }
+                let st = match self.launcher.state(&runsc_id).await {
+                    SandboxState::Running => "running",
+                    SandboxState::Stopped => "stopped",
+                    SandboxState::Missing => "missing",
+                    SandboxState::Unknown => "unknown",
+                };
+                ok(json!({"state": st}))
+            }
+            Req::Kill { runsc_id, force } => {
+                let Some(inst) = crate::supervisor::nodes::instance_of(&runsc_id) else {
+                    return invalid("沙箱 ID 无效");
+                };
+                if let Err(e) = self.check_sandbox(inst, &runsc_id) {
+                    return invalid(&e);
+                }
+                match self.launcher.kill(&runsc_id, force).await {
+                    Ok(()) => ok(Value::Null),
+                    Err(e) => Reply::driver(e),
+                }
+            }
+            Req::Destroy { instance, runsc_id } => {
+                if let Err(e) = self.check_sandbox(&instance, &runsc_id) {
+                    return invalid(&e);
+                }
+                self.launcher.destroy(&instance, &runsc_id).await;
+                ok(Value::Null)
+            }
+            Req::Stats { runsc_id } => {
+                let Some(inst) = crate::supervisor::nodes::instance_of(&runsc_id) else {
+                    return invalid("沙箱 ID 无效");
+                };
+                if let Err(e) = self.check_sandbox(inst, &runsc_id) {
+                    return invalid(&e);
+                }
+                ok(serde_json::to_value(self.launcher.stats(&runsc_id).await)
+                    .unwrap_or(Value::Null))
+            }
+            Req::Adopt { instance, runsc_id } => {
+                let epoch = match self.check_sandbox(&instance, &runsc_id) {
+                    Ok(e) => e,
+                    Err(e) => return invalid(&e),
+                };
+                let _ = epoch;
+                match self.launcher.adopt(&instance, &runsc_id).await {
+                    Some(l) => ok(json!({"lan_address": l.lan_address, "tools": l.tools})),
+                    None => ok(Value::Null),
+                }
+            }
+            Req::Workspace {
+                instance,
+                workspace_id,
+                action,
+            } => self.workspace(instance, workspace_id, action).await,
+            Req::Bridge { .. } | Req::Exec { .. } => invalid("流的用途不对"),
+        }
+    }
+
+    async fn workspace(&self, instance: String, ws: String, action: WsAction) -> Reply {
+        if !rpc::valid_id("inst-", &instance) || !rpc::valid_id("ws-", &ws) {
+            return invalid("实例或工作区 ID 无效");
+        }
+        if let Err(e) = self.bind(&instance, &ws, None) {
+            return invalid(&e);
+        }
+        let path = self.workspace_path(&ws);
+        if !path.exists() {
+            return Reply::Error(ErrorBody::Memory {
+                error: MemoryError::Unavailable("节点上的工作区不存在".into()).into(),
+            });
+        }
+        let lock = self.locks.get(&instance);
+        let res = tokio::task::spawn_blocking(move || -> Result<Value, MemoryError> {
+            let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let w = Workspace::open(&path)?;
+            let file = |f: &str| MemoryFile::parse(f).ok_or(MemoryError::NotFound);
+            Ok(match action {
+                WsAction::Create => Value::Null,
+                WsAction::List => serde_json::to_value(WsOps::list(&w)?).unwrap_or_default(),
+                WsAction::Read { file: f } => {
+                    serde_json::to_value(WsOps::read(&w, &file(&f)?)?).unwrap_or_default()
+                }
+                WsAction::Write {
+                    file: f,
+                    content,
+                    if_match,
+                } => {
+                    let pre = match &if_match {
+                        Some(v) => Precondition::IfMatch(v),
+                        None => Precondition::IfNoneMatch,
+                    };
+                    serde_json::to_value(WsOps::write(&w, &file(&f)?, &content, pre)?)
+                        .unwrap_or_default()
+                }
+                WsAction::Delete { file: f, version } => {
+                    WsOps::delete(&w, &file(&f)?, &version)?;
+                    Value::Null
+                }
+                WsAction::Snapshot { auto_memory } => {
+                    serde_json::to_value(WsOps::snapshot(&w, auto_memory)?).unwrap_or_default()
+                }
+            })
+        })
+        .await;
+        match res {
+            Ok(Ok(v)) => ok(v),
+            Ok(Err(e)) => Reply::Error(ErrorBody::Memory { error: e.into() }),
+            Err(e) => Reply::driver(DriverError::Failed(e.to_string())),
+        }
+    }
+
+    /// 上报给 Main 的实例：绑定和运行中的沙箱（第 3 批“节点上报的实例”）。
+    pub async fn report(&self) -> Vec<Value> {
+        let mut out = Vec::new();
+        for (inst, b) in self.bindings() {
+            let mut running = Vec::new();
+            if b.max_epoch > 0 {
+                let rid = format!("aos-{inst}-e{}", b.max_epoch);
+                if self.launcher.state(&rid).await == SandboxState::Running {
+                    running.push(rid);
+                }
+            }
+            out.push(json!({
+                "instance": inst,
+                "workspace_id": b.workspace_id,
+                "max_epoch": b.max_epoch,
+                "running": running,
+            }));
+        }
+        out
+    }
+}
+
+fn mkdir_private(p: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(p)
+}

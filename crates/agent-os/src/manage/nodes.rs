@@ -25,6 +25,10 @@ impl Control {
         let _ = self.nodes.set(router);
     }
 
+    pub fn node_router(&self) -> Option<&Arc<NodeRouter>> {
+        self.nodes.get()
+    }
+
     pub fn set_node_hub(&self, hub: Arc<NodeHub>) {
         let _ = self.node_hub.set(hub);
     }
@@ -55,16 +59,27 @@ impl Control {
         if !missing.is_empty() {
             return format!("node_offline：节点缺少：{}", missing.join("、"));
         }
-        "node_offline：这个版本还不能在远端节点上运行实例".into()
+        let mine = env!("CARGO_PKG_VERSION");
+        if n.version.as_deref() != Some(mine) {
+            return format!(
+                "node_offline：节点版本 {} 与 Main 版本 {mine} 不一致",
+                n.version.as_deref().unwrap_or("未知")
+            );
+        }
+        String::new()
     }
 
     /// 节点当前是否可用，不可用时给出 `node_offline` 开头的原因。
     pub fn node_availability(&self, node: &str) -> Result<(), String> {
         if node != LOCAL {
-            return match self.store.get_node(node) {
-                Ok(n) => Err(self.remote_problem(&n)),
-                Err(_) => Err(format!("node_offline：节点 {node} 不存在")),
-            };
+            let n = self
+                .store
+                .get_node(node)
+                .map_err(|_| format!("node_offline：节点 {node} 不存在"))?;
+            let p = self.remote_problem(&n);
+            if !p.is_empty() {
+                return Err(p);
+            }
         }
         match self.nodes.get() {
             Some(r) => r.availability(node),
@@ -99,9 +114,7 @@ impl Control {
     }
 
     fn node_view(&self, n: &NodeRow, instances: &[(String, String, String, bool)]) -> Value {
-        let avail = if n.kind == "remote" {
-            Err(self.remote_problem(n))
-        } else if n.status == "revoked" {
+        let avail = if n.status == "revoked" {
             Err("node_revoked：节点已撤销".to_string())
         } else {
             self.node_availability(&n.id)

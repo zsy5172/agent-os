@@ -6,7 +6,6 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use crate::memory::Workspace;
 use crate::prompt::system_prompt;
 use crate::render::{PROMPT, render};
 use crate::store::{Instance, Store, TimelineRow};
@@ -36,10 +35,11 @@ fn snapshot(store: &Store, inst: &Instance, st: &LoopState) -> (String, Option<S
     {
         return (content, Some(digest));
     }
-    let path = store.workspace_path(&inst.workspace_id);
-    match Workspace::open(&path) {
-        Ok(ws) => {
-            let snap = ws.snapshot(inst.auto_memory);
+    match store
+        .open_workspace(inst)
+        .and_then(|ws| ws.snapshot(inst.auto_memory))
+    {
+        Ok(snap) => {
             if let Ok(sid) = store.put_memory_snapshot(&inst.id, &snap.digest, &snap.text) {
                 let _ = store.set_window_snapshot(&inst.id, sid);
             }

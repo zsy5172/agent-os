@@ -38,6 +38,17 @@ enum Out {
 struct Session {
     id: String,
     tx: mpsc::UnboundedSender<Out>,
+    launcher: Arc<super::remote::RemoteLauncher>,
+}
+
+/// 节点会话的变化，由服务接到启动器路由和实例核对（第 3 批）。
+pub trait NodeEvents: Send + Sync {
+    /// 会话建立：登记远端启动器。
+    fn connected(&self, node: &str, launcher: Arc<super::remote::RemoteLauncher>);
+    /// 会话的第一次上报已入库：可以核对这个节点上的实例。
+    fn ready(&self, node: &str);
+    /// 会话结束：撤下远端启动器。
+    fn disconnected(&self, node: &str);
 }
 
 pub struct NodeHub {
@@ -48,6 +59,7 @@ pub struct NodeHub {
     sessions: Mutex<HashMap<String, Session>>,
     /// 各节点心跳里报告的地址列表摘要。
     digests: Mutex<HashMap<String, String>>,
+    events: std::sync::OnceLock<Arc<dyn NodeEvents>>,
 }
 
 impl NodeHub {
@@ -62,6 +74,7 @@ impl NodeHub {
             pending: Arc::new(Semaphore::new(MAX_PENDING)),
             sessions: Mutex::new(HashMap::new()),
             digests: Mutex::new(HashMap::new()),
+            events: std::sync::OnceLock::new(),
         }))
     }
 
@@ -84,6 +97,19 @@ impl NodeHub {
     /// 取一个未认证连接的名额。满了返回 `None`，调用方立即关闭连接。
     pub fn permit(&self) -> Option<OwnedSemaphorePermit> {
         self.pending.clone().try_acquire_owned().ok()
+    }
+
+    pub fn set_events(&self, e: Arc<dyn NodeEvents>) {
+        let _ = self.events.set(e);
+    }
+
+    /// 在线节点的远端启动器。
+    pub fn launcher(&self, node: &str) -> Option<Arc<super::remote::RemoteLauncher>> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(node)
+            .map(|s| s.launcher.clone())
     }
 
     pub fn is_online(&self, node: &str) -> bool {
@@ -127,8 +153,12 @@ impl NodeHub {
 
     /// 关闭节点的当前会话（撤销时）。
     pub fn close_node(&self, node: &str, code: &'static str) {
-        if let Some(s) = self.sessions.lock().unwrap().remove(node) {
+        let removed = self.sessions.lock().unwrap().remove(node);
+        if let Some(s) = removed {
             let _ = s.tx.send(Out::Close(code));
+            if let Some(e) = self.events.get() {
+                e.disconnected(node);
+            }
         }
         self.digests.lock().unwrap().remove(node);
     }
@@ -221,7 +251,12 @@ impl NodeHub {
                         Msg::Welcome { session_id, .. } => session_id.clone(),
                         _ => unreachable!(),
                     };
-                    self.session(node, session, ctl, mux, inbound, task).await;
+                    let boot = match &msg {
+                        Msg::Hello { boot_id, .. } => boot_id.clone(),
+                        _ => String::new(),
+                    };
+                    self.session(node, session, boot, ctl, mux, inbound, task)
+                        .await;
                 }
                 Err(reply) => {
                     let _ = tokio::time::timeout_at(deadline, wire::write(&mut ctl, &reply)).await;
@@ -425,26 +460,39 @@ impl NodeHub {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn session(
         self: Arc<Self>,
         node: String,
         session: String,
+        boot: String,
         ctl: Stream,
         mux: Mux,
         mut inbound: mpsc::Receiver<Stream>,
         task: tokio::task::JoinHandle<()>,
     ) {
         let (tx, mut rx) = mpsc::unbounded_channel();
+        let boot_id = Arc::new(Mutex::new((!boot.is_empty()).then_some(boot)));
+        let launcher = Arc::new(super::remote::RemoteLauncher::new(
+            &node,
+            mux.clone(),
+            boot_id.clone(),
+        ));
         let old = self.sessions.lock().unwrap().insert(
             node.clone(),
             Session {
                 id: session.clone(),
                 tx,
+                launcher: launcher.clone(),
             },
         );
         if let Some(old) = old {
             let _ = old.tx.send(Out::Close("replaced"));
         }
+        if let Some(e) = self.events.get() {
+            e.connected(&node, launcher);
+        }
+        let mut reported = false;
         tracing::info!("节点 {node} 已连接（会话 {session}）");
         let (mut rd, mut wr) = tokio::io::split(ctl);
         // 读循环单独运行，写慢不阻塞读。
@@ -477,15 +525,24 @@ impl NodeHub {
                                 }
                                 self.seen(&node, None);
                             }
-                            Msg::Report { version, arch, boot_id, base_systems, checks, instances } => {
+                            Msg::Report { version, arch, boot_id: b, base_systems, checks, instances } => {
+                                if !b.is_empty() {
+                                    *boot_id.lock().unwrap() = Some(b.clone());
+                                }
                                 let report = json!({
-                                    "boot_id": boot_id,
+                                    "boot_id": b,
                                     "base_systems": base_systems,
                                     "checks": checks,
                                     "instances": instances,
                                     "reported_at": now(),
                                 });
                                 self.seen(&node, Some((&version, &arch, &report)));
+                                if !reported {
+                                    reported = true;
+                                    if let Some(e) = self.events.get() {
+                                        e.ready(&node);
+                                    }
+                                }
                             }
                             Msg::Leave {} => {
                                 let _ = self.store.conn().execute(
@@ -541,11 +598,17 @@ impl NodeHub {
         };
         reader.abort();
         mux.close().await;
-        {
+        let ended = {
             let mut s = self.sessions.lock().unwrap();
             if s.get(&node).is_some_and(|x| x.id == session) {
                 s.remove(&node);
+                true
+            } else {
+                false
             }
+        };
+        if ended && let Some(e) = self.events.get() {
+            e.disconnected(&node);
         }
         tracing::info!(
             "节点 {node} 的会话 {session} 已结束{}",

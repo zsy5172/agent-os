@@ -287,6 +287,8 @@ pub struct Store {
     conn: Mutex<Conn>,
     hub: broadcast::Sender<Notice>,
     data_dir: PathBuf,
+    /// 远端实例的工作区经节点访问（18）。没有设置时只有本机工作区。
+    workspaces: std::sync::OnceLock<std::sync::Arc<dyn crate::memory::WorkspaceOpener>>,
 }
 
 impl Store {
@@ -296,6 +298,24 @@ impl Store {
             conn: Mutex::new(conn),
             hub,
             data_dir: data_dir.to_path_buf(),
+            workspaces: std::sync::OnceLock::new(),
+        }
+    }
+
+    pub fn set_workspaces(&self, w: std::sync::Arc<dyn crate::memory::WorkspaceOpener>) {
+        let _ = self.workspaces.set(w);
+    }
+
+    /// 打开实例的工作区：本机实例直接打开目录，远端实例经所属节点（18）。阻塞调用。
+    pub fn open_workspace(
+        &self,
+        inst: &Instance,
+    ) -> std::result::Result<Box<dyn crate::memory::WsOps>, crate::memory::MemoryError> {
+        match self.workspaces.get() {
+            Some(w) => w.open(inst),
+            None => Ok(Box::new(crate::memory::Workspace::open(
+                &self.workspace_path(&inst.workspace_id),
+            )?)),
         }
     }
 
@@ -369,7 +389,10 @@ impl Store {
             }
             tx.commit()?;
         }
-        create_private_dir(&self.workspace_path(&workspace_id))?;
+        // 远端实例的工作区在所属节点上创建（18）。
+        if new.node_id == crate::supervisor::nodes::LOCAL {
+            create_private_dir(&self.workspace_path(&workspace_id))?;
+        }
         self.get_instance(&id)
     }
 
@@ -619,6 +642,11 @@ impl Store {
 
     /// 分配新一代：递增代次，生成完整 runsc ID，状态置为 `starting`。
     pub fn begin_boot(&self, id: &str) -> Result<(i64, String)> {
+        self.begin_boot_after(id, 0)
+    }
+
+    /// 同 [`Self::begin_boot`]，新代次还要大于 `floor`：所属节点报告过更高的代次时不复用（18）。
+    pub fn begin_boot_after(&self, id: &str, floor: i64) -> Result<(i64, String)> {
         let out = {
             let mut conn = self.conn();
             let tx = conn.transaction()?;
@@ -626,7 +654,7 @@ impl Store {
                 tx.query_row("SELECT epoch FROM instances WHERE id=?1", [id], |r| {
                     r.get(0)
                 })?;
-            let epoch = epoch + 1;
+            let epoch = epoch.max(floor) + 1;
             let runsc_id = format!("aos-{id}-e{epoch}");
             tx.execute(
                 "UPDATE instances SET epoch=?2, runsc_id=?3, state='starting', updated_at=?4 WHERE id=?1",
@@ -777,6 +805,27 @@ impl Store {
             .query_map((), node_row)?
             .collect::<db::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// 节点最后一次上报里某个实例的最高代次（第 3 批“节点上报的实例”）。
+    pub fn reported_epoch(&self, node: &str, instance: &str) -> Option<i64> {
+        let n = self.get_node(node).ok()?;
+        let item = n.report["instances"]
+            .as_array()?
+            .iter()
+            .find(|i| i["instance"] == instance)?
+            .clone();
+        let mut e = item["max_epoch"].as_i64().unwrap_or(0);
+        for r in item["running"].as_array().into_iter().flatten() {
+            if let Some(x) = r
+                .as_str()
+                .and_then(|r| r.rsplit_once("-e"))
+                .and_then(|(_, e)| e.parse::<i64>().ok())
+            {
+                e = e.max(x);
+            }
+        }
+        Some(e)
     }
 
     pub fn get_node(&self, id: &str) -> Result<NodeRow> {

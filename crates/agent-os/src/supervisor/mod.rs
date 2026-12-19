@@ -75,6 +75,8 @@ pub struct StartRequest {
     pub instance: String,
     pub epoch: i64,
     pub runsc_id: String,
+    /// 工作区 ID。远端节点按它在本机拼出路径，不用 `workspace`（18）。
+    pub workspace_id: String,
     pub workspace: PathBuf,
     pub runtime: RuntimeSettings,
     /// 重建系统目录（`admin_reset`、`first_start`）。

@@ -1,0 +1,306 @@
+//! Main 端的远端启动器和远端工作区（18、19 第 3 批）：把 `Launcher` 和 `WsOps` 的每次
+//! 调用转成节点会话上的一个流。见 docs/implementation/nodes.md 的“会话和启动器”。
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde_json::Value;
+
+use super::mux::{Mux, Stream};
+use super::procstream;
+use super::rpc::{self, ErrorBody, Reply, Req, WsAction};
+use crate::memory::{FileContent, Listing, MemoryError, MemoryFile, Precondition, Snapshot, WsOps};
+use crate::supervisor::launcher::{BridgeIo, ExecIo, Launched, Launcher, SandboxState};
+use crate::supervisor::{DriverError, StartRequest, Stats};
+
+/// 答复的等待时间（自定）。
+pub const LAUNCH_TIMEOUT: Duration = Duration::from_secs(600);
+pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub struct RemoteLauncher {
+    node: String,
+    mux: Mux,
+    boot_id: Arc<Mutex<Option<String>>>,
+}
+
+impl RemoteLauncher {
+    pub fn new(node: &str, mux: Mux, boot_id: Arc<Mutex<Option<String>>>) -> Self {
+        Self {
+            node: node.to_string(),
+            mux,
+            boot_id,
+        }
+    }
+
+    fn offline(&self, why: impl std::fmt::Display) -> DriverError {
+        DriverError::Unavailable(format!("node_offline：节点 {} 不可用：{why}", self.node))
+    }
+
+    /// 打开一个流，发请求，读答复。
+    async fn open(&self, req: &Req, timeout: Duration) -> Result<(Stream, Reply), DriverError> {
+        let mut s = self.mux.open().await.map_err(|e| self.offline(e))?;
+        rpc::write_json(&mut s, req)
+            .await
+            .map_err(|e| self.offline(e))?;
+        let reply: Reply = tokio::time::timeout(timeout, rpc::read_json(&mut s))
+            .await
+            .map_err(|_| self.offline("等待答复超时"))?
+            .map_err(|e| self.offline(e))?;
+        Ok((s, reply))
+    }
+
+    async fn call(&self, req: Req, timeout: Duration) -> Result<Value, DriverError> {
+        match self.open(&req, timeout).await? {
+            (_, Reply::Ok(v)) => Ok(v),
+            (_, Reply::Error(e)) => Err(e.into_driver()),
+        }
+    }
+
+    async fn stream(&self, req: Req) -> Result<Stream, DriverError> {
+        match self.open(&req, CALL_TIMEOUT).await? {
+            (s, Reply::Ok(_)) => Ok(s),
+            (_, Reply::Error(e)) => Err(e.into_driver()),
+        }
+    }
+}
+
+fn launched(v: &Value) -> Launched {
+    Launched {
+        lan_address: v["lan_address"].as_str().map(str::to_string),
+        tools: v["tools"].as_str().map(str::to_string),
+    }
+}
+
+#[async_trait]
+impl Launcher for RemoteLauncher {
+    fn name(&self) -> &'static str {
+        "runsc"
+    }
+
+    fn problem(&self) -> Option<String> {
+        None
+    }
+
+    fn boot_id(&self, _instance: &str) -> Option<String> {
+        self.boot_id.lock().unwrap().clone()
+    }
+
+    async fn launch(&self, req: &StartRequest) -> Result<Launched, DriverError> {
+        let v = self
+            .call(
+                Req::Launch {
+                    instance: req.instance.clone(),
+                    epoch: req.epoch,
+                    runsc_id: req.runsc_id.clone(),
+                    workspace_id: req.workspace_id.clone(),
+                    runtime: req.runtime.clone(),
+                    reset_system: req.reset_system,
+                },
+                LAUNCH_TIMEOUT,
+            )
+            .await?;
+        Ok(launched(&v))
+    }
+
+    async fn bridge(&self, instance: &str, runsc_id: &str) -> Result<BridgeIo, DriverError> {
+        let s = self
+            .stream(Req::Bridge {
+                instance: instance.into(),
+                runsc_id: runsc_id.into(),
+            })
+            .await?;
+        let io = procstream::split(s);
+        Ok(BridgeIo {
+            child: io.child,
+            stdin: io.stdin,
+            stdout: io.stdout,
+        })
+    }
+
+    async fn exec(
+        &self,
+        instance: &str,
+        runsc_id: &str,
+        argv: &[String],
+    ) -> Result<ExecIo, DriverError> {
+        let purpose = rpc::purpose_of(argv)
+            .ok_or_else(|| DriverError::Failed("远端节点上只能运行 Codex 执行服务".into()))?;
+        let s = self
+            .stream(Req::Exec {
+                instance: instance.into(),
+                runsc_id: runsc_id.into(),
+                purpose,
+            })
+            .await?;
+        let io = procstream::split(s);
+        Ok(ExecIo {
+            child: io.child,
+            stdin: io.stdin,
+            stdout: io.stdout,
+            stderr: io.stderr,
+        })
+    }
+
+    async fn state(&self, runsc_id: &str) -> SandboxState {
+        match self
+            .call(
+                Req::State {
+                    runsc_id: runsc_id.into(),
+                },
+                CALL_TIMEOUT,
+            )
+            .await
+        {
+            Ok(v) => match v["state"].as_str() {
+                Some("running") => SandboxState::Running,
+                Some("stopped") => SandboxState::Stopped,
+                Some("missing") => SandboxState::Missing,
+                _ => SandboxState::Unknown,
+            },
+            // 连接失败不能折算成 Missing（18）。
+            Err(_) => SandboxState::Unknown,
+        }
+    }
+
+    async fn kill(&self, runsc_id: &str, force: bool) -> Result<(), DriverError> {
+        self.call(
+            Req::Kill {
+                runsc_id: runsc_id.into(),
+                force,
+            },
+            CALL_TIMEOUT,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn destroy(&self, instance: &str, runsc_id: &str) {
+        if let Err(e) = self
+            .call(
+                Req::Destroy {
+                    instance: instance.into(),
+                    runsc_id: runsc_id.into(),
+                },
+                CALL_TIMEOUT,
+            )
+            .await
+        {
+            tracing::warn!(instance, runsc_id, "远端清理沙箱失败：{e}");
+        }
+    }
+
+    async fn stats(&self, runsc_id: &str) -> Option<Stats> {
+        let v = self
+            .call(
+                Req::Stats {
+                    runsc_id: runsc_id.into(),
+                },
+                CALL_TIMEOUT,
+            )
+            .await
+            .ok()?;
+        if v.is_null() {
+            return None;
+        }
+        Some(Stats {
+            cpu_percent: v["cpu_percent"].as_f64(),
+            memory_bytes: v["memory_bytes"].as_u64(),
+            pids: v["pids"].as_u64(),
+            lan_address: v["lan_address"].as_str().map(str::to_string),
+            tools: v["tools"].as_str().map(str::to_string),
+            protocol: v["protocol"].as_u64().map(|p| p as u32),
+        })
+    }
+
+    async fn adopt(&self, instance: &str, runsc_id: &str) -> Option<Launched> {
+        let v = self
+            .call(
+                Req::Adopt {
+                    instance: instance.into(),
+                    runsc_id: runsc_id.into(),
+                },
+                CALL_TIMEOUT,
+            )
+            .await
+            .ok()?;
+        (!v.is_null()).then(|| launched(&v))
+    }
+}
+
+/// 远端工作区：每次调用是一个 `workspace` 请求。在阻塞线程里等待异步答复。
+pub struct RemoteWs {
+    pub launcher: Option<Arc<RemoteLauncher>>,
+    pub node: String,
+    pub instance: String,
+    pub workspace_id: String,
+    pub handle: tokio::runtime::Handle,
+}
+
+impl RemoteWs {
+    fn run(&self, action: WsAction) -> Result<Value, MemoryError> {
+        let Some(l) = self.launcher.clone() else {
+            return Err(MemoryError::Unavailable(format!(
+                "node_offline：节点 {} 未连接",
+                self.node
+            )));
+        };
+        let req = Req::Workspace {
+            instance: self.instance.clone(),
+            workspace_id: self.workspace_id.clone(),
+            action,
+        };
+        let fut = async move { l.open(&req, CALL_TIMEOUT).await.map(|(_, r)| r) };
+        // 上下文构造在异步任务里同步调用：让出工作线程再等待（需要多线程运行时）。
+        let res = tokio::task::block_in_place(|| self.handle.block_on(fut));
+        match res {
+            Ok(Reply::Ok(v)) => Ok(v),
+            Ok(Reply::Error(ErrorBody::Memory { error })) => Err(error.into()),
+            Ok(Reply::Error(e)) => Err(MemoryError::Unavailable(format!("{}", e.into_driver()))),
+            Err(e) => Err(MemoryError::Unavailable(e.to_string())),
+        }
+    }
+
+    fn parse<T: for<'de> serde::Deserialize<'de>>(v: Value) -> Result<T, MemoryError> {
+        serde_json::from_value(v).map_err(|e| MemoryError::Io(std::io::Error::other(e)))
+    }
+
+    pub fn create(&self) -> Result<(), MemoryError> {
+        self.run(WsAction::Create).map(|_| ())
+    }
+}
+
+impl WsOps for RemoteWs {
+    fn list(&self) -> Result<Listing, MemoryError> {
+        Self::parse(self.run(WsAction::List)?)
+    }
+    fn read(&self, f: &MemoryFile) -> Result<FileContent, MemoryError> {
+        Self::parse(self.run(WsAction::Read { file: f.api_name() })?)
+    }
+    fn write(
+        &self,
+        f: &MemoryFile,
+        content: &str,
+        pre: Precondition<'_>,
+    ) -> Result<FileContent, MemoryError> {
+        let if_match = match pre {
+            Precondition::IfMatch(v) => Some(v.to_string()),
+            Precondition::IfNoneMatch => None,
+        };
+        Self::parse(self.run(WsAction::Write {
+            file: f.api_name(),
+            content: content.to_string(),
+            if_match,
+        })?)
+    }
+    fn delete(&self, f: &MemoryFile, if_match: &str) -> Result<(), MemoryError> {
+        self.run(WsAction::Delete {
+            file: f.api_name(),
+            version: if_match.to_string(),
+        })
+        .map(|_| ())
+    }
+    fn snapshot(&self, auto_memory: bool) -> Result<Snapshot, MemoryError> {
+        Self::parse(self.run(WsAction::Snapshot { auto_memory })?)
+    }
+}

@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use super::{Actor, Control, key_reused, stored_result, valid_key};
 use crate::admin::{ApiError, ApiResult};
 use crate::db::params;
-use crate::memory::{self, MemoryError, MemoryFile, Precondition, Workspace};
+use crate::memory::{self, MemoryError, MemoryFile, Precondition, WsOps};
 use crate::store::{self, NewOp, Store};
 use crate::util::{now, random_id, sha256_hex};
 
@@ -45,6 +45,7 @@ pub fn mem_err(e: MemoryError) -> ApiError {
             ApiError::new(StatusCode::PRECONDITION_FAILED, "exists", "文件已存在")
         }
         MemoryError::Io(e) => ApiError::internal(e),
+        MemoryError::Unavailable(m) => ApiError::conflict("node_offline", m),
     }
 }
 
@@ -98,7 +99,7 @@ enum Step {
 }
 
 impl Job {
-    fn current(ws: &Workspace, f: &MemoryFile) -> Result<Option<memory::FileContent>, ApiError> {
+    fn current(ws: &dyn WsOps, f: &MemoryFile) -> Result<Option<memory::FileContent>, ApiError> {
         match ws.read(f) {
             Ok(c) => Ok(Some(c)),
             Err(MemoryError::NotFound) => Ok(None),
@@ -210,7 +211,7 @@ impl Job {
         }
     }
 
-    fn write(&self, ws: &Workspace, f: &MemoryFile, content: &str, pre: &Pre) -> ApiResult<Value> {
+    fn write(&self, ws: &dyn WsOps, f: &MemoryFile, content: &str, pre: &Pre) -> ApiResult<Value> {
         let cur = Self::current(ws, f)?;
         let before = cur
             .as_ref()
@@ -283,7 +284,7 @@ impl Job {
         }
     }
 
-    fn delete(&self, ws: &Workspace, f: &MemoryFile, version: &str) -> ApiResult<Value> {
+    fn delete(&self, ws: &dyn WsOps, f: &MemoryFile, version: &str) -> ApiResult<Value> {
         let MemoryFile::Entry(name) = f else {
             return Err(ApiError::bad_request(
                 "invalid_name",
@@ -364,15 +365,15 @@ impl Control {
     pub async fn with_ws<T: Send + 'static>(
         &self,
         id: &str,
-        f: impl FnOnce(&Workspace) -> ApiResult<T> + Send + 'static,
+        f: impl FnOnce(&dyn WsOps) -> ApiResult<T> + Send + 'static,
     ) -> ApiResult<T> {
         let inst = self.store.get_instance(id)?;
-        let path = self.store.workspace_path(&inst.workspace_id);
+        let store = self.store.clone();
         let lock = self.mem_locks.get(id);
         tokio::task::spawn_blocking(move || {
             let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let ws = Workspace::open(&path).map_err(mem_err)?;
-            f(&ws)
+            let ws = store.open_workspace(&inst).map_err(mem_err)?;
+            f(ws.as_ref())
         })
         .await
         .map_err(ApiError::internal)?
@@ -381,7 +382,7 @@ impl Control {
     pub async fn memory_list(&self, actor: &Actor, id: &str) -> ApiResult<Value> {
         self.authorize(actor)?;
         let inst = self.store.get_instance(id)?;
-        let list = self.with_ws(id, |ws| Ok(ws.list())).await?;
+        let list = self.with_ws(id, |ws| ws.list().map_err(mem_err)).await?;
         let window = self.store.latest_memory_snapshot(id)?;
         Ok(json!({
             "auto_memory": inst.auto_memory,
