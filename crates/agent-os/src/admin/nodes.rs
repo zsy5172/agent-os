@@ -7,7 +7,7 @@ use axum::extract::{Path, State};
 use serde_json::Value;
 
 use super::auth::Authed;
-use super::{ApiResult, AppState};
+use super::{ApiResult, AppState, Body};
 
 pub async fn list(State(state): State<Arc<AppState>>, a: Authed) -> ApiResult<Json<Value>> {
     Ok(Json(state.ctl.nodes(&a.actor())?))
@@ -19,4 +19,77 @@ pub async fn get(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     Ok(Json(state.ctl.node(&a.actor(), &id)?))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EndpointsBody {
+    endpoints: Vec<String>,
+}
+
+pub async fn invites(State(state): State<Arc<AppState>>, a: Authed) -> ApiResult<Json<Value>> {
+    Ok(Json(state.ctl.node_invites(&a.actor())?))
+}
+
+pub async fn create_invite(
+    State(state): State<Arc<AppState>>,
+    a: Authed,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(state.ctl.create_node_invite(&a.actor(), None).await?))
+}
+
+pub async fn claim_invite(
+    State(state): State<Arc<AppState>>,
+    a: Authed,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(state.ctl.claim_node_invite(&a.actor(), &id)?))
+}
+
+pub async fn revoke_invite(
+    State(state): State<Arc<AppState>>,
+    a: Authed,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(state.ctl.revoke_node_invite(&a.actor(), &id)?))
+}
+
+pub async fn endpoints(State(state): State<Arc<AppState>>, a: Authed) -> ApiResult<Json<Value>> {
+    Ok(Json(state.ctl.node_endpoints(&a.actor())?))
+}
+
+pub async fn set_endpoints(
+    State(state): State<Arc<AppState>>,
+    a: Authed,
+    Body(b): Body<EndpointsBody>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(state.ctl.set_node_endpoints(&a.actor(), b.endpoints)?))
+}
+
+pub async fn revoke(
+    State(state): State<Arc<AppState>>,
+    a: Authed,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(state.ctl.revoke_node(&a.actor(), &id)?))
+}
+
+/// `GET /node/v1/connect`：WSS 入口（19）。在 16 的来源检查之外，不读 Cookie。
+pub async fn connect(
+    State(state): State<Arc<AppState>>,
+    ws: axum::extract::ws::WebSocketUpgrade,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let Some(hub) = state.ctl.node_hub().cloned() else {
+        return axum::http::StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(permit) = hub.permit() else {
+        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    ws.max_message_size(crate::node::ws::MAX_MESSAGE)
+        .max_frame_size(crate::node::ws::MAX_MESSAGE)
+        .on_upgrade(move |socket| async move {
+            let io = crate::node::ws::WsIo::<_, axum::extract::ws::Message>::new(socket);
+            hub.serve_io(io, permit);
+        })
 }

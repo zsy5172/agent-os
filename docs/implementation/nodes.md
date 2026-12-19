@@ -147,7 +147,7 @@ local = true
 
 - **直连**（管理页启用 TLS 时）。管理页的 TLS 监听先读 ClientHello：ALPN 含 `agent-os-node/1` 的连接改用节点的 TLS 配置握手，交给节点会话，不进入 HTTP；其余连接照旧用管理页证书。浏览器看到的仍是管理页证书。`tls = "off"` 的监听不提供直连入口。
 - **WSS**。每个监听（含 `tls = "off"`）都提供 `GET /node/v1/connect`，升级为 WebSocket 后把二进制消息按序拼成字节流，在其上做同样的节点 TLS 握手。这条路由在 16 的来源检查之外：不检查 `Host`、`Origin`、CSRF 和明文访问限制，不读 Cookie。单条消息和帧不超过 1 MiB（自定），文本消息视为违规并断开。
-- **未认证连接的限制**（自定）：两种入口合计最多 64 条尚未完成 `join` 或 `hello` 的连接，超出的立即关闭；从接受 TCP（直连）或完成升级（WSS）起 15 秒内必须完成 TLS 和第一条请求的答复，否则关闭。
+- **未认证连接的限制**（自定）：两种入口合计最多 64 条尚未完成 `join` 或 `hello` 的连接，超出的立即关闭（直连在读到 ClientHello、认出节点 ALPN 后计数，WSS 在升级前计数）；从接受 TCP（直连）或完成升级（WSS）起 15 秒内必须完成 TLS 和第一条请求的答复，否则关闭。
 - 节点连接的套接字设置 `TCP_NODELAY` 和 `TCP_NOTSENT_LOWAT = 128 KiB`（自定）。经 WSS 时 Main 侧的套接字在 HTTP 层，不另设。
 
 ### 会话和帧
@@ -207,7 +207,7 @@ Node 端拨号：
 
 ### 邀请
 
-迁移 7 增加：
+迁移 8 增加：
 
 ```sql
 CREATE TABLE node_invites (
@@ -260,7 +260,7 @@ CREATE TABLE main_settings (
 
 ### 节点视图的新字段
 
-`GET /api/nodes` 的每项增加 `online`（Main 是否有它的当前会话；本机节点恒为真）、`endpoints_digest`（节点最后报告的摘要）、`endpoints_synced`、`checks`（最后一次上报的检查项）。远端节点的 `available` 在第 2 批恒为 `false`，`problem` 依次为“节点已撤销”“节点已退出”“节点未连接”“节点缺少：…”“这个版本还不能在远端节点上运行实例”。
+`GET /api/nodes` 的每项增加 `online`（Main 是否有它的当前会话；本机节点恒为真）、`endpoints_digest`（节点最后报告的摘要）、`endpoints_synced`、`checks`（最后一次上报的检查项）。远端节点的 `available` 在第 2 批恒为 `false`，`problem` 依次为“节点已撤销”“节点已退出”“节点未连接”“节点缺少：…”“这个版本还不能在远端节点上运行实例”，与第 1 批一样以错误码开头（`node_revoked：`、`node_left：`，其余为 `node_offline：`），页面显示时去掉错误码。检查项的名称为 `runsc`、`tools`、`cni`、`data_dir` 和 `base_system:<名称>`（自定）。
 
 ### Node 端命令
 
@@ -297,6 +297,14 @@ Node 机器使用同一个程序和同一种配置文件，只读取 `[runtime]`
   - `local = true`：不指定和指定 `local` 都能新建并启动；基础系统不在列表中被拒绝；带幂等键重试返回同一实例；`PATCH` 带 `node_id` 被拒绝。
   - 管理 Agent 执行 `agent admin nodes`、`node info local` 和 `create --node local`；普通实例执行以 77 退出。
 - `NodeRouter` 单元测试：从 runsc ID 解出实例；节点不可用时状态为 `Unknown`、关机返回 `node_offline`。
+- `tests/a70_node_connection.rs`（第 2 批）：
+  - 邀请：没有地址时 `no_endpoints`；非法地址列表被拒；网页直接创建的答复带 `Cache-Control: no-store` 且只在这一次含邀请文本，列表不含令牌；管理 Agent 发起待领取的邀请，同一幂等键重试返回原回执，普通实例以 77 退出，没有领取和撤销命令，宿主接口以管理 Agent 身份领取或撤销返回 `admin_only`；网页领取只能一次；撤销后不能再撤销；领取期限已过的不能领取并显示为 `expired`；审计和操作记录里没有令牌和邀请文本；各审计动作都已记录。
+  - 注册和会话（直连，管理页自签名 TLS）：地址列表依次为不可达地址、另一个 Main（公钥不符）和正确地址，`join` 落到正确地址并记为上次成功；两把公钥抢同一邀请，后到的 `invite_used`；删掉绑定后用同一身份重试取回同一个节点 ID；已加入同一个 Main 时不重新注册；未连接时显示“未连接”；`serve` 上线后上报检查项，显示“节点缺少：runsc…”，地址已同步，新建实例返回 `node_offline`；同一端口的浏览器请求照常；修改地址列表后节点保存新列表、摘要同步；`set-endpoint` 放到最前面且上次成功的地址仍优先；撤销后会话以 `node_revoked` 结束，之后的 `hello` 被拒；本机节点不能撤销。
+  - 未注册的节点用“已过期”的证书握手成功，`hello` 得到 `node_unknown`。
+  - WSS：明文 Main 前加一个只终止 TLS 的反向代理（测试根证书），`join` 和 `serve` 都经 `wss://` 完成；停服务后 `leave` 被 Main 收到，节点记为 `left`，本机绑定和身份删除。
+  - 未认证名额拿满时节点握手不能完成，释放后可以。
+- `node/` 单元测试：证书承载公钥、身份持久化、帧的往返和上限、yamux 双向开流、地址解析、邀请编解码；TLS 只认固定公钥、两端证书都“已过期”仍能握手，公钥不符时失败。
+- 前端单元测试：地址的拆分和校验、问题文字去掉错误码。
 - 现有测试照常通过，SQLite 和 PostgreSQL 都跑。
 
 ## 实现记录
@@ -310,6 +318,29 @@ Node 机器使用同一个程序和同一种配置文件，只读取 `[runtime]`
 - 测试环境：Ubuntu 24.04 容器，Rust 1.97.0，PostgreSQL 16（本机，trust 认证）。
 - 结果：`cargo test --locked` 在 SQLite 和 PostgreSQL 上全部通过，含 `tests/a69_nodes.rs` 3 项、`db::v6_tests` 和 `NodeRouter` 单元测试；`cargo fmt --check`、`cargo clippy -D warnings` 通过；前端类型检查、单元测试（含所属节点下拉框 2 项）和构建通过。
 
+### 第 2 批
+
+- 代码：`node/`（见上表）、`manage/node_invites.rs`（邀请、地址列表、撤销节点）、`manage/nodes.rs`（远端节点的问题和新字段）、`admin/nodes.rs`（接口和 WSS 入口）、`admin/split.rs`（ALPN 分流）、迁移 8、`main.rs` 的 `node` 子命令、`runtime/admin_cli.rs` 的 `node invite`、`scripts/agent-os-node.service`，前端 `views/NodesView.vue` 和 `lib/nodes.ts`。
+- 依赖：`yamux` 0.13、`tokio-util`（compat）、`tokio-rustls`、`rustls-webpki`、`tokio-tungstenite`（客户端），都用 ring，不引入 aws-lc。
+- 管理页 TLS 监听改用自己的 acceptor：用 `LazyConfigAcceptor` 先读 ClientHello，再选管理页或节点的 TLS 配置。节点连接交出后 acceptor 返回错误，axum-server 0.9 对此只关闭连接、不记日志。管理页握手期限仍为 10 秒。
+- Main 和 Node 的控制流都拆成读写两半，读在单独任务里，写慢不阻塞读和心跳计时。
+- 测试环境：Ubuntu 24.04 容器，Rust 1.97.0，PostgreSQL 16（本机，trust 认证），Node 22。
+- 结果：`cargo test --locked` 在 SQLite 和 PostgreSQL 上全部通过，含 `tests/a70_node_connection.rs` 5 项和 `node/` 的单元测试；`cargo fmt --check`、`cargo clippy -D warnings` 通过；前端类型检查、单元测试和构建通过。
+- 没有在真实的两台机器上验证，`systemctl enable --now` 和 `RestartPreventExitStatus=78` 也只在单元文件里写出、没有在 systemd 下运行过。验证步骤见下文。
+
+### 本地验证节点接入
+
+在 Main（管理页启用 TLS）和另一台 Linux 机器上：
+
+1. Main 上：节点页填写 Main 地址（如 `192.168.1.10:7700`，即管理页的监听地址），点“添加节点”，复制邀请。
+2. 节点上：用发行包执行 `sudo ./install.sh`，再执行 `sudo agent-os node join`，粘贴邀请。应看到节点 ID，`systemctl status agent-os-node` 为运行中。
+3. Main 的节点页：节点在线，“地址同步”为已同步，检查项与节点机器的实际情况一致；可用为“不可用”，原因写明这个版本还不能在远端节点上运行实例（或缺少的检查项）。
+4. 在节点页修改 Main 地址：节点上的 `/var/lib/agent-os/node/binding.json` 随之更新，页面显示已同步。
+5. 在节点页撤销节点：节点服务退出，`systemctl status agent-os-node` 显示以 78 退出且没有重启。
+6. 另做一次加入，然后在节点上执行 `sudo agent-os node leave`：节点页显示“已退出”，节点上的绑定和身份被删除。
+7. 可选：在 Main 前加一个转发 WebSocket 的 HTTPS 反向代理，地址填 `wss://<域名>/node/v1/connect`，重复第 2–3 步。
+
 ## 限制
 
-- 第 1 批只有本机节点，远端节点的注册、连接和执行见后续批次。
+- 第 2 批远端节点能加入、连接和上报，但不能运行实例；远端执行见第 3 批。
+- WSS 入口的“文本消息视为违规”和 15 秒认证期限没有专门的测试。

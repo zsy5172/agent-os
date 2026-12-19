@@ -22,7 +22,8 @@ r="$work/root"
 "$pkg/install.sh" --root "$r" >/dev/null
 
 for f in usr/local/bin/agent-os opt/agent-os/bin/agent opt/agent-os/bin/bash \
-    etc/agent-os/agent-os.toml usr/lib/systemd/system/agent-os.service; do
+    etc/agent-os/agent-os.toml usr/lib/systemd/system/agent-os.service \
+    usr/lib/systemd/system/agent-os-node.service; do
     [ -e "$r/$f" ] || fail "缺少 $f"
 done
 [ "$(stat -c %a "$r/etc/agent-os/agent-os.toml")" = 640 ] || fail "配置权限不是 0640"

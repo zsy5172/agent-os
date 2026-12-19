@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use super::{Actor, Control};
 use crate::admin::{ApiError, ApiResult};
+use crate::node::hub::NodeHub;
 use crate::store::{NodeRow, StoreError};
 use crate::supervisor::nodes::{LOCAL, NodeRouter};
 
@@ -24,8 +25,47 @@ impl Control {
         let _ = self.nodes.set(router);
     }
 
+    pub fn set_node_hub(&self, hub: Arc<NodeHub>) {
+        let _ = self.node_hub.set(hub);
+    }
+
+    pub fn node_hub(&self) -> Option<&Arc<NodeHub>> {
+        self.node_hub.get()
+    }
+
+    fn online(&self, node: &str) -> bool {
+        self.node_hub.get().is_some_and(|h| h.is_online(node))
+    }
+
+    /// 远端节点的问题（19 第 2 批），按文档的顺序。
+    fn remote_problem(&self, n: &NodeRow) -> String {
+        match n.status.as_str() {
+            "revoked" => return "node_revoked：节点已撤销".into(),
+            "left" => return "node_left：节点已退出".into(),
+            _ => {}
+        }
+        if !self.online(&n.id) {
+            return format!("node_offline：节点 {} 未连接", n.id);
+        }
+        let missing: Vec<String> = checks_of(n)
+            .iter()
+            .filter(|c| c.get("ok") == Some(&Value::Bool(false)))
+            .filter_map(|c| c.get("name").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        if !missing.is_empty() {
+            return format!("node_offline：节点缺少：{}", missing.join("、"));
+        }
+        "node_offline：这个版本还不能在远端节点上运行实例".into()
+    }
+
     /// 节点当前是否可用，不可用时给出 `node_offline` 开头的原因。
     pub fn node_availability(&self, node: &str) -> Result<(), String> {
+        if node != LOCAL {
+            return match self.store.get_node(node) {
+                Ok(n) => Err(self.remote_problem(&n)),
+                Err(_) => Err(format!("node_offline：节点 {node} 不存在")),
+            };
+        }
         match self.nodes.get() {
             Some(r) => r.availability(node),
             // 模拟驱动只模拟本机节点。
@@ -50,11 +90,33 @@ impl Control {
             .unwrap_or_default()
     }
 
+    pub(crate) fn node_view_pub(
+        &self,
+        n: &NodeRow,
+        instances: &[(String, String, String, bool)],
+    ) -> Value {
+        self.node_view(n, instances)
+    }
+
     fn node_view(&self, n: &NodeRow, instances: &[(String, String, String, bool)]) -> Value {
-        let avail = if n.status == "revoked" {
+        let avail = if n.kind == "remote" {
+            Err(self.remote_problem(n))
+        } else if n.status == "revoked" {
             Err("node_revoked：节点已撤销".to_string())
         } else {
             self.node_availability(&n.id)
+        };
+        let (online, digest, synced) = if n.kind == "local" {
+            (true, None, true)
+        } else {
+            let d = self.node_hub.get().and_then(|h| h.reported_digest(&n.id));
+            let current = self
+                .node_hub
+                .get()
+                .and_then(|h| h.endpoints().ok())
+                .map(|(_, d)| d);
+            let synced = d.is_some() && d == current;
+            (self.online(&n.id), d, synced)
         };
         let (arch, version) = if n.kind == "local" {
             (
@@ -73,6 +135,10 @@ impl Control {
             "name": n.name,
             "kind": n.kind,
             "status": n.status,
+            "online": online,
+            "endpoints_digest": digest,
+            "endpoints_synced": synced,
+            "checks": checks_of(n),
             "available": avail.is_ok(),
             "problem": avail.err(),
             "arch": arch,
@@ -135,11 +201,11 @@ impl Control {
             }
             Err(e) => return Err(e.into()),
         };
-        if n.status == "revoked" {
+        if n.status == "revoked" || n.status == "left" {
             return Err(ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "node_revoked",
-                format!("节点 {id} 已撤销"),
+                format!("节点 {id} 已撤销或已退出"),
             ));
         }
         if let Err(why) = self.node_availability(&id) {
@@ -148,4 +214,12 @@ impl Control {
         let images = self.node_images(&n);
         Ok((id, images))
     }
+}
+
+fn checks_of(n: &NodeRow) -> Vec<Value> {
+    n.report
+        .get("checks")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
 }

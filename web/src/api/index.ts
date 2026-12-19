@@ -5,6 +5,9 @@ import type {
   AuditEntry,
   BackendView,
   CodexAccount,
+  NodeEndpoints,
+  NodeInvite,
+  NodeInviteText,
   NodeSummary,
   CodexLogin,
   ConfigRevision,
@@ -104,6 +107,16 @@ export const api = {
 
   accounts: () => request<{ items: CodexAccount[] }>('/api/codex/accounts'),
   nodes: () => request<{ items: NodeSummary[] }>('/api/nodes'),
+  revokeNode: (id: string) => request<NodeSummary>(`/api/nodes/${enc(id)}/revoke`, { method: 'POST' }),
+  nodeInvites: () => request<{ items: NodeInvite[] }>('/api/node-invites'),
+  createNodeInvite: () => request<NodeInviteText>('/api/node-invites', { method: 'POST' }),
+  claimNodeInvite: (id: string) =>
+    request<NodeInviteText>(`/api/node-invites/${enc(id)}/claim`, { method: 'POST' }),
+  revokeNodeInvite: (id: string) =>
+    request<NodeInvite>(`/api/node-invites/${enc(id)}/revoke`, { method: 'POST' }),
+  nodeEndpoints: () => request<NodeEndpoints>('/api/node-endpoints'),
+  setNodeEndpoints: (endpoints: string[]) =>
+    request<NodeEndpoints>('/api/node-endpoints', { method: 'PUT', body: { endpoints } }),
   createAccount: (body: { id: string; name?: string; method: string; api_key_connection?: string }) =>
     request<CodexAccount>('/api/codex/accounts', { method: 'POST', body }),
   deleteAccount: (id: string) =>

@@ -113,6 +113,7 @@ async function resume(p: { id: number; a: string; b: string }) {
       <div class="side-links">
         <RouterLink to="/archived">已归档</RouterLink>
         <RouterLink to="/accounts">Codex 账号</RouterLink>
+        <RouterLink to="/nodes">节点</RouterLink>
         <RouterLink to="/audit">审计记录</RouterLink>
       </div>
     </nav>

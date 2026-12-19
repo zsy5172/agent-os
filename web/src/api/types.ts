@@ -171,7 +171,12 @@ export interface NodeSummary {
   id: string
   name: string
   kind: 'local' | 'remote'
-  status: 'active' | 'revoked'
+  status: 'active' | 'revoked' | 'left'
+  /** Main 是否有它的当前会话；本机节点恒为真（19）。 */
+  online: boolean
+  endpoints_digest: string | null
+  endpoints_synced: boolean
+  checks: NodeCheck[]
   available: boolean
   problem: string | null
   arch: string | null
@@ -181,6 +186,37 @@ export interface NodeSummary {
   last_seen_at: string | null
   created_at: string
   revoked_at: string | null
+}
+
+export interface NodeCheck {
+  name: string
+  ok: boolean
+  detail: string
+}
+
+/** 节点邀请（19）。列表不含令牌和邀请文本。 */
+export interface NodeInvite {
+  id: string
+  status: 'pending_claim' | 'ready' | 'used' | 'revoked' | 'expired'
+  created_by: string
+  claim_deadline: string | null
+  expires_at: string | null
+  node_id: string | null
+  created_at: string
+  updated_at: string
+}
+
+/** 创建或领取邀请的答复，`invite` 只出现这一次。 */
+export interface NodeInviteText {
+  id: string
+  status: 'ready'
+  expires_at: string
+  invite: string
+}
+
+export interface NodeEndpoints {
+  endpoints: string[]
+  digest: string
 }
 
 export interface ConfigRevision {

@@ -10,6 +10,7 @@ pub mod guest;
 pub mod lifecycle;
 pub mod manage;
 pub mod memory;
+pub mod node;
 pub mod prompt;
 pub mod protocol;
 pub mod render;

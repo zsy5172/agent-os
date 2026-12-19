@@ -26,6 +26,7 @@ status_reviewed: 2026-12-18
 scripts/package.sh              构建并打包一种架构（本机架构）
 scripts/install.sh              随包分发的安装脚本
 scripts/agent-os.service        宿主上的 systemd unit
+scripts/agent-os-node.service   执行节点上的 systemd unit（19，见 nodes.md）
 scripts/check-package.sh        解包、安装、启动、再安装、再启动的冒烟检查
 .github/workflows/release.yml   发布工作流
 ```
@@ -41,6 +42,7 @@ agent-os-<版本>-<架构>/
   tools/bin/bash               静态 Bash
   share/agent-os.example.toml
   share/agent-os.service
+  share/agent-os-node.service
   install.sh
   VERSION                      版本号一行
   LICENSE  README.md
@@ -66,7 +68,7 @@ agent-os-<版本>-<架构>/
 2. **工具目录**。写到 `/opt/agent-os.new`，然后把现有的 `/opt/agent-os` 改名为 `/opt/agent-os.prev`（只保留上一份，供回退），再把新目录改名为 `/opt/agent-os`。实例挂载的是服务启动沙箱时复制的版本目录（[Runtime](runtime.md#工具版本)），不受替换影响，停启或重建后才用新工具（09）。
    早于版本目录的沙箱直接挂载 `/opt/agent-os`，改名后它们用的是 `/opt/agent-os.prev`。所以脚本在改动任何文件之前检查数据目录里的 bundle：有 `config.json` 仍以 `/opt/agent-os` 为来源、且 `/opt/agent-os.prev` 已存在时拒绝安装，提示先停启这些实例。
 3. **配置**。`/etc/agent-os/agent-os.toml` 不存在时从示例复制，属主 root，权限 0640；已存在时不改动。示例另存为 `/etc/agent-os/agent-os.example.toml` 供对照，每次覆盖。
-4. **systemd unit**。写到 `/usr/lib/systemd/system/agent-os.service`。目标根目录是 `/` 且有 `systemctl` 时执行 `systemctl daemon-reload`。脚本不启用、不启动、不重启服务。
+4. **systemd unit**。写到 `/usr/lib/systemd/system/agent-os.service` 和 `agent-os-node.service`（节点用，见 [节点](nodes.md#node-端命令)）。目标根目录是 `/` 且有 `systemctl` 时执行 `systemctl daemon-reload`。脚本不启用、不启动、不重启服务。
 5. **基础系统**（给了 `--rootfs` 时）。没写 `--rootfs-name` 时，先在 `images_dir` 里找内容相同的 `*.tar.zst`（先比大小再逐字节比较）：找到就沿用那个名字，不另存，并提示配置里继续用它（默认名带版本号，内容相同的归档每次升级本来会另存一份，自定）。否则目标文件已存在且内容不同就拒绝，不覆盖已绑定实例可能还在用的归档（09）；内容相同时跳过；安装后提示把名字加入 `base_systems`。写了 `--rootfs-name` 时只按这个名字处理。
 6. 打印版本、安装的路径和下一步要执行的命令。
 

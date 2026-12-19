@@ -12,6 +12,7 @@ export const router = createRouter({
         { path: '', name: 'home', component: () => import('./views/HomeView.vue') },
         { path: 'new', name: 'new', component: () => import('./views/NewInstanceView.vue') },
         { path: 'accounts', name: 'accounts', component: () => import('./views/AccountsView.vue') },
+        { path: 'nodes', name: 'nodes', component: () => import('./views/NodesView.vue') },
         { path: 'audit', name: 'audit', component: () => import('./views/AuditView.vue') },
         { path: 'archived', name: 'archived', component: () => import('./views/ArchivedView.vue') },
         {

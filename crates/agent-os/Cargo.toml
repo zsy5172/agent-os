@@ -47,6 +47,11 @@ tokio-postgres = { version = "0.7.19", default-features = false, features = ["ru
 tokio-postgres-rustls = "0.14.0"
 webpki-roots = "1.0.12"
 bytes = "1"
+yamux = "0.13.10"
+tokio-util = { version = "0.7.20", features = ["compat"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
+rustls-webpki = { version = "0.103.17", default-features = false, features = ["std", "ring"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

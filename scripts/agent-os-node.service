@@ -1,0 +1,18 @@
+[Unit]
+Description=Agent OS execution node
+Documentation=https://github.com/zsy5172/agent-os
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/agent-os --config /etc/agent-os/agent-os.toml node serve
+# 停止或重启节点服务时只结束 agent-os 本身。
+KillMode=process
+Restart=on-failure
+RestartSec=5
+# Main 明确拒绝（节点已撤销、已退出等）时以 78 退出，不再重启。
+RestartPreventExitStatus=78
+
+[Install]
+WantedBy=multi-user.target

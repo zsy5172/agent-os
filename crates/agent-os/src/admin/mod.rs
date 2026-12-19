@@ -24,6 +24,7 @@ mod guard;
 mod instances;
 mod memory_api;
 mod nodes;
+mod split;
 pub(crate) mod timeline;
 pub(crate) mod validate;
 
@@ -148,6 +149,17 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/codex/accounts/{id}/logout", post(codex::logout))
         .route("/nodes", get(nodes::list))
         .route("/nodes/{id}", get(nodes::get))
+        .route("/nodes/{id}/revoke", post(nodes::revoke))
+        .route(
+            "/node-invites",
+            get(nodes::invites).post(nodes::create_invite),
+        )
+        .route("/node-invites/{id}/claim", post(nodes::claim_invite))
+        .route("/node-invites/{id}/revoke", post(nodes::revoke_invite))
+        .route(
+            "/node-endpoints",
+            get(nodes::endpoints).put(nodes::set_endpoints),
+        )
         .route("/instances/{id}/backend", get(codex::backend))
         .route(
             "/instances/{id}/backend/sessions/{sid}/events",
@@ -155,6 +167,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/instances/{id}/backend/interrupt", post(codex::interrupt))
         .fallback(|| async { ApiError::not_found() });
+    // 节点的 WSS 入口不经过 16 的来源检查（19）。
+    let node = Router::new().route("/node/v1/connect", get(nodes::connect));
     Router::new()
         .nest("/api", api)
         .fallback(assets::serve)
@@ -162,6 +176,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             state.clone(),
             guard::guard,
         ))
+        .merge(node)
         .with_state(state)
 }
 
@@ -274,6 +289,7 @@ pub async fn serve(
     tls: Option<axum_server::tls_rustls::RustlsConfig>,
     app: Router,
     handle: axum_server::Handle<SocketAddr>,
+    hub: Option<Arc<crate::node::hub::NodeHub>>,
 ) -> std::io::Result<()> {
     let local = listener.local_addr()?;
     listener.set_nonblocking(true)?;
@@ -284,7 +300,8 @@ pub async fn serve(
     let svc = app.into_make_service_with_connect_info::<SocketAddr>();
     match tls {
         Some(cfg) => {
-            axum_server::from_tcp_rustls(listener, cfg)?
+            axum_server::from_tcp(listener)?
+                .acceptor(split::SplitAcceptor { tls: cfg, hub })
                 .handle(handle)
                 .serve(svc)
                 .await

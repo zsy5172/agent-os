@@ -377,6 +377,26 @@ ALTER TABLE instances ADD COLUMN node_id TEXT NOT NULL DEFAULT 'local' REFERENCE
 ALTER TABLE backend_requests ADD COLUMN conn_tag TEXT;
 ALTER TABLE backend_requests ADD COLUMN interrupt_sent INTEGER NOT NULL DEFAULT 0;
 "#,
+    // 8：节点邀请和 Main 设置（nodes.md 第 2 批）。
+    r#"
+CREATE TABLE node_invites (
+  id TEXT PRIMARY KEY,
+  status TEXT NOT NULL,
+  token_hash TEXT,
+  created_by TEXT NOT NULL,
+  claim_deadline TEXT,
+  expires_at TEXT,
+  public_key TEXT,
+  node_id TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE main_settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+"#,
 ];
 
 pub const POSTGRES: &[&str] = &[
@@ -727,5 +747,25 @@ ALTER TABLE instances ADD COLUMN node_id TEXT COLLATE "C" NOT NULL DEFAULT 'loca
     r#"
 ALTER TABLE backend_requests ADD COLUMN conn_tag TEXT COLLATE "C";
 ALTER TABLE backend_requests ADD COLUMN interrupt_sent BIGINT NOT NULL DEFAULT 0;
+"#,
+    // 8：节点邀请和 Main 设置（nodes.md 第 2 批）。
+    r#"
+CREATE TABLE node_invites (
+  id TEXT COLLATE "C" PRIMARY KEY,
+  status TEXT COLLATE "C" NOT NULL,
+  token_hash TEXT COLLATE "C",
+  created_by TEXT COLLATE "C" NOT NULL,
+  claim_deadline TEXT COLLATE "C",
+  expires_at TEXT COLLATE "C",
+  public_key TEXT COLLATE "C",
+  node_id TEXT COLLATE "C",
+  created_at TEXT COLLATE "C" NOT NULL,
+  updated_at TEXT COLLATE "C" NOT NULL
+);
+CREATE TABLE main_settings (
+  key TEXT COLLATE "C" PRIMARY KEY,
+  value TEXT COLLATE "C" NOT NULL,
+  updated_at TEXT COLLATE "C" NOT NULL
+);
 "#,
 ];

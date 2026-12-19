@@ -27,6 +27,7 @@ install -m 0755 "$root/target/$target/release/agent-os" "$pkg/bin/agent-os"
 "$root/scripts/build-tools.sh" "$pkg/tools" >/dev/null
 install -m 0644 "$root/configs/agent-os.example.toml" "$pkg/share/agent-os.example.toml"
 install -m 0644 "$root/scripts/agent-os.service" "$pkg/share/agent-os.service"
+install -m 0644 "$root/scripts/agent-os-node.service" "$pkg/share/agent-os-node.service"
 install -m 0755 "$root/scripts/install.sh" "$pkg/install.sh"
 install -m 0644 "$root/LICENSE" "$root/README.md" "$pkg/"
 printf '%s\n' "$version" > "$pkg/VERSION"

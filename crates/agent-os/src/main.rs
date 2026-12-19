@@ -60,6 +60,40 @@ enum Cmd {
         #[command(subcommand)]
         cmd: AdminCmd,
     },
+    /// 执行节点（19）：加入 Main、保持连接、退出。只读取配置文件的 [runtime]
+    Node {
+        #[command(subcommand)]
+        cmd: NodeCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum NodeCmd {
+    /// 用邀请加入 Main。默认以不回显的提示读取邀请
+    Join {
+        /// 从标准输入读取第一行作为邀请
+        #[arg(long)]
+        stdin: bool,
+        /// 不启用 agent-os-node.service
+        #[arg(long)]
+        no_service: bool,
+    },
+    /// 连接 Main 并保持会话（由 agent-os-node.service 运行）
+    Serve,
+    /// 退出 Main，删除绑定和身份
+    Leave {
+        /// 停止节点上的受管实例
+        #[arg(long)]
+        stop: bool,
+        /// 不停用 agent-os-node.service
+        #[arg(long)]
+        no_service: bool,
+    },
+    /// 把一个 Main 地址放到已保存列表的最前面
+    SetEndpoint {
+        /// host:port 或 wss://host[:port]/path
+        endpoint: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -109,9 +143,17 @@ fn main() -> ExitCode {
         Cmd::Admin {
             cmd: AdminCmd::TlsFingerprint,
         } => agent_os::service::print_fingerprint(&cli.config),
+        Cmd::Node { cmd } => node(&cli.config, cmd),
     };
     match res {
         Ok(()) => ExitCode::SUCCESS,
+        Err(e)
+            if e.downcast_ref::<agent_os::node::agent::Rejected>()
+                .is_some() =>
+        {
+            eprintln!("错误：{e:#}");
+            ExitCode::from(agent_os::node::agent::EXIT_REJECTED)
+        }
         Err(e) => {
             eprintln!("错误：{e:#}");
             ExitCode::FAILURE
@@ -122,6 +164,57 @@ fn main() -> ExitCode {
 fn serve(config: PathBuf) -> anyhow::Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(agent_os::service::run(&config))
+}
+
+fn node(config: &std::path::Path, cmd: NodeCmd) -> anyhow::Result<()> {
+    use agent_os::node::agent::{self as node, NodeEnv, SERVICE};
+    let env = NodeEnv::new(node::load_runtime(config)?);
+    let rt = tokio::runtime::Runtime::new()?;
+    match cmd {
+        NodeCmd::Join { stdin, no_service } => {
+            let text = if stdin {
+                let mut line = String::new();
+                std::io::stdin().lock().read_line(&mut line)?;
+                line
+            } else {
+                rpassword::prompt_password("邀请：")?
+            };
+            rt.block_on(node::join(&env, &text))?;
+            if no_service {
+                return Ok(());
+            }
+            if node::can_manage_service() {
+                node::systemctl(&["enable", "--now", SERVICE])?;
+                println!("已启用并启动 {SERVICE}。");
+            } else {
+                println!("请启动节点服务：sudo systemctl enable --now {SERVICE}");
+            }
+            Ok(())
+        }
+        NodeCmd::Serve => rt.block_on(node::serve(&env)),
+        NodeCmd::Leave { stop, no_service } => {
+            if stop {
+                println!("这个版本的节点上没有受管实例，--stop 不做任何事。");
+            }
+            if !no_service && node::can_manage_service() {
+                let _ = node::systemctl(&["disable", "--now", SERVICE]);
+            }
+            let notified = rt.block_on(node::leave(&env))?;
+            if notified {
+                println!("已通知 Main 并删除本机的绑定和身份。");
+            } else {
+                println!(
+                    "没能联系上 Main，已删除本机的绑定和身份。请在 Main 的节点页撤销这个节点。"
+                );
+            }
+            Ok(())
+        }
+        NodeCmd::SetEndpoint { endpoint } => {
+            let b = node::set_endpoint(&env, &endpoint)?;
+            println!("已保存，地址列表：{}", b.endpoints.join(", "));
+            Ok(())
+        }
+    }
 }
 
 fn hash_password(stdin: bool) -> anyhow::Result<()> {

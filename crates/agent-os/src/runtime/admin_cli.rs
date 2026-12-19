@@ -38,6 +38,7 @@ pub const ADMIN_HELP: &str = "agent admin：管理其他实例（17）
   models                                  可引用的模型连接和模型名
   nodes                                   执行节点列表
   node info NODE_ID                       节点详情和所属实例
+  node invite                             发起节点邀请，由网页管理员在 24 小时内领取
   create --name N [--connection C] [--model M] [--description T]
          [--node NODE_ID] [--prompt-file PATH] [--start]
                                           新建实例，默认在本机节点
@@ -488,6 +489,7 @@ pub async fn admin(
         ["models"] => models(ctl, &a),
         ["nodes"] => nodes(ctl, &actor, &a),
         ["node", "info", id] => node_info(ctl, &actor, &a, id),
+        ["node", "invite"] => node_invite(ctl, &actor, &a).await,
         ["create"] => create(ctl, &actor, &a, stdin),
         ["config", "get", id] => config_get(ctl, &actor, &a, id),
         ["config", "set", id] => config_set(ctl, &actor, &a, id),
@@ -621,6 +623,19 @@ fn nodes(ctl: &Control, actor: &Actor, a: &Args) -> R {
             .map(node_row)
             .collect();
         table(NODE_HEAD, &rows)
+    }))
+}
+
+async fn node_invite(ctl: &Control, actor: &Actor, a: &Args) -> R {
+    a.only(&[])?;
+    let v = api(ctl.create_node_invite(actor, a.key()).await)?;
+    Ok(out(a.json(), &v, || {
+        format!(
+            "{} {}，请网页管理员在 {} 之前到“节点”页领取\n",
+            s(&v, "id"),
+            s(&v, "status"),
+            s(&v, "claim_deadline")
+        )
     }))
 }
 

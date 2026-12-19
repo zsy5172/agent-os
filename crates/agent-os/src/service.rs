@@ -169,6 +169,7 @@ fn open_runtime_inner(
     if let Some(r) = router {
         ctl.set_nodes(r);
     }
+    ctl.set_node_hub(crate::node::hub::NodeHub::open(store.clone(), data)?);
     api.set_control(&ctl);
     life.listen(events_rx);
     let manager = Manager::new(
@@ -289,8 +290,9 @@ pub async fn run(config_path: &Path) -> Result<()> {
                         handles.push(handle.clone());
                         let app = app.clone();
                         let t = rustls_cfg.clone();
+                        let nh = rt.ctl.node_hub().cloned();
                         tokio::spawn(async move {
-                            if let Err(e) = admin::serve(l, t, app, handle).await {
+                            if let Err(e) = admin::serve(l, t, app, handle, nh).await {
                                 tracing::error!("管理端监听 {addr} 停止：{e}");
                             }
                         });
@@ -318,6 +320,9 @@ pub async fn run(config_path: &Path) -> Result<()> {
         }
     }
     tracing::info!("正在停止服务");
+    if let Some(nh) = rt.ctl.node_hub() {
+        nh.shutdown();
+    }
     if let Some(hub) = &rt.hub {
         hub.shutdown().await;
     }

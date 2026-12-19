@@ -69,6 +69,7 @@ fn mutating(args: &[String]) -> bool {
             | ["admin", "job", "cancel", ..]
             | ["admin", "memory", "write" | "delete" | "tidy", ..]
             | ["admin", "peers", "resume", ..]
+            | ["admin", "node", "invite", ..]
     )
 }
 

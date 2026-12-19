@@ -312,7 +312,8 @@ impl Harness {
         let handle = axum_server::Handle::new();
         let app = admin::router(state.clone());
         let rustls = tls.map(axum_server::tls_rustls::RustlsConfig::from_config);
-        tokio::spawn(admin::serve(listener, rustls, app, handle.clone()));
+        let nh = state.ctl.node_hub().cloned();
+        tokio::spawn(admin::serve(listener, rustls, app, handle.clone(), nh));
         let scheme = if cert_pem.is_some() { "https" } else { "http" };
         let origin = format!("{scheme}://{addr}");
         Self {

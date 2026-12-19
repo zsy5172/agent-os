@@ -1,0 +1,624 @@
+//! Node 端：`join`、`serve`、`leave`、`set-endpoint` 和本机检查（19）。见 docs/implementation/nodes.md 第 2 批。
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+use tokio_util::compat::TokioAsyncReadCompatExt;
+
+use super::endpoint::{self, Endpoint};
+use super::identity::{self, Identity};
+use super::invite::Invite;
+use super::mux::{Mode, Mux, Stream};
+use super::wire::{self, Check, Msg};
+use super::{PROTOCOL, arch};
+use crate::config::RuntimeConfig;
+
+/// 明确被拒、不应重连时的退出码（自定）。
+pub const EXIT_REJECTED: u8 = 78;
+pub const SERVICE: &str = "agent-os-node.service";
+
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+pub const REPORT_EVERY: Duration = Duration::from_secs(60);
+const BACKOFF_MAX: Duration = Duration::from_secs(60);
+
+/// Main 明确拒绝，节点不应重连。
+#[derive(Debug, thiserror::Error)]
+#[error("Main 拒绝了这个节点（{code}）：{message}")]
+pub struct Rejected {
+    pub code: String,
+    pub message: String,
+}
+
+fn rejecting(code: &str) -> bool {
+    matches!(
+        code,
+        "node_unknown"
+            | "node_revoked"
+            | "node_left"
+            | "protocol_unsupported"
+            | "invite_invalid"
+            | "invite_used"
+            | "invite_revoked"
+            | "invite_expired"
+            | "key_registered"
+    )
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Binding {
+    pub main_key: String,
+    pub main_id: String,
+    pub node_id: String,
+    pub endpoints: Vec<String>,
+    pub last_good: Option<String>,
+}
+
+/// 读取配置文件的 `[runtime]`，其他节不使用。文件不存在时用默认值。
+pub fn load_runtime(path: &Path) -> Result<RuntimeConfig> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(RuntimeConfig::default()),
+        Err(e) => return Err(e).with_context(|| format!("无法读取配置文件 {}", path.display())),
+    };
+    let v: toml::Table = toml::from_str(&text).context("配置文件格式错误")?;
+    match v.get("runtime") {
+        None => Ok(RuntimeConfig::default()),
+        Some(r) => r.clone().try_into().context("配置文件的 [runtime] 有误"),
+    }
+}
+
+pub struct NodeEnv {
+    pub rt: RuntimeConfig,
+    pub roots: Arc<rustls::RootCertStore>,
+}
+
+impl NodeEnv {
+    pub fn new(rt: RuntimeConfig) -> Self {
+        Self {
+            rt,
+            roots: Arc::new(endpoint::system_roots()),
+        }
+    }
+
+    pub fn dir(&self) -> PathBuf {
+        self.rt.data_dir.join("node")
+    }
+
+    fn key_path(&self) -> PathBuf {
+        self.dir().join("key.pem")
+    }
+
+    fn binding_path(&self) -> PathBuf {
+        self.dir().join("binding.json")
+    }
+
+    pub fn binding(&self) -> Result<Option<Binding>> {
+        match std::fs::read(self.binding_path()) {
+            Ok(b) => Ok(Some(
+                serde_json::from_slice(&b).context("节点绑定文件格式错误")?,
+            )),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).context("无法读取节点绑定"),
+        }
+    }
+
+    pub fn save_binding(&self, b: &Binding) -> Result<()> {
+        let data = serde_json::to_vec_pretty(b)?;
+        identity::write_private_file(&self.binding_path(), &data)
+    }
+
+    pub fn identity(&self) -> Result<Identity> {
+        Identity::load_or_create(&self.key_path(), "node")
+    }
+}
+
+enum DialError {
+    Rejected(Rejected),
+    Retry(String),
+}
+
+impl From<Rejected> for DialError {
+    fn from(r: Rejected) -> Self {
+        DialError::Rejected(r)
+    }
+}
+
+struct Conn {
+    mux: Mux,
+    inbound: mpsc::Receiver<Stream>,
+    task: tokio::task::JoinHandle<()>,
+    ctl: Stream,
+}
+
+/// 连接一个地址，完成节点 TLS，发出第一条请求并读答复。
+async fn connect(
+    env: &NodeEnv,
+    id: &Identity,
+    main_key: [u8; 32],
+    ep: &str,
+    first: &Msg,
+) -> Result<(Conn, Msg), DialError> {
+    let parsed = Endpoint::parse(ep).map_err(DialError::Retry)?;
+    let io = endpoint::dial(&parsed, &env.roots, CONNECT_TIMEOUT)
+        .await
+        .map_err(|e| DialError::Retry(format!("{ep}：{e}")))?;
+    let cfg = super::tls::client_config(id, main_key)
+        .map_err(|e| DialError::Retry(format!("TLS 配置：{e}")))?;
+    let fut = async {
+        let name = rustls::pki_types::ServerName::try_from("agent-os-main").expect("name");
+        let tls = tokio_rustls::TlsConnector::from(cfg)
+            .connect(name, io)
+            .await
+            .map_err(|e| format!("{ep}：节点 TLS 握手失败：{e}"))?;
+        let (mux, inbound, task) = Mux::spawn(tls.compat(), Mode::Client);
+        let mut ctl = mux.open().await.map_err(|e| format!("{ep}：{e}"))?;
+        wire::write(&mut ctl, first)
+            .await
+            .map_err(|e| format!("{ep}：{e}"))?;
+        let reply = wire::read(&mut ctl)
+            .await
+            .map_err(|e| format!("{ep}：{e}"))?;
+        Ok::<_, String>((
+            Conn {
+                mux,
+                inbound,
+                task,
+                ctl,
+            },
+            reply,
+        ))
+    };
+    match tokio::time::timeout(HANDSHAKE_TIMEOUT, fut).await {
+        Err(_) => Err(DialError::Retry(format!("{ep}：握手超时"))),
+        Ok(Err(e)) => Err(DialError::Retry(e)),
+        Ok(Ok((conn, Msg::Error { code, message }))) => {
+            conn.mux.close().await;
+            if rejecting(&code) {
+                Err(Rejected { code, message }.into())
+            } else {
+                Err(DialError::Retry(format!(
+                    "{ep}：Main 答复 {code}：{message}"
+                )))
+            }
+        }
+        Ok(Ok(v)) => Ok(v),
+    }
+}
+
+fn hostname() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+fn boot_id() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+fn version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+/// `agent-os node join`。
+pub async fn join(env: &NodeEnv, text: &str) -> Result<Binding> {
+    let invite = Invite::decode(text.trim()).map_err(|e| anyhow::anyhow!("邀请无效：{e}"))?;
+    let main_key = identity::decode_key(&invite.main_key).context("邀请里的 Main 公钥无效")?;
+    if let Some(b) = env.binding()? {
+        if b.main_key == invite.main_key {
+            println!("这台机器已经加入这个 Main（节点 {}）。", b.node_id);
+            return Ok(b);
+        }
+        bail!("这台机器已经加入另一个 Main，请先执行 agent-os node leave");
+    }
+    // 身份在第一次连接前写盘，回包丢失后重试取回同一个节点 ID。
+    let id = env.identity()?;
+    let req = Msg::Join {
+        protocol: vec![PROTOCOL],
+        invite_id: invite.invite_id.clone(),
+        token: invite.token.clone(),
+        version: version(),
+        arch: arch().to_string(),
+        hostname: hostname(),
+    };
+    let mut errors = Vec::new();
+    for ep in &invite.endpoints {
+        match connect(env, &id, main_key, ep, &req).await {
+            Ok((conn, Msg::Joined { node_id, main_id })) => {
+                conn.mux.close().await;
+                if main_id != identity::fingerprint(&main_key) {
+                    bail!("Main 答复的标识与邀请不符");
+                }
+                let b = Binding {
+                    main_key: invite.main_key.clone(),
+                    main_id,
+                    node_id,
+                    endpoints: invite.endpoints.clone(),
+                    last_good: Some(ep.clone()),
+                };
+                env.save_binding(&b)?;
+                println!("已加入 Main，节点 ID：{}", b.node_id);
+                return Ok(b);
+            }
+            Ok((conn, other)) => {
+                conn.mux.close().await;
+                errors.push(format!("{ep}：Main 答复了 {}", other.kind()));
+            }
+            Err(DialError::Rejected(r)) => return Err(r.into()),
+            Err(DialError::Retry(e)) => errors.push(e),
+        }
+    }
+    bail!("邀请里的地址都连不上：\n  {}", errors.join("\n  "))
+}
+
+/// 先试上次成功且仍在列表里的地址，再按顺序试其余。
+pub fn dial_order(b: &Binding) -> Vec<String> {
+    let mut v = Vec::with_capacity(b.endpoints.len());
+    if let Some(l) = &b.last_good
+        && b.endpoints.contains(l)
+    {
+        v.push(l.clone());
+    }
+    for e in &b.endpoints {
+        if !v.contains(e) {
+            v.push(e.clone());
+        }
+    }
+    v
+}
+
+fn jitter(d: Duration) -> Duration {
+    let f = 0.75 + rand::random::<f64>() * 0.5;
+    d.mul_f64(f)
+}
+
+/// `agent-os node serve`。只在被明确拒绝或出错时返回。
+pub async fn serve(env: &NodeEnv) -> Result<()> {
+    let id = env.identity()?;
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        let Some(b) = env.binding()? else {
+            bail!("这台机器还没有加入 Main，请先执行 agent-os node join");
+        };
+        let main_key = identity::decode_key(&b.main_key).context("绑定里的 Main 公钥无效")?;
+        let hello = Msg::Hello {
+            protocol: vec![PROTOCOL],
+            node_id: b.node_id.clone(),
+            version: version(),
+            arch: arch().to_string(),
+            boot_id: boot_id(),
+            endpoints_digest: endpoint::digest(&b.endpoints),
+        };
+        let mut connected = false;
+        for ep in dial_order(&b) {
+            match connect(env, &id, main_key, &ep, &hello).await {
+                Ok((conn, Msg::Welcome { endpoints, .. })) => {
+                    let mut nb = env.binding()?.unwrap_or(b.clone());
+                    if !endpoints.is_empty() && endpoint::validate(&endpoints).is_ok() {
+                        nb.endpoints = endpoints;
+                    }
+                    nb.last_good = Some(ep.clone());
+                    env.save_binding(&nb)?;
+                    tracing::info!("已连接 Main：{ep}");
+                    connected = true;
+                    backoff = Duration::from_secs(1);
+                    match session(env, conn).await {
+                        Ok(()) => tracing::warn!("与 Main 的连接中断，重新连接"),
+                        Err(r) => return Err(r.into()),
+                    }
+                    break;
+                }
+                Ok((conn, other)) => {
+                    conn.mux.close().await;
+                    tracing::warn!("{ep}：Main 答复了 {}", other.kind());
+                }
+                Err(DialError::Rejected(r)) => return Err(r.into()),
+                Err(DialError::Retry(e)) => tracing::warn!("{e}"),
+            }
+        }
+        if !connected {
+            let d = jitter(backoff);
+            tracing::info!("所有地址都连不上，{:.1} 秒后重试", d.as_secs_f64());
+            tokio::time::sleep(d).await;
+            backoff = (backoff * 2).min(BACKOFF_MAX);
+        }
+    }
+}
+
+/// 保持一次会话。连接中断返回 `Ok`，被撤销或已退出返回 `Rejected`。
+async fn session(env: &NodeEnv, conn: Conn) -> Result<(), Rejected> {
+    let Conn {
+        mux,
+        mut inbound,
+        mut task,
+        ctl,
+    } = conn;
+    let (mut rd, mut wr) = tokio::io::split(ctl);
+    let (in_tx, mut in_rx) = mpsc::channel::<Result<Msg, wire::WireError>>(16);
+    let reader = tokio::spawn(async move {
+        loop {
+            let r = wire::read(&mut rd).await;
+            let end = r.is_err();
+            if in_tx.send(r).await.is_err() || end {
+                break;
+            }
+        }
+    });
+    let digest = |env: &NodeEnv| {
+        env.binding()
+            .ok()
+            .flatten()
+            .map(|b| endpoint::digest(&b.endpoints))
+    };
+    let mut beat = tokio::time::interval(super::hub::HEARTBEAT);
+    let mut report = tokio::time::interval(REPORT_EVERY);
+    let mut last = tokio::time::Instant::now();
+    let result = loop {
+        tokio::select! {
+            _ = report.tick() => {
+                let m = build_report(&env.rt).await;
+                if wire::write(&mut wr, &m).await.is_err() {
+                    break Ok(());
+                }
+            }
+            _ = beat.tick() => {
+                if last.elapsed() >= super::hub::DEAD_AFTER {
+                    tracing::warn!("Main {} 秒没有消息", super::hub::DEAD_AFTER.as_secs());
+                    break Ok(());
+                }
+                let m = Msg::Heartbeat { endpoints_digest: digest(env) };
+                let w = tokio::time::timeout(super::hub::HEARTBEAT, wire::write(&mut wr, &m)).await;
+                if !matches!(w, Ok(Ok(()))) {
+                    break Ok(());
+                }
+            }
+            r = in_rx.recv() => match r {
+                Some(Ok(m)) => {
+                    last = tokio::time::Instant::now();
+                    match m {
+                        Msg::Heartbeat { .. } => {}
+                        Msg::Endpoints { endpoints, .. } => {
+                            if let Err(e) = save_endpoints(env, endpoints) {
+                                tracing::warn!("保存 Main 地址失败：{e:#}");
+                            }
+                            let m = Msg::Heartbeat { endpoints_digest: digest(env) };
+                            if wire::write(&mut wr, &m).await.is_err() {
+                                break Ok(());
+                            }
+                        }
+                        Msg::Closing { code } => {
+                            tracing::warn!("Main 关闭了会话（{code}）");
+                            if code == "revoked" || code == "left" {
+                                break Err(Rejected {
+                                    message: if code == "revoked" { "节点已撤销".into() } else { "节点已退出".into() },
+                                    code: format!("node_{code}"),
+                                });
+                            }
+                            break Ok(());
+                        }
+                        Msg::Error { code, message } => {
+                            tracing::warn!("Main 报错 {code}：{message}");
+                            break Ok(());
+                        }
+                        other => {
+                            tracing::warn!("Main 发来不应出现的消息 {}", other.kind());
+                            break Ok(());
+                        }
+                    }
+                }
+                _ => break Ok(()),
+            },
+            s = inbound.recv() => drop(s),
+            _ = &mut task => break Ok(()),
+        }
+    };
+    reader.abort();
+    mux.close().await;
+    result
+}
+
+fn save_endpoints(env: &NodeEnv, list: Vec<String>) -> Result<()> {
+    if list.is_empty() {
+        return Ok(());
+    }
+    endpoint::validate(&list).map_err(|e| anyhow::anyhow!(e))?;
+    let Some(mut b) = env.binding()? else {
+        return Ok(());
+    };
+    b.endpoints = list;
+    env.save_binding(&b)
+}
+
+/// 本机检查（19）。
+pub async fn checks(rt: &RuntimeConfig) -> (Vec<Check>, Vec<String>) {
+    let mut out = Vec::new();
+    let runsc = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::process::Command::new(&rt.runsc)
+            .arg("--version")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
+    out.push(match runsc {
+        Ok(Ok(o)) if o.status.success() => Check {
+            name: "runsc".into(),
+            ok: true,
+            detail: String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_string(),
+        },
+        Ok(Ok(o)) => fail("runsc", format!("runsc --version 以 {} 结束", o.status)),
+        Ok(Err(e)) => fail("runsc", format!("{}：{e}", rt.runsc.display())),
+        Err(_) => fail("runsc", "runsc --version 超时".into()),
+    });
+    let missing: Vec<String> = ["bin/agent", "bin/bash"]
+        .iter()
+        .filter(|p| !executable(&rt.tools_dir.join(p)))
+        .map(|p| p.to_string())
+        .collect();
+    out.push(if missing.is_empty() {
+        ok("tools", rt.tools_dir.display().to_string())
+    } else {
+        fail(
+            "tools",
+            format!("{} 缺少 {}", rt.tools_dir.display(), missing.join("、")),
+        )
+    });
+    let cni = &rt.network.cni_bin_dir;
+    let missing: Vec<&str> = ["bridge", "host-local"]
+        .into_iter()
+        .filter(|p| !executable(&cni.join(p)))
+        .collect();
+    out.push(if missing.is_empty() {
+        ok("cni", cni.display().to_string())
+    } else {
+        fail(
+            "cni",
+            format!("{} 缺少 {}", cni.display(), missing.join("、")),
+        )
+    });
+    let probe = rt.data_dir.join("node").join(".write-test");
+    let w = std::fs::DirBuilder::new()
+        .recursive(true)
+        .create(rt.data_dir.join("node"))
+        .and_then(|_| std::fs::write(&probe, b"ok"))
+        .and_then(|_| std::fs::remove_file(&probe));
+    out.push(match w {
+        Ok(()) => ok("data_dir", rt.data_dir.display().to_string()),
+        Err(e) => fail("data_dir", format!("{}：{e}", rt.data_dir.display())),
+    });
+    let mut bases = Vec::new();
+    for name in &rt.base_systems {
+        match crate::supervisor::rootfs::archive_path(&rt.images_dir, name) {
+            Ok(_) => {
+                bases.push(name.clone());
+                out.push(ok(&format!("base_system:{name}"), String::new()));
+            }
+            Err(e) => out.push(fail(&format!("base_system:{name}"), format!("{e:#}"))),
+        }
+    }
+    (out, bases)
+}
+
+fn ok(name: &str, detail: String) -> Check {
+    Check {
+        name: name.into(),
+        ok: true,
+        detail,
+    }
+}
+
+fn fail(name: &str, detail: String) -> Check {
+    Check {
+        name: name.into(),
+        ok: false,
+        detail,
+    }
+}
+
+fn executable(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+async fn build_report(rt: &RuntimeConfig) -> Msg {
+    let (checks, base_systems) = checks(rt).await;
+    Msg::Report {
+        version: version(),
+        arch: arch().to_string(),
+        boot_id: boot_id(),
+        base_systems,
+        checks,
+        instances: Vec::new(),
+    }
+}
+
+/// `agent-os node leave`：尽力通知 Main，再删除绑定和身份。
+pub async fn leave(env: &NodeEnv) -> Result<bool> {
+    let Some(b) = env.binding()? else {
+        bail!("这台机器没有加入 Main");
+    };
+    let id = env.identity()?;
+    let main_key = identity::decode_key(&b.main_key).context("绑定里的 Main 公钥无效")?;
+    let hello = Msg::Hello {
+        protocol: vec![PROTOCOL],
+        node_id: b.node_id.clone(),
+        version: version(),
+        arch: arch().to_string(),
+        boot_id: boot_id(),
+        endpoints_digest: endpoint::digest(&b.endpoints),
+    };
+    let notified = tokio::time::timeout(Duration::from_secs(5), async {
+        for ep in dial_order(&b) {
+            let Ok((conn, Msg::Welcome { .. })) = connect(env, &id, main_key, &ep, &hello).await
+            else {
+                continue;
+            };
+            let Conn { mux, mut ctl, .. } = conn;
+            let mut ok = false;
+            if wire::write(&mut ctl, &Msg::Leave {}).await.is_ok() {
+                loop {
+                    match wire::read(&mut ctl).await {
+                        Ok(Msg::Left {}) => {
+                            ok = true;
+                            break;
+                        }
+                        Ok(_) => continue,
+                        Err(_) => break,
+                    }
+                }
+            }
+            mux.close().await;
+            if ok {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    let _ = std::fs::remove_file(env.binding_path());
+    let _ = std::fs::remove_file(env.key_path());
+    Ok(notified)
+}
+
+/// `agent-os node set-endpoint`：把地址放到列表最前面。
+pub fn set_endpoint(env: &NodeEnv, ep: &str) -> Result<Binding> {
+    Endpoint::parse(ep).map_err(|e| anyhow::anyhow!(e))?;
+    let Some(mut b) = env.binding()? else {
+        bail!("这台机器还没有加入 Main");
+    };
+    b.endpoints.retain(|e| e != ep);
+    b.endpoints.insert(0, ep.to_string());
+    b.endpoints.truncate(endpoint::MAX_ENDPOINTS);
+    env.save_binding(&b)?;
+    Ok(b)
+}
+
+/// 以 root 运行且有 `systemctl` 时管理节点服务。
+pub fn can_manage_service() -> bool {
+    rustix::process::geteuid().is_root()
+        && std::env::var_os("PATH")
+            .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("systemctl").is_file()))
+}
+
+pub fn systemctl(args: &[&str]) -> Result<()> {
+    let st = std::process::Command::new("systemctl")
+        .args(args)
+        .status()
+        .context("无法运行 systemctl")?;
+    if !st.success() {
+        bail!("systemctl {} 失败：{st}", args.join(" "));
+    }
+    Ok(())
+}

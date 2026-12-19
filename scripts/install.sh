@@ -102,6 +102,7 @@ fi
 # 4. systemd unit。
 install -d -m 0755 "$unit_dir"
 install -m 0644 "$src/share/agent-os.service" "$unit_dir/agent-os.service"
+install -m 0644 "$src/share/agent-os-node.service" "$unit_dir/agent-os-node.service"
 if [ "$root" = "" ] && command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload || true
 fi
