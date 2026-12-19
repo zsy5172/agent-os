@@ -1,9 +1,15 @@
 //! 把以 SQLite 写法为准的语句改写成 PostgreSQL 能执行的形式。只做两件事：
 //! `?N` → `$N`；`json_extract(列,'$.键')` → `(列::jsonb->>'键')`。字符串字面量
-//! 和带引号的标识符原样保留。其余写法要求两种后端通用，见
-//! `docs/implementation/storage.md` 的“SQL 写法”。
+//! 和带引号的标识符原样保留，注释（`--` 到行尾、`/* … */`）原样保留且不在其中改写。
+//! 其余写法要求两种后端通用，见 `docs/implementation/storage.md` 的“SQL 写法”。
+//! 不支持的写法返回错误，不 panic：panic 会发生在持有存储连接锁的时候。
 
-pub fn to_postgres(sql: &str) -> String {
+/// 改写失败的原因（语句本身写法不受支持）。
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct Unsupported(pub String);
+
+pub fn to_postgres(sql: &str) -> Result<String, Unsupported> {
     let b = sql.as_bytes();
     let mut out = String::with_capacity(sql.len() + 16);
     let mut i = 0;
@@ -15,12 +21,24 @@ pub fn to_postgres(sql: &str) -> String {
                 out.push_str(&sql[i..end]);
                 i = end;
             }
+            b'-' if b.get(i + 1) == Some(&b'-') => {
+                let end = sql[i..].find('\n').map_or(b.len(), |n| i + n);
+                out.push_str(&sql[i..end]);
+                i = end;
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                let end = sql[i + 2..].find("*/").map_or(b.len(), |n| i + 2 + n + 2);
+                out.push_str(&sql[i..end]);
+                i = end;
+            }
             b'?' => {
                 let mut j = i + 1;
                 while j < b.len() && b[j].is_ascii_digit() {
                     j += 1;
                 }
-                assert!(j > i + 1, "匿名参数 ? 不受支持，请写 ?N: {sql}");
+                if j == i + 1 {
+                    return Err(Unsupported(format!("匿名参数 ? 不受支持，请写 ?N: {sql}")));
+                }
                 out.push('$');
                 out.push_str(&sql[i + 1..j]);
                 i = j;
@@ -31,17 +49,23 @@ pub fn to_postgres(sql: &str) -> String {
                         out.push_str(&format!("({col}::jsonb->>'{key}')"));
                         i = end;
                     }
-                    None => panic!("json_extract 只支持 json_extract(列,'$.键'): {sql}"),
+                    None => {
+                        return Err(Unsupported(format!(
+                            "json_extract 只支持 json_extract(列,'$.键'): {sql}"
+                        )));
+                    }
                 }
             }
             _ => {
-                let ch = sql[i..].chars().next().expect("char");
+                let Some(ch) = sql[i..].chars().next() else {
+                    break;
+                };
                 out.push(ch);
                 i += ch.len_utf8();
             }
         }
     }
-    out
+    Ok(out)
 }
 
 fn quoted_end(b: &[u8], start: usize) -> usize {
@@ -101,7 +125,7 @@ mod tests {
     #[test]
     fn placeholders() {
         assert_eq!(
-            to_postgres("SELECT a FROM t WHERE x=?1 AND y=?12 OR z=?1"),
+            to_postgres("SELECT a FROM t WHERE x=?1 AND y=?12 OR z=?1").unwrap(),
             "SELECT a FROM t WHERE x=$1 AND y=$12 OR z=$1"
         );
     }
@@ -109,7 +133,7 @@ mod tests {
     #[test]
     fn literals_untouched() {
         assert_eq!(
-            to_postgres("SELECT '?1', \"a?2\" FROM t WHERE b='it''s ?3' AND c=?4"),
+            to_postgres("SELECT '?1', \"a?2\" FROM t WHERE b='it''s ?3' AND c=?4").unwrap(),
             "SELECT '?1', \"a?2\" FROM t WHERE b='it''s ?3' AND c=$4"
         );
     }
@@ -119,7 +143,8 @@ mod tests {
         assert_eq!(
             to_postgres(
                 "WHERE json_extract(payload,'$.kind')='booted' AND json_extract(t.payload, '$.script_id')=s.id"
-            ),
+            )
+            .unwrap(),
             "WHERE (payload::jsonb->>'kind')='booted' AND (t.payload::jsonb->>'script_id')=s.id"
         );
     }
@@ -127,14 +152,22 @@ mod tests {
     #[test]
     fn non_ascii_kept() {
         assert_eq!(
-            to_postgres("UPDATE o SET error='服务重启' WHERE id=?1"),
+            to_postgres("UPDATE o SET error='服务重启' WHERE id=?1").unwrap(),
             "UPDATE o SET error='服务重启' WHERE id=$1"
         );
     }
 
     #[test]
-    #[should_panic]
-    fn anonymous_placeholder_rejected() {
-        to_postgres("SELECT ? FROM t");
+    fn unsupported_forms_are_errors() {
+        assert!(to_postgres("SELECT ? FROM t").is_err());
+        assert!(to_postgres("SELECT json_extract(a, b) FROM t").is_err());
+    }
+
+    #[test]
+    fn comments_untouched() {
+        assert_eq!(
+            to_postgres("SELECT a -- 是 ?1 吗\nFROM t /* ? json_extract(x) */ WHERE b=?2").unwrap(),
+            "SELECT a -- 是 ?1 吗\nFROM t /* ? json_extract(x) */ WHERE b=$2"
+        );
     }
 }

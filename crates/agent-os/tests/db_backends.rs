@@ -164,6 +164,32 @@ fn one_service_per_schema() {
     panic!("lock not released");
 }
 
+/// 服务打开存储后，咨询锁由业务连接持有：锁和读写在同一个会话里。
+#[test]
+fn business_connection_takes_over_the_lock() {
+    let schema = common::fresh_schema();
+    let Some(t) = pg_target(&schema) else {
+        return;
+    };
+    let guard = db::lock(&t).unwrap();
+    let conn = db::open(&t).unwrap();
+    // 锁连接已释放，但业务连接持有锁：第二个服务仍然取不到。
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(db::lock(&t).is_err());
+    conn.execute("CREATE TABLE IF NOT EXISTS t_lock (x BIGINT)", ())
+        .unwrap();
+    drop(guard);
+    assert!(db::lock(&t).is_err(), "业务连接还在，锁不能释放");
+    drop(conn);
+    for _ in 0..50 {
+        if db::lock(&t).is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("lock not released after the business connection closed");
+}
+
 #[test]
 fn tls_verifies_server_certificate() {
     // 只在服务器使用自签名 CA 时有意义：不给 ca_file 就只信任公共根证书，连接必须失败。

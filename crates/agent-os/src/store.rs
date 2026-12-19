@@ -404,18 +404,34 @@ impl Store {
     }
 
     pub fn list_instances(&self, include_archived: bool) -> Result<Vec<Instance>> {
+        // 两次查询：实例一次、路由一次，不按实例逐个查（扫描每 2 秒一次）。
         let conn = self.conn();
-        let ids: Vec<String> = conn
-            .prepare("SELECT id FROM instances WHERE archived = 0 OR ?1 ORDER BY created_at, id")?
-            .query_map([include_archived], |r| r.get(0))?
+        let rows: Vec<InstanceRow> = conn
+            .prepare(&format!(
+                "SELECT {INSTANCE_COLS} FROM instances WHERE archived = 0 OR ?1
+                 ORDER BY created_at, id"
+            ))?
+            .query_map([include_archived], row_to_instance)?
             .collect::<db::Result<_>>()?;
-        let mut out = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Some(i) = load_instance(&conn, &id)? {
-                out.push(i);
-            }
+        let mut routes: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        let pairs: Vec<(String, String)> = conn
+            .prepare(
+                "SELECT r.instance_id, r.route FROM instance_routes r
+                 JOIN instances i ON i.id = r.instance_id
+                 WHERE i.archived = 0 OR ?1 ORDER BY r.instance_id, r.route",
+            )?
+            .query_map([include_archived], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<db::Result<_>>()?;
+        for (id, route) in pairs {
+            routes.entry(id).or_default().push(route);
         }
-        Ok(out)
+        rows.into_iter()
+            .map(|row| {
+                let r = routes.remove(&row.0.id).unwrap_or_default();
+                finish_instance(row, r)
+            })
+            .collect()
     }
 
     /// 按读取时的 `config_rev` 修改配置。修订号不一致时返回冲突，不覆盖。
@@ -1828,67 +1844,76 @@ pub(crate) fn insert_routes(tx: &Conn, id: &str, routes: &[String]) -> Result<()
     Ok(())
 }
 
-fn load_instance(conn: &Conn, id: &str) -> Result<Option<Instance>> {
-    let row = conn
-        .query_row(
-            "SELECT id, name, enabled, archived, state, epoch, decision, runsc_id, workspace_id,
-               config_rev, prompt, backend, model_connection, model, auto_memory,
-               runtime_applied, runtime_pending, last_error, created_at, updated_at, started_at,
-               last_activity_at, archived_at, can_manage, description, codex_account,
-               codex_prompt, main_session, node_id, address
-             FROM instances WHERE id=?1",
-            [id],
-            |r| {
-                Ok((
-                    Instance {
-                        id: r.get(0)?,
-                        name: r.get(1)?,
-                        enabled: r.get(2)?,
-                        archived: r.get(3)?,
-                        state: r.get(4)?,
-                        epoch: r.get(5)?,
-                        decision: r.get(6)?,
-                        runsc_id: r.get(7)?,
-                        workspace_id: r.get(8)?,
-                        config_rev: r.get(9)?,
-                        prompt: r.get(10)?,
-                        backend: r.get(11)?,
-                        model_connection: r.get(12)?,
-                        model: r.get(13)?,
-                        auto_memory: r.get(14)?,
-                        routes: Vec::new(),
-                        runtime_applied: placeholder_runtime(),
-                        runtime_pending: placeholder_runtime(),
-                        last_error: r.get(17)?,
-                        created_at: r.get(18)?,
-                        updated_at: r.get(19)?,
-                        started_at: r.get(20)?,
-                        last_activity_at: r.get(21)?,
-                        archived_at: r.get(22)?,
-                        can_manage: r.get(23)?,
-                        description: r.get(24)?,
-                        codex_account: r.get(25)?,
-                        codex_prompt: r.get(26)?,
-                        main_session: r.get(27)?,
-                        node_id: r.get(28)?,
-                        address: r.get(29)?,
-                    },
-                    r.get::<String>(15)?,
-                    r.get::<String>(16)?,
-                ))
-            },
-        )
-        .optional()?;
-    let Some((mut inst, applied, pending)) = row else {
-        return Ok(None);
-    };
+const INSTANCE_COLS: &str = "id, name, enabled, archived, state, epoch, decision, runsc_id, workspace_id, config_rev, prompt, backend, model_connection, model, auto_memory, runtime_applied, runtime_pending, last_error, created_at, updated_at, started_at, last_activity_at, archived_at, can_manage, description, codex_account, codex_prompt, main_session, node_id, address";
+
+type InstanceRow = (Instance, String, String);
+
+fn row_to_instance(r: &db::Row) -> db::Result<InstanceRow> {
+    Ok((
+        Instance {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            enabled: r.get(2)?,
+            archived: r.get(3)?,
+            state: r.get(4)?,
+            epoch: r.get(5)?,
+            decision: r.get(6)?,
+            runsc_id: r.get(7)?,
+            workspace_id: r.get(8)?,
+            config_rev: r.get(9)?,
+            prompt: r.get(10)?,
+            backend: r.get(11)?,
+            model_connection: r.get(12)?,
+            model: r.get(13)?,
+            auto_memory: r.get(14)?,
+            routes: Vec::new(),
+            runtime_applied: placeholder_runtime(),
+            runtime_pending: placeholder_runtime(),
+            last_error: r.get(17)?,
+            created_at: r.get(18)?,
+            updated_at: r.get(19)?,
+            started_at: r.get(20)?,
+            last_activity_at: r.get(21)?,
+            archived_at: r.get(22)?,
+            can_manage: r.get(23)?,
+            description: r.get(24)?,
+            codex_account: r.get(25)?,
+            codex_prompt: r.get(26)?,
+            main_session: r.get(27)?,
+            node_id: r.get(28)?,
+            address: r.get(29)?,
+        },
+        r.get::<String>(15)?,
+        r.get::<String>(16)?,
+    ))
+}
+
+fn finish_instance(
+    (mut inst, applied, pending): InstanceRow,
+    routes: Vec<String>,
+) -> Result<Instance> {
     inst.runtime_applied = serde_json::from_str(&applied)?;
     inst.runtime_pending = serde_json::from_str(&pending)?;
-    inst.routes = conn
+    inst.routes = routes;
+    Ok(inst)
+}
+
+fn load_instance(conn: &Conn, id: &str) -> Result<Option<Instance>> {
+    let Some(row) = conn
+        .query_row(
+            &format!("SELECT {INSTANCE_COLS} FROM instances WHERE id=?1"),
+            [id],
+            row_to_instance,
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let routes = conn
         .prepare("SELECT route FROM instance_routes WHERE instance_id=?1 ORDER BY route")?
         .query_map([id], |r| r.get(0))?
         .collect::<db::Result<_>>()?;
-    Ok(Some(inst))
+    Ok(Some(finish_instance(row, routes)?))
 }
 
 fn placeholder_runtime() -> RuntimeSettings {

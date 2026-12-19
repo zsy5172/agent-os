@@ -110,6 +110,16 @@ impl PgSettings {
         connect_timeout: Duration,
     ) -> anyhow::Result<Self> {
         Self::check_url(url)?;
+        // 配置解析时已校验过；这里再查一次，schema 名会拼进 `CREATE SCHEMA` 和
+        // `search_path`，不能依赖每个调用方都先走过配置解析。
+        if schema.is_empty()
+            || schema.len() > 63
+            || !schema
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+        {
+            bail!("PostgreSQL schema 名只能由小写字母、数字和下划线组成，最长 63 个字符：{schema}");
+        }
         let (rest, ssl) = split_url(url)?;
         let mut config: tokio_postgres::Config = rest
             .parse()
@@ -121,6 +131,8 @@ impl PgSettings {
         config.application_name("agent-os");
         config.connect_timeout(connect_timeout);
         config.keepalives(true);
+        // 断线要尽快发现：持有咨询锁的就是这条连接（见“多进程保护”）。
+        config.keepalives_idle(Duration::from_secs(30));
         let unix_only = !config.get_hosts().is_empty()
             && config
                 .get_hosts()
@@ -279,6 +291,8 @@ pub struct PgConn {
     in_tx: Cell<bool>,
     /// 事务内有语句失败。PostgreSQL 此时整个事务已作废，提交改为回滚并报错。
     tx_failed: Cell<bool>,
+    /// 这条连接持有本 schema 的咨询锁：重连后先重新加锁再执行语句。
+    locked: Cell<bool>,
 }
 
 impl PgConn {
@@ -289,7 +303,28 @@ impl PgConn {
             stmts: RefCell::new(HashMap::new()),
             in_tx: Cell::new(false),
             tx_failed: Cell::new(false),
+            locked: Cell::new(false),
         };
+        // 服务进程（先取得了 `DbLock`）里，咨询锁从锁连接移到这条业务连接上，读写和
+        // 锁在同一个会话里：锁丢了，这条连接也就断了，不会在锁被别人取得后继续写。
+        if let Some(release) = take_handover(s) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            if release.send(tx).is_ok() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+            let got = {
+                let guard = conn.client.borrow();
+                block_on(try_lock(guard.as_ref().expect("connected"), s))?
+            };
+            if !got {
+                bail!(
+                    "PostgreSQL {} 的 schema {} 已被另一个 agent-os 使用",
+                    s.describe,
+                    s.schema
+                );
+            }
+            conn.locked.set(true);
+        }
         let exists = !conn
             .query(
                 "SELECT 1 FROM pg_namespace WHERE nspname = ?1",
@@ -312,6 +347,22 @@ impl PgConn {
             self.stmts.borrow_mut().clear();
             *self.client.borrow_mut() = None;
             let c = connect(&self.settings)?;
+            if self.locked.get() {
+                match block_on(try_lock(&c, &self.settings)) {
+                    Ok(true) => {}
+                    // 断线期间锁被另一个服务取得：本服务不能再写，立即退出。新连接上还
+                    // 没有执行过任何语句。
+                    Ok(false) => {
+                        tracing::error!(
+                            "PostgreSQL {} 的 schema {} 已被另一个 agent-os 使用，本服务退出",
+                            self.settings.describe,
+                            self.settings.schema
+                        );
+                        std::process::exit(1);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
             tracing::info!("已重新连接 PostgreSQL {}", self.settings.describe);
             *self.client.borrow_mut() = Some(c);
         }
@@ -324,7 +375,8 @@ impl PgConn {
         if let Some(s) = self.stmts.borrow().get(sql) {
             return Ok(s.clone());
         }
-        let st = block_on(client.prepare(&translate::to_postgres(sql)))?;
+        let text = translate::to_postgres(sql).map_err(|e| DbError::Other(e.to_string()))?;
+        let st = block_on(client.prepare(&text))?;
         let mut m = self.stmts.borrow_mut();
         if m.len() >= STMT_CACHE {
             m.clear();
@@ -545,10 +597,14 @@ impl<'a> FromSql<'a> for Value {
 /// 持有数据库锁。丢弃时释放。
 pub struct DbLock {
     stop: Option<tokio::sync::oneshot::Sender<()>>,
+    key: String,
 }
 
 impl Drop for DbLock {
     fn drop(&mut self) {
+        if let Some(m) = HANDOVER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            m.remove(&self.key);
+        }
         if let Some(s) = self.stop.take() {
             let _ = s.send(());
         }
@@ -560,21 +616,42 @@ enum LockError {
     Db(String),
 }
 
+/// 在这条连接上尝试取得本 schema 的咨询锁。
+async fn try_lock(client: &Client, s: &PgSettings) -> Result<bool> {
+    let row = client
+        .query_one(
+            "SELECT pg_try_advisory_lock($1::int4, hashtext($2::text))",
+            &[&LOCK_CLASS, &s.schema],
+        )
+        .await?;
+    Ok(row.try_get(0)?)
+}
+
+type Release = tokio::sync::mpsc::UnboundedSender<std::sync::mpsc::Sender<()>>;
+
+/// 已取得 `DbLock`、等业务连接接手的 schema（键为地址加 schema 名）。
+static HANDOVER: std::sync::Mutex<Option<HashMap<String, Release>>> = std::sync::Mutex::new(None);
+
+fn handover_key(s: &PgSettings) -> String {
+    format!("{}/{}", s.describe, s.schema)
+}
+
+fn take_handover(s: &PgSettings) -> Option<Release> {
+    HANDOVER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()?
+        .remove(&handover_key(s))
+}
+
 async fn take_lock(
     s: &PgSettings,
 ) -> std::result::Result<(Client, tokio::task::JoinHandle<()>), LockError> {
     let (client, task) = connect_here(s)
         .await
         .map_err(|e| LockError::Db(format!("无法连接 PostgreSQL {}: {}", s.describe, chain(&e))))?;
-    let row = client
-        .query_one(
-            "SELECT pg_try_advisory_lock($1::int4, hashtext($2::text))",
-            &[&LOCK_CLASS, &s.schema],
-        )
+    let ok = try_lock(&client, s)
         .await
-        .map_err(|e| LockError::Db(format!("无法取得数据库锁: {e}")))?;
-    let ok: bool = row
-        .try_get(0)
         .map_err(|e| LockError::Db(format!("无法取得数据库锁: {e}")))?;
     if !ok {
         return Err(LockError::Held);
@@ -582,9 +659,10 @@ async fn take_lock(
     Ok((client, task))
 }
 
-/// 使用 PostgreSQL 时，用一条单独的连接持有咨询锁，同一数据库的同一 schema
-/// 只允许一个服务写入。锁连接断开后重连并重新加锁；锁已被别的进程取得时退出服务。
-/// SQLite 由数据目录锁负责，返回 `None`。
+/// 使用 PostgreSQL 时，先用一条单独的连接取得咨询锁，同一数据库的同一 schema 只允许
+/// 一个服务写入。本进程随后打开的业务连接（[`PgConn::open`]）接手这把锁：锁连接释放，
+/// 业务连接立即重新加锁，之后锁和读写在同一个会话里。接手之前锁连接断开就重连并重新
+/// 加锁；锁已被别的进程取得时退出服务。SQLite 由数据目录锁负责，返回 `None`。
 pub fn lock(target: &Target) -> anyhow::Result<Option<DbLock>> {
     let Target::Postgres(s) = target else {
         return Ok(None);
@@ -592,6 +670,9 @@ pub fn lock(target: &Target) -> anyhow::Result<Option<DbLock>> {
     let s: PgSettings = (**s).clone();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<anyhow::Result<()>>();
     let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, mut release_rx) =
+        tokio::sync::mpsc::unbounded_channel::<std::sync::mpsc::Sender<()>>();
+    let key = handover_key(&s);
     std::thread::Builder::new()
         .name("agent-os-pg-lock".into())
         .spawn(move || {
@@ -614,6 +695,18 @@ pub fn lock(target: &Target) -> anyhow::Result<Option<DbLock>> {
                             backoff = Duration::from_secs(1);
                             tokio::select! {
                                 _ = &mut stop_rx => return,
+                                // 业务连接接手：释放锁，结束锁连接。
+                                Some(done) = release_rx.recv() => {
+                                    let _ = client
+                                        .execute(
+                                            "SELECT pg_advisory_unlock($1::int4, hashtext($2::text))",
+                                            &[&LOCK_CLASS, &s.schema],
+                                        )
+                                        .await;
+                                    drop(client);
+                                    let _ = done.send(());
+                                    return;
+                                }
                                 _ = task => tracing::error!(
                                     "持有数据库锁的连接断开，正在重连 PostgreSQL {}",
                                     s.describe
@@ -652,7 +745,13 @@ pub fn lock(target: &Target) -> anyhow::Result<Option<DbLock>> {
     ready_rx
         .recv()
         .map_err(|_| anyhow::anyhow!("数据库锁线程意外退出"))??;
+    HANDOVER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert(key.clone(), release_tx);
     Ok(Some(DbLock {
         stop: Some(stop_tx),
+        key,
     }))
 }

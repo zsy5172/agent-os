@@ -63,8 +63,8 @@ connect_timeout_secs = 10
 | 迁移工具 | 自带，不引入框架 | 已有的 SQLite 迁移就是版本号加脚本数组。PostgreSQL 用 `agent_os_schema(version)` 表，每个版本在一个事务中执行（PostgreSQL 的 DDL 可回滚） |
 | TLS | rustls + `tokio-postgres-rustls`，根证书用 `webpki-roots`，可加 `ca_file` | 不依赖系统 OpenSSL，默认校验证书与主机名 |
 | 密码 | `password_env` 或 `password_file` | 与 `[[model_connections]]` 的密钥写法一致，配置文件和日志里没有明文 |
-| 多进程保护 | 一条单独的连接持有 `pg_try_advisory_lock(1634100079, hashtext(schema 名))`，schema 名取配置值 | 对应 SQLite 的数据目录锁。锁连接断开后重连并重新加锁；锁已被别的进程拿走时退出服务，不与另一个 Runtime 同时写 |
-| 连接超时与保活 | 连接 10 秒超时，打开 TCP keepalive | 远端不可达时尽快报错 |
+| 多进程保护 | 服务启动时先用一条单独的连接取得 `pg_try_advisory_lock(1634100079, hashtext(schema 名))`，schema 名取配置值。随后打开存储时，业务连接接手这把锁：锁连接释放，业务连接立即重新加锁（期间被别的进程取得就拒绝启动）。此后锁和读写在同一个会话里，业务连接每次重连先重新加锁，锁已被别的进程取得时立即退出服务，新连接上不执行任何语句 | 对应 SQLite 的数据目录锁。原来锁在单独的连接上：锁连接断开、服务器已放掉锁、本服务还没发现时，另一个服务可能取得锁并开始写，而本服务的业务连接仍在提交（代码审查，2026-12-19）。备份等命令行工具不取锁，照旧只读 |
+| 连接超时与保活 | 连接 10 秒超时，打开 TCP keepalive，空闲 30 秒开始探测 | 远端不可达时尽快报错；业务连接持有咨询锁，断线要尽快发现 |
 | 排序规则 | PostgreSQL 的文本列一律 `COLLATE "C"` | 与 SQLite 的二进制比较一致：时间字符串、作业号和路由的排序与比较不受数据库区域设置影响 |
 
 ## SQL 写法
@@ -79,7 +79,7 @@ connect_timeout_secs = 10
 - JSON 字段只用 `json_extract(列,'$.键')` 读取单层键，用于等值比较。
 - 不用 `group_concat`、`IFNULL`、`LIKE`、日期函数和 PRAGMA。
 
-PostgreSQL 执行前，`db/translate.rs` 跳过字符串字面量做两种改写：`?N` → `$N`；`json_extract(t.payload,'$.kind')` → `(t.payload::jsonb->>'kind')`。`->>` 返回文本，与参数比较时参数按文本传入，数字 `3` 与 JSON 中的 `3` 比较结果和 SQLite 相同。
+PostgreSQL 执行前，`db/translate.rs` 跳过字符串字面量、带引号的标识符和注释（`--` 到行尾、`/* … */`）做两种改写。匿名 `?` 和不支持的 `json_extract` 写法返回错误，不 panic（panic 会发生在持有存储连接锁时）：`?N` → `$N`；`json_extract(t.payload,'$.kind')` → `(t.payload::jsonb->>'kind')`。`->>` 返回文本，与参数比较时参数按文本传入，数字 `3` 与 JSON 中的 `3` 比较结果和 SQLite 相同。
 
 ### 参数与类型适配
 
@@ -170,3 +170,6 @@ PostgreSQL 上第一次全量运行时，`console_message_gets_model_reply` 偶�
 - 事务进行中断线：代码按“语句返回错误、事务回滚”处理，没有专门的测试。
 - PostgreSQL 14、15 与 17。提案写的是 14 及以上，只在 16 上跑过。
 - 数据从 SQLite 迁到 PostgreSQL：不提供，更换后端从空库开始。
+- 存储接口是同步的：`Store` 持一把互斥锁，PostgreSQL 语句在调用方线程上 `block_on` 等结果，异步任务直接在 Tokio 工作线程上调用。远端数据库变慢或重连时（连接超时 10 秒），等锁和等结果的工作线程都会被占住。改成专用数据库线程加通道或全异步接口工程较大，代码审查（2026-12-19）后留作后续工作。
+
+代码审查修正（2026-12-19）：咨询锁改由业务连接持有（见“选定的默认值”的多进程保护）；SQL 改写遇到不支持的写法返回错误，跳过注释；`PgSettings::new` 再校验一次 schema 名；`list_instances` 改为实例和路由各一次查询，不再按实例逐个查。`tests/db_backends.rs` 增加业务连接接手咨询锁的测试。
