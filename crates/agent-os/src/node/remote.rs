@@ -96,6 +96,7 @@ impl Launcher for RemoteLauncher {
                     workspace_id: req.workspace_id.clone(),
                     runtime: req.runtime.clone(),
                     reset_system: req.reset_system,
+                    address: req.address.clone(),
                 },
                 LAUNCH_TIMEOUT,
             )

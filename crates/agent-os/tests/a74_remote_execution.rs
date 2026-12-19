@@ -29,7 +29,7 @@ fn node_env(dir: &Path, launcher: Arc<dyn agent_os::supervisor::launcher::Launch
     exe(&dir.join("tools/bin/agent"), "#!/bin/sh\n");
     exe(&dir.join("tools/bin/bash"), "#!/bin/sh\n");
     exe(&dir.join("cni/bridge"), "#!/bin/sh\n");
-    exe(&dir.join("cni/host-local"), "#!/bin/sh\n");
+    exe(&dir.join("cni/static"), "#!/bin/sh\n");
     std::fs::create_dir_all(dir.join("images")).unwrap();
     std::fs::write(dir.join("images/debian-13.tar"), b"").unwrap();
     let mut rt = agent_os::config::RuntimeConfig {
@@ -167,8 +167,41 @@ async fn a74_remote_lifecycle_messages_and_memory() {
         .await;
     assert_eq!(r.code(), "invalid_field", "{}", r.text);
 
+    // 新安装的本机网段来自地址池，节点确认了与本机不重叠的网段（20）。
+    let local = h.state.store.node_subnet("local").unwrap().unwrap();
+    assert_ne!(local.to_string(), agent_os::config::LEGACY_SUBNET);
+    let ns = h.state.store.node_subnet(&nid).unwrap().unwrap();
+    assert!(!agent_os::addresses::overlaps(&local, &ns), "{local} {ns}");
+    assert!(
+        v["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "subnet" && c["ok"] == true),
+        "{v}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(nd.path().join("data/network/subnet"))
+            .unwrap()
+            .trim(),
+        ns.to_string()
+    );
+
     // 在节点上新建、启动、收发消息：脚本在节点上运行，回信经 Main 送达。
     let id = create_on(&c, &nid).await;
+    // 固定地址在节点的网段里，`agent peers` 能看到。
+    let addr = h.state.store.get_instance(&id).unwrap().address.unwrap();
+    assert!(
+        ns.contains(&addr.parse::<std::net::IpAddr>().unwrap()),
+        "{addr} {ns}"
+    );
+    let other = c.running("本机").await;
+    let peers = h.cli(&other, &["peers"], "").await;
+    assert!(
+        peers.out.contains(&addr) && peers.out.contains("只通 TCP"),
+        "{}",
+        peers.out
+    );
     let inst = c.get(&format!("/api/instances/{id}")).await.body;
     let ws_id = inst["workspace_id"].as_str().map(str::to_string);
     send_and_wait(&c, &id, "c-1").await;
@@ -257,6 +290,11 @@ async fn a74_remote_lifecycle_messages_and_memory() {
     let done = c.wait_op(&op).await;
     assert_eq!(done["phase"], "succeeded", "{done}");
     send_and_wait(&c, &id, "c-2").await;
+    // 停启后地址不变。
+    assert_eq!(
+        h.state.store.get_instance(&id).unwrap().address.as_deref(),
+        Some(addr.as_str())
+    );
     serve.abort();
 }
 
@@ -342,6 +380,7 @@ async fn a78_newer_generation_on_node_pauses_and_forged_requests_rejected() {
         runsc_id: format!("aos-{id}-e1"),
         workspace_id: "ws-aaaaaaaaaaaa".into(),
         workspace: "/etc".into(),
+        address: None,
         runtime: h.state.store.get_instance(&id).unwrap().runtime_applied,
         reset_system: false,
     };

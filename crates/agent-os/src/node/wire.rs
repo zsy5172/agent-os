@@ -35,6 +35,22 @@ pub enum Msg {
         node_id: String,
         endpoints: Vec<String>,
         endpoints_digest: String,
+        /// 节点已确认的实例网段（20，第 4 批）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subnet: Option<String>,
+    },
+    /// Main 提出候选网段，节点检查后答复 `subnet_result`。
+    SubnetOffer {
+        subnet: String,
+    },
+    SubnetResult {
+        subnet: String,
+        ok: bool,
+        reason: String,
+    },
+    /// Main 确认网段。
+    Subnet {
+        subnet: String,
     },
     Report {
         version: String,
@@ -89,6 +105,9 @@ impl Msg {
             Msg::Report { .. } => "report",
             Msg::Heartbeat { .. } => "heartbeat",
             Msg::Endpoints { .. } => "endpoints",
+            Msg::SubnetOffer { .. } => "subnet_offer",
+            Msg::SubnetResult { .. } => "subnet_result",
+            Msg::Subnet { .. } => "subnet",
             Msg::Leave {} => "leave",
             Msg::Left {} => "left",
             Msg::Closing { .. } => "closing",

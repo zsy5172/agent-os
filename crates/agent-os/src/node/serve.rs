@@ -246,7 +246,13 @@ impl Executor {
                 workspace_id,
                 runtime,
                 reset_system,
+                address,
             } => {
+                if let Some(a) = &address
+                    && a.parse::<std::net::Ipv4Addr>().is_err()
+                {
+                    return invalid("实例地址无效");
+                }
                 if !rpc::valid_id("inst-", &instance) || !rpc::valid_id("ws-", &workspace_id) {
                     return invalid("实例或工作区 ID 无效");
                 }
@@ -270,6 +276,7 @@ impl Executor {
                     runsc_id,
                     workspace_id,
                     workspace: ws,
+                    address,
                     runtime,
                     reset_system,
                 };

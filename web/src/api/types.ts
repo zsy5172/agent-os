@@ -89,6 +89,8 @@ export interface InstanceSummary {
   pending_runtime: boolean
   /** 所属执行节点（18），创建后不变。 */
   node_id: string
+  /** 固定地址（20）。联网实例第一次启动前分配。 */
+  address: string | null
 }
 
 export interface PeerPause {

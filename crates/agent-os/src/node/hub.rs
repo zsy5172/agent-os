@@ -60,10 +60,12 @@ pub struct NodeHub {
     /// 各节点心跳里报告的地址列表摘要。
     digests: Mutex<HashMap<String, String>>,
     events: std::sync::OnceLock<Arc<dyn NodeEvents>>,
+    /// 节点子网的地址池（20）。
+    pool: ipnet::IpNet,
 }
 
 impl NodeHub {
-    pub fn open(store: Arc<Store>, data_dir: &Path) -> Result<Arc<Self>> {
+    pub fn open(store: Arc<Store>, data_dir: &Path, pool: ipnet::IpNet) -> Result<Arc<Self>> {
         let identity =
             Identity::load_or_create(&data_dir.join("node-identity").join("key.pem"), "main")?;
         let tls = super::tls::server_config(&identity)?;
@@ -75,6 +77,7 @@ impl NodeHub {
             sessions: Mutex::new(HashMap::new()),
             digests: Mutex::new(HashMap::new()),
             events: std::sync::OnceLock::new(),
+            pool,
         }))
     }
 
@@ -448,6 +451,12 @@ impl NodeHub {
             "UPDATE nodes SET last_seen_at=?2 WHERE id=?1",
             params![id, now()],
         );
+        let subnet = self
+            .store
+            .node_subnet(&id)
+            .ok()
+            .flatten()
+            .map(|s| s.to_string());
         Ok((
             id.clone(),
             Msg::Welcome {
@@ -456,6 +465,7 @@ impl NodeHub {
                 node_id: id,
                 endpoints: list,
                 endpoints_digest: digest,
+                subnet,
             },
         ))
     }
@@ -495,6 +505,10 @@ impl NodeHub {
         let mut reported = false;
         tracing::info!("节点 {node} 已连接（会话 {session}）");
         let (mut rd, mut wr) = tokio::io::split(ctl);
+        // 节点还没有确认的网段：提出候选（20，第 4 批）。
+        if let Some(m) = self.next_offer(&node) {
+            let _ = wire::write(&mut wr, &m).await;
+        }
         // 读循环单独运行，写慢不阻塞读。
         let (in_tx, mut in_rx) = mpsc::channel::<Result<Msg, wire::WireError>>(16);
         let reader = tokio::spawn(async move {
@@ -542,6 +556,13 @@ impl NodeHub {
                                     if let Some(e) = self.events.get() {
                                         e.ready(&node);
                                     }
+                                }
+                            }
+                            Msg::SubnetResult { subnet, ok, reason } => {
+                                if let Some(m) = self.subnet_result(&node, &subnet, ok, &reason)
+                                    && wire::write(&mut wr, &m).await.is_err()
+                                {
+                                    break None;
                                 }
                             }
                             Msg::Leave {} => {
@@ -616,6 +637,63 @@ impl NodeHub {
         );
     }
 
+    /// 给还没有网段的节点挑下一个候选。
+    pub(crate) fn next_offer(&self, node: &str) -> Option<Msg> {
+        if self.store.node_subnet(node).ok()?.is_some() {
+            return None;
+        }
+        match self.store.next_subnet(node, &self.pool) {
+            Ok(Some(s)) => Some(Msg::SubnetOffer {
+                subnet: s.to_string(),
+            }),
+            Ok(None) => {
+                tracing::warn!("地址池 {} 里没有可给节点 {node} 的网段", self.pool);
+                None
+            }
+            Err(e) => {
+                tracing::warn!("为节点 {node} 选网段失败：{e}");
+                None
+            }
+        }
+    }
+
+    /// 节点对候选网段的答复：成功时记下并确认，冲突时换下一个候选。
+    pub(crate) fn subnet_result(
+        &self,
+        node: &str,
+        subnet: &str,
+        ok: bool,
+        reason: &str,
+    ) -> Option<Msg> {
+        let s: ipnet::IpNet = subnet.parse().ok()?;
+        if !ok {
+            tracing::warn!("节点 {node} 不能使用网段 {s}：{reason}");
+            let _ = self.store.reject_subnet(node, &s);
+            return self.next_offer(node);
+        }
+        match self.store.set_node_subnet(node, &s, false) {
+            Ok(true) => {
+                tracing::info!("节点 {node} 的实例网段：{s}");
+                Some(Msg::Subnet {
+                    subnet: s.to_string(),
+                })
+            }
+            // 已有网段（并发确认过）：把已记录的发给节点。
+            Ok(false) => self
+                .store
+                .node_subnet(node)
+                .ok()
+                .flatten()
+                .map(|s| Msg::Subnet {
+                    subnet: s.to_string(),
+                }),
+            Err(e) => {
+                tracing::warn!("节点 {node} 的网段 {s} 不能记下：{e}");
+                self.next_offer(node)
+            }
+        }
+    }
+
     fn current(&self, node: &str, session: &str) -> bool {
         self.sessions
             .lock()
@@ -647,5 +725,52 @@ impl NodeHub {
         if let Err(e) = res {
             tracing::warn!("更新节点 {node} 失败：{e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subnet_offers_skip_conflicts_and_confirm() {
+        let fx = crate::testutil::fixture();
+        fx.store
+            .conn()
+            .execute(
+                "INSERT INTO nodes (id, name, kind, status, created_at, updated_at)
+                 VALUES ('node-a', 'a', 'remote', 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                (),
+            )
+            .unwrap();
+        let local: ipnet::IpNet = "10.90.0.0/24".parse().unwrap();
+        fx.store.set_node_subnet("local", &local, false).unwrap();
+        let hub = NodeHub::open(
+            fx.store.clone(),
+            fx.dir.path(),
+            "10.90.0.0/16".parse().unwrap(),
+        )
+        .unwrap();
+        let Some(Msg::SubnetOffer { subnet: s1 }) = hub.next_offer("node-a") else {
+            panic!("应提出候选");
+        };
+        assert_eq!(s1, "10.90.1.0/24");
+        // 节点报告冲突（例如 VPN）：换下一个候选。
+        let Some(Msg::SubnetOffer { subnet: s2 }) =
+            hub.subnet_result("node-a", &s1, false, "经 tun0 的路由重叠")
+        else {
+            panic!("应换候选");
+        };
+        assert_eq!(s2, "10.90.2.0/24");
+        let Some(Msg::Subnet { subnet }) = hub.subnet_result("node-a", &s2, true, "") else {
+            panic!("应确认");
+        };
+        assert_eq!(subnet, s2);
+        assert_eq!(
+            fx.store.node_subnet("node-a").unwrap().unwrap().to_string(),
+            s2
+        );
+        // 已确认后不再提出候选；重连时 welcome 带上它。
+        assert!(hub.next_offer("node-a").is_none());
     }
 }

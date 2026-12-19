@@ -113,6 +113,8 @@ pub struct Instance {
     pub main_session: Option<i64>,
     /// 所属执行节点（18），创建后不变。
     pub node_id: String,
+    /// 固定地址（20）。联网实例第一次启动前分配，之后保留。
+    pub address: Option<String>,
 }
 
 impl Instance {
@@ -1833,7 +1835,7 @@ fn load_instance(conn: &Conn, id: &str) -> Result<Option<Instance>> {
                config_rev, prompt, backend, model_connection, model, auto_memory,
                runtime_applied, runtime_pending, last_error, created_at, updated_at, started_at,
                last_activity_at, archived_at, can_manage, description, codex_account,
-               codex_prompt, main_session, node_id
+               codex_prompt, main_session, node_id, address
              FROM instances WHERE id=?1",
             [id],
             |r| {
@@ -1869,6 +1871,7 @@ fn load_instance(conn: &Conn, id: &str) -> Result<Option<Instance>> {
                         codex_prompt: r.get(26)?,
                         main_session: r.get(27)?,
                         node_id: r.get(28)?,
+                        address: r.get(29)?,
                     },
                     r.get::<String>(15)?,
                     r.get::<String>(16)?,

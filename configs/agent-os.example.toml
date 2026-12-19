@@ -19,13 +19,16 @@ stop_timeout_secs = 30
 
 # [runtime.network]
 # bridge = "aos0"
-# subnet = "10.88.0.0/16"
+# 不写时由 Main 从 [nodes] address_pool 分配一个 /24；升级安装沿用 10.88.0.0/16（20）。
+# subnet = "10.90.0.0/24"
 # cni_bin_dir = "/usr/lib/cni"
 
 # 执行节点（18）。关闭本机执行后，Main 不在本机运行实例，无需 runsc 和 CNI，
 # 新建实例必须指定节点。模拟驱动只模拟本机节点，须保持开启。
 # [nodes]
 # local = true
+# 每个节点从这个私网地址池分到一个 /24（20）。
+# address_pool = "10.90.0.0/16"
 
 [[model_connections]]
 name = "example"

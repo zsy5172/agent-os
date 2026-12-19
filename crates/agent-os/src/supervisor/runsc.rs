@@ -203,7 +203,12 @@ impl Launcher for RunscLauncher {
         let net = match req.runtime.network {
             NetMode::Lan => Some(
                 self.network
-                    .setup(&req.runsc_id)
+                    .setup(
+                        &req.runsc_id,
+                        req.address
+                            .as_deref()
+                            .ok_or_else(|| fail("联网实例没有固定地址".to_string()))?,
+                    )
                     .await
                     .map_err(|e| fail(format!("实例网络初始化失败：{e:#}")))?,
             ),

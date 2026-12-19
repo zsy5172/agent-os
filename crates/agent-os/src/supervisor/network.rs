@@ -11,6 +11,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use crate::config::NetworkConfig;
+use ipnet::IpNet;
 
 /// CNI 网络名。旧版本由插件建立的地址转换规则在注释里带着它。
 const CNI_NAME: &str = "agent-os";
@@ -19,7 +20,29 @@ pub struct Network {
     cfg: NetworkConfig,
     netns_dir: PathBuf,
     ipam_dir: PathBuf,
-    rules: tokio::sync::OnceCell<()>,
+    subnet_file: PathBuf,
+    /// 宿主规则是按哪个网段建立的（网段确定或改变后重建）。
+    rules: tokio::sync::Mutex<Option<IpNet>>,
+}
+
+/// 本机实例网段的记录文件：Main 确定本机子网后写入，节点确认子网后写入（20）。
+pub fn subnet_file(data_dir: &Path) -> PathBuf {
+    data_dir.join("network").join("subnet")
+}
+
+/// 原子写入网段记录。
+pub fn write_subnet(data_dir: &Path, subnet: &IpNet) -> Result<()> {
+    let p = subnet_file(data_dir);
+    std::fs::create_dir_all(p.parent().expect("parent"))?;
+    let tmp = p.with_extension("tmp");
+    std::fs::write(&tmp, format!("{subnet}\n"))?;
+    std::fs::rename(&tmp, &p)?;
+    Ok(())
+}
+
+/// 网段的网关：第一个可用地址。
+pub fn gateway(subnet: &IpNet) -> Option<std::net::IpAddr> {
+    subnet.hosts().next()
 }
 
 #[derive(Debug, Clone)]
@@ -34,15 +57,28 @@ impl Network {
             cfg: cfg.clone(),
             netns_dir: data_dir.join("netns"),
             ipam_dir: data_dir.join("cni-ipam"),
-            rules: tokio::sync::OnceCell::new(),
+            subnet_file: subnet_file(data_dir),
+            rules: tokio::sync::Mutex::new(None),
         }
+    }
+
+    /// 当前的实例网段：配置写了就用配置，否则读记录文件。
+    pub fn subnet(&self) -> Result<IpNet> {
+        if let Some(s) = self.cfg.subnet {
+            return Ok(s);
+        }
+        let text = std::fs::read_to_string(&self.subnet_file)
+            .with_context(|| "实例网段还没有确定（Main 未分配本机子网或节点未确认子网）")?;
+        text.trim()
+            .parse()
+            .with_context(|| format!("{} 内容无效", self.subnet_file.display()))
     }
 
     pub fn netns_path(&self, runsc_id: &str) -> PathBuf {
         self.netns_dir.join(runsc_id)
     }
 
-    fn cni_config(&self) -> Value {
+    fn cni_config(&self, ipam: Value) -> Value {
         json!({
             "cniVersion": "1.0.0",
             "name": CNI_NAME,
@@ -54,16 +90,31 @@ impl Network {
             // 宿主上，带不带 prevResult 都一样。地址转换由 `ensure_rules` 按网段建立。
             "ipMasq": false,
             "hairpinMode": true,
-            "ipam": {
-                "type": "host-local",
-                "ranges": [[{"subnet": self.cfg.subnet.to_string()}]],
-                "routes": [{"dst": "0.0.0.0/0"}],
-                "dataDir": self.ipam_dir,
-            },
+            "ipam": ipam,
         })
     }
 
-    async fn cni(&self, command: &str, runsc_id: &str, netns: &Path) -> Result<Value> {
+    /// static IPAM：固定地址、网关和默认路由（20）。
+    fn static_ipam(subnet: &IpNet, address: &str) -> Result<Value> {
+        let ip: std::net::IpAddr = address.parse().context("实例地址无效")?;
+        if !subnet.contains(&ip)
+            || ip == subnet.network()
+            || ip == subnet.broadcast()
+            || Some(ip) == gateway(subnet)
+        {
+            bail!("实例地址 {ip} 不在网段 {subnet} 的可用范围内");
+        }
+        Ok(json!({
+            "type": "static",
+            "addresses": [{
+                "address": format!("{ip}/{}", subnet.prefix_len()),
+                "gateway": gateway(subnet).map(|g| g.to_string()),
+            }],
+            "routes": [{"dst": "0.0.0.0/0"}],
+        }))
+    }
+
+    async fn cni(&self, command: &str, runsc_id: &str, netns: &Path, ipam: Value) -> Result<Value> {
         let plugin = self.cfg.cni_bin_dir.join("bridge");
         let mut child = Command::new(&plugin)
             .env_clear()
@@ -80,7 +131,7 @@ impl Network {
             .with_context(|| format!("无法运行 CNI 插件 {}", plugin.display()))?;
         let mut stdin = child.stdin.take().context("stdin")?;
         stdin
-            .write_all(self.cni_config().to_string().as_bytes())
+            .write_all(self.cni_config(ipam).to_string().as_bytes())
             .await?;
         drop(stdin);
         let out = child.wait_with_output().await?;
@@ -94,11 +145,15 @@ impl Network {
         Ok(serde_json::from_slice(&out.stdout).unwrap_or(Value::Null))
     }
 
-    /// 建立宿主访问边界（服务内只做一次）。
-    async fn ensure_rules(&self) -> Result<()> {
-        self.rules
-            .get_or_try_init(|| async {
-                let subnet = self.cfg.subnet.to_string();
+    /// 建立宿主访问边界（同一网段只做一次）。
+    async fn ensure_rules(&self, net: &IpNet) -> Result<()> {
+        let mut built = self.rules.lock().await;
+        if built.as_ref() == Some(net) {
+            return Ok(());
+        }
+        {
+            {
+                let subnet = net.to_string();
                 let input: Vec<Vec<String>> = vec![
                     args(&[
                         "-s",
@@ -127,20 +182,23 @@ impl Network {
                 chain("nat", "POSTROUTING", "AOS-POSTROUTING", &nat).await?;
                 // 网段规则建好之后再删，仍在运行的旧沙箱出网不中断。
                 remove_legacy_masq().await;
-                Ok::<(), anyhow::Error>(())
-            })
-            .await?;
+            }
+        }
+        *built = Some(*net);
         Ok(())
     }
 
-    /// 为本代建立命名空间并接入网桥。
-    pub async fn setup(&self, runsc_id: &str) -> Result<NetInfo> {
-        self.ensure_rules().await?;
+    /// 为本代建立命名空间并以固定地址接入网桥（20）。
+    pub async fn setup(&self, runsc_id: &str, address: &str) -> Result<NetInfo> {
+        let net = self.subnet()?;
+        let ipam = Self::static_ipam(&net, address)?;
+        self.ensure_rules(&net).await?;
         std::fs::create_dir_all(&self.netns_dir)?;
         std::fs::create_dir_all(&self.ipam_dir)?;
         let path = self.netns_path(runsc_id);
         create_netns(&path)?;
-        match self.cni("ADD", runsc_id, &path).await {
+        let _ = std::fs::write(self.netns_dir.join(format!("{runsc_id}.address")), address);
+        match self.cni("ADD", runsc_id, &path, ipam).await {
             Ok(v) => {
                 let address = v["ips"][0]["address"]
                     .as_str()
@@ -163,10 +221,26 @@ impl Network {
         if !path.exists() {
             return;
         }
-        if let Err(e) = self.cni("DEL", runsc_id, &path).await {
+        // DEL 用与 ADD 相同的配置；升级前用 host-local 建立的接口按旧配置删除。
+        let addr_file = self.netns_dir.join(format!("{runsc_id}.address"));
+        let ipam = match (std::fs::read_to_string(&addr_file), self.subnet()) {
+            (Ok(a), Ok(net)) => Self::static_ipam(&net, a.trim()).ok(),
+            _ => None,
+        };
+        let ipam = ipam.unwrap_or_else(|| {
+            json!({
+                "type": "host-local",
+                "ranges": [[{"subnet": self.subnet().map(|s| s.to_string())
+                    .unwrap_or_else(|_| crate::config::LEGACY_SUBNET.to_string())}]],
+                "routes": [{"dst": "0.0.0.0/0"}],
+                "dataDir": self.ipam_dir,
+            })
+        });
+        if let Err(e) = self.cni("DEL", runsc_id, &path, ipam).await {
             tracing::warn!("{e:#}");
         }
         remove_netns(&path);
+        let _ = std::fs::remove_file(addr_file);
     }
 }
 

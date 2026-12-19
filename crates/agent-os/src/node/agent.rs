@@ -57,6 +57,9 @@ pub struct Binding {
     pub node_id: String,
     pub endpoints: Vec<String>,
     pub last_good: Option<String>,
+    /// Main 确认的实例网段（20，第 4 批）。
+    #[serde(default)]
+    pub subnet: Option<String>,
 }
 
 /// 读取配置文件的 `[runtime]`，其他节不使用。文件不存在时用默认值。
@@ -254,6 +257,7 @@ pub async fn join(env: &NodeEnv, text: &str) -> Result<Binding> {
                     node_id,
                     endpoints: invite.endpoints.clone(),
                     last_good: Some(ep.clone()),
+                    subnet: None,
                 };
                 env.save_binding(&b)?;
                 println!("已加入 Main，节点 ID：{}", b.node_id);
@@ -312,13 +316,21 @@ pub async fn serve(env: &NodeEnv) -> Result<()> {
         let mut connected = false;
         for ep in dial_order(&b) {
             match connect(env, &id, main_key, &ep, &hello).await {
-                Ok((conn, Msg::Welcome { endpoints, .. })) => {
+                Ok((
+                    conn,
+                    Msg::Welcome {
+                        endpoints, subnet, ..
+                    },
+                )) => {
                     let mut nb = env.binding()?.unwrap_or(b.clone());
                     if !endpoints.is_empty() && endpoint::validate(&endpoints).is_ok() {
                         nb.endpoints = endpoints;
                     }
                     nb.last_good = Some(ep.clone());
                     env.save_binding(&nb)?;
+                    if let Some(s) = subnet {
+                        save_subnet(env, &s)?;
+                    }
                     tracing::info!("已连接 Main：{ep}");
                     connected = true;
                     backoff = Duration::from_secs(1);
@@ -380,7 +392,7 @@ async fn session(
     let result = loop {
         tokio::select! {
             _ = report.tick() => {
-                let m = build_report(&env.rt, exec).await;
+                let m = build_report(&env.rt, exec, env).await;
                 if wire::write(&mut wr, &m).await.is_err() {
                     break Ok(());
                 }
@@ -406,6 +418,21 @@ async fn session(
                                 tracing::warn!("保存 Main 地址失败：{e:#}");
                             }
                             let m = Msg::Heartbeat { endpoints_digest: digest(env) };
+                            if wire::write(&mut wr, &m).await.is_err() {
+                                break Ok(());
+                            }
+                        }
+                        Msg::SubnetOffer { subnet } => {
+                            let reply = offer_result(env, &subnet).await;
+                            if wire::write(&mut wr, &reply).await.is_err() {
+                                break Ok(());
+                            }
+                        }
+                        Msg::Subnet { subnet } => {
+                            if let Err(e) = save_subnet(env, &subnet) {
+                                tracing::warn!("保存实例网段失败：{e:#}");
+                            }
+                            let m = build_report(&env.rt, exec, env).await;
                             if wire::write(&mut wr, &m).await.is_err() {
                                 break Ok(());
                             }
@@ -445,6 +472,81 @@ async fn session(
     reader.abort();
     mux.close().await;
     result
+}
+
+/// Main 的地址（检查网段时用）。
+async fn main_addrs(env: &NodeEnv) -> Vec<std::net::IpAddr> {
+    let Ok(Some(b)) = env.binding() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for ep in &b.endpoints {
+        let (host, port) = match Endpoint::parse(ep) {
+            Ok(Endpoint::Direct { host, port }) | Ok(Endpoint::Wss { host, port, .. }) => {
+                (host, port)
+            }
+            Err(_) => continue,
+        };
+        if let Ok(Ok(it)) = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::net::lookup_host((host.as_str(), port)),
+        )
+        .await
+        {
+            out.extend(it.map(|a| a.ip()));
+        }
+    }
+    out
+}
+
+async fn verdict(env: &NodeEnv, subnet: &ipnet::IpNet) -> super::netcheck::Verdict {
+    let main = main_addrs(env).await;
+    super::netcheck::check_host(subnet, &env.rt.network.bridge, &main)
+}
+
+async fn offer_result(env: &NodeEnv, subnet: &str) -> Msg {
+    let (ok, reason) = match subnet.parse::<ipnet::IpNet>() {
+        Ok(s) => {
+            let v = verdict(env, &s).await;
+            (v.conflicts.is_empty(), v.conflicts.join("；"))
+        }
+        Err(_) => (false, "网段无效".into()),
+    };
+    Msg::SubnetResult {
+        subnet: subnet.to_string(),
+        ok,
+        reason,
+    }
+}
+
+fn save_subnet(env: &NodeEnv, subnet: &str) -> Result<()> {
+    let s: ipnet::IpNet = subnet.parse().context("Main 发来的网段无效")?;
+    let Some(mut b) = env.binding()? else {
+        return Ok(());
+    };
+    if b.subnet.as_deref() != Some(subnet) {
+        b.subnet = Some(subnet.to_string());
+        env.save_binding(&b)?;
+    }
+    crate::supervisor::network::write_subnet(&env.rt.data_dir, &s)
+}
+
+/// 检查项 `subnet`：已确认的网段是否与本机冲突（20）。
+async fn subnet_check(env: &NodeEnv) -> Check {
+    let s = env.binding().ok().flatten().and_then(|b| b.subnet);
+    let Some(s) = s.and_then(|s| s.parse::<ipnet::IpNet>().ok()) else {
+        return fail("subnet", "Main 还没有分配实例网段".into());
+    };
+    let v = verdict(env, &s).await;
+    if v.conflicts.is_empty() {
+        let mut detail = s.to_string();
+        if !v.warnings.is_empty() {
+            detail = format!("{detail}（{}）", v.warnings.join("；"));
+        }
+        ok("subnet", detail)
+    } else {
+        fail("subnet", format!("{s}：{}", v.conflicts.join("；")))
+    }
 }
 
 fn save_endpoints(env: &NodeEnv, list: Vec<String>) -> Result<()> {
@@ -498,7 +600,7 @@ pub async fn checks(rt: &RuntimeConfig) -> (Vec<Check>, Vec<String>) {
         )
     });
     let cni = &rt.network.cni_bin_dir;
-    let missing: Vec<&str> = ["bridge", "host-local"]
+    let missing: Vec<&str> = ["bridge", "static"]
         .into_iter()
         .filter(|p| !executable(&cni.join(p)))
         .collect();
@@ -554,8 +656,9 @@ fn executable(p: &Path) -> bool {
     std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
-async fn build_report(rt: &RuntimeConfig, exec: &super::serve::Executor) -> Msg {
-    let (checks, base_systems) = checks(rt).await;
+async fn build_report(rt: &RuntimeConfig, exec: &super::serve::Executor, env: &NodeEnv) -> Msg {
+    let (mut checks, base_systems) = checks(rt).await;
+    checks.push(subnet_check(env).await);
     Msg::Report {
         version: version(),
         arch: arch().to_string(),

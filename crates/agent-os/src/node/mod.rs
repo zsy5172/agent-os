@@ -6,6 +6,7 @@ pub mod hub;
 pub mod identity;
 pub mod invite;
 pub mod mux;
+pub mod netcheck;
 pub mod procstream;
 pub mod remote;
 pub mod rpc;

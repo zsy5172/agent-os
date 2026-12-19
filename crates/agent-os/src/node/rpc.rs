@@ -18,6 +18,7 @@ pub enum Req {
         workspace_id: String,
         runtime: RuntimeSettings,
         reset_system: bool,
+        address: Option<String>,
     },
     State {
         runsc_id: String,

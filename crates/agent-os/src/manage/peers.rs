@@ -418,6 +418,11 @@ impl Control {
                     "name": i.name,
                     "state": i.state,
                     "description": i.description,
+                    "node_id": i.node_id,
+                    // 固定地址（20）；离线实例不启用地址。
+                    "address": (i.runtime_applied.network == crate::store::Network::Lan)
+                        .then(|| i.address.clone())
+                        .flatten(),
                     "lan_address": self.life.sup.stats(&i.id).and_then(|s| s.lan_address),
                 })
             })

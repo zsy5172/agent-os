@@ -168,12 +168,41 @@ pub struct NodesConfig {
     /// 是否在本机运行实例（保留节点 `local`）。关闭后 Main 不需要 runsc 和 CNI。
     #[serde(default = "default_true")]
     pub local: bool,
+    /// 节点子网的地址池，每个节点分到其中一个 /24（20，自定）。
+    #[serde(default = "default_address_pool")]
+    pub address_pool: IpNet,
 }
 
 impl Default for NodesConfig {
     fn default() -> Self {
-        Self { local: true }
+        Self {
+            local: true,
+            address_pool: default_address_pool(),
+        }
     }
+}
+
+pub fn default_address_pool() -> IpNet {
+    "10.90.0.0/16".parse().expect("valid pool")
+}
+
+/// 地址池须为私网 IPv4，前缀在 /8 到 /23 之间。
+pub fn check_address_pool(p: &IpNet) -> Result<()> {
+    let IpNet::V4(v4) = p else {
+        bail!("[nodes] address_pool 必须是 IPv4 网段");
+    };
+    if !(8..=23).contains(&v4.prefix_len()) {
+        bail!("[nodes] address_pool 的前缀须在 /8 到 /23 之间");
+    }
+    let private: [ipnet::Ipv4Net; 3] = [
+        "10.0.0.0/8".parse().unwrap(),
+        "172.16.0.0/12".parse().unwrap(),
+        "192.168.0.0/16".parse().unwrap(),
+    ];
+    if !private.iter().any(|n| n.contains(v4)) {
+        bail!("[nodes] address_pool 必须是 RFC 1918 私网网段");
+    }
+    Ok(())
 }
 
 fn default_true() -> bool {
@@ -371,8 +400,9 @@ pub struct RuntimeConfig {
 pub struct NetworkConfig {
     #[serde(default = "default_bridge")]
     pub bridge: String,
-    #[serde(default = "default_subnet")]
-    pub subnet: IpNet,
+    /// 本机节点的实例网段。不写时由 Main 记录或从地址池分配（20）。
+    #[serde(default)]
+    pub subnet: Option<IpNet>,
     #[serde(default = "default_cni_bin_dir")]
     pub cni_bin_dir: PathBuf,
 }
@@ -381,7 +411,7 @@ impl Default for NetworkConfig {
     fn default() -> Self {
         Self {
             bridge: default_bridge(),
-            subnet: default_subnet(),
+            subnet: None,
             cni_bin_dir: default_cni_bin_dir(),
         }
     }
@@ -405,9 +435,8 @@ fn default_message_grace() -> u64 {
 fn default_bridge() -> String {
     "aos0".into()
 }
-fn default_subnet() -> IpNet {
-    "10.88.0.0/16".parse().expect("valid subnet")
-}
+/// 第 4 批之前程序里的默认网段：升级安装的本机节点沿用它（20）。
+pub const LEGACY_SUBNET: &str = "10.88.0.0/16";
 fn default_cni_bin_dir() -> PathBuf {
     PathBuf::from("/usr/lib/cni")
 }
@@ -860,7 +889,10 @@ impl Config {
             database: raw.database,
             messages: raw.messages,
             manager: raw.manager,
-            nodes: raw.nodes,
+            nodes: {
+                check_address_pool(&raw.nodes.address_pool)?;
+                raw.nodes
+            },
             codex: raw.codex,
         })
     }

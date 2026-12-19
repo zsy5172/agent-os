@@ -397,6 +397,17 @@ CREATE TABLE main_settings (
   updated_at TEXT NOT NULL
 );
 "#,
+    // 9：节点子网和实例固定地址（nodes.md 第 4 批）。已有实例的安装沿用旧的默认网段。
+    r#"
+ALTER TABLE nodes ADD COLUMN subnet TEXT;
+ALTER TABLE nodes ADD COLUMN subnet_rejected TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE instances ADD COLUMN address TEXT;
+CREATE UNIQUE INDEX nodes_subnet ON nodes(subnet) WHERE subnet IS NOT NULL;
+CREATE UNIQUE INDEX instances_address ON instances(address) WHERE address IS NOT NULL;
+CREATE TABLE used_addresses (address TEXT PRIMARY KEY, released_at TEXT NOT NULL);
+UPDATE nodes SET subnet = '10.88.0.0/16'
+  WHERE id = 'local' AND EXISTS (SELECT 1 FROM instances);
+"#,
 ];
 
 pub const POSTGRES: &[&str] = &[
@@ -767,5 +778,16 @@ CREATE TABLE main_settings (
   value TEXT COLLATE "C" NOT NULL,
   updated_at TEXT COLLATE "C" NOT NULL
 );
+"#,
+    // 9：节点子网和实例固定地址（nodes.md 第 4 批）。已有实例的安装沿用旧的默认网段。
+    r#"
+ALTER TABLE nodes ADD COLUMN subnet TEXT COLLATE "C";
+ALTER TABLE nodes ADD COLUMN subnet_rejected TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE instances ADD COLUMN address TEXT COLLATE "C";
+CREATE UNIQUE INDEX nodes_subnet ON nodes(subnet) WHERE subnet IS NOT NULL;
+CREATE UNIQUE INDEX instances_address ON instances(address) WHERE address IS NOT NULL;
+CREATE TABLE used_addresses (address TEXT COLLATE "C" PRIMARY KEY, released_at TEXT NOT NULL);
+UPDATE nodes SET subnet = '10.88.0.0/16'
+  WHERE id = 'local' AND EXISTS (SELECT 1 FROM instances);
 "#,
 ];

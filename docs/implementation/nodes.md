@@ -17,8 +17,10 @@ status_reviewed: 2026-12-18
 | 1 | 节点表、实例归属、本机节点开关、节点接口的路由层、查看节点和按节点新建 | A69，A74 中“管理页和 CLI 选节点建实例” |
 | 2 | 节点身份、邀请、`node join`、mTLS + yamux 会话、WSS 入口、地址列表、撤销与退出 | A70–A73、A80 |
 | 3 | 远端 Node 执行：生命周期、bridge、工作区、Codex 执行流、断线核对 | A74–A79 |
+| 4 | [20](../proposals/20-instance-network.md) 的固定地址：节点子网、实例地址、static IPAM、子网冲突检查 | A81 |
+| 5 | 20 的跨节点 TCP：截获、对接、目标连接、边界规则 | A82–A85 |
 
-本篇写到第 3 批。第 4 批开工前补写对应章节。
+本篇写到第 4 批。第 5 批开工前补写对应章节。
 
 ## 节点接口落在启动器一层
 
@@ -275,7 +277,7 @@ Node 机器使用同一个程序和同一种配置文件，只读取 `[runtime]`
 
 - 已有绑定时再执行 `join`：邀请的 Main 公钥相同则不重新注册，只继续启用服务；不同则拒绝，提示先 `leave`。
 - 身份密钥在第一次连接前写盘，回包丢失后用同一邀请重试会取回同一个节点 ID。
-- `report` 的检查项：runsc 能报告版本；工具目录有可执行的 `bin/agent` 和 `bin/bash`；CNI 目录有 `bridge` 和 `host-local`；数据目录可写；每个基础系统的归档存在。`base_systems` 只列归档存在的项。`instances` 在第 2 批为空。
+- `report` 的检查项：runsc 能报告版本；工具目录有可执行的 `bin/agent` 和 `bin/bash`；CNI 目录有 `bridge` 和 `host-local`（第 4 批起为 `bridge` 和 `static`）；数据目录可写；每个基础系统的归档存在。`base_systems` 只列归档存在的项。`instances` 在第 2 批为空。
 - 发行包增加 `agent-os-node.service`（`ExecStart=/usr/local/bin/agent-os --config /etc/agent-os/agent-os.toml node serve`，`KillMode=process`，`Restart=on-failure`，`RestartPreventExitStatus=78`），`install.sh` 一并安装，不启用。
 
 ### 管理页
@@ -377,6 +379,73 @@ Node 机器使用同一个程序和同一种配置文件，只读取 `[runtime]`
 - 分配代次时取数据库记录与节点报告的较大值再加一，同一实例不重复使用代次。
 - 节点上运行着不属于任何已知实例的沙箱时只记日志，不接管、不删除。
 
+## 固定地址（第 4 批）
+
+第 4 批实现 [20](../proposals/20-instance-network.md) 的“地址”一节：每个执行节点一个互不重叠的子网，每个联网实例一个固定地址，用 CNI static IPAM 落地。跨节点转发是第 5 批，本批里不同节点的实例还不能互访。
+
+### 配置
+
+```toml
+[nodes]
+# 节点子网的地址池（自定，默认值见下）。
+address_pool = "10.90.0.0/16"
+```
+
+- `address_pool` 须为 RFC 1918 私网 IPv4 网段，前缀在 /8 到 /23 之间（自定）。每个节点分到其中一个 /24。
+- `[runtime.network] subnet` 改为可选，不再有默认值。本机节点的子网按下面的顺序确定：
+  1. 配置写了 `subnet`：用它（任意前缀，最长 /24），记入 `nodes.subnet`。
+  2. 数据库已记录本机子网：沿用。
+  3. 都没有：从地址池分配一个 /24（与远端节点相同的选择办法），记入数据库。
+- 迁移 9 在已有实例的数据库上把本机子网记为 `10.88.0.0/16`，也就是以前程序里的默认值：升级安装的本机网段不变，新安装从地址池分配，不用 `10.88.0.0/16`。
+- 配置的 `subnet` 和已记录的值不同时，用配置的值，日志里写明（管理员显式改址）。
+
+### 数据
+
+迁移 9：
+
+```sql
+ALTER TABLE nodes ADD COLUMN subnet TEXT;               -- 已确认的子网，唯一
+ALTER TABLE nodes ADD COLUMN subnet_rejected TEXT NOT NULL DEFAULT '[]'; -- 节点报告冲突的候选
+ALTER TABLE instances ADD COLUMN address TEXT;          -- 固定地址，唯一
+CREATE UNIQUE INDEX nodes_subnet ON nodes(subnet) WHERE subnet IS NOT NULL;
+CREATE UNIQUE INDEX instances_address ON instances(address) WHERE address IS NOT NULL;
+CREATE TABLE used_addresses (address TEXT PRIMARY KEY, released_at TEXT NOT NULL);
+```
+
+`used_addresses` 记下曾经分配过、后来被回收的地址，分配时排在从未用过的地址之后（20：旧地址尽量晚复用）。
+
+### 节点子网
+
+- 候选：地址池里按顺序的 /24，排除已分配给其他节点的子网、与本机子网重叠的网段和该节点报告过冲突的候选。
+- **本机**：服务启动时选候选，用下面的冲突检查核对本机，冲突时换下一个。配置或数据库已有的子网不换，冲突时只告警。
+- **远端**：节点没有已确认的子网时，Main 在 `welcome` 之后发 `subnet_offer`（候选子网）。节点用冲突检查核对后答复 `subnet_result`（`subnet`、`ok`、`reason`）。成功时 Main 在一个条件更新里记入 `nodes.subnet`，再发 `subnet`（确认）；冲突时把候选记入 `subnet_rejected`，发下一个候选。没有候选时节点页显示原因，节点上的实例不能联网启动。
+- 节点在 `binding.json` 保存确认的子网，以后的 `welcome` 都带上它。已确认的子网不自动更换。
+- 节点每次上报都重新检查自己的子网，结果作为检查项 `subnet`。冲突时检查不通过，节点不可用，原因写明冲突的接口或路由，已有实例不改址（20：新发现冲突时停止受影响的网段，不改写宿主路由）。
+
+### 冲突检查
+
+纯函数，输入本机接口地址（`if-addrs`）、IPv4 路由表（`/proc/net/route`）和 Main 的连接地址，输出冲突和告警（自定的判定，按 20）：
+
+- 接口地址所在网段与子网重叠：冲突。本项目网桥（配置的 `bridge`，默认 `aos0`）上的地址除外。
+- 路由与子网重叠，且路由前缀不短于子网前缀：冲突。经本项目网桥的路由除外。
+- 路由比子网宽（如默认路由、`10.0.0.0/8`）：只告警。
+- Main 的连接地址落在子网里：冲突。
+
+podman 的网桥（如 `10.88.0.0/16`）、公司 VPN 推送的同网段路由都按上面的规则发现。
+
+### 实例地址
+
+- 联网实例第一次启动前分配地址，此后停启、重置、更名、归档和恢复都保留。切为离线时保留绑定，启动时不使用。
+- 分配：所属节点子网里除网络地址、网关（第一个可用地址）和广播地址外的地址，先取从未用过的（按顺序），没有时取 `used_addresses` 里回收最早的。数据库唯一约束排除并发的重复分配，冲突时重试（自定：最多 16 次）。
+- 用尽时回收：只回收已归档实例里归档最早的那个的地址（归档的实例已停止，沙箱和网络已撤下），记入 `used_addresses`。没有可回收的地址时启动失败，原因为 `address_exhausted`。该实例恢复后下一次启动另行分配。
+- 已有实例：升级后第一次启动服务时，本机实例最近一次开机记录里的 `lan_address` 在本机子网内且没有被占用时，作为它的固定地址（20：旧 IPAM 地址不被抢占）。其余实例下次启动时分配。升级后不再用 host-local 分配器。
+- `StartRequest` 增加 `address`（地址）和 `subnet`。本机和节点都用 static IPAM：`{"type": "static", "addresses": [{"address": "<地址>/<前缀>", "gateway": "<网关>"}], "routes": [{"dst": "0.0.0.0/0"}]}`。DEL 只移除该代的接口。节点核对地址在自己确认的子网内，不是网络、网关或广播地址。
+- 节点的 CNI 检查项改为 `bridge` 和 `static`。
+
+### 显示
+
+`agent peers`、实例详情和管理页显示固定地址（`address`）和所属节点，并注明跨节点只通 TCP（第 5 批之前跨节点不通）。
+
 ## 测试
 
 - `tests/a69_nodes.rs`：
@@ -399,6 +468,12 @@ Node 机器使用同一个程序和同一种配置文件，只读取 `[runtime]`
   - A78：Main 端拒绝不是 Codex 执行流的命令；节点拒绝格式不对的实例 ID、与实例不符的沙箱 ID 和带不符工作区的启动请求（`invalid_request`）；把实例的记录代次改回 0 后节点重连，实例暂停并写明节点上的代次，管理员启动后新代次高于节点上的代次。
   - A79：同一 Codex 账号同时用于本机和远端实例，两个执行环境都按实例和代次注册（远端的执行服务经节点会话启动），两边都得到回复；节点目录里没有账号信息。
 - `node/` 单元测试（第 3 批）：进程流的输入输出、标准错误、退出码和结束；Codex 命令行与用途互转，非法参数被拒；实例 ID 和沙箱 ID 的校验。
+- 第 4 批（A81）：
+  - `addresses` 单元测试：本机和两个远端节点分到互不重叠的子网，节点拒绝的候选会被跳过、仍可给其他节点；已确认的子网不被覆盖，与其他节点重叠的被拒绝；12 个线程并发分配地址不重复，不分配网络地址、网关和广播地址；`/29` 里归档的实例保留地址，用尽时只回收归档最早的，未归档实例不动，再用尽时报 `address_exhausted`；回收过的地址排在从未用过的之后；升级前开机记录里的地址被沿用，新实例不会分到它。
+  - `db::v9_tests`：有实例的第 8 版数据库升级后本机网段为 `10.88.0.0/16`，空数据库不记。
+  - `node::netcheck` 单元测试：本项目网桥的地址和路由不算冲突；默认路由和 `10.0.0.0/8` 只告警；VPN 推送的同网段路由、podman 网桥和落在子网里的 Main 地址都算冲突；`/proc/net/route` 的解析。
+  - `node::hub` 单元测试：节点报告冲突后换下一个候选，确认后记入数据库，之后不再提出候选。
+  - `tests/a74_remote_execution.rs`：新安装的本机网段不是 `10.88.0.0/16`；节点确认的网段与本机不重叠，检查项 `subnet` 通过，节点上写下网段记录；远端实例的固定地址在节点网段里，`agent peers` 显示它并注明跨节点只通 TCP；停启后地址不变。
 - 现有测试照常通过，SQLite 和 PostgreSQL 都跑。
 
 ## 实现记录
@@ -456,10 +531,27 @@ Node 机器使用同一个程序和同一种配置文件，只读取 `[runtime]`
 7. 如果有 Codex 账号：在节点上新建一个 Codex 主后端的实例，确认能回复；再在本机建一个用同一账号的实例。
 8. 可选：在 ARM64 机器上重复 1–2。
 
+### 第 4 批
+
+- 代码：`addresses.rs`（子网和地址分配）、`node/netcheck.rs`（冲突检查）、迁移 9、`supervisor/network.rs`（static IPAM、网段记录文件 `<data_dir>/network/subnet`、按网段重建宿主规则）、`node/hub.rs` 的 `subnet_offer`/`subnet_result`、`node/agent.rs` 的网段保存和检查项 `subnet`、`service.rs` 的 `resolve_local_subnet`。
+- 本机和节点的启动器都从网段记录文件读网段（配置写了 `subnet` 时用配置），所以 Main 确定本机网段、节点确认网段之后不用重建启动器。
+- 删除升级前建立的接口时，没有地址记录的命名空间按旧的 host-local 配置执行 CNI `DEL`。
+- 路由变化不是事件触发，而是随每次上报（60 秒）重新检查。
+- 结果：`cargo test --locked` 在 SQLite 和 PostgreSQL 上全部通过；`cargo fmt --check`、`cargo clippy -D warnings` 通过。
+- static IPAM 和 iptables 没有在本环境的真实沙箱里跑过（这里没有 runsc 和 CNI 插件）。a45 在有 runsc 的机器上会走新的 static 配置。
+
+### 本地验证固定地址
+
+1. 新安装：不写 `subnet`，启动服务后日志里有“本机实例网段：10.90.x.0/24”。升级安装：日志里没有这一行，网段仍是 `10.88.0.0/16`，已有实例的地址不变（`agent peers` 对照升级前）。
+2. 在两台机器上运行 `AGENT_OS_TEST_RUNSC=… cargo test --test a45_runsc`，CNI 目录里要有 `static` 插件。
+3. 新建两个联网实例，停启、重置、归档再恢复后，`agent peers` 显示的地址都不变。
+4. 节点加入后，节点页的检查项 `subnet` 显示分到的网段。在节点上加一条与它重叠的路由（如 `ip route add 10.90.2.0/24 dev lo`），一分钟内检查项变为不通过、节点不可用；删掉路由后恢复。
+
 ## 限制
 
 - [14](../proposals/14-sandboxes.md) 的系统目录标识在本机和远端都还没有实现。节点上报只有绑定的最大代次和它是否在运行，A78 里“已写标识但未启动”的场景没有覆盖。
 - 远端节点首版要求与 Main 同一版本。
 - 远端实例不能用 `agent-os backup` 和 `restore`。
-- 固定地址和跨节点 TCP 见第 4、5 批；远端实例目前用节点自己的 CNI 网络，地址由节点分配。
+- 跨节点 TCP 见第 5 批；第 4 批里不同节点的实例之间不通。
+- 冲突检查只看 IPv4 接口和路由表，不看策略路由和其他路由表。
 - WSS 入口的“文本消息视为违规”和 15 秒认证期限没有专门的测试。

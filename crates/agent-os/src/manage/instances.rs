@@ -164,6 +164,7 @@ impl Control {
             "archived": i.archived,
             "epoch": i.epoch,
             "node_id": i.node_id,
+            "address": i.address,
             "last_activity_at": i.last_activity_at,
             "last_error": i.last_error,
             "operation": op,

@@ -78,6 +78,8 @@ pub struct StartRequest {
     /// 工作区 ID。远端节点按它在本机拼出路径，不用 `workspace`（18）。
     pub workspace_id: String,
     pub workspace: PathBuf,
+    /// 联网实例的固定地址（20）。离线实例为空。
+    pub address: Option<String>,
     pub runtime: RuntimeSettings,
     /// 重建系统目录（`admin_reset`、`first_start`）。
     pub reset_system: bool,

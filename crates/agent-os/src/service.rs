@@ -169,7 +169,15 @@ fn open_runtime_inner(
     if let Some(r) = router {
         ctl.set_nodes(r);
     }
-    let node_hub = crate::node::hub::NodeHub::open(store.clone(), data)?;
+    if cfg.nodes.local {
+        let subnet = resolve_local_subnet(&store, cfg)?;
+        crate::supervisor::network::write_subnet(data, &subnet)?;
+        let n = store.adopt_legacy_addresses(&subnet)?;
+        if n > 0 {
+            tracing::info!("{n} 个实例沿用了原来的地址作为固定地址");
+        }
+    }
+    let node_hub = crate::node::hub::NodeHub::open(store.clone(), data, cfg.nodes.address_pool)?;
     node_hub.set_events(Arc::new(NodeWiring {
         router: ctl_router(&ctl),
         life: Arc::downgrade(&life),
@@ -486,5 +494,43 @@ impl crate::memory::WorkspaceOpener for NodeWorkspaces {
             workspace_id: inst.workspace_id.clone(),
             handle: tokio::runtime::Handle::current(),
         }))
+    }
+}
+
+/// 本机节点的实例网段（20）：配置的 `subnet` > 数据库记录 > 从地址池分配。
+fn resolve_local_subnet(store: &Store, cfg: &Config) -> Result<ipnet::IpNet> {
+    use crate::supervisor::nodes::LOCAL;
+    let recorded = store.node_subnet(LOCAL)?;
+    if let Some(s) = cfg.runtime.network.subnet {
+        if recorded.is_some_and(|r| r != s) {
+            tracing::warn!("配置的实例网段 {s} 与记录的不同，改用配置的网段");
+        }
+        store
+            .set_node_subnet(LOCAL, &s, true)
+            .map_err(|e| anyhow::anyhow!("本机实例网段 {s} 不能使用：{e}"))?;
+        return Ok(s);
+    }
+    if let Some(s) = recorded {
+        let v = crate::node::netcheck::check_host(&s, &cfg.runtime.network.bridge, &[]);
+        for c in &v.conflicts {
+            tracing::warn!("本机实例网段 {s} 有冲突：{c}");
+        }
+        return Ok(s);
+    }
+    let pool = cfg.nodes.address_pool;
+    loop {
+        let Some(c) = store.next_subnet(LOCAL, &pool)? else {
+            bail!("地址池 {pool} 里没有可用于本机的 /24 网段");
+        };
+        let v = crate::node::netcheck::check_host(&c, &cfg.runtime.network.bridge, &[]);
+        if !v.conflicts.is_empty() {
+            tracing::warn!("候选网段 {c} 与本机冲突：{}", v.conflicts.join("；"));
+            store.reject_subnet(LOCAL, &c)?;
+            continue;
+        }
+        if store.set_node_subnet(LOCAL, &c, false)? {
+            tracing::info!("本机实例网段：{c}");
+            return Ok(c);
+        }
     }
 }

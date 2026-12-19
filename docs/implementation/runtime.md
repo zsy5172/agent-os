@@ -214,7 +214,7 @@ gVisor 的 `runsc-fd-parking` 进程由 `runsc run` 带出，不进沙箱的 cgr
 
 ### 网络
 
-`network = "lan"` 的实例每代有自己的网络命名空间。宿主在 `<data_dir>/netns/<runsc ID>` 创建命名空间（新线程 `unshare(CLONE_NEWNET)` 后把 `/proc/thread-self/ns/net` 绑定挂载到该文件），调用 CNI 插件 `bridge`（带 `host-local` 地址分配）把它接入网桥 `aos0`，runsc 用 `--network=sandbox`。停止后调用 CNI `DEL`，卸载并删除命名空间文件。初始化失败时启动失败，不退回宿主网络（[06](../proposals/06-system-images.md)、A19）。
+`network = "lan"` 的实例每代有自己的网络命名空间。宿主在 `<data_dir>/netns/<runsc ID>` 创建命名空间（新线程 `unshare(CLONE_NEWNET)` 后把 `/proc/thread-self/ns/net` 绑定挂载到该文件），调用 CNI 插件 `bridge`（带 `static` 地址分配，地址是实例的固定地址，见 [节点](nodes.md#固定地址第-4-批)；第 4 批之前用 `host-local`）把它接入网桥 `aos0`，runsc 用 `--network=sandbox`。停止后调用 CNI `DEL`，卸载并删除命名空间文件。初始化失败时启动失败，不退回宿主网络（[06](../proposals/06-system-images.md)、A19）。
 
 插件的 `ipMasq` 关闭。runsc 启动后把命名空间里网卡的地址移进 gVisor，插件的 `DEL` 按网卡上现有的地址删除自己建的地址转换规则，找不到地址就把这一代的规则留在宿主上（见 [Debian 13 验证与地址转换修正](#debian-13-验证与地址转换修正)）。出网地址转换改由下面的 `AOS-POSTROUTING` 按网段做，每代不在宿主上留规则。
 
@@ -403,11 +403,11 @@ message_grace_secs = 10
 
 [runtime.network]
 bridge = "aos0"
-subnet = "10.88.0.0/16"
+# subnet 不写时由 Main 分配，见 nodes.md 的“固定地址”
 cni_bin_dir = "/usr/lib/cni"
 ```
 
-将 `cni_bin_dir` 设为宿主上实际安装 `bridge` 和 `host-local` 的目录。Debian 或 Ubuntu 可用 `dpkg -L containernetworking-plugins` 查询。
+将 `cni_bin_dir` 设为宿主上实际安装 `bridge`、`static` 和 `host-local` 的目录（`host-local` 只用于删除升级前建立的接口）。Debian 或 Ubuntu 可用 `dpkg -L containernetworking-plugins` 查询。
 
 ## 数据表
 

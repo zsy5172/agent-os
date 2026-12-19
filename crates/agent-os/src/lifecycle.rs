@@ -208,8 +208,29 @@ impl Lifecycle {
             .store
             .reported_epoch(&inst.node_id, &inst.id)
             .unwrap_or(0);
+        // 联网实例第一次启动前分配固定地址，之后保留（20）。
+        let address = match inst.runtime_applied.network {
+            crate::store::Network::Lan if self.sup.name() != "sim" => {
+                let subnet = self.store.node_subnet(&inst.node_id)?.ok_or_else(|| {
+                    OpError::Failed(format!(
+                        "节点 {} 还没有确认实例网段，联网实例不能启动",
+                        inst.node_id
+                    ))
+                })?;
+                match self.store.ensure_address(inst, &subnet) {
+                    Ok(a) => Some(a),
+                    Err(e) => {
+                        self.store
+                            .set_state(&inst.id, "error", Some(&e.to_string()))?;
+                        return Err(OpError::Failed(e.to_string()));
+                    }
+                }
+            }
+            _ => None,
+        };
         let (epoch, runsc_id) = self.store.begin_boot_after(&inst.id, floor)?;
         let req = StartRequest {
+            address,
             instance: inst.id.clone(),
             epoch,
             runsc_id,

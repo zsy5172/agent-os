@@ -1,6 +1,7 @@
 //! Agent OS 宿主服务。本 crate 目前实现管理端后端，见
 //! `docs/implementation/admin-backend.md`。
 
+pub mod addresses;
 pub mod admin;
 pub mod backend;
 pub mod backup;

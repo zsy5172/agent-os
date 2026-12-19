@@ -326,16 +326,23 @@ pub fn peers(ctl: &Control, instance: &str, args: &[&str]) -> CallReply {
                 let rows: Vec<Vec<String>> = items
                     .iter()
                     .map(|p| {
+                        let addr = match s(p, "address").as_str() {
+                            "" => s(p, "lan_address"),
+                            a => a.to_string(),
+                        };
                         vec![
                             s(p, "id"),
                             s(p, "name"),
                             s(p, "state"),
-                            s(p, "lan_address"),
+                            addr,
+                            s(p, "node_id"),
                             first_line(p, "description"),
                         ]
                     })
                     .collect();
-                table(&["ID", "名称", "状态", "地址", "简介"], &rows)
+                let mut t = table(&["ID", "名称", "状态", "地址", "节点", "简介"], &rows);
+                t.push_str("不同节点上的实例之间只通 TCP。\n");
+                t
             })
         }
         Err(e) => error_reply(&e),
