@@ -139,14 +139,14 @@ RestartSec=5
 | 升级后重启 | `systemctl restart agent-os`：实例原地接回，作业完成并回复。运行中的实例仍用旧版本的 `agent`（固定的工具版本） |
 | 停启实例 | 第 2 代换用新版本工具，旧工具版本目录被清理。工作区文件和装在系统目录里的程序都保留（`system_kept: true`）。旧版本留下的 CNI 地址转换规则被删除，见 [Runtime](runtime.md#地址转换规则泄漏) |
 
-- systemd 每次停止或启动服务都报 gVisor 的 `runsc-fd-parking` 进程留在 `agent-os.service` 的 cgroup 里（“left-over process … unclean termination”）。沙箱的 gofer 和 sentry 都在 `/agent-os/<runsc ID>`，只有这个进程在服务的 cgroup 里。`KillMode=process` 下不影响接管。
+- systemd 每次停止或启动服务都报 gVisor 的 `runsc-fd-parking` 进程留在 `agent-os.service` 的 cgroup 里（“left-over process … unclean termination”）。沙箱的 gofer 和 sentry 都在 `/agent-os/<runsc ID>`，只有这个进程在服务的 cgroup 里。`KillMode=process` 下不影响接管。后来改为把它移到 `/agent-os/fd-parking`（见 [Runtime](runtime.md#runsc-调用)），真实宿主上还没有复验。
 - 新版本的基础系统归档和旧版本内容相同，但默认名带版本号，所以又存了一份（约 119 MB）。
 
 ## 限制
 
 - 发布工作流没有实际跑过，第一次推送版本标签时需要看一遍结果，特别是 ARM64 runner 上的 musl 构建和 `build-rootfs.sh`（本环境无法访问 Debian 镜像源）。
 - A17 只在一台 x86_64 宿主上、用 SQLite 手工验证过（[A17 验证记录](#a17-验证记录)）。没有验证：启用 unit 后的宿主重启、PostgreSQL、aarch64，以及跨协议版本的升级（两个版本都只有协议 v3）。
-- `runsc-fd-parking` 留在服务的 cgroup 里，systemd 每次重启服务都会报残留进程。
+- `runsc-fd-parking` 改为移出服务的 cgroup，只在模拟的 cgroup 目录上测过，真实宿主上还没有复验。
 - `--rootfs` 的默认名带版本号，内容相同的归档每次升级都会另存一份。
 - 发行包不含 Codex 二进制。
 - 安装脚本只处理 systemd；没有 deb、rpm 包。

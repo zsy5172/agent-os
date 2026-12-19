@@ -200,6 +200,8 @@ CLI 连接 `/run/agent-os/cli.sock`，发送一帧请求，读取一帧结果，
 
 使用私有 `--root`、`--platform=systrap --overlay2=none --in-sandbox-cgroup=v2`。启动时选 `--network=none|sandbox` 并设置 `--net-raw=false`。所有调用使用参数数组。
 
+gVisor 的 `runsc-fd-parking` 进程由 `runsc run` 带出，不进沙箱的 cgroup，而是留在 `agent-os.service` 的 cgroup 里，systemd 每次停止或重启服务都报残留进程。宿主是 cgroup v2 时，每次 `runsc run` 成功后和服务启动接回沙箱时，把本服务 cgroup 里进程名以 `runsc-fd-park` 开头的进程移到 `/agent-os/fd-parking`（不设限额的叶子 cgroup，不存在就建）。只认进程名，不动服务自己和其他子进程；移动失败只记日志（自定）。
+
 | 目的 | 调用 |
 | --- | --- |
 | 启动 | 先记录启动意图（`begin_boot`），准备系统目录、网络和 bundle，再 `runsc run --detach --bundle <绝对路径> <ID>`，标准流接到日志文件 |

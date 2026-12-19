@@ -288,6 +288,8 @@ impl Launcher for RunscLauncher {
                     .trim()
             )));
         }
+        // `runsc run` 带出的 fd-parking 进程留在服务 cgroup 里：移走（Runtime“runsc 调用”）。
+        super::cgroup::park_fd_helpers_here();
         Ok(Launched {
             lan_address: net.and_then(|n| n.address),
             tools: Some(tools),
@@ -402,6 +404,8 @@ impl Launcher for RunscLauncher {
             .and_then(|v| v["address"].as_str().map(str::to_string));
         let tools = super::tools::mounted_tools(&bundle.join("config.json"))
             .and_then(|d| self.tools.id_of(&d));
+        // 旧版本服务留下的 fd-parking 进程也移走。
+        super::cgroup::park_fd_helpers_here();
         Some(Launched {
             lan_address: address,
             tools,

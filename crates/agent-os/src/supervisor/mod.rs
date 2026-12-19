@@ -10,6 +10,7 @@ use serde::Serialize;
 
 use crate::store::{Inbound, RuntimeSettings};
 
+pub mod cgroup;
 pub mod conn;
 pub mod launcher;
 pub mod network;
