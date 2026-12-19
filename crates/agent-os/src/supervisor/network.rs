@@ -154,6 +154,11 @@ impl Network {
         Ok(serde_json::from_slice(&out.stdout).unwrap_or(Value::Null))
     }
 
+    /// 节点或 Main 重启时，旧实例的网络命名空间和网桥仍然存在。
+    pub async fn resume(&self) -> Result<()> {
+        self.ensure_rules(&self.subnet()?).await
+    }
+
     /// 建立宿主访问边界（同一网段只做一次），之后交给截获端建立跨节点转发的规则（20）。
     /// 每条链用 `iptables-restore --noflush` 整条替换，替换期间没有规则缺失的间隙。
     async fn ensure_rules(&self, net: &IpNet) -> Result<()> {

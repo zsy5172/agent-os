@@ -308,6 +308,16 @@ fn jitter(d: Duration) -> Duration {
 pub async fn serve(env: &NodeEnv) -> Result<()> {
     let id = env.identity()?;
     let exec = env.executor()?;
+    // 只重启 Node 时 Main 的 bridge 会自行重连，不一定再次调用 adopt。
+    if env.launcher.is_none()
+        && exec.bindings().values().any(|b| b.address.is_some())
+        && env.rt.data_dir.join("netns").is_dir()
+    {
+        let network = crate::supervisor::network::Network::new(&env.rt.network, &env.rt.data_dir);
+        if let Err(e) = network.resume().await {
+            tracing::warn!("节点恢复网络失败：{e:#}");
+        }
+    }
     let mut backoff = Duration::from_secs(1);
     loop {
         let Some(b) = env.binding()? else {

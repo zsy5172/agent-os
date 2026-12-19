@@ -420,6 +420,11 @@ impl Launcher for RunscLauncher {
             .ok()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
             .and_then(|v| v["address"].as_str().map(str::to_string));
+        if address.is_some()
+            && let Err(e) = self.network.resume().await
+        {
+            tracing::warn!("接回 {runsc_id} 时恢复网络失败：{e:#}");
+        }
         let tools = super::tools::mounted_tools(&bundle.join("config.json"))
             .and_then(|d| self.tools.id_of(&d));
         // 旧版本服务留下的 fd-parking 进程也移走。
