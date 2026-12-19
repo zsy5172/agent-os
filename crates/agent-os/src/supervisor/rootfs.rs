@@ -47,6 +47,119 @@ fn unpack(archive: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 系统目录标识的文件名，放在实例目录里、沙箱挂载范围之外（14）。
+pub const MARKER: &str = "system.id";
+
+/// 系统目录标识：当前系统目录由哪个目标代次的重建产生，以及用的归档。
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Marker {
+    pub epoch: i64,
+    pub digest: String,
+    pub base_system: String,
+}
+
+/// 读系统目录标识。没有或读不出时返回 `None`（旧实例按代次 0 处理）。
+pub fn read_marker(inst_dir: &Path) -> Option<Marker> {
+    let text = fs::read_to_string(inst_dir.join(MARKER)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// 写系统目录标识：同目录临时文件、刷盘、原子改名，再刷盘目录。
+pub fn write_marker(inst_dir: &Path, m: &Marker) -> Result<()> {
+    let tmp = inst_dir.join(format!(".{MARKER}.{}", random_token(6)));
+    {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(&tmp)
+            .with_context(|| format!("写 {}", tmp.display()))?;
+        f.write_all(serde_json::to_string(m)?.as_bytes())?;
+        f.sync_all()?;
+    }
+    if let Err(e) = fs::rename(&tmp, inst_dir.join(MARKER)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    sync_dir(inst_dir)
+}
+
+fn sync_dir(dir: &Path) -> Result<()> {
+    fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .with_context(|| format!("刷盘 {}", dir.display()))
+}
+
+/// 实例目录里现存 bundle 的 runsc ID 和代次。
+pub fn bundles(inst_dir: &Path) -> Vec<(i64, String)> {
+    let mut v = Vec::new();
+    if let Ok(it) = fs::read_dir(inst_dir.join("bundles")) {
+        for d in it.flatten() {
+            let Some(name) = d.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if let Some(e) = name
+                .rsplit_once("-e")
+                .and_then(|(_, n)| n.parse::<i64>().ok())
+            {
+                v.push((e, name));
+            }
+        }
+    }
+    v.sort();
+    v
+}
+
+/// 本机现场留下的最高代次：系统目录标识与实例目录里现存 bundle（`aos-<ID>-e<代次>`）
+/// 的代次取较大值。数据库从备份恢复后用来发现比记录新的现场（14、18）。
+pub fn on_disk_epoch(inst_dir: &Path) -> i64 {
+    let m = read_marker(inst_dir).map_or(0, |m| m.epoch);
+    bundles(inst_dir).last().map_or(m, |(e, _)| m.max(*e))
+}
+
+/// 归档内容的 SHA-256（十六进制）。
+pub fn archive_digest(archive: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut f = fs::File::open(archive).with_context(|| format!("打开 {}", archive.display()))?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(hex::encode(h.finalize()))
+}
+
+/// 为目标代次准备系统目录（14 的“重建中断后如何判断进度”）：标识已是目标代次时不再
+/// 解包；否则从归档重建并写标识。返回是否解包了。
+pub fn prepare(
+    images_dir: &Path,
+    name: &str,
+    inst_dir: &Path,
+    system: &Path,
+    epoch: i64,
+) -> Result<bool> {
+    if read_marker(inst_dir).is_some_and(|m| m.epoch == epoch) && !missing(system) {
+        return Ok(false);
+    }
+    let archive = archive_path(images_dir, name)?;
+    let digest = archive_digest(&archive)?;
+    install(images_dir, name, system)?;
+    write_marker(
+        inst_dir,
+        &Marker {
+            epoch,
+            digest,
+            base_system: name.to_string(),
+        },
+    )?;
+    Ok(true)
+}
+
 /// 从归档重建系统目录：先解包到同级临时目录，再替换。旧目录改名后删除。
 pub fn install(images_dir: &Path, name: &str, system: &Path) -> Result<()> {
     let archive = archive_path(images_dir, name)?;
@@ -63,11 +176,13 @@ pub fn install(images_dir: &Path, name: &str, system: &Path) -> Result<()> {
         let old = parent.join(format!(".system-old-{}", random_token(8)));
         fs::rename(system, &old)?;
         fs::rename(&tmp, system)?;
+        sync_dir(parent)?;
         if let Err(e) = crate::safefs::remove_tree(&old) {
             tracing::warn!("旧系统目录没有删干净：{e:#}");
         }
     } else {
         fs::rename(&tmp, system)?;
+        sync_dir(parent)?;
     }
     Ok(())
 }
@@ -201,5 +316,51 @@ mod tests {
         install(&images, "mini", &sys).unwrap();
         assert!(!missing(&sys));
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn prepare_writes_marker_and_skips_the_same_epoch() {
+        let d = tempfile::tempdir().unwrap();
+        let images = d.path().join("images");
+        fs::create_dir_all(&images).unwrap();
+        {
+            let f = fs::File::create(images.join("mini.tar")).unwrap();
+            let mut b = tar::Builder::new(f);
+            let mut h = tar::Header::new_gnu();
+            h.set_size(3);
+            h.set_mode(0o644);
+            h.set_uid(rustix::process::geteuid().as_raw().into());
+            h.set_gid(rustix::process::getegid().as_raw().into());
+            h.set_mtime(0);
+            h.set_cksum();
+            b.append_data(&mut h, "etc/os-release", &b"x=1"[..])
+                .unwrap();
+            b.finish().unwrap();
+        }
+        let inst = d.path().join("inst");
+        fs::create_dir_all(inst.join("bundles/aos-i-e7")).unwrap();
+        let sys = inst.join("system");
+        assert_eq!(on_disk_epoch(&inst), 7);
+        assert!(read_marker(&inst).is_none());
+        assert!(prepare(&images, "mini", &inst, &sys, 9).unwrap());
+        let m = read_marker(&inst).unwrap();
+        assert_eq!(m.epoch, 9);
+        assert_eq!(m.base_system, "mini");
+        assert_eq!(m.digest, archive_digest(&images.join("mini.tar")).unwrap());
+        assert_eq!(on_disk_epoch(&inst), 9);
+        // 同一目标代次（重建中断后继续）：不再解包，系统里的改动保留。
+        fs::write(sys.join("etc/os-release"), "changed").unwrap();
+        assert!(!prepare(&images, "mini", &inst, &sys, 9).unwrap());
+        assert_eq!(
+            fs::read_to_string(sys.join("etc/os-release")).unwrap(),
+            "changed"
+        );
+        // 新的目标代次：重新解包。
+        assert!(prepare(&images, "mini", &inst, &sys, 10).unwrap());
+        assert_eq!(
+            fs::read_to_string(sys.join("etc/os-release")).unwrap(),
+            "x=1"
+        );
+        assert_eq!(bundles(&inst), vec![(7, "aos-i-e7".to_string())]);
     }
 }

@@ -204,13 +204,37 @@ impl Lifecycle {
 
     /// 启动新一代：递增代次，驱动就绪后写入 `system.booted`。
     async fn boot(&self, inst: &Instance, reason: &str, reset_system: bool) -> Result<(), OpError> {
+        self.boot_with(inst, reason, reset_system, None).await
+    }
+
+    /// 本机实例目录里留下的最高代次（系统目录标识与现存 bundle，14、18）。远端实例由
+    /// 节点上报。
+    fn local_epoch(&self, inst: &Instance) -> i64 {
+        if inst.node_id != crate::supervisor::nodes::LOCAL {
+            return 0;
+        }
+        crate::supervisor::rootfs::on_disk_epoch(
+            &self.store.data_dir().join("instances").join(&inst.id),
+        )
+    }
+
+    /// 同 [`Self::boot`]；`reuse` 为已分配的目标代次时沿用它，不再递增（重建中断后继续）。
+    async fn boot_with(
+        &self,
+        inst: &Instance,
+        reason: &str,
+        reset_system: bool,
+        reuse: Option<i64>,
+    ) -> Result<(), OpError> {
         self.store.set_enabled(&inst.id, true)?;
         self.store.clear_error(&inst.id)?;
         let interrupted = self.interrupted_jobs(&inst.id)?;
+        // 新代次取数据库记录、节点上报和本机现场的较大值再加一，不重复使用代次（18）。
         let floor = self
             .store
             .reported_epoch(&inst.node_id, &inst.id)
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .max(self.local_epoch(inst));
         // 联网实例第一次启动前分配固定地址，之后保留（20）。
         let address = match inst.runtime_applied.network {
             crate::store::Network::Lan if self.sup.name() != "sim" => {
@@ -231,7 +255,22 @@ impl Lifecycle {
             }
             _ => None,
         };
-        let (epoch, runsc_id) = self.store.begin_boot_after(&inst.id, floor)?;
+        // 管理员确认“现场比记录新”的实例后启动：记录之外的沙箱先停止并清理，不让两代
+        // 同时写同一个工作区（18）。
+        if inst.node_id == crate::supervisor::nodes::LOCAL && reuse.is_none() {
+            let dir = self.store.data_dir().join("instances").join(&inst.id);
+            for (e, rid) in crate::supervisor::rootfs::bundles(&dir) {
+                if e > inst.epoch {
+                    self.sup.reap(&inst.id, &rid).await.map_err(|e| {
+                        OpError::Failed(format!("记录之外的沙箱 {rid} 无法清理：{e}"))
+                    })?;
+                }
+            }
+        }
+        let (epoch, runsc_id) = match reuse {
+            Some(e) => self.store.begin_boot_at(&inst.id, e)?,
+            None => self.store.begin_boot_after(&inst.id, floor)?,
+        };
         let req = StartRequest {
             address,
             instance: inst.id.clone(),
@@ -282,6 +321,16 @@ impl Lifecycle {
         if n > 0 {
             tracing::warn!("{n} 个操作因服务重启中断");
         }
+        // 中断的重建继续完成（14），这些实例不再走普通核对。
+        let resets = self.store.interrupted_resets()?;
+        let mut resetting = std::collections::HashSet::new();
+        for op in &resets {
+            if !resetting.insert(op.instance_id.clone()) {
+                // 同一实例只继续最早的一次，其余记为失败。
+                self.store
+                    .finish_operation(op, false, None, Some("服务重启，操作中断"))?;
+            }
+        }
         // 各实例互不拖累：并行核对，最多同时 8 个（自定）。一个实例握手超时不再
         // 推迟其他实例。
         use futures::StreamExt;
@@ -289,14 +338,96 @@ impl Lifecycle {
             .store
             .list_instances(false)?
             .into_iter()
-            .filter(|i| !self.sup.is_alive(&i.id))
+            .filter(|i| !self.sup.is_alive(&i.id) && !resetting.contains(&i.id))
             .collect();
+        for op in resets {
+            if resetting.remove(&op.instance_id) {
+                self.continue_reset(&op).await;
+            }
+        }
         let results: Vec<anyhow::Result<()>> = futures::stream::iter(list)
-            .map(|inst| async move { self.reconcile_one(&inst).await })
+            .map(|inst| async move { self.reconcile_local(&inst).await })
             .buffer_unordered(RECONCILE_PARALLEL)
             .collect()
             .await;
         results.into_iter().collect()
+    }
+
+    /// 继续服务重启时中断的重建（14 的“重建中断后如何判断进度”）：目标在运行就接回；
+    /// 否则清理残留沙箱，已分配目标代次就沿用它再启动，由系统目录标识决定是否解包。
+    async fn continue_reset(&self, op: &Operation) {
+        let res = async {
+            let inst = self.store.get_instance(&op.instance_id)?;
+            if inst.archived {
+                return Err(OpError::Failed("实例已归档".into()));
+            }
+            let reason = match op.params.get("reason").and_then(Value::as_str) {
+                Some("agent_reset") => "agent_reset",
+                _ => "admin_reset",
+            };
+            // 目标代次已分配（状态为 starting）：先看它是不是已经在运行。
+            let target = (inst.state == "starting" && inst.epoch > 0).then_some(inst.epoch);
+            if let (Some(_), Some(rid)) = (target, inst.runsc_id.as_deref()) {
+                match self.sup.adopt(&inst.id, inst.epoch, rid).await {
+                    Ok(true) => {
+                        self.store.set_state(&inst.id, "waiting", None)?;
+                        return Ok("reset".to_string());
+                    }
+                    Err(e @ (DriverError::Paused(_) | DriverError::Unavailable(_))) => {
+                        return Err(OpError::Failed(e.to_string()));
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(rid) = inst.runsc_id.as_deref()
+                && inst.epoch > 0
+            {
+                self.sup
+                    .reap(&inst.id, rid)
+                    .await
+                    .map_err(|e| OpError::Failed(format!("残留沙箱无法清理：{e}")))?;
+            }
+            self.store.settle_jobs(&inst.id)?;
+            self.store.set_operation_phase(op, "starting")?;
+            let inst = self.store.get_instance(&inst.id)?;
+            tracing::info!(instance = %inst.id, "继续服务重启前中断的重建");
+            self.boot_with(&inst, reason, true, target).await?;
+            Ok("reset".to_string())
+        }
+        .await;
+        let _ = match res {
+            Ok(r) => self.store.finish_operation(op, true, Some(&r), None),
+            Err(e) => {
+                tracing::warn!(op = %op.id, instance = %op.instance_id, "继续重建失败：{e}");
+                if let Ok(inst) = self.store.get_instance(&op.instance_id)
+                    && inst.state != "error"
+                {
+                    let _ = self
+                        .store
+                        .set_state(&inst.id, "error", Some(&e.to_string()));
+                }
+                self.store
+                    .finish_operation(op, false, None, Some(&e.to_string()))
+            }
+        };
+    }
+
+    /// 本机实例的启动核对：现场的代次高于记录（数据库从备份恢复）时暂停，不接回、
+    /// 不解包、不清理、不启动（14、18）；否则照常核对。
+    async fn reconcile_local(self: &Arc<Self>, inst: &Instance) -> anyhow::Result<()> {
+        let e = self.local_epoch(inst);
+        if e > inst.epoch {
+            let why = format!(
+                "本机现场的代次 {e} 高于记录的代次 {}，现场不明，请确认后启动或重建",
+                inst.epoch
+            );
+            tracing::warn!(instance = %inst.id, "{why}");
+            if inst.state != "paused" {
+                self.store.set_state(&inst.id, "paused", Some(&why))?;
+            }
+            return Ok(());
+        }
+        self.reconcile_one(inst).await
     }
 
     /// 核对一个实例（服务启动和节点会话建立时）。

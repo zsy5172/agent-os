@@ -687,6 +687,25 @@ impl Store {
         Ok(out)
     }
 
+    /// 沿用已分配的目标代次再启动（重建中断后继续，14）。代次已经变了时返回冲突。
+    pub fn begin_boot_at(&self, id: &str, epoch: i64) -> Result<(i64, String)> {
+        let runsc_id = format!("aos-{id}-e{epoch}");
+        let n = self.conn().execute(
+            "UPDATE instances SET runsc_id=?3, state='starting', updated_at=?4
+             WHERE id=?1 AND epoch=?2",
+            params![id, epoch, runsc_id, now()],
+        )?;
+        if n != 1 {
+            return Err(StoreError::Conflict(format!(
+                "实例 {id} 的代次已不是 {epoch}"
+            )));
+        }
+        self.notify(Notice::State {
+            instance: id.into(),
+        });
+        Ok((epoch, runsc_id))
+    }
+
     /// 新一代就绪：同一事务写入就绪状态与 `system.booted` 事件，见 04 与 14。
     pub fn finish_boot(&self, id: &str, epoch: i64, boot: Value) -> Result<i64> {
         let ts = now();
@@ -1547,13 +1566,28 @@ impl Store {
     }
 
     /// 服务启动时，上一次进程留下的在途操作无法继续，标为失败。
+    /// 服务重启时把中断的生命周期操作记为失败。重建（`reset`）不在内：启动核对会继续
+    /// 完成它（14）。
     pub fn fail_interrupted_operations(&self) -> Result<usize> {
         Ok(self.conn().execute(
             "UPDATE operations SET phase='failed', error='服务重启，操作中断', finished_at=?1
              WHERE phase NOT IN ('succeeded','failed') AND kind IN
-               ('start','stop','restart','reset','archive','recover')",
+               ('start','stop','restart','archive','recover')",
             [now()],
         )?)
+    }
+
+    /// 服务重启时中断的重建操作，按开始时间排序。
+    pub fn interrupted_resets(&self) -> Result<Vec<Operation>> {
+        Ok(self
+            .conn()
+            .prepare(&format!(
+                "SELECT {OP_COLS} FROM operations
+                 WHERE phase NOT IN ('succeeded','failed') AND kind='reset'
+                 ORDER BY started_at"
+            ))?
+            .query_map((), row_to_op)?
+            .collect::<db::Result<_>>()?)
     }
 
     // ---- 记忆快照 ----

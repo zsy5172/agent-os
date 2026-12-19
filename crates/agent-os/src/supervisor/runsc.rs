@@ -181,14 +181,25 @@ impl Launcher for RunscLauncher {
         }
         // 与备份、恢复互斥；锁到本次启动准备完成（backup.md）。
         let _ops = crate::backup::lock_instance(&inst_dir).map_err(|e| fail(format!("{e:#}")))?;
-        // 系统目录：首次启动、重建或缺失时从归档建立。
+        // 系统目录：首次启动、重建或缺失时从归档建立，并写系统目录标识。标识已是本次
+        // 目标代次时不再解包：重建中断后继续时目标可能已经启动过（14）。
+        if let Some(m) = rootfs::read_marker(&inst_dir)
+            && m.epoch > req.epoch
+        {
+            return Err(DriverError::Failed(format!(
+                "系统目录标识的代次 {} 高于本次目标代次 {}，现场不明，请确认后再启动或重建",
+                m.epoch, req.epoch
+            )));
+        }
         if req.reset_system || rootfs::missing(&system) {
-            let (images, name, sys) = (
+            let (images, name, dir, sys, epoch) = (
                 self.images_dir.clone(),
                 req.runtime.base_system.clone(),
+                inst_dir.clone(),
                 system.clone(),
+                req.epoch,
             );
-            tokio::task::spawn_blocking(move || rootfs::install(&images, &name, &sys))
+            tokio::task::spawn_blocking(move || rootfs::prepare(&images, &name, &dir, &sys, epoch))
                 .await
                 .map_err(fail)?
                 .map_err(|e| DriverError::Failed(format!("{e:#}")))?;
