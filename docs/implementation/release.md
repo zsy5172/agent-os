@@ -57,7 +57,7 @@ agent-os-<版本>-<架构>/
 | --- | --- | --- |
 | `--root DIR` | `/` | 安装到这个根目录下 |
 | `--rootfs FILE` | 无 | 同时安装一份基础系统归档 |
-| `--rootfs-name NAME` | `debian-13-<版本>` | 归档安装为 `<images_dir>/<NAME>.tar.zst` |
+| `--rootfs-name NAME` | `debian-13-<版本>` | 归档安装为 `<images_dir>/<NAME>.tar.zst`。没写这个选项、而 `images_dir` 里已有内容相同的归档时沿用它，不另存 |
 | `--data-dir DIR` | `/var/lib/agent-os` | 服务的数据目录，用来检查仍直接挂载旧工具目录的沙箱 |
 
 步骤：
@@ -67,7 +67,7 @@ agent-os-<版本>-<架构>/
    早于版本目录的沙箱直接挂载 `/opt/agent-os`，改名后它们用的是 `/opt/agent-os.prev`。所以脚本在改动任何文件之前检查数据目录里的 bundle：有 `config.json` 仍以 `/opt/agent-os` 为来源、且 `/opt/agent-os.prev` 已存在时拒绝安装，提示先停启这些实例。
 3. **配置**。`/etc/agent-os/agent-os.toml` 不存在时从示例复制，属主 root，权限 0640；已存在时不改动。示例另存为 `/etc/agent-os/agent-os.example.toml` 供对照，每次覆盖。
 4. **systemd unit**。写到 `/usr/lib/systemd/system/agent-os.service`。目标根目录是 `/` 且有 `systemctl` 时执行 `systemctl daemon-reload`。脚本不启用、不启动、不重启服务。
-5. **基础系统**（给了 `--rootfs` 时）。目标文件已存在且内容不同就拒绝，不覆盖已绑定实例可能还在用的归档（09）。内容相同时跳过。安装后提示把名字加入 `base_systems`。
+5. **基础系统**（给了 `--rootfs` 时）。没写 `--rootfs-name` 时，先在 `images_dir` 里找内容相同的 `*.tar.zst`（先比大小再逐字节比较）：找到就沿用那个名字，不另存，并提示配置里继续用它（默认名带版本号，内容相同的归档每次升级本来会另存一份，自定）。否则目标文件已存在且内容不同就拒绝，不覆盖已绑定实例可能还在用的归档（09）；内容相同时跳过；安装后提示把名字加入 `base_systems`。写了 `--rootfs-name` 时只按这个名字处理。
 6. 打印版本、安装的路径和下一步要执行的命令。
 
 安装脚本不检查远端版本，不下载任何东西（09）。
@@ -120,7 +120,7 @@ RestartSec=5
 
 - `scripts/package.sh v0.0.0-test /tmp/dist` 生成的包约 11 MB（未去符号的 `agent-os` 约 24 MB），归档里的属主都是 0。
 - `scripts/check-package.sh` 通过：摘要正确；安装后文件齐全，配置权限 0640；`sim` 驱动启动并在回环地址响应；再次安装后配置未变、保留了 `/opt/agent-os.prev`、数据库未被改动，服务再次启动正常。
-- 手工检查 `--rootfs`：同名同内容跳过；同名不同内容在安装任何文件之前拒绝，退出码 1；名称含空格等字符时退出码 2。
+- 手工检查 `--rootfs`：同名同内容跳过；同名不同内容在安装任何文件之前拒绝，退出码 1；名称含空格等字符时退出码 2。`check-package.sh` 另外检查：模拟升级（改 `VERSION`）时内容相同的归档沿用旧名字、不另存；内容不同时按新默认名安装；写了 `--rootfs-name` 时按这个名字安装。
 - `release.yml` 只做了 YAML 解析检查，还没有在 GitHub 上运行过。
 
 ## A17 验证记录
@@ -140,14 +140,13 @@ RestartSec=5
 | 停启实例 | 第 2 代换用新版本工具，旧工具版本目录被清理。工作区文件和装在系统目录里的程序都保留（`system_kept: true`）。旧版本留下的 CNI 地址转换规则被删除，见 [Runtime](runtime.md#地址转换规则泄漏) |
 
 - systemd 每次停止或启动服务都报 gVisor 的 `runsc-fd-parking` 进程留在 `agent-os.service` 的 cgroup 里（“left-over process … unclean termination”）。沙箱的 gofer 和 sentry 都在 `/agent-os/<runsc ID>`，只有这个进程在服务的 cgroup 里。`KillMode=process` 下不影响接管。后来改为把它移到 `/agent-os/fd-parking`（见 [Runtime](runtime.md#runsc-调用)），真实宿主上还没有复验。
-- 新版本的基础系统归档和旧版本内容相同，但默认名带版本号，所以又存了一份（约 119 MB）。
+- 新版本的基础系统归档和旧版本内容相同，但默认名带版本号，所以又存了一份（约 119 MB）。后来改为没写 `--rootfs-name` 时沿用内容相同的已有归档（见[安装脚本](#安装脚本)）。
 
 ## 限制
 
 - 发布工作流没有实际跑过，第一次推送版本标签时需要看一遍结果，特别是 ARM64 runner 上的 musl 构建和 `build-rootfs.sh`（本环境无法访问 Debian 镜像源）。
 - A17 只在一台 x86_64 宿主上、用 SQLite 手工验证过（[A17 验证记录](#a17-验证记录)）。没有验证：启用 unit 后的宿主重启、PostgreSQL、aarch64，以及跨协议版本的升级（两个版本都只有协议 v3）。
 - `runsc-fd-parking` 改为移出服务的 cgroup，只在模拟的 cgroup 目录上测过，真实宿主上还没有复验。
-- `--rootfs` 的默认名带版本号，内容相同的归档每次升级都会另存一份。
 - 发行包不含 Codex 二进制。
 - 安装脚本只处理 systemd；没有 deb、rpm 包。
 

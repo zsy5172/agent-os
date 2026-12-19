@@ -9,6 +9,7 @@ version="$(cat "$src/VERSION")"
 root=/
 rootfs=
 rootfs_name="debian-13-$version"
+rootfs_name_given=no
 images_dir=/var/lib/agent-os/images
 data_dir=/var/lib/agent-os
 
@@ -16,7 +17,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --root) root="$2"; shift 2 ;;
         --rootfs) rootfs="$2"; shift 2 ;;
-        --rootfs-name) rootfs_name="$2"; shift 2 ;;
+        --rootfs-name) rootfs_name="$2"; rootfs_name_given=yes; shift 2 ;;
         --images-dir) images_dir="$2"; shift 2 ;;
         --data-dir) data_dir="$2"; shift 2 ;;
         -h|--help) sed -n '2,5p' "$0"; exit 0 ;;
@@ -34,10 +35,23 @@ fi
 root="${root%/}"
 
 # 先检查基础系统归档，避免装了一半才失败。
+# 没写 --rootfs-name 时，内容相同的已有归档沿用原名字，不另存（默认名带版本号）。
+reuse=
 if [ -n "$rootfs" ]; then
     [ -f "$rootfs" ] || { echo "找不到 $rootfs" >&2; exit 1; }
     dest="$root$images_dir/$rootfs_name.tar.zst"
-    if [ -e "$dest" ] && ! cmp -s "$rootfs" "$dest"; then
+    if [ "$rootfs_name_given" = no ] && [ ! -e "$dest" ] && [ -d "$root$images_dir" ]; then
+        size="$(stat -c %s "$rootfs")"
+        for f in "$root$images_dir"/*.tar.zst; do
+            [ -f "$f" ] || continue
+            [ "$(stat -c %s "$f")" = "$size" ] || continue
+            if cmp -s "$rootfs" "$f"; then
+                reuse="$(basename "$f" .tar.zst)"
+                break
+            fi
+        done
+    fi
+    if [ -z "$reuse" ] && [ -e "$dest" ] && ! cmp -s "$rootfs" "$dest"; then
         echo "基础系统 $dest 已存在且内容不同，不覆盖。请换一个 --rootfs-name" >&2
         exit 1
     fi
@@ -95,7 +109,9 @@ fi
 # 5. 基础系统：不覆盖内容不同的已有归档。
 if [ -n "$rootfs" ]; then
     install -d -m 0755 "$root$images_dir"
-    if [ -e "$dest" ]; then
+    if [ -n "$reuse" ]; then
+        echo "基础系统与已安装的 $reuse 内容相同，沿用它，不另存一份；配置的 [runtime] base_systems 继续用 \"$reuse\""
+    elif [ -e "$dest" ]; then
         echo "基础系统 $rootfs_name 已安装，内容相同，跳过"
     else
         install -m 0644 "$rootfs" "$dest.new"

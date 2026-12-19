@@ -86,6 +86,26 @@ fi
 [ "$tools_before" = "$(ls -i -d "$r/opt/agent-os.prev")" ] || fail "拒绝更新时改动了上一份工具目录"
 rm -rf "$r/var/lib/agent-os/instances/inst-legacy"
 
+# 基础系统归档：模拟升级（改 VERSION），内容相同时沿用旧名字，不另存；内容不同时按
+# 新默认名安装；写了 --rootfs-name 时按这个名字安装。
+images="$r/var/lib/agent-os/images"
+version="$(cat "$pkg/VERSION")"
+printf 'rootfs-a' > "$work/rootfs-a.tar.zst"
+printf 'rootfs-b' > "$work/rootfs-b.tar.zst"
+"$pkg/install.sh" --root "$r" --rootfs "$work/rootfs-a.tar.zst" >/dev/null
+[ -f "$images/debian-13-$version.tar.zst" ] || fail "没有按默认名安装基础系统"
+cp -a "$pkg" "$work/pkg-next"
+echo "$version-next" > "$work/pkg-next/VERSION"
+out="$("$work/pkg-next/install.sh" --root "$r" --rootfs "$work/rootfs-a.tar.zst")"
+[ -e "$images/debian-13-$version-next.tar.zst" ] && fail "内容相同的基础系统又存了一份"
+case "$out" in *"沿用"*"debian-13-$version"*) ;; *) fail "没有提示沿用已有的基础系统" ;; esac
+"$work/pkg-next/install.sh" --root "$r" --rootfs "$work/rootfs-a.tar.zst" --rootfs-name custom >/dev/null
+cmp -s "$work/rootfs-a.tar.zst" "$images/custom.tar.zst" || fail "没有按 --rootfs-name 安装"
+"$work/pkg-next/install.sh" --root "$r" --rootfs "$work/rootfs-b.tar.zst" >/dev/null
+cmp -s "$work/rootfs-b.tar.zst" "$images/debian-13-$version-next.tar.zst" \
+    || fail "内容不同的基础系统没有按新默认名安装"
+rm -rf "$work/pkg-next"
+
 serve
 stop
 echo "发行包检查通过：$(basename "$tarball")"
