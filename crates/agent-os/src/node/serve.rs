@@ -28,6 +28,14 @@ pub struct Bound {
     pub address: Option<std::net::Ipv4Addr>,
 }
 
+pub(crate) fn load_bindings(dir: &Path) -> anyhow::Result<BTreeMap<String, Bound>> {
+    match std::fs::read(dir.join("node/instances.json")) {
+        Ok(b) => Ok(serde_json::from_slice(&b)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 pub struct Executor {
     pub data_dir: PathBuf,
     pub base_systems: Vec<String>,
@@ -55,24 +63,14 @@ impl Executor {
             base_systems: rt.base_systems.clone(),
             images_dir: rt.images_dir.clone(),
             launcher,
-            bound: Mutex::new(BTreeMap::new()),
+            bound: Mutex::new(load_bindings(&rt.data_dir)?),
             locks: Default::default(),
         };
-        let loaded = me.load()?;
-        *me.bound.lock().unwrap() = loaded;
         Ok(Arc::new(me))
     }
 
     fn bound_path(&self) -> PathBuf {
         self.data_dir.join("node").join("instances.json")
-    }
-
-    fn load(&self) -> anyhow::Result<BTreeMap<String, Bound>> {
-        match std::fs::read(self.bound_path()) {
-            Ok(b) => Ok(serde_json::from_slice(&b)?),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
-            Err(e) => Err(e.into()),
-        }
     }
 
     fn save(&self, m: &BTreeMap<String, Bound>) -> Result<(), String> {

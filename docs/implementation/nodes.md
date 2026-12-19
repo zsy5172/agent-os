@@ -274,7 +274,7 @@ Node 机器使用同一个程序和同一种配置文件，只读取 `[runtime]`
 | --- | --- |
 | `agent-os node join [--stdin] [--no-service]` | 默认以不回显的提示读取邀请；`--stdin` 读取标准输入第一行。不接受含邀请的位置参数。生成或读取身份密钥，按邀请的地址依次尝试，成功后在 `<data_dir>/node/binding.json` 原子保存 `main_key`、`main_id`、`node_id`、地址列表和上次成功的地址（0600）。之后以 root 运行且有 `systemctl` 时执行 `systemctl enable --now agent-os-node.service`，否则提示手动启动；`--no-service` 跳过这一步（自定） |
 | `agent-os node serve` | 读取绑定，按上文拨号和保持会话。没有绑定时报错退出 |
-| `agent-os node leave [--stop] [--no-service]` | 停用并停止 `agent-os-node.service`（同上条件），尽力连接 Main 发送 `leave`（5 秒内），删除绑定和身份密钥。第 2 批节点上没有受管实例，`--stop` 只提示这一点 |
+| `agent-os node leave [--stop] [--no-service]` | 停用节点服务。指定 `--stop` 时，先按绑定逐个正常关闭仍在运行的受管沙箱，超时保留绑定。随后最多用 5 秒通知 Main，删除本机绑定和身份，保留实例数据 |
 | `agent-os node set-endpoint ENDPOINT` | 校验后把地址放到已保存列表的最前面（已存在则移到最前），沿用原身份 |
 
 - 已有绑定时再执行 `join`：邀请的 Main 公钥相同则不重新注册，只继续启用服务；不同则拒绝，提示先 `leave`。

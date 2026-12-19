@@ -193,11 +193,14 @@ fn node(config: &std::path::Path, cmd: NodeCmd) -> anyhow::Result<()> {
         }
         NodeCmd::Serve => rt.block_on(node::serve(&env)),
         NodeCmd::Leave { stop, no_service } => {
-            if stop {
-                println!("这个版本的节点上没有受管实例，--stop 不做任何事。");
+            if env.binding()?.is_none() {
+                anyhow::bail!("这台机器没有加入 Main");
             }
             if !no_service && node::can_manage_service() {
-                let _ = node::systemctl(&["disable", "--now", SERVICE]);
+                node::systemctl(&["disable", "--now", SERVICE])?;
+            }
+            if stop {
+                rt.block_on(node::stop_instances(&env))?;
             }
             let notified = rt.block_on(node::leave(&env))?;
             if notified {

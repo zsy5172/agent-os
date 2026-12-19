@@ -773,6 +773,61 @@ impl crate::relay::Dialer for MuxDialer {
     }
 }
 
+/// 离线维护只认节点已登记的沙箱，不依赖 Main 的上一次状态。
+pub(crate) fn running(rt: &RuntimeConfig) -> Result<Vec<String>> {
+    #[derive(Deserialize)]
+    struct Container {
+        id: String,
+        status: String,
+    }
+    let output = std::process::Command::new(&rt.runsc)
+        .arg("--root")
+        .arg(rt.data_dir.join("runsc"))
+        .args(["list", "--format=json"])
+        .output()?;
+    if !output.status.success() {
+        bail!(
+            "无法核对节点沙箱：{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    // 空列表在 runsc 中可能编码为 null。
+    let list: Option<Vec<Container>> = serde_json::from_slice(&output.stdout)?;
+    Ok(list
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|c| c.status != "stopped")
+        .map(|c| c.id)
+        .collect())
+}
+
+/// 关闭受管实例。关机失败时保留绑定，让所有者可以重试。
+pub async fn stop_instances(env: &NodeEnv) -> Result<()> {
+    let bound = super::serve::load_bindings(&env.rt.data_dir)?;
+    if bound.is_empty() {
+        return Ok(());
+    }
+    let exec = env.executor()?;
+    for rid in running(&env.rt)? {
+        let Some(inst) = crate::supervisor::nodes::instance_of(&rid) else {
+            continue;
+        };
+        if !bound.contains_key(inst) {
+            continue;
+        }
+        exec.launcher.kill(&rid, false).await?;
+        tokio::time::timeout(Duration::from_secs(env.rt.stop_timeout_secs), async {
+            while !exec.launcher.state(&rid).await.is_gone() {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await
+        .with_context(|| format!("等待 {rid} 关机超时，已保留节点绑定"))?;
+        exec.launcher.destroy(inst, &rid).await;
+    }
+    Ok(())
+}
+
 /// `agent-os node leave`：尽力通知 Main，再删除绑定和身份。
 pub async fn leave(env: &NodeEnv) -> Result<bool> {
     let Some(b) = env.binding()? else {
