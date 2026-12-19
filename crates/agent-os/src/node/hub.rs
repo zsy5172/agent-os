@@ -25,7 +25,8 @@ use crate::util::{now, sha256_hex};
 pub const MAX_PENDING: usize = 64;
 /// 从接受连接到答复第一条请求的期限（自定）。
 pub const AUTH_DEADLINE: Duration = Duration::from_secs(15);
-pub const HEARTBEAT: Duration = Duration::from_secs(15);
+// 离线期限的三分之一为 15 秒，给排队与链路抖动留出余量（A83）。
+pub const HEARTBEAT: Duration = Duration::from_secs(10);
 pub const DEAD_AFTER: Duration = Duration::from_secs(45);
 
 pub const ENDPOINTS_KEY: &str = "node_endpoints";

@@ -190,7 +190,7 @@ local = true
 1. Main 按握手中的公钥查节点。查不到答复 `node_unknown`，已撤销答复 `node_revoked`，已退出答复 `node_left`。`hello` 里的 `node_id` 须与查到的一致，否则 `node_unknown`。
 2. 分配 `session_id`，原子替换该节点的当前会话：旧会话收到 `closing`（`replaced`）后关闭。旧会话之后到达的消息不再写库。
 3. 答复 `welcome`，带当前地址列表。Node 原子保存非空的列表。
-4. Node 随即发 `report`，之后每 60 秒一次；每 15 秒发 `heartbeat`。Main 每 15 秒也发 `heartbeat`。任一端 45 秒没有收到任何消息就关闭连接（自定）。一次心跳延迟不判定离线。
+4. Node 随即发 `report`，之后每 60 秒一次；每 10 秒发 `heartbeat`。Main 每 10 秒也发 `heartbeat`。任一端 45 秒没有收到任何消息就关闭连接（自定）。一次心跳延迟不判定离线。
 5. `report` 和 `heartbeat` 更新 `last_seen_at`；`report` 还更新 `arch`、`version` 和 `report` 列。节点页的“在线”取 Main 内存里是否有当前会话。
 6. 地址列表修改后，Main 向所有会话推送 `endpoints`。Node 心跳带上已保存列表的摘要，节点页据此显示是否已同步。
 
@@ -463,7 +463,7 @@ podman 的网桥（如 `10.88.0.0/16`）、公司 VPN 推送的同网段路由�
 ### 受管子网表
 
 - Main 列出状态为 `active`、已确认子网的节点（含本机执行开启时的 `local`），按子网排序，每项 `{node, subnet}`。修订号是这份列表规范 JSON 的 SHA-256 的前 16 个十六进制字符（自定：内容相同则修订号相同）。
-- 节点会话建立后 Main 立即发 `subnets {revision, subnets}`，之后每个心跳周期（15 秒）重算一次，修订号变了就再发（自定：节点确认子网、撤销或退出后最多 15 秒生效）。Main 自己的截获端在服务里按同样的周期取表。
+- 节点会话建立后 Main 立即发 `subnets {revision, subnets}`，之后每个心跳周期（10 秒）重算一次，修订号变了就再发（自定：节点确认子网、撤销或退出后最多 10 秒生效）。Main 自己的截获端在服务里按同样的周期取表。
 - 节点收到表后：除自己以外的子网都是“远端受管子网”。逐个用第 4 批的冲突检查核对（接口、路由、Main 地址），冲突的不截获，记下原因。表和结果写入 `<data_dir>/network/relay.json`，进程重启后宿主规则先按它恢复，Main 发来新表后再按新表重建（20：离线重连后核对最新表）。每次上报（60 秒）重新核对冲突。
 - 节点上报增加 `relay`：`{revision, intercept, conflicts: [{subnet, reason}], problem}`。`problem` 是截获端口不能监听或规则建立失败的原因。它不影响节点可用（20：截获失败时同节点实例仍可互访），节点页单独显示“跨节点转发”。
 - Main 只对接双方都已确认的绑定：目标子网须在来源节点最近一次上报的 `intercept` 里，且上报的修订号等于当前修订号（20：Main 只对接双方均已确认的有效绑定）。本机来源看本机截获端的状态。
@@ -620,7 +620,7 @@ podman 的网桥（如 `10.88.0.0/16`）、公司 VPN 推送的同网段路由�
 - 本机目标在 Main 进程里用一对内存管道接到本机截获端，和节点上的目标走同一段代码。
 - 节点会话的拨号器在会话结束（含任务被中止）时撤下，否则它持有的连接句柄会让会话连接不关闭。
 - 节点被撤销、会话结束时，Main 关闭经过该节点的流。
-- 节点能否截获：Main 发表后节点会立即回一份上报，Main 以上报里的修订号和截获列表为准。Main 本机的截获端每 15 秒取一次表，节点确认网段、撤销或退出时立即取。
+- 节点能否截获：Main 发表后节点会立即回一份上报，Main 以上报里的修订号和截获列表为准。Main 本机的截获端每 10 秒取一次表，节点确认网段、撤销或退出时立即取。
 - 结果：`cargo test --locked` 在 SQLite 和 PostgreSQL 上通过（`a18_backends` 在 PostgreSQL 全量运行时偶尔超时一次，单独连跑和不带本批改动时都通过，与本批无关）；`cargo fmt --check`、`cargo clippy -D warnings` 通过；前端类型检查、单元测试和构建通过。规则的两个测试在本环境以 root 在新的网络命名空间里实际跑过，没有权限的环境自动跳过。
 - 真实网桥上的截获（REDIRECT、`SO_ORIGINAL_DST`、INPUT 放行）没有在本环境跑过：这里没有 runsc 和 CNI 插件。
 
@@ -628,7 +628,7 @@ podman 的网桥（如 `10.88.0.0/16`）、公司 VPN 推送的同网段路由�
 
 需要两台装好 runsc 和 CNI 插件（`bridge`、`static`）的 Linux 机器，A 跑 Main 和本机实例，B 加入为节点；或者再加一台只跑 Main 的机器（`[nodes] local = false`）。
 
-1. 两边都升级后，节点页的“跨节点转发”分别列出对方的网段（最多等 15 秒）。在 A 上 `iptables-save | grep AOS-RELAY`：`AOS-RELAY-FORWARD` 有对 B 网段的 DROP，`AOS-RELAY-INPUT` 有一条带 `--ctstate DNAT --ctorigdst` 的 ACCEPT，nat 表 `AOS-RELAY-PRE` 有一条 REDIRECT 到 7790。B 上对称。`ss -ltn | grep 7790` 看到监听在网桥地址上。
+1. 两边都升级后，节点页的“跨节点转发”分别列出对方的网段（最多等 10 秒）。在 A 上 `iptables-save | grep AOS-RELAY`：`AOS-RELAY-FORWARD` 有对 B 网段的 DROP，`AOS-RELAY-INPUT` 有一条带 `--ctstate DNAT --ctorigdst` 的 ACCEPT，nat 表 `AOS-RELAY-PRE` 有一条 REDIRECT 到 7790。B 上对称。`ss -ltn | grep 7790` 看到监听在网桥地址上。
 2. 在 B 的实例里 `python3 -m http.server 8080 --bind 0.0.0.0`，在 A 的实例里 `agent peers` 找到它的地址，`curl http://<地址>:8080/` 成功；反过来也一样。大文件：`dd if=/dev/urandom of=/tmp/big bs=1M count=200` 后用 `curl -o` 取回，比对 `sha256sum`。
 3. 同节点的两个实例互访时 A 的 Main 日志和 `ss -tn | grep 7790` 没有新连接（同节点不经过 Main）。
 4. 目标端口没有监听时，`curl` 报连接被重置（不是拒绝）。`ping` 和 UDP（如 `nc -u`）跨节点不通，抓包确认没有从物理网卡发出（`tcpdump -ni <物理网卡> net <对方网段>` 没有包）。
@@ -641,6 +641,6 @@ podman 的网桥（如 `10.88.0.0/16`）、公司 VPN 推送的同网段路由�
 
 - 远端节点首版要求与 Main 同一版本。
 - 跨节点只通 TCP（20）。每个节点会话最多同时转发 192 条连接。跨节点流量都经过 Main，吞吐受 Main 带宽限制。
-- 受管子网表靠心跳周期（15 秒）和节点确认、撤销时的即时通知更新；宿主路由变化随上报（60 秒）复查。
+- 受管子网表靠心跳周期（10 秒）和节点确认、撤销时的即时通知更新；宿主路由变化随上报（60 秒）复查。
 - 截获端口固定一个（`relay_port`），被占用时该节点不截获，只保留拒绝规则。
 - 冲突检查只看 IPv4 接口和路由表，不看策略路由和其他路由表。
