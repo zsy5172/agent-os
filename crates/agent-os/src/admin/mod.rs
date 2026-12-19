@@ -22,6 +22,7 @@ mod auth;
 mod codex;
 mod guard;
 mod instances;
+mod live;
 mod memory_api;
 mod nodes;
 mod split;
@@ -76,6 +77,7 @@ impl AppState {
 /// 管理端路由。每个监听器另外通过 `Extension<ListenerInfo>` 注明是否 TLS。
 pub fn router(state: Arc<AppState>) -> Router {
     let api = Router::new()
+        .route("/live", get(live::upgrade))
         .route(
             "/session",
             get(auth::get_session)

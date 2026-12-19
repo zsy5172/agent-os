@@ -110,15 +110,15 @@ fn not_configured(state: &AppState) -> ApiError {
     .with(json!({"problem": cfg.admin.credentials_problem}))
 }
 
-struct SessionRow {
+pub(super) struct SessionRow {
     token_hash: String,
-    csrf: String,
+    pub(super) csrf: String,
     username: String,
     created_at: String,
 }
 
 /// 按 Cookie 查找有效会话。无效会话顺便删除。
-fn current_session(
+pub(super) fn current_session(
     state: &AppState,
     headers: &HeaderMap,
     ctx: &ReqCtx,
@@ -243,6 +243,7 @@ fn session_json(state: &AppState, s: Option<&SessionRow>) -> Value {
                 "authenticated": true,
                 "username": s.username,
                 "csrf_token": s.csrf,
+                "live": cfg.live.is_some(),
                 "idle_timeout_minutes": cfg.admin.session_idle_minutes,
                 "expires_at": expires,
             })

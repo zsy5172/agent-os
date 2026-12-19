@@ -146,7 +146,7 @@ fn check(cfg: &AdminConfig, req: &Request) -> Result<ReqCtx, ApiError> {
         o.origin()
     };
 
-    if is_mutating(req.method()) {
+    if is_mutating(req.method()) || req.uri().path() == "/api/live" {
         let got = single(headers, "origin")?.ok_or_else(|| {
             ApiError::new(StatusCode::FORBIDDEN, "bad_origin", "修改请求缺少 Origin")
         })?;

@@ -1,0 +1,215 @@
+//! 21：真实管理端和两段 WebSocket，模拟上游只用合成数据。
+mod common;
+use common::*;
+use futures::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    time::{Duration, timeout},
+};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, accept_async, connect_async,
+    tungstenite::{Message, client::IntoClientRequest},
+};
+
+type Browser = WebSocketStream<MaybeTlsStream<TcpStream>>;
+type Up = WebSocketStream<TcpStream>;
+
+async fn setup() -> (Harness, Client, TcpListener, String) {
+    let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let key = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(key.path(), "synthetic-key").unwrap();
+    let h = Harness::with(Opts {
+        sim_echo: false,
+        extra: format!(
+            "[live]\napi_key_file = {:?}\nurl = \"ws://{}/live\"\n",
+            key.path(),
+            up.local_addr().unwrap()
+        ),
+        ..Default::default()
+    })
+    .await;
+    key.persist(h.dir.path().join("key")).unwrap();
+    let mut config = h.state.config().as_ref().clone();
+    config.live.as_mut().unwrap().api_key_file = Some(h.dir.path().join("key"));
+    h.state.replace_config(config);
+    let c = h.admin().await;
+    let id = c.running("live").await;
+    (h, c, up, id)
+}
+fn request(h: &Harness, c: &Client) -> tokio_tungstenite::tungstenite::handshake::client::Request {
+    let mut r = format!("ws://{}/api/live", h.addr)
+        .into_client_request()
+        .unwrap();
+    r.headers_mut().insert("origin", h.origin.parse().unwrap());
+    r.headers_mut().insert(
+        "cookie",
+        c.cookie.lock().unwrap().as_ref().unwrap().parse().unwrap(),
+    );
+    r
+}
+fn text(v: Value) -> Message {
+    Message::Text(v.to_string().into())
+}
+fn start(c: &Client, id: &str) -> Value {
+    json!({"type":"start","csrf":c.csrf.lock().unwrap().clone(),"entry":"instance","instance_id":id})
+}
+async fn recv<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
+) -> Value {
+    let msg = timeout(Duration::from_secs(5), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    serde_json::from_str(msg.to_text().unwrap()).unwrap()
+}
+async fn dial(
+    h: &Harness,
+    c: &Client,
+    id: &str,
+    listener: &TcpListener,
+    sid: &str,
+) -> (Browser, Up) {
+    let (mut b, _) = connect_async(request(h, c)).await.unwrap();
+    b.send(text(start(c, id))).await.unwrap();
+    let (tcp, _) = timeout(Duration::from_secs(4), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut up = accept_async(tcp).await.unwrap();
+    let first = recv(&mut up).await;
+    assert_eq!(first["type"], "session.start");
+    assert_eq!(first["session"]["audio"]["format"]["rate"], 24000);
+    up.send(text(json!({"type":"session.started","session":{"id":sid}})))
+        .await
+        .unwrap();
+    assert_eq!(recv(&mut b).await, json!({"type":"ready"}));
+    (b, up)
+}
+fn messages(h: &Harness) -> Vec<(String, String)> {
+    h.state
+        .store
+        .conn()
+        .query(
+            "SELECT seq,body FROM events WHERE source='console' ORDER BY seq",
+            (),
+        )
+        .unwrap()
+        .iter()
+        .map(|r| (format!("m{}", r.get::<i64>(0).unwrap()), r.get(1).unwrap()))
+        .collect()
+}
+
+#[tokio::test]
+async fn a86_auth_and_target_before_upstream() {
+    let (h, c, l, id) = setup().await;
+    let mut bad = request(&h, &c);
+    bad.headers_mut()
+        .insert("origin", "https://elsewhere.test".parse().unwrap());
+    assert!(connect_async(bad).await.is_err());
+    let mut anon = request(&h, &c);
+    anon.headers_mut().remove("cookie");
+    assert!(connect_async(anon).await.is_err());
+    let mut home = start(&c, &id);
+    home["entry"] = json!("home");
+    for v in [
+        home,
+        json!({"type":"start","instance_id":id,"entry":"instance"}),
+        json!({"type":"session.delegation.created"}),
+    ] {
+        let (mut b, _) = connect_async(request(&h, &c)).await.unwrap();
+        b.send(text(v)).await.unwrap();
+        assert_eq!(recv(&mut b).await["type"], "error");
+    }
+    assert!(
+        timeout(Duration::from_millis(120), l.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn a89_audio_mute_and_invalid_frames() {
+    let (h, c, l, id) = setup().await;
+    let (mut b, mut up) = dial(&h, &c, &id, &l, "audio").await;
+    let pcm = Message::Binary(vec![0, 0, 255, 127, 0, 128].into());
+    b.send(pcm.clone()).await.unwrap();
+    let v = recv(&mut up).await;
+    assert_eq!(
+        v,
+        json!({"type":"session.input_audio.append","audio":"AAD/fwCA"})
+    );
+    b.send(text(json!({"type":"mute"}))).await.unwrap();
+    assert_eq!(recv(&mut up).await["type"], "session.input_audio.mute");
+    up.send(text(
+        json!({"type":"session.output_audio.delta","delta":v["audio"]}),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(b.next().await.unwrap().unwrap(), pcm);
+    b.send(text(json!({"type":"unmute"}))).await.unwrap();
+    assert_eq!(recv(&mut up).await["type"], "session.input_audio.unmute");
+    b.send(Message::Binary(vec![0].into())).await.unwrap();
+    assert_eq!(recv(&mut b).await["type"], "error");
+}
+#[tokio::test]
+async fn a90_hangup_reconnect_and_authority_change() {
+    let (h, c, l, id) = setup().await;
+    let (mut b, mut up) = dial(&h, &c, &id, &l, "one").await;
+    b.send(text(json!({"type":"hangup"}))).await.unwrap();
+    assert_eq!(recv(&mut up).await["type"], "session.close");
+    up.send(text(json!({"type":"session.closed"})))
+        .await
+        .unwrap();
+    assert_eq!(recv(&mut b).await["type"], "closed");
+    let (mut b, _up) = dial(&h, &c, &id, &l, "two").await;
+    c.set_manager(&id, true).await;
+    assert_eq!(recv(&mut b).await["type"], "error");
+    let (mut b, _up) = dial(&h, &c, &id, &l, "three").await;
+    c.delete("/api/session", None).await;
+    assert_eq!(recv(&mut b).await["type"], "error");
+}
+
+#[tokio::test]
+async fn a89_early_audio_and_oversize_are_rejected() {
+    let (h, c, l, id) = setup().await;
+    let (mut b, _) = connect_async(request(&h, &c)).await.unwrap();
+    b.send(text(start(&c, &id))).await.unwrap();
+    let mut up = accept_async(l.accept().await.unwrap().0).await.unwrap();
+    assert_eq!(recv(&mut up).await["type"], "session.start");
+    b.send(Message::Binary(vec![0, 0].into())).await.unwrap();
+    assert_eq!(recv(&mut b).await["type"], "error");
+    let (mut b, _up) = dial(&h, &c, &id, &l, "large").await;
+    b.send(Message::Binary(vec![1; 24_002].into()))
+        .await
+        .unwrap();
+    assert_eq!(recv(&mut b).await["type"], "error");
+    assert!(messages(&h).is_empty());
+}
+
+#[tokio::test]
+async fn a89_stalled_upstream_stops_upload_and_prompts_redial() {
+    let (h, c, l, id) = setup().await;
+    let (b, _unread) = dial(&h, &c, &id, &l, "stalled").await;
+    let (mut send, mut read) = b.split();
+    // 上游不再读取。填满回环 TCP 窗口后，Main 的写超时应结束本次通话。
+    let upload = tokio::spawn(async move {
+        let frame = Message::Binary(vec![0; 24_000].into());
+        for _ in 0..1024 {
+            if send.send(frame.clone()).await.is_err() {
+                break;
+            }
+        }
+    });
+    let msg = timeout(Duration::from_secs(10), read.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    upload.abort();
+    let err: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+    assert_eq!(err["type"], "error");
+    assert!(err["message"].as_str().unwrap().contains("重新拨打"));
+    assert!(messages(&h).is_empty());
+}
