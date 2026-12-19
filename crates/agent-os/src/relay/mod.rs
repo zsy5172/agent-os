@@ -310,11 +310,40 @@ impl Mesh {
             Some(IpAddr::V4(g)) => g,
             _ => anyhow::bail!("网段 {subnet} 没有 IPv4 网关"),
         };
-        *self.host.lock().unwrap() = Some(Host {
-            bridge: bridge.to_string(),
-            subnet,
-            gateway,
-        });
+        let first = self
+            .host
+            .lock()
+            .unwrap()
+            .replace(Host {
+                bridge: bridge.to_string(),
+                subnet,
+                gateway,
+            })
+            .is_none();
+        if first {
+            let mesh = self.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(crate::node::hub::HEARTBEAT).await;
+                    if let Err(e) = mesh.repair_rules().await {
+                        tracing::warn!("复查实例网络规则失败：{e:#}");
+                    }
+                }
+            });
+        }
+        self.apply().await
+    }
+
+    async fn repair_rules(self: &Arc<Self>) -> anyhow::Result<()> {
+        use crate::supervisor::network::{install_host_rules, rules_present};
+        let table = self.table();
+        let subnet = self.host.lock().unwrap().as_ref().unwrap().subnet;
+        if rules_present(&subnet, table.blocked().len(), table.intercept().len()).await?
+            && self.problem.lock().unwrap().is_none()
+        {
+            return Ok(());
+        }
+        install_host_rules(&subnet).await?;
         self.apply().await
     }
 

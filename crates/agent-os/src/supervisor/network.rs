@@ -166,15 +166,7 @@ impl Network {
         if built.as_ref() == Some(net) {
             return Ok(());
         }
-        for c in [relay_rules::FORWARD, relay_rules::INPUT] {
-            relay_rules::ensure_chain("filter", c).await?;
-        }
-        relay_rules::restore(&filter_payload(net)).await?;
-        relay_rules::restore(&nat_payload(net)).await?;
-        relay_rules::ensure_jump("filter", "INPUT", "AOS-INPUT").await?;
-        relay_rules::ensure_jump("filter", "FORWARD", "AOS-FORWARD").await?;
-        relay_rules::ensure_jump("nat", "POSTROUTING", "AOS-POSTROUTING").await?;
-        // 网段规则建好之后再删，仍在运行的旧沙箱出网不中断。
+        install_host_rules(net).await?;
         remove_legacy_masq().await;
         crate::relay::Mesh::for_dir(&self.data_dir)
             .enable(&self.cfg.bridge, *net)
@@ -243,6 +235,39 @@ impl Network {
         remove_netns(&path);
         let _ = std::fs::remove_file(addr_file);
     }
+}
+
+pub(crate) async fn install_host_rules(net: &IpNet) -> Result<()> {
+    for c in [relay_rules::FORWARD, relay_rules::INPUT] {
+        relay_rules::ensure_chain("filter", c).await?;
+    }
+    relay_rules::restore(&filter_payload(net)).await?;
+    relay_rules::restore(&nat_payload(net)).await?;
+    relay_rules::ensure_jump("filter", "INPUT", "AOS-INPUT").await?;
+    relay_rules::ensure_jump("filter", "FORWARD", "AOS-FORWARD").await?;
+    relay_rules::ensure_jump("nat", "POSTROUTING", "AOS-POSTROUTING").await?;
+    Ok(())
+}
+
+/// 一次读出本项目的规则，防火墙重载后按需恢复。忽略计数器及其他服务的链。
+pub(crate) async fn rules_present(net: &IpNet, blocked: usize, intercept: usize) -> Result<bool> {
+    let out = Command::new("iptables-save").output().await?;
+    if !out.status.success() {
+        bail!(
+            "iptables-save 失败：{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let host = filter_payload(net) + &nat_payload(net);
+    Ok(["INPUT", "FORWARD", "POSTROUTING"].iter().all(|p| {
+        let prefix = format!("-A AOS-{p} ");
+        text.contains(&format!("-A {p} -j AOS-{p}\n"))
+            && text.matches(&prefix).count() == host.matches(&prefix).count()
+    }) && text.contains("-A PREROUTING -j AOS-RELAY-PRE\n")
+        && text.matches("-A AOS-RELAY-FORWARD ").count() == blocked
+        && text.matches("-A AOS-RELAY-INPUT ").count() == intercept
+        && text.matches("-A AOS-RELAY-PRE ").count() == intercept)
 }
 
 fn args(a: &[&str]) -> Vec<String> {

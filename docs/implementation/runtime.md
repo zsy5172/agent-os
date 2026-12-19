@@ -1,7 +1,7 @@
 ---
 doc_status: implemented
 doc_owner: agent-os
-status_reviewed: 2026-12-18
+status_reviewed: 2026-12-19
 ---
 
 # Runtime 实现 · systemd、Agent 服务、runsc 驱动与模型循环
@@ -619,7 +619,7 @@ cni_bin_dir = "/usr/lib/cni"
 - `responses` 适配器和单一 `bash` 工具只用假的接口测过，消息阶段的实际出现比例需要开发者的真实模型试验（[12](../proposals/12-implementation-plan.md)）。
 - 主分支常规 CI 跳过 `a45_runsc`，独立验证任务使用 root、runsc 和 CNI 插件。
 - 宿主 `FORWARD` 的默认策略为 `DROP` 时（例如装了 Docker），实例到外部的转发被丢弃。`AOS-FORWARD` 只丢弃、不放行，[05](../proposals/05-root-and-gateway.md) 要求保留的网关转发目前靠宿主原有规则放行。
-- `AOS-*` 链只在服务内第一次建立实例网络时建立，之后不再检查。宿主防火墙重载或有人清掉这些链后，访问边界和出网地址转换在服务重启前都不生效（代码审查提出，Eric 决定暂不补定期复查）。
+- 首次建立网络或接回已有网络时安装宿主规则，之后每 10 秒用一次 `iptables-save` 核对跳转、宿主链和中继链条数。发现链被清空或跳转丢失时重装，截获端口恢复可用时重新监听。复查存在时间窗口，条数相同的规则替换也可能漏检。
 - `AOS-*` 链按固定名称在每个服务里清空重建。同一宿主上的多个服务（或并行的 `a45_runsc` 用例）会互相覆盖，只保留最后建立的网段的访问边界和地址转换。
 - 只用假的 OpenAI 接口测过；`anthropic` 适配器没有对真实接口测试。
 - 宿主进程启动器（`ProcessLauncher`）只供测试，脚本直接在宿主上以当前用户运行，没有隔离，不能用于部署；配置无法选到它。
