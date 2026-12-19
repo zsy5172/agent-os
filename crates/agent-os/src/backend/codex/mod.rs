@@ -22,7 +22,7 @@ use tokio::sync::watch;
 
 use account::{Conn, DeviceCode, Spawner};
 use binding::Env;
-use relay::{Limits, Live, Opener, Relay};
+use relay::{Limits, Live, Opener, Reaper, Relay};
 
 use crate::backend::jsonrpc::Notification;
 use crate::config::{CodexConfig, ModelConnection};
@@ -524,14 +524,28 @@ impl Hub {
             "--listen".to_string(),
             "stdio".to_string(),
         ];
-        let opener: Opener = Arc::new(move || {
+        let opener: Opener = Arc::new(move |tag| {
             let sup = sup.clone();
             let inst = inst.clone();
-            let argv = argv.clone();
+            let argv = relay::tagged(&tag, &argv);
             Box::pin(async move {
                 sup.exec(&inst, epoch, &argv)
                     .await
                     .map_err(|e| e.to_string())
+            })
+        });
+        let sup = self.sup.clone();
+        let inst = instance.to_string();
+        let reaper: Reaper = Arc::new(move |tag| {
+            let sup = sup.clone();
+            let inst = inst.clone();
+            Box::pin(async move {
+                let argv = vec!["sh".to_string(), "-c".to_string(), relay::reap_script(&tag)];
+                // 实例已停止或换代时 exec 被拒绝，关机流程会结束剩余进程。
+                if let Ok(mut io) = sup.exec(&inst, epoch, &argv).await {
+                    drop(io.stdin);
+                    let _ = io.child.wait().await;
+                }
             })
         });
         let store = self.store.clone();
@@ -544,7 +558,7 @@ impl Hub {
                     .is_ok_and(|i| i.epoch == epoch && !i.archived)
         });
         let id = env_id(instance, epoch);
-        let relay = Relay::start(&id, opener, live, self.limits)
+        let relay = Relay::start(&id, opener, reaper, live, self.limits)
             .await
             .map_err(|e| format!("无法开启执行中继：{e}"))?;
         Ok(EnvBinding {

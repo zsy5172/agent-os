@@ -46,14 +46,55 @@ impl Default for Limits {
     }
 }
 
-/// 为一条新连接在实例内启动执行服务。
-pub type Opener = Arc<dyn Fn() -> BoxFuture<'static, Result<ExecIo, String>> + Send + Sync>;
+/// 为一条新连接在实例内启动执行服务。参数是这条连接的标记（见 [`tagged`]）。
+pub type Opener = Arc<dyn Fn(String) -> BoxFuture<'static, Result<ExecIo, String>> + Send + Sync>;
+/// 连接结束后按标记在实例内结束执行服务（见 [`reap_script`]）。
+pub type Reaper = Arc<dyn Fn(String) -> BoxFuture<'static, ()> + Send + Sync>;
+
+/// 实例内执行服务带的环境变量名，值为连接标记。
+pub const TAG_VAR: &str = "AGENT_OS_RELAY";
+/// 实例内结束执行服务的脚本最多等多久（自定）。
+const REAP_WAIT: Duration = Duration::from_secs(10);
+
+/// 带上连接标记的启动命令：`env AGENT_OS_RELAY=<标记> <argv…>`。`env` 用 exec 换成
+/// 执行服务，进程号不变。
+pub fn tagged(tag: &str, argv: &[String]) -> Vec<String> {
+    let mut v = vec!["env".to_string(), format!("{TAG_VAR}={tag}")];
+    v.extend_from_slice(argv);
+    v
+}
+
+/// 在实例内结束执行服务的 `sh` 脚本：环境变量带本连接标记、父进程不带的进程就是执行
+/// 服务本身（它启动的命令继承了标记，父进程也带，不动）。标记只含字母、数字、`-`、`_`。
+pub fn reap_script(tag: &str) -> String {
+    debug_assert!(
+        tag.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    );
+    format!(
+        r#"t='{TAG_VAR}={tag}'
+has() {{ tr '\0' '\n' < "/proc/$1/environ" | grep -qx "$t"; }} 2>/dev/null
+k=
+for d in /proc/[0-9]*; do
+  p=${{d#/proc/}}
+  has "$p" || continue
+  pp=$(sed -n 's/^PPid:[[:space:]]*//p' "$d/status" 2>/dev/null)
+  if [ -n "$pp" ] && has "$pp"; then continue; fi
+  k="$k $p"
+done
+[ -z "$k" ] || kill -KILL $k 2>/dev/null
+true
+"#
+    )
+}
+
 /// 绑定是否仍然有效（实例仍在该代次运行）。
 pub type Live = Arc<dyn Fn() -> bool + Send + Sync>;
 
 struct Shared {
     token: String,
     opener: Opener,
+    reaper: Reaper,
     live: Live,
     limits: Limits,
     shutdown: watch::Receiver<bool>,
@@ -74,6 +115,7 @@ impl Relay {
     pub async fn start(
         label: &str,
         opener: Opener,
+        reaper: Reaper,
         live: Live,
         limits: Limits,
     ) -> std::io::Result<Self> {
@@ -88,6 +130,7 @@ impl Relay {
         let shared = Arc::new(Shared {
             token: token.clone(),
             opener,
+            reaper,
             live,
             limits,
             shutdown: rx.clone(),
@@ -182,7 +225,8 @@ async fn upgrade(
 }
 
 async fn pump(socket: WebSocket, s: &Shared) {
-    let io = match (s.opener)().await {
+    let tag = crate::util::random_token(12);
+    let io = match (s.opener)(tag.clone()).await {
         Ok(io) => io,
         Err(e) => {
             tracing::warn!(relay = %s.label, "无法启动实例内执行服务：{e}");
@@ -318,6 +362,14 @@ async fn pump(socket: WebSocket, s: &Shared) {
         let _ = child.start_kill();
         let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
     }
+    // 宿主上的 `runsc exec` 退出不代表实例内的执行服务已结束（标准流由沙箱持有）：
+    // 按标记在实例内结束它，已退出时什么也不做。
+    if tokio::time::timeout(REAP_WAIT, (s.reaper)(tag))
+        .await
+        .is_err()
+    {
+        tracing::warn!(relay = %label, "在实例内结束执行服务超时");
+    }
 }
 
 #[cfg(test)]
@@ -332,8 +384,31 @@ mod tests {
     >;
 
     fn cat_opener() -> Opener {
-        Arc::new(|| {
+        Arc::new(|_| {
             Box::pin(async { ExecIo::spawn(Command::new("cat")).map_err(|e| e.to_string()) })
+        })
+    }
+
+    fn no_reaper() -> Reaper {
+        Arc::new(|_| Box::pin(async {}))
+    }
+
+    /// 在宿主上运行结束脚本（测试里宿主就是“实例”）。
+    fn host_reaper() -> Reaper {
+        Arc::new(|tag| {
+            Box::pin(async move {
+                let _ = Command::new("sh")
+                    .args(["-c", &reap_script(&tag)])
+                    .status()
+                    .await;
+            })
+        })
+    }
+
+    fn alive(pid: u32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/status")).is_ok_and(|s| {
+            !s.lines()
+                .any(|l| l.starts_with("State:") && l.contains('Z'))
         })
     }
 
@@ -364,6 +439,7 @@ mod tests {
         let relay = Relay::start(
             "t",
             cat_opener(),
+            no_reaper(),
             Arc::new(move || l2.load(Ordering::SeqCst)),
             Limits {
                 max_message: 1024,
@@ -409,9 +485,15 @@ mod tests {
 
     #[tokio::test]
     async fn revoke_closes_connections_and_listener() {
-        let relay = Relay::start("t", cat_opener(), Arc::new(|| true), Limits::default())
-            .await
-            .unwrap();
+        let relay = Relay::start(
+            "t",
+            cat_opener(),
+            no_reaper(),
+            Arc::new(|| true),
+            Limits::default(),
+        )
+        .await
+        .unwrap();
         let mut ws = connect(relay.url(), Some(relay.token())).await.unwrap();
         ws.send(tungstenite::Message::text("ping")).await.unwrap();
         assert_eq!(
@@ -439,19 +521,71 @@ mod tests {
 
     #[tokio::test]
     async fn exec_exit_closes_the_socket_and_drops_partial_lines() {
-        let opener: Opener = Arc::new(|| {
+        let opener: Opener = Arc::new(|_| {
             Box::pin(async {
                 let mut c = Command::new("sh");
                 c.args(["-c", "printf 'whole\\npartial'"]);
                 ExecIo::spawn(c).map_err(|e| e.to_string())
             })
         });
-        let relay = Relay::start("t", opener, Arc::new(|| true), Limits::default())
-            .await
-            .unwrap();
+        let relay = Relay::start(
+            "t",
+            opener,
+            no_reaper(),
+            Arc::new(|| true),
+            Limits::default(),
+        )
+        .await
+        .unwrap();
         let mut ws = connect(relay.url(), Some(relay.token())).await.unwrap();
         let a = ws.next().await.unwrap().unwrap();
         assert_eq!(a.into_text().unwrap().as_str(), "whole");
         assert!(not_text(ws.next().await));
+    }
+
+    /// 宿主上的进程（相当于 `runsc exec`）结束后，实例内的执行服务还活着、不读 stdin：
+    /// 连接结束时按标记结束它，它启动的命令不动。
+    #[tokio::test]
+    async fn revoke_reaps_the_exec_server_left_in_the_instance() {
+        let opener: Opener = Arc::new(|tag| {
+            Box::pin(async move {
+                // 外层 sh 相当于 runsc exec；后台的 sh 相当于实例内的执行服务（不读 stdin），
+                // 它再启动一个命令。
+                let script =
+                    format!("env {TAG_VAR}={tag} sh -c 'sleep 1000 & echo \"$$ $!\"; wait' & wait");
+                let mut c = Command::new("sh");
+                c.args(["-c", &script]);
+                ExecIo::spawn(c).map_err(|e| e.to_string())
+            })
+        });
+        let relay = Relay::start(
+            "t",
+            opener,
+            host_reaper(),
+            Arc::new(|| true),
+            Limits {
+                exit_grace: Duration::from_millis(200),
+                ..Limits::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut ws = connect(relay.url(), Some(relay.token())).await.unwrap();
+        let line = ws.next().await.unwrap().unwrap().into_text().unwrap();
+        let pids: Vec<u32> = line.split(' ').map(|p| p.parse().unwrap()).collect();
+        let (server, command) = (pids[0], pids[1]);
+        assert!(alive(server) && alive(command));
+        relay.revoke();
+        for _ in 0..200 {
+            if !alive(server) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!alive(server), "执行服务应已结束");
+        assert!(alive(command), "它启动的命令不动");
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &command.to_string()])
+            .status();
     }
 }
