@@ -46,9 +46,12 @@ onMounted(async () => {
     const first = nodes.value.find((n) => n.available)
     if (form.value && first && !nodes.value.some((n) => n.available && n.id === form.value!.node_id)) {
       form.value.node_id = first.id
+      if (first.base_systems.length && !first.base_systems.includes(form.value.runtime.base_system)) {
+        form.value.runtime.base_system = first.base_systems[0]!
+      }
     }
-  } catch {
-    nodes.value = []
+  } catch (e) {
+    error.value = errorText(e)
   }
 })
 
