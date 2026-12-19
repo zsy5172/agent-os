@@ -1,7 +1,7 @@
 ---
 doc_status: proposal
 doc_owner: agent-os
-status_reviewed: 2026-12-18
+status_reviewed: 2026-12-19
 ---
 
 # 20 · 跨节点的实例网络
@@ -101,4 +101,4 @@ Main 运行本机实例时，`local` 的截获和连接在进程内完成，检�
 
 ---
 
-[上一篇](19-node-connection.md) · [提案索引](README.md)
+[上一篇](19-node-connection.md) · [提案索引](README.md) · [下一篇](21-gpt-live.md)
