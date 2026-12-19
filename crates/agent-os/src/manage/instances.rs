@@ -504,8 +504,9 @@ impl Control {
             p.routes = Some(validate::routes(r)?);
         }
         if let Some(r) = &req.runtime {
-            p.runtime = Some(validate::merge_runtime(
-                &cfg,
+            let node = self.store.get_node(&cur.node_id)?;
+            p.runtime = Some(validate::merge_runtime_on(
+                &self.node_images(&node),
                 cur.runtime_pending.clone(),
                 r.clone(),
             )?);

@@ -34,7 +34,7 @@ fn node_env(dir: &Path, launcher: Arc<dyn agent_os::supervisor::launcher::Launch
     exe(&dir.join("cni/static"), "#!/bin/sh\n");
     std::fs::create_dir_all(dir.join("images")).unwrap();
     let mut image =
-        tar::Builder::new(std::fs::File::create(dir.join("images/debian-13.tar")).unwrap());
+        tar::Builder::new(std::fs::File::create(dir.join("images/remote-13.tar")).unwrap());
     image
         .append_path_with_name("/bin/bash", "usr/bin/bash")
         .unwrap();
@@ -44,7 +44,7 @@ fn node_env(dir: &Path, launcher: Arc<dyn agent_os::supervisor::launcher::Launch
         runsc: dir.join("bin/runsc"),
         tools_dir: dir.join("tools"),
         images_dir: dir.join("images"),
-        base_systems: vec!["debian-13".into()],
+        base_systems: vec!["remote-13".into()],
         ..Default::default()
     };
     rt.network.cni_bin_dir = dir.join("cni");
@@ -112,7 +112,7 @@ async fn create_on(c: &Client, nid: &str) -> String {
         .create(
             "远端",
             json!({"start": true, "model_connection": "fake", "model": "fake-model",
-                   "node_id": nid, "runtime": {"base_system": "debian-13"}}),
+                   "node_id": nid, "runtime": {"base_system": "remote-13"}}),
         )
         .await;
     assert_eq!(v["node_id"], nid, "{v}");
@@ -163,7 +163,7 @@ async fn a74_remote_lifecycle_messages_and_memory() {
     let serve = spawn_serve(nd.path(), l.clone());
     eventually(|| async { node_view(&c, &nid).await["available"] == true }).await;
     let v = node_view(&c, &nid).await;
-    assert_eq!(v["base_systems"], json!(["debian-13"]), "{v}");
+    assert_eq!(v["base_systems"], json!(["remote-13"]), "{v}");
 
     // 基础系统不在节点列表中被拒绝。
     let r = c
@@ -196,6 +196,18 @@ async fn a74_remote_lifecycle_messages_and_memory() {
 
     // 在节点上新建、启动、收发消息：脚本在节点上运行，回信经 Main 送达。
     let id = create_on(&c, &nid).await;
+    let ok = c
+        .patch(
+            &id,
+            1,
+            json!({"runtime":{"base_system":"remote-13","cpu":2}}),
+        )
+        .await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text);
+    let bad = c
+        .patch(&id, 2, json!({"runtime":{"base_system":"debian-13"}}))
+        .await;
+    assert_eq!(bad.code(), "invalid_field", "{}", bad.text);
     // 固定地址在节点的网段里，`agent peers` 能看到。
     let addr = h.state.store.get_instance(&id).unwrap().address.unwrap();
     assert!(
@@ -444,7 +456,7 @@ async fn a78_newer_generation_on_node_pauses_and_forged_requests_rejected() {
         &agent_os::supervisor::rootfs::Marker {
             epoch: cur + 3,
             digest: "0".repeat(64),
-            base_system: "debian-13".into(),
+            base_system: "remote-13".into(),
         },
     )
     .unwrap();
@@ -497,6 +509,7 @@ async fn a79_codex_account_shared_by_local_and_remote() {
         let mut body = json!({"start": true, "backend": "codex", "codex_account": "a1",
             "runtime": {"base_system": "debian-13"}});
         if let Some(n) = node {
+            body["runtime"]["base_system"] = json!("remote-13");
             body["node_id"] = json!(n);
         }
         let v = c.create(name, body).await;

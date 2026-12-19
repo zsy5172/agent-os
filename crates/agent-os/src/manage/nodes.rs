@@ -94,7 +94,7 @@ impl Control {
     }
 
     /// 节点公布的基础系统。本机为 `[runtime] base_systems`。
-    fn node_images(&self, n: &NodeRow) -> Vec<String> {
+    pub(super) fn node_images(&self, n: &NodeRow) -> Vec<String> {
         if n.kind == "local" {
             return self.config().runtime.base_systems.clone();
         }

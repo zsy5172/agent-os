@@ -41,15 +41,7 @@ fn invalid(field: &str, msg: impl Into<String>) -> ApiError {
     ApiError::bad_request("invalid_field", msg).with(serde_json::json!({ "field": field }))
 }
 
-pub fn merge_runtime(
-    cfg: &Config,
-    base: RuntimeSettings,
-    input: RuntimeInput,
-) -> Result<RuntimeSettings, ApiError> {
-    merge_runtime_on(&cfg.runtime.base_systems, base, input)
-}
-
-/// 同 [`merge_runtime`]，基础系统须在给定节点公布的列表中（18）。
+/// 基础系统须在所属节点公布的列表中（18）。
 pub fn merge_runtime_on(
     base_systems: &[String],
     base: RuntimeSettings,
