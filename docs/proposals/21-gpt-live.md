@@ -13,18 +13,17 @@ status_reviewed: 2026-12-19
 | 参与者 | 职责 |
 | --- | --- |
 | GPT-Live | 和用户交谈，需要实际操作或查询时发起委派，根据收到的进度和结果回答。没有 Shell、管理命令或自定义工具 |
-| [Main](18-execution-nodes.md) 上的 Rust 服务 | 验证登录、绑定接听实例、维护通话、投递用户来信，把对应的回复送回通话 |
+| [Main](18-execution-nodes.md) 上的 Rust 服务 | 验证登录、绑定接听实例、转发双向音频、投递用户来信，把对应的回复送回通话 |
 | 接听实例 | 通过自己的主后端处理来信。普通实例可自己工作或联系其他实例，只有[管理 Agent](17-main-agent.md) 能执行 `agent admin` |
 
 语音是[管理页](16-admin-console.md)的可选消息入口。实例继续使用原生 Shell 或[第三方主后端](13-agent-backends.md)。GPT-Live 的系统提示词、对话上下文和通话寿命都独立于实例。它无需知道 gVisor、执行节点或命令语法。语音转写和 Live 的输出都不能直接交给 Bash、作业的标准输入或管理接口。
 
 ## 接通
 
-默认关闭。管理员启用后选择服务端密钥引用、声音和语音提示词。首版用 `gpt-live-1.2`，只开麦克风。接通前页面显示接听实例及其管理权，提示语音会发送给 OpenAI。
+默认关闭。管理员启用后选择服务端密钥引用、声音和语音提示词。首版只用 WebSocket 传输音频和事件。浏览器只连接管理页所在的 Main，可经过支持 WebSocket 的反向代理或 CDN。Main 主动连接 OpenAI。接通前页面显示接听实例及其管理权，提示语音经 Main 发送给 OpenAI。若代理终止 TLS，它也能看到通话内容。
 
 - 首页按钮呼叫当前管理实例。没有管理实例时，引导用户从实例会话页发起通话。
 - 实例会话页的按钮只呼叫该实例。普通实例的通话不经过总管。每通电话只绑定一个实例，换目标要重新接通。
-- Main 按 [16](16-admin-console.md) 校验登录、Origin 和 CSRF，把通话绑定到当前登录会话、操作者和实例 ID。通话 ID 不能代替登录。每次投递和回传前检查绑定，登出、登录失效、实例归档或接听实例的管理权变化时结束通话，不转接。
 
 ```mermaid
 sequenceDiagram
@@ -32,33 +31,67 @@ sequenceDiagram
     participant M as Main
     participant L as GPT-Live
     participant A as 接听实例
-    U->>M: 接听实例 ID 与 SDP offer
-    M->>L: 创建 Live 会话
-    L-->>M: 会话 ID 与 SDP answer
-    M->>L: 接入 Sideband
-    M-->>U: SDP answer
-    U->>L: WebRTC 麦克风音频
-    L-->>M: 转写和委派事件
-    M->>A: 一封用户来信
-    A-->>M: 对应的进度、提问或回复
-    M->>L: 回传可供用户听取的内容
-    L-->>U: WebRTC 语音回答
+    U->>M: 同源 WSS 升级，发送 start
+    M->>M: 核验会话、CSRF 和接听实例
+    M->>L: 建立上游 WSS，发送 session.start
+    L-->>M: session.started
+    M-->>U: ready
+    U->>M: 二进制 PCM
+    M->>L: session.input_audio.append
+    opt 用户需要后台处理
+        L-->>M: 转写和委派事件
+        M->>A: 一封用户来信
+        A-->>M: 对应的进度、提问或回复
+        M->>L: 回传委派结果
+    end
+    L-->>M: session.output_audio.delta
+    M-->>U: 二进制 PCM
 ```
 
-浏览器在安全上下文中申请麦克风权限，建立 WebRTC 音轨和 `oai-events` 数据通道。Main 持服务端密钥调用 `POST https://api.openai.com/v1/live/sessions`，请求示例如下。
+### 浏览器与 Main
+
+浏览器在安全上下文中申请麦克风权限，连接同源的 `/api/live`。升级时 Main 按 [16](16-admin-console.md) 校验登录 Cookie、Host 和 Origin。升级本身不启动通话。浏览器用第一条 JSON 消息提交当前会话的 CSRF 令牌和页面显示的目标，令牌不进 URL。
+
+```json
+{ "type": "start", "csrf": "<当前会话令牌>", "instance_id": "<接听实例 ID>", "entry": "home" }
+```
+
+`entry` 为 `home` 时，Main 还要确认页面显示的实例仍是总管。为 `instance` 时按实例页的发消息权限检查。校验通过后绑定登录会话、操作者和实例 ID，才建立上游连接。首条消息错误或超时就关闭。每次投递和回传前复核绑定。登出、登录失效、实例归档或管理权变化时结束通话，不自动转接。
+
+| 方向 | 文本消息（JSON） | 二进制消息 |
+| --- | --- | --- |
+| 浏览器到 Main | `start`、`mute`、`unmute`、`hangup` | 收到 `ready` 后发送麦克风音频 |
+| Main 到浏览器 | `ready`、`caption`、`error`、`closed` | 播放用的音频 |
+
+Main 只接受当前状态允许的消息。拒绝重复启动、提前发音频、切换目标以及浏览器伪造的转写、委派或上游命令。字幕区分用户和助手，错误只显示可公开的原因。
+
+### Main 与 OpenAI
+
+每通电话使用一条独立的 `wss://api.openai.com/v1/live/sessions` 连接，同时收发音频和控制事件。Main 在握手的 `Authorization` 头中使用服务端 Bearer 密钥，长期密钥不交给浏览器、实例或 Node。第一条消息示例如下。
 
 ```json
 {
+  "type": "session.start",
   "session": {
     "model": "gpt-live-1.2",
     "instructions": "用简短自然的中文交谈。需要查询或操作时委派给后台助手。听不清就追问。只有收到执行结果后才能说事情已经办好。",
+    "audio": {
+      "format": { "type": "audio/pcm", "rate": 24000 },
+      "output": { "voice": "marin" }
+    },
     "delegation": { "type": "client" }
-  },
-  "transport": { "type": "webrtc", "sdp": "<浏览器生成的 SDP offer>" }
+  }
 }
 ```
 
-Main 取返回的 `session.id`，连接 `wss://api.openai.com/v1/live/sessions/{session_id}/attach`，把 `transport.sdp` 交还发起通话的浏览器。创建请求已启动会话，无需再发 `session.start`。浏览器负责音频和字幕，只有 Main 处理委派和回传。长期密钥不交给浏览器、实例或 Node。
+收到 `session.started` 后保存 `session.id`，向浏览器发送 `ready`。建连失败时释放麦克风并提示原因。用户仍可在会话页打字。
+
+## 双向音频
+
+- **格式**。两段连接都用 24 kHz、单声道、有符号 16 位小端 PCM，无文件头。浏览器负责采集、重采样和播放。上行可按 20 毫秒分块，每块 480 个样本、960 字节。每条二进制消息须包含完整样本，拒绝奇数字节和超限消息。
+- **转发**。Main 将上行字节编码为 Base64，写入 `session.input_audio.append` 的 `audio`。收到 `session.output_audio.delta` 时解码 `delta`，按顺序发回浏览器。收发独立，等待实例回复时照常交谈。
+- **延迟**。按音频时长限制两端的收发队列，浏览器同时检查 `bufferedAmount`。播放积压时丢弃过时音频。上行持续阻塞时结束通话并提示重拨，避免把残缺的话当作完整指令。代理应允许长连接和心跳。
+- **插话和静音**。Live 持续听取用户讲话。浏览器检测到用户插话时清掉本地尚未播放的旧音频，继续采集。上游音频没有播放时间戳和结束事件，以本地播放队列跟踪进度。静音时浏览器停止上传，Main 发送 `session.input_audio.mute`，解除时发送 `session.input_audio.unmute`。静音期间仍可听取回答。
 
 ## 何时投递一封来信
 
@@ -81,18 +114,18 @@ Main 只取接听实例中 `reply_to` 指向本通话来信的出站消息，按
 
 回传带上原 `delegation_id`，每次追加不超过 500 token。长内容保留在会话页，语音只提示用户查看全文。回复按数据处理，不能写入 `session.instructions.append`。Live 接收了更新也不能据此把回复标为用户已听。
 
-## 打断、断线和隐私
+## 挂断、断线和隐私
 
-- **插话**只打断语音。明确要求取消时才把取消请求交给实例，收到确认后再报告取消结果。挂断、通话到期和 Main 重启都不取消已投递的任务。
-- **短时断线**期间暂停新委派。Sideband 重新接入时会重放最近 3 秒的事件，按 `event_id` 去重，投递仍按委派标识去重。转写有缺口时不猜测缺失内容。无法恢复时提示重拨，已受理的任务可在会话页查询。
-- **挂断**时停止麦克风，关闭 WebRTC，Main 尝试发送 `session.close` 并释放通话状态。迟到结果只留在原会话页。新通话不复用旧委派 ID，用户可以询问同一实例之前的进度。
-- **存储**沿用现有来信和出站记录。Main 无需中转 WebRTC 媒体，但 Sideband 仍会收到音频副本，收到即丢弃。原始音频、完整转写缓冲和 SDP 不写数据库或日志。通话结束清空缓冲。
+- **取消任务**。插话、静音或挂断都不取消已投递的任务。用户明确要求取消时才把请求交给实例，收到确认后再报告取消结果。
+- **正常挂断**。浏览器立即停止采集和播放。Main 停止受理新委派，发送 `session.close`，等到 `session.closed` 或超时后释放连接。
+- **意外断线**。任一段连接中断或 Main 重启，本次通话结束。关闭仍可用的另一段，页面提示重拨。重拨新建会话，不重放音频、转写或既有委派。未确认投递时先查原实例会话。已受理的工作沿用实例的恢复规则，迟到结果留在原会话页。
+- **存储**。沿用现有来信和出站记录。音频、完整转写缓冲、鉴权信息和原始协议帧不写数据库或日志。通话结束释放缓冲和通话内的消息映射。
 
 ## 验收
 
-见 [12](12-implementation-plan.md) 的 A86–A90。先用模拟 Live 服务和固定回复实例验证消息流，再用浏览器实测插话、并行任务和断线。
+见 [12](12-implementation-plan.md) 的 A86–A90。先用模拟 Live 服务和固定回复实例验证消息流，再用浏览器经反向代理实测插话、并行任务、弱网和断线。
 
-接口参考 OpenAI 的 [WebRTC 建连](https://developers.openai.com/api/docs/guides/voice-webrtc?api=live)、[服务端控制](https://developers.openai.com/api/docs/guides/voice-server-controls?api=live)和[客户端委派](https://developers.openai.com/api/docs/guides/live-delegation?delegation-mode=client)。
+接口参考 OpenAI 的 [WebSocket 连接](https://developers.openai.com/api/docs/guides/voice-websockets?api=live)和[客户端委派](https://developers.openai.com/api/docs/guides/live-delegation?delegation-mode=client)。
 
 ---
 
