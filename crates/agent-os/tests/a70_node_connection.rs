@@ -486,3 +486,31 @@ async fn a80_pending_limit_and_deadline() {
             .is_ok()
     );
 }
+
+#[tokio::test]
+async fn a80_wss_rejects_text_and_expires_unauthenticated_connections() {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::{connect_async, tungstenite::Message};
+    let h = Harness::start().await;
+    let url = format!("ws://{}/node/v1/connect", h.addr);
+    for send_text in [true, false] {
+        let (mut ws, _) = connect_async(&url).await.unwrap();
+        let start = tokio::time::Instant::now();
+        if send_text {
+            ws.send(Message::Text("no TLS".into())).await.unwrap();
+        }
+        let end = tokio::time::timeout(
+            Duration::from_secs(if send_text { 3 } else { 19 }),
+            ws.next(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            end,
+            None | Some(Err(_)) | Some(Ok(Message::Close(_)))
+        ));
+        if !send_text {
+            assert!(start.elapsed() >= Duration::from_secs(14));
+        }
+    }
+}
