@@ -29,14 +29,70 @@ pub fn archive_path(images_dir: &Path, name: &str) -> Result<PathBuf> {
     bail!("找不到基础系统 {name} 的归档（{}）", images_dir.display())
 }
 
-fn unpack(archive: &Path, dest: &Path) -> Result<()> {
+fn open_archive(archive: &Path) -> Result<tar::Archive<Box<dyn Read>>> {
     let f = fs::File::open(archive).with_context(|| format!("打开 {}", archive.display()))?;
     let reader: Box<dyn Read> = if archive.extension().is_some_and(|e| e == "zst") {
         Box::new(zstd::stream::read::Decoder::new(f)?)
     } else {
         Box::new(f)
     };
-    let mut ar = tar::Archive::new(reader);
+    Ok(tar::Archive::new(reader))
+}
+
+/// 从镜像内的实际可执行文件识别架构，不依赖归档名称。
+pub fn check_arch(archive: &Path) -> Result<()> {
+    use std::collections::HashMap;
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::{LazyLock, Mutex};
+
+    // 每分钟检查一次。仅在归档变更后才重新解压扫描，扫描时不持锁。
+    type Stamp = (u64, u64, i64, i64);
+    static VERIFIED: LazyLock<Mutex<HashMap<PathBuf, Stamp>>> = LazyLock::new(Default::default);
+    let m = fs::metadata(archive)?;
+    let stamp = (m.dev(), m.ino(), m.ctime(), m.ctime_nsec());
+    if VERIFIED.lock().unwrap().get(archive) == Some(&stamp) {
+        return Ok(());
+    }
+    let mut ar = open_archive(archive)?;
+    for entry in ar.entries()? {
+        let mut entry = entry?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let path = entry.path()?;
+        let path = path.strip_prefix(".").unwrap_or(&path);
+        if !matches!(
+            path.to_str(),
+            Some("bin/bash" | "usr/bin/bash" | "usr/lib/systemd/systemd" | "lib/systemd/systemd")
+        ) {
+            continue;
+        }
+        check_elf(&mut entry)?;
+        VERIFIED.lock().unwrap().insert(archive.into(), stamp);
+        return Ok(());
+    }
+    bail!("基础系统中找不到 bash 或 systemd")
+}
+
+pub(crate) fn check_elf(mut reader: impl Read) -> Result<()> {
+    let mut h = [0; 20];
+    reader.read_exact(&mut h)?;
+    if &h[..6] != b"\x7fELF\x02\x01" {
+        bail!("可执行文件不是 64 位小端 ELF");
+    }
+    let arch = match u16::from_le_bytes([h[18], h[19]]) {
+        62 => "x86_64",
+        183 => "arm64",
+        n => bail!("不支持的 ELF 架构 {n}"),
+    };
+    if arch != crate::node::arch() {
+        bail!("程序架构 {arch} 与节点 {} 不匹配", crate::node::arch());
+    }
+    Ok(())
+}
+
+fn unpack(archive: &Path, dest: &Path) -> Result<()> {
+    let mut ar = open_archive(archive)?;
     ar.set_preserve_permissions(true);
     ar.set_preserve_ownerships(true);
     ar.set_unpack_xattrs(false);
@@ -147,6 +203,7 @@ pub fn prepare(
         return Ok(false);
     }
     let archive = archive_path(images_dir, name)?;
+    check_arch(&archive)?;
     let digest = archive_digest(&archive)?;
     install(images_dir, name, system)?;
     write_marker(
@@ -288,6 +345,33 @@ mod tests {
     }
 
     #[test]
+    fn changed_architecture_rejected_before_reset() {
+        let d = tempfile::tempdir().unwrap();
+        let archive = d.path().join("base.tar");
+        let mut elf = fs::read("/bin/bash").unwrap();
+        let write = |elf: &[u8]| {
+            let mut b = tar::Builder::new(fs::File::create(&archive).unwrap());
+            let mut h = tar::Header::new_gnu();
+            h.set_size(20);
+            b.append_data(&mut h, "./usr/bin/bash", &elf[..20]).unwrap();
+            b.finish().unwrap();
+        };
+        write(&elf);
+        check_arch(&archive).unwrap();
+        elf[18] = if elf[18] == 62 { 183 } else { 62 };
+        fs::rename(&archive, d.path().join("old.tar")).unwrap();
+        write(&elf);
+        let sys = d.path().join("system");
+        assert!(
+            prepare(d.path(), "base", d.path(), &sys, 2)
+                .unwrap_err()
+                .to_string()
+                .contains("不匹配")
+        );
+        assert!(!sys.exists());
+    }
+
+    #[test]
     fn install_from_tar() {
         let d = std::env::temp_dir().join(format!("aos-rootfs-{}", random_token(6)));
         let images = d.join("images");
@@ -335,6 +419,9 @@ mod tests {
             h.set_cksum();
             b.append_data(&mut h, "etc/os-release", &b"x=1"[..])
                 .unwrap();
+            let elf = &fs::read("/bin/bash").unwrap()[..20];
+            h.set_size(20);
+            b.append_data(&mut h, "usr/bin/bash", elf).unwrap();
             b.finish().unwrap();
         }
         let inst = d.path().join("inst");
