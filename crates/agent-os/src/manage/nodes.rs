@@ -51,6 +51,10 @@ impl Control {
         if !self.online(&n.id) {
             return format!("node_offline：节点 {} 未连接", n.id);
         }
+        // 本次会话的第一份上报到达前，库里的检查结果可能是空的或旧的。
+        if !self.node_hub.get().is_some_and(|h| h.has_reported(&n.id)) {
+            return "node_offline：节点还没有上报检查结果".into();
+        }
         let missing: Vec<String> = checks_of(n)
             .iter()
             .filter(|c| c.get("ok") == Some(&Value::Bool(false)))

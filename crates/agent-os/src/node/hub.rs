@@ -39,6 +39,8 @@ struct Session {
     id: String,
     tx: mpsc::UnboundedSender<Out>,
     launcher: Arc<super::remote::RemoteLauncher>,
+    /// 本次会话已收到第一份上报（之前不算可用）。
+    reported: bool,
 }
 
 /// 节点会话的变化，由服务接到启动器路由和实例核对（第 3 批）。
@@ -117,6 +119,15 @@ impl NodeHub {
 
     pub fn is_online(&self, node: &str) -> bool {
         self.sessions.lock().unwrap().contains_key(node)
+    }
+
+    /// 节点在本次会话里已经上报过检查结果。
+    pub fn has_reported(&self, node: &str) -> bool {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(node)
+            .is_some_and(|s| s.reported)
     }
 
     pub fn reported_digest(&self, node: &str) -> Option<String> {
@@ -494,6 +505,7 @@ impl NodeHub {
                 id: session.clone(),
                 tx,
                 launcher: launcher.clone(),
+                reported: false,
             },
         );
         if let Some(old) = old {
@@ -553,6 +565,11 @@ impl NodeHub {
                                 self.seen(&node, Some((&version, &arch, &report)));
                                 if !reported {
                                     reported = true;
+                                    if let Some(s) = self.sessions.lock().unwrap().get_mut(&node)
+                                        && s.id == session
+                                    {
+                                        s.reported = true;
+                                    }
                                     if let Some(e) = self.events.get() {
                                         e.ready(&node);
                                     }
