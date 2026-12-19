@@ -166,6 +166,34 @@ async fn a87_only_user_transcript_and_deduplicated_delegation() {
 }
 
 #[tokio::test]
+async fn a88_concurrent_calls_route_only_their_own_replies() {
+    let (h, c, l, id) = setup().await;
+    let (_a, mut x) = dial(&h, &c, &id, &l, "x").await;
+    let (_b, mut y) = dial(&h, &c, &id, &l, "y").await;
+    for (u, s) in [(&mut x, "first"), (&mut y, "second")] {
+        u.send(transcript(s, 500)).await.unwrap();
+        u.send(delegate("same")).await.unwrap();
+    }
+    h.state
+        .ctl
+        .post_console(&id, "admin", "web", "other")
+        .unwrap();
+    eventually(|| async { messages(&h).len() == 3 }).await;
+    for (mid, s) in messages(&h) {
+        h.state
+            .store
+            .record_outbound(&id, "reply", &mid, &s)
+            .unwrap();
+    }
+    for (u, s) in [(&mut x, "first"), (&mut y, "second")] {
+        let v = recv(u).await;
+        assert_eq!(v["content"], s);
+        assert_eq!(v["delegation_id"], "same");
+        assert!(timeout(Duration::from_millis(300), u.next()).await.is_err());
+    }
+}
+
+#[tokio::test]
 async fn a89_audio_mute_and_invalid_frames() {
     let (h, c, l, id) = setup().await;
     let (mut b, mut up) = dial(&h, &c, &id, &l, "audio").await;
@@ -222,6 +250,93 @@ async fn a89_early_audio_and_oversize_are_rejected() {
         .unwrap();
     assert_eq!(recv(&mut b).await["type"], "error");
     assert!(messages(&h).is_empty());
+}
+
+#[tokio::test]
+async fn a88_followups_progress_and_cancellation_require_instance_confirmation() {
+    let (h, c, l, id) = setup().await;
+    let (_b, mut up) = dial(&h, &c, &id, &l, "followups").await;
+    up.send(transcript("请检查构建", 500)).await.unwrap();
+    up.send(delegate("first")).await.unwrap();
+    eventually(|| async { messages(&h).len() == 1 }).await;
+    let original = messages(&h)[0].0.clone();
+    for (kind, body) in [("progress", "排队"), ("progress", "检查中")] {
+        h.state
+            .store
+            .record_outbound(&id, kind, &original, body)
+            .unwrap();
+    }
+    let progress = recv(&mut up).await;
+    assert_eq!(progress["type"], "session.thinking.append");
+    if progress["content"] == "排队" {
+        assert_eq!(recv(&mut up).await["content"], "检查中");
+    } else {
+        assert_eq!(progress["content"], "检查中");
+    }
+    h.state
+        .store
+        .record_outbound(&id, "ask", &original, "需要重新构建吗？")
+        .unwrap();
+    assert_eq!(recv(&mut up).await["content"], "需要重新构建吗？");
+    for (idx, confirmation) in ["无法取消，仍在执行", "已取消"].into_iter().enumerate()
+    {
+        let did = format!("cancel-{idx}");
+        up.send(transcript("请取消", 800)).await.unwrap();
+        up.send(delegate(&did)).await.unwrap();
+        eventually(|| async { messages(&h).len() == idx + 2 }).await;
+        let items = messages(&h);
+        let (mid, body) = &items[idx + 1];
+        assert!(body.contains(&items[idx].0) && body.ends_with("请取消"));
+        assert!(!body.contains("需要重新构建吗"));
+        assert!(
+            timeout(Duration::from_millis(250), up.next())
+                .await
+                .is_err()
+        );
+        h.state
+            .store
+            .record_outbound(&id, "reply", mid, confirmation)
+            .unwrap();
+        let r = recv(&mut up).await;
+        assert_eq!(r["delegation_id"], did);
+        assert_eq!(r["content"], confirmation);
+    }
+}
+
+#[tokio::test]
+async fn a90_close_timeout_late_reply_and_archive() {
+    let (h, c, l, id) = setup().await;
+    let (mut b, mut up) = dial(&h, &c, &id, &l, "old").await;
+    up.send(transcript("查看结果", 500)).await.unwrap();
+    up.send(delegate("old")).await.unwrap();
+    assert_eq!(recv(&mut b).await["type"], "caption");
+    eventually(|| async { messages(&h).len() == 1 }).await;
+    b.send(text(json!({"type":"hangup"}))).await.unwrap();
+    assert_eq!(recv(&mut up).await["type"], "session.close");
+    assert_eq!(recv(&mut b).await["type"], "closed");
+    let (mut b, mut up) = dial(&h, &c, &id, &l, "new").await;
+    let mid = messages(&h)[0].0.clone();
+    h.state
+        .store
+        .record_outbound(&id, "reply", &mid, "迟到的结果")
+        .unwrap();
+    assert!(
+        timeout(Duration::from_millis(350), up.next())
+            .await
+            .is_err()
+    );
+    let op = c
+        .operate(
+            &id,
+            "archive-live",
+            json!({"kind":"archive","confirm_name":"live","force":true}),
+        )
+        .await;
+    assert_eq!(
+        c.wait_op(op.body["id"].as_str().unwrap()).await["phase"],
+        "succeeded"
+    );
+    assert_eq!(recv(&mut b).await["type"], "error");
 }
 
 #[tokio::test]

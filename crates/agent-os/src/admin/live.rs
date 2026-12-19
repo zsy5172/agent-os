@@ -1,5 +1,5 @@
 //! GPT-Live（21）。通话状态只在连接存活期间保留，唯一的持久写入走网页来信路径。
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,7 +26,7 @@ use super::{
     auth::{self, Authed},
     timeline,
 };
-use crate::{config::LiveConfig, util::sha256_hex};
+use crate::{config::LiveConfig, db::params, util::sha256_hex};
 
 const URL: &str = "wss://api.openai.com/v1/live/sessions";
 const INSTRUCTIONS: &str = "用简短自然的中文交谈。需要查询或操作时委派给后台助手。听不清就追问。只有收到执行结果后才能说事情已经办好。";
@@ -277,6 +277,9 @@ struct Tasks {
     words: VecDeque<(u64, String)>,
     pending: VecDeque<(String, u64, Instant)>,
     seen: HashSet<String>,
+    // console 来信的 event seq -> 委派 ID
+    sent: HashMap<i64, String>,
+    cursor: i64,
     last: Option<i64>,
 }
 impl Tasks {
@@ -384,6 +387,14 @@ impl Tasks {
                 text = format!("（接续来信 m{seq}）\n{text}")
             }
             let client_msg_id = format!("live-{}", sha256_hex(format!("{sid}\0{id}").as_bytes()));
+            // 首封来信入库前定位，既不扫描旧通话也不会错过即时回复。
+            if self.sent.is_empty() {
+                self.cursor = b.state.store.conn().query_row(
+                    "SELECT COALESCE(MAX(id),0) FROM outbox",
+                    params![],
+                    |r| r.get(0),
+                )?;
+            }
             let msg = timeline::deliver(
                 b.state,
                 b.user,
@@ -400,6 +411,42 @@ impl Tasks {
                 .context("来信 ID")?
                 .parse()?;
             self.last = Some(seq);
+            self.sent.insert(seq, id);
+        }
+        if self.sent.is_empty() {
+            return Ok(updates);
+        }
+        let rows = b.state.store.conn().query(
+            "SELECT id, reply_to, kind, body FROM outbox
+             WHERE instance_id=?1 AND id>?2 AND route='console' AND reply_to IS NOT NULL
+             ORDER BY id LIMIT 64",
+            params![b.instance, self.cursor],
+        )?;
+        let mut progress = HashMap::new();
+        for row in rows {
+            self.cursor = row.get(0)?;
+            let seq: i64 = row.get(1)?;
+            let Some(id) = self.sent.get(&seq) else {
+                continue;
+            };
+            let kind: String = row.get(2)?;
+            let body: String = row.get(3)?;
+            match kind.as_str() {
+                "progress" => {
+                    progress.insert(id, body);
+                }
+                "ask" | "reply" => {
+                    if kind == "ask" {
+                        self.last = Some(seq);
+                    }
+                    progress.remove(id);
+                    updates.push(append("commentary", id, &body));
+                }
+                _ => (),
+            }
+        }
+        for (id, body) in progress {
+            updates.push(append("thinking", id, &body))
         }
         Ok(updates)
     }
