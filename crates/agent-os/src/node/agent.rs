@@ -618,18 +618,19 @@ pub async fn checks(rt: &RuntimeConfig) -> (Vec<Check>, Vec<String>) {
         Ok(Err(e)) => fail("runsc", format!("{}：{e}", rt.runsc.display())),
         Err(_) => fail("runsc", "runsc --version 超时".into()),
     });
-    let missing: Vec<String> = ["bin/agent", "bin/bash"]
+    let tools = ["bin/agent", "bin/bash"]
         .iter()
-        .filter(|p| !executable(&rt.tools_dir.join(p)))
-        .map(|p| p.to_string())
-        .collect();
-    out.push(if missing.is_empty() {
-        ok("tools", rt.tools_dir.display().to_string())
-    } else {
-        fail(
-            "tools",
-            format!("{} 缺少 {}", rt.tools_dir.display(), missing.join("、")),
-        )
+        .try_for_each(|name| -> Result<()> {
+            let path = rt.tools_dir.join(name);
+            if !executable(&path) {
+                bail!("找不到可执行文件 {}", path.display());
+            }
+            crate::supervisor::rootfs::check_elf(std::fs::File::open(&path)?)
+                .with_context(|| path.display().to_string())
+        });
+    out.push(match tools {
+        Ok(()) => ok("tools", rt.tools_dir.display().to_string()),
+        Err(e) => fail("tools", format!("{e:#}")),
     });
     let cni = &rt.network.cni_bin_dir;
     let missing: Vec<&str> = ["bridge", "static"]

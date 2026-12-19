@@ -26,8 +26,10 @@ fn node_env(dir: &Path, launcher: Arc<dyn agent_os::supervisor::launcher::Launch
         &dir.join("bin/runsc"),
         "#!/bin/sh\necho 'runsc version test'\n",
     );
-    exe(&dir.join("tools/bin/agent"), "#!/bin/sh\n");
-    exe(&dir.join("tools/bin/bash"), "#!/bin/sh\n");
+    std::fs::create_dir_all(dir.join("tools/bin")).unwrap();
+    for tool in ["agent", "bash"] {
+        std::fs::copy("/bin/true", dir.join("tools/bin").join(tool)).unwrap();
+    }
     exe(&dir.join("cni/bridge"), "#!/bin/sh\n");
     exe(&dir.join("cni/static"), "#!/bin/sh\n");
     std::fs::create_dir_all(dir.join("images")).unwrap();
