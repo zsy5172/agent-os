@@ -27,7 +27,7 @@ for f in usr/local/bin/agent-os opt/agent-os/bin/agent opt/agent-os/bin/bash \
     [ -e "$r/$f" ] || fail "缺少 $f"
 done
 [ "$(stat -c %a "$r/etc/agent-os/agent-os.toml")" = 640 ] || fail "配置权限不是 0640"
-"$r/usr/local/bin/agent-os" --version >/dev/null || fail "agent-os 不能运行"
+[ "$("$r/usr/local/bin/agent-os" --version)" = "agent-os $(cat "$pkg/VERSION")" ] || fail "服务版本和发行包不匹配"
 "$r/opt/agent-os/bin/bash" -c 'exit 0' || fail "静态 Bash 不能运行"
 [ "$(head -c 4 "$r/opt/agent-os/bin/agent" | od -An -c | tr -d ' ')" = '177ELF' ] \
     || fail "agent 不是可执行文件"

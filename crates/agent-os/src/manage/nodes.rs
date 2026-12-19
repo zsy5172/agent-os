@@ -63,7 +63,7 @@ impl Control {
         if !missing.is_empty() {
             return format!("node_offline：节点缺少：{}", missing.join("、"));
         }
-        let mine = env!("CARGO_PKG_VERSION");
+        let mine = crate::node::version();
         if n.version.as_deref() != Some(mine) {
             return format!(
                 "node_offline：节点版本 {} 与 Main 版本 {mine} 不一致",
@@ -152,7 +152,7 @@ impl Control {
         let (arch, version) = if n.kind == "local" {
             (
                 Some(local_arch().to_string()),
-                Some(env!("CARGO_PKG_VERSION").to_string()),
+                Some(crate::node::version().to_string()),
             )
         } else {
             (n.arch.clone(), n.version.clone())

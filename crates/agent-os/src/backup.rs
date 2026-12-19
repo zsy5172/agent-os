@@ -213,7 +213,7 @@ pub fn write_archive(out: &Path, id: &Identity, parts: &[(Part, PathBuf)]) -> Re
     }
     let manifest = Manifest {
         format: FORMAT,
-        agent_os: env!("CARGO_PKG_VERSION").into(),
+        agent_os: crate::node::version().into(),
         created_at: now(),
         instance: id.instance.into(),
         name: id.name.into(),

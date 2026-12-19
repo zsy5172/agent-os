@@ -16,7 +16,7 @@ if [ -f "$root/web/dist/index.html" ]; then
 else
     echo "没有 web/dist，管理页不嵌入发行包" >&2
 fi
-cargo build --manifest-path "$root/Cargo.toml" --release --locked --target "$target" \
+AGENT_OS_RELEASE_VERSION="$version" cargo build --manifest-path "$root/Cargo.toml" --release --locked --target "$target" \
     --bin agent-os "${features[@]}"
 
 stage="$(mktemp -d)"

@@ -21,6 +21,11 @@ pub const ALPN: &[u8] = b"agent-os-node/1";
 /// 支持的节点协议版本。
 pub const PROTOCOL: u32 = 1;
 
+/// 发行包使用发布标签，开发构建使用 Cargo 版本。
+pub fn version() -> &'static str {
+    option_env!("AGENT_OS_RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
 /// 当前程序的架构，按 09 的写法。
 pub fn arch() -> &'static str {
     match std::env::consts::ARCH {

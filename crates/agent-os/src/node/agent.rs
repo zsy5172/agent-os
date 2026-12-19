@@ -228,7 +228,7 @@ fn boot_id() -> String {
 }
 
 fn version() -> String {
-    env!("CARGO_PKG_VERSION").to_string()
+    super::version().to_string()
 }
 
 /// `agent-os node join`。

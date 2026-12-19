@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 use agent_os::config::DEFAULT_CONFIG_PATH;
 
 #[derive(Parser)]
-#[command(name = "agent-os", version, about = "Agent OS 宿主服务")]
+#[command(name = "agent-os", version = agent_os::node::version(), about = "Agent OS 宿主服务")]
 struct Cli {
     /// 配置文件路径
     #[arg(long, global = true, default_value = DEFAULT_CONFIG_PATH)]
