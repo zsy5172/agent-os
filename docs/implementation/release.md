@@ -154,14 +154,18 @@ RestartSec=5
 | 升级后重启 | `systemctl restart agent-os`：实例原地接回，作业完成并回复。运行中的实例仍用旧版本的 `agent`（固定的工具版本） |
 | 停启实例 | 第 2 代换用新版本工具，旧工具版本目录被清理。工作区文件和装在系统目录里的程序都保留（`system_kept: true`）。旧版本留下的 CNI 地址转换规则被删除，见 [Runtime](runtime.md#地址转换规则泄漏) |
 
-- systemd 每次停止或启动服务都报 gVisor 的 `runsc-fd-parking` 进程留在 `agent-os.service` 的 cgroup 里（“left-over process … unclean termination”）。沙箱的 gofer 和 sentry 都在 `/agent-os/<runsc ID>`，只有这个进程在服务的 cgroup 里。`KillMode=process` 下不影响接管。后来改为把它移到 `/agent-os/fd-parking`（见 [Runtime](runtime.md#runsc-调用)），真实宿主上还没有复验。
+- systemd 每次停止或启动服务都报 gVisor 的 `runsc-fd-parking` 进程留在 `agent-os.service` 的 cgroup 里（“left-over process … unclean termination”）。沙箱的 gofer 和 sentry 都在 `/agent-os/<runsc ID>`，只有这个进程在服务的 cgroup 里。`KillMode=process` 下不影响接管。后来改为把它移到 `/agent-os/fd-parking`（见 [Runtime](runtime.md#runsc-调用)）。
 - 新版本的基础系统归档和旧版本内容相同，但默认名带版本号，所以又存了一份（约 119 MB）。后来改为没写 `--rootfs-name` 时沿用内容相同的已有归档（见[安装脚本](#安装脚本)）。
+
+### 2026-12-19 复验
+
+- 在 x86_64 宿主用 `systemd-run` 启动独立的测试服务，在单独的挂载和网络命名空间运行 `a45_runsc`，两项均通过。使用 runsc `release-20261207.4`，在 `/proc` 中观察到 6 个新建的 `runsc-fd-parking` 进程进入 `/agent-os/fd-parking`。测试结束后该组为空，systemd 日志没有残留进程警告。
+- 构建带管理页的 x86_64 发行包 `v0.1.0-lab`，通过包检查和 6 项 Chromium 端到端测试。在独立虚拟机完成[节点安装、加入和退出](nodes.md#执行节点实测)。使用本地发行目录，未发布到 GitHub。
 
 ## 限制
 
 - 发布工作流没有实际跑过，第一次推送版本标签时需要看一遍结果，特别是 ARM64 runner 上的 musl 构建和 `build-rootfs.sh`（本环境无法访问 Debian 镜像源）。
 - A17 只在一台 x86_64 宿主上、用 SQLite 手工验证过（[A17 验证记录](#a17-验证记录)）。没有验证：启用 unit 后的宿主重启、PostgreSQL、aarch64，以及跨协议版本的升级（两个版本都只有协议 v3）。
-- `runsc-fd-parking` 改为移出服务的 cgroup，只在模拟的 cgroup 目录上测过，真实宿主上还没有复验。
 - 发行包不含 Codex 二进制。
 - 安装脚本只处理 systemd；没有 deb、rpm 包。
 
