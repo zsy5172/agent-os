@@ -407,11 +407,19 @@ async fn session(
     };
     let mut beat = tokio::time::interval(super::hub::HEARTBEAT);
     let mut report = tokio::time::interval(REPORT_EVERY);
+    // 大镜像检查可能很慢，和心跳、控制帧及新流并行处理。多个上报请求可以合并。
+    let mut inspection = std::pin::pin!(checks(&env.rt));
+    let mut inspecting = false;
     let mut last = tokio::time::Instant::now();
     let result = loop {
         tokio::select! {
-            _ = report.tick() => {
-                let m = build_report(&env.rt, exec, env).await;
+            _ = report.tick(), if !inspecting => {
+                inspection.set(checks(&env.rt));
+                inspecting = true;
+            }
+            result = &mut inspection, if inspecting => {
+                inspecting = false;
+                let m = build_report(result, exec, env).await;
                 if wire::write(&mut wr, &m).await.is_err() {
                     break Ok(());
                 }
@@ -451,16 +459,14 @@ async fn session(
                             if let Err(e) = save_subnet(env, &subnet) {
                                 tracing::warn!("保存实例网段失败：{e:#}");
                             }
-                            let m = build_report(&env.rt, exec, env).await;
-                            if wire::write(&mut wr, &m).await.is_err() {
-                                break Ok(());
+                            if !inspecting {
+                                report.reset_immediately();
                             }
                         }
                         Msg::Subnets { revision, subnets } => {
                             apply_table(env, revision, subnets).await;
-                            let m = build_report(&env.rt, exec, env).await;
-                            if wire::write(&mut wr, &m).await.is_err() {
-                                break Ok(());
+                            if !inspecting {
+                                report.reset_immediately();
                             }
                         }
                         Msg::Closing { code } => {
@@ -682,8 +688,11 @@ fn executable(p: &Path) -> bool {
     std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
-async fn build_report(rt: &RuntimeConfig, exec: &super::serve::Executor, env: &NodeEnv) -> Msg {
-    let (mut checks, base_systems) = checks(rt).await;
+async fn build_report(
+    (mut checks, base_systems): (Vec<Check>, Vec<String>),
+    exec: &super::serve::Executor,
+    env: &NodeEnv,
+) -> Msg {
     checks.push(subnet_check(env).await);
     let mesh = env.mesh();
     let t = mesh.table();
