@@ -89,12 +89,24 @@ async fn dial(
     (b, up)
 }
 fn transcript(s: &str, ms: u64) -> Message {
-    text(json!({"type":"session.input_transcript.delta","offset_ms":ms,"delta":s}))
+    text(json!({
+        "type": "session.input_transcript.delta",
+        "event_id": format!("transcript-{ms}-{s}"),
+        "start_ms": ms.saturating_sub(100),
+        "end_ms": ms,
+        "delta": s,
+    }))
 }
 fn delegate(id: &str) -> Message {
-    text(
-        json!({"type":"session.delegation.created","offset_ms":1000,"delegation":{"target":"client","id":id}}),
-    )
+    delegation_at(id, 1000)
+}
+fn delegation_at(id: &str, ms: u64) -> Message {
+    text(json!({
+        "type": "session.delegation.created",
+        "event_id": format!("delegation-{id}"),
+        "offset_ms": ms,
+        "delegation": {"type": "delegation", "target": "client", "id": id},
+    }))
 }
 fn messages(h: &Harness) -> Vec<(String, String)> {
     h.state
@@ -163,6 +175,25 @@ async fn a87_only_user_transcript_and_deduplicated_delegation() {
     assert_eq!(messages(&h), items);
     b.send(delegate("forged")).await.unwrap();
     assert_eq!(recv(&mut b).await["type"], "error");
+}
+
+#[tokio::test]
+async fn a87_documented_transcript_is_fresh_late_in_session() {
+    let (h, c, l, id) = setup().await;
+    let (mut b, mut up) = dial(&h, &c, &id, &l, "late-transcript").await;
+    up.send(transcript("查一下", 20_500)).await.unwrap();
+    up.send(delegation_at("build", 21_000)).await.unwrap();
+    up.send(transcript("上次构建状态", 21_500)).await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(recv(&mut b).await["type"], "caption");
+    }
+    tokio::select! {
+        _ = eventually(|| async { !messages(&h).is_empty() }) => {}
+        unexpected = recv(&mut up) => panic!("fresh transcript triggered: {unexpected}"),
+    }
+    let items = messages(&h);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].1, "查一下上次构建状态");
 }
 
 #[tokio::test]

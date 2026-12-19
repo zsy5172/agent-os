@@ -285,7 +285,6 @@ struct Tasks {
 impl Tasks {
     /// 仅用户的转写进入任务正文。上游其余文本只作为字幕显示。
     fn upstream(&mut self, v: Value) -> Result<Option<Message>> {
-        let offset = v["offset_ms"].as_u64();
         let msg = match v["type"].as_str().unwrap_or_default() {
             "session.output_audio.delta" => {
                 let data = STANDARD.decode(v["delta"].as_str().context("音频缺失")?)?;
@@ -298,7 +297,8 @@ impl Tasks {
             "session.input_transcript.delta" | "session.output_transcript.delta" => {
                 let text = v["delta"].as_str().context("转写缺失")?;
                 let role = if v["type"] == "session.input_transcript.delta" {
-                    self.input(offset, text)?;
+                    // Transcript fragments end on the same session timeline as delegations.
+                    self.input(v["end_ms"].as_u64(), text)?;
                     "user"
                 } else {
                     "assistant"
@@ -312,7 +312,7 @@ impl Tasks {
             "session.delegation.created" if v["delegation"]["target"] == "client" => {
                 self.delegate(
                     v["delegation"]["id"].as_str().context("委派 ID 缺失")?,
-                    offset,
+                    v["offset_ms"].as_u64(),
                 );
                 return Ok(None);
             }
