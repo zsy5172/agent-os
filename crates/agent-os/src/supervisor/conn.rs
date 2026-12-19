@@ -20,6 +20,12 @@ use super::{CallReply, DriverError, HostApi, SupEvent};
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// 控制帧队列（请求、确认、心跳、拒绝的调用）的长度，满了说明写端卡住，断开重连（自定）。
+const CTRL_QUEUE: usize = 1024;
+/// 调用结果队列的长度。结果可能带大段输出，满了调用任务就等，不再无限堆积（自定）。
+const DATA_QUEUE: usize = 32;
+/// 每条连接同时处理的实例内 CLI 调用上限，超出的立即返回“宿主正忙”（自定）。
+const MAX_CALLS: usize = 64;
 
 pub struct Link {
     pub instance: String,
@@ -28,7 +34,7 @@ pub struct Link {
     /// 启动或接回时启动器报告的信息（网络地址、工具版本）。
     pub launched: super::launcher::Launched,
     store: Arc<Store>,
-    out: Mutex<Option<mpsc::UnboundedSender<Frame>>>,
+    out: Mutex<Option<mpsc::Sender<Frame>>>,
     pending: Mutex<HashMap<u64, oneshot::Sender<Msg>>>,
     next_req: AtomicU64,
     /// 是否已握手。
@@ -129,8 +135,12 @@ impl Link {
                 return Err(DriverError::Unavailable("作业已结算".into()));
             }
         }
-        tx.send(f)
-            .map_err(|_| DriverError::Unavailable("连接中断".into()))
+        tx.try_send(f).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => {
+                DriverError::Unavailable("连接发送队列已满".into())
+            }
+            mpsc::error::TrySendError::Closed(_) => DriverError::Unavailable("连接中断".into()),
+        })
     }
 
     /// 等待握手完成。
@@ -348,7 +358,11 @@ async fn session(
             return false;
         }
     };
-    let (tx, mut rx) = mpsc::unbounded_channel::<Frame>();
+    // 宿主发往 daemon 的帧分两个有界队列：控制帧优先，调用结果其次（03，与 daemon 侧
+    // 对称）。
+    let (tx, mut rx) = mpsc::channel::<Frame>(CTRL_QUEUE);
+    let (data_tx, mut data_rx) = mpsc::channel::<Frame>(DATA_QUEUE);
+    let calls = Arc::new(tokio::sync::Semaphore::new(MAX_CALLS));
     *link.out.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx.clone());
     *link.refused.lock().unwrap_or_else(|e| e.into_inner()) = None;
     link.protocol.store(version, Ordering::SeqCst);
@@ -361,11 +375,20 @@ async fn session(
     tokio::spawn(redispatch(link.clone(), store.clone()));
 
     let writer = tokio::spawn(async move {
-        while let Some(f) = rx.recv().await {
+        loop {
+            // 每写一帧都先看控制队列。
+            let f = match rx.try_recv() {
+                Ok(f) => f,
+                Err(_) => tokio::select! {
+                    biased;
+                    f = rx.recv() => match f { Some(f) => f, None => break },
+                    f = data_rx.recv() => match f { Some(f) => f, None => break },
+                },
+            };
             if write_frame(&mut w, &f).await.is_err() {
                 break;
             }
-            if rx.is_empty() && w.flush().await.is_err() {
+            if rx.is_empty() && data_rx.is_empty() && w.flush().await.is_err() {
                 break;
             }
         }
@@ -393,10 +416,26 @@ async fn session(
                 }
             }
             Msg::Call { req, job, args } => {
+                let Ok(permit) = calls.clone().try_acquire_owned() else {
+                    let busy = Frame::new(Msg::CallResult {
+                        req,
+                        code: 1,
+                        stderr: format!(
+                            "宿主正忙：同时进行的 agent 调用超过 {MAX_CALLS} 个，请稍后再试\n"
+                        ),
+                        meta: None,
+                    });
+                    if tx.try_send(busy).is_err() {
+                        tracing::warn!(instance = %link.instance, "控制帧队列已满，断开连接");
+                        break;
+                    }
+                    continue;
+                };
                 let api = api.clone();
                 let link2 = link.clone();
-                let tx = tx.clone();
+                let tx = data_tx.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let CallReply {
                         code,
                         stdout,
@@ -405,19 +444,24 @@ async fn session(
                     } = api
                         .call(&link2.instance, link2.epoch, job, args, f.payload)
                         .await;
-                    let _ = tx.send(Frame::with(
-                        Msg::CallResult {
-                            req,
-                            code,
-                            stderr,
-                            meta,
-                        },
-                        stdout,
-                    ));
+                    let _ = tx
+                        .send(Frame::with(
+                            Msg::CallResult {
+                                req,
+                                code,
+                                stderr,
+                                meta,
+                            },
+                            stdout,
+                        ))
+                        .await;
                 });
             }
             Msg::Ping { n } => {
-                let _ = tx.send(Frame::new(Msg::Pong { n }));
+                if tx.try_send(Frame::new(Msg::Pong { n })).is_err() {
+                    tracing::warn!(instance = %link.instance, "控制帧队列已满，断开连接");
+                    break;
+                }
             }
             Msg::Pong { .. } => {}
             Msg::Error { message } => {
@@ -425,7 +469,11 @@ async fn session(
             }
             msg => match apply_event(store, &link.instance, msg, &f.payload) {
                 Ok(Some((job, n))) => {
-                    let _ = tx.send(Frame::new(Msg::Ack { job, n }));
+                    // 确认丢了 daemon 会重发事件；队列满说明写端卡住，断开重连。
+                    if tx.try_send(Frame::new(Msg::Ack { job, n })).is_err() {
+                        tracing::warn!(instance = %link.instance, "控制帧队列已满，断开连接");
+                        break;
+                    }
                 }
                 Ok(None) => {}
                 Err(e) => {

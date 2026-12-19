@@ -5,14 +5,14 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-/// Docker 默认的 14 项能力。原始套接字另由 `runsc --net-raw=false` 关闭。
+/// Docker 默认能力去掉 `CAP_NET_RAW` 后的 13 项（05：默认关闭原始套接字）。runsc 另以
+/// `--net-raw=false --allow-packet-socket-write=false` 关闭，两层都关。
 pub const CAPABILITIES: &[&str] = &[
     "CAP_CHOWN",
     "CAP_DAC_OVERRIDE",
     "CAP_FSETID",
     "CAP_FOWNER",
     "CAP_MKNOD",
-    "CAP_NET_RAW",
     "CAP_SETGID",
     "CAP_SETUID",
     "CAP_SETFCAP",
@@ -95,10 +95,13 @@ pub fn config(p: &OciParams<'_>) -> Value {
             // runsc 提供的实例内 cgroup v2，绝不绑定宿主 cgroup 树。
             {"destination": "/sys/fs/cgroup", "type": "cgroup", "source": "cgroup",
              "options": ["nosuid", "noexec", "nodev", "rw"]},
+            // /run 与 /run/lock 设大小上限：写满它们会占用实例内存直到整个实例被
+            // OOM，包括 systemd 和 daemon（自定）。/tmp 是工作用的临时空间，只受实例
+            // 内存上限约束。
             {"destination": "/run", "type": "tmpfs", "source": "tmpfs",
-             "options": ["nosuid", "nodev", "mode=755"]},
+             "options": ["nosuid", "nodev", "mode=755", "size=65536k"]},
             {"destination": "/run/lock", "type": "tmpfs", "source": "tmpfs",
-             "options": ["nosuid", "nodev", "noexec", "mode=1777"]},
+             "options": ["nosuid", "nodev", "noexec", "mode=1777", "size=8192k"]},
             {"destination": "/tmp", "type": "tmpfs", "source": "tmpfs",
              "options": ["nosuid", "nodev", "mode=1777"]},
             bind("/workspace", p.workspace, false),
@@ -167,7 +170,27 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            14
+            13
+        );
+        assert!(
+            !v["process"]["capabilities"]["bounding"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c == "CAP_NET_RAW")
+        );
+        let run = v["mounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["destination"] == "/run")
+            .unwrap();
+        assert!(
+            run["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o == "size=65536k")
         );
         assert_eq!(v["hostname"], "device");
     }

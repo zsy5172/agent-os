@@ -95,6 +95,8 @@ u32 总长度（大端，不含自身） | u32 头长度 | 头：JSON | 负载�
 
 两端各有一个写任务，从两个有界队列取帧：控制队列（握手、确认、取消、心跳、CLI 调用与结果）和数据队列（脚本、输出、缺失区间、顶层退出）。写任务优先取控制帧，每发送一个数据帧就重新检查控制队列。输出按最多 64 KiB 切块，所以控制帧最多等一个数据块。读任务只解析和分发，处理函数要么很快，要么交给单独的任务。控制队列满或底层写入 30 秒无进展时关闭连接，按[重连](#重连与恢复)处理（自定的时间）。
 
+宿主一侧：控制队列放派发与查询请求、确认、心跳和被拒绝的调用（1024 帧）；CLI 调用的结果可能带大段输出，放进单独的结果队列（32 帧），满了调用任务就等，不再无限堆积。每条连接同时处理的 CLI 调用最多 64 个，超出的立即返回退出码 1 和“宿主正忙”，不另起任务（自定）。2026-12-19 代码审查前宿主一侧是一个无界队列，调用不限并发。
+
 ## 实例内：agent
 
 systemd 作为 PID 1 启动 [agent.service](../../scripts/agent.service)。这个 unit 不自动重启，带 `SuccessAction=poweroff` 和 `FailureAction=poweroff`：daemon 无论怎样退出，实例都会关机，宿主看到沙箱停止，按 `init_crash` 开始新一代。所以每一代只有一个 daemon，作业号和暂存都不必跨 daemon 延续。`agent daemon` 运行宿主派发的脚本。`agent bridge` 由宿主经 `runsc exec` 启动，其他子命令是 CLI。
@@ -178,10 +180,10 @@ CLI 连接 `/run/agent-os/cli.sock`，发送一帧请求，读取一帧结果，
 宿主按固定模板生成 `config.json`，管理页的任何输入都不能直接进入其中。
 
 - 进程为 `/sbin/init`，环境变量 `container=agent-os`、`AGENT_OS_INSTANCE`、`AGENT_OS_EPOCH`。unit 接收实例 ID 和代次，启动工具目录中的 `agent daemon`。
-- 能力集：Docker 默认的 14 项能力（自定，提案只要求默认关闭原始套接字）。
+- 能力集：Docker 默认能力去掉 `CAP_NET_RAW`，共 13 项（自定）。原始套接字同时由 runsc 的 `--net-raw=false` 和 `--allow-packet-socket-write=false` 关闭（05）。
 - 根目录：系统目录，可写。
-- 挂载：`/proc`、`/dev`、`/dev/pts`、`/dev/shm`、`/sys`（只读）；`/run` 为 tmpfs（`0755`）；`/tmp` 为 tmpfs（`1777`）；`/workspace` 绑定工作区（`nosuid,nodev`）；`/opt/agent-os` 只读绑定本次启动的工具版本目录（`nosuid,nodev`）。
-- 命名空间包括 pid、ipc、uts、mount、network、cgroup。联网实例的 network 指向本代的命名空间文件。runsc 提供实例私有的可写 cgroup v2，`/run/lock` 单独挂 tmpfs。
+- 挂载：`/proc`、`/dev`、`/dev/pts`、`/dev/shm`、`/sys`（只读）；`/run` 为 tmpfs（`0755`，上限 64 MiB）；`/tmp` 为 tmpfs（`1777`）；`/workspace` 绑定工作区（`nosuid,nodev`）；`/opt/agent-os` 只读绑定本次启动的工具版本目录（`nosuid,nodev`）。
+- 命名空间包括 pid、ipc、uts、mount、network、cgroup。联网实例的 network 指向本代的命名空间文件。runsc 提供实例私有的可写 cgroup v2，`/run/lock` 单独挂 tmpfs（上限 8 MiB）。`/run` 写满会占用实例内存直到整个实例被 OOM，所以设上限（自定）；`/tmp` 不设，只受实例内存上限约束。
 - 资源：`cgroupsPath` 为 `/agent-os/<runsc ID>`，CPU 配额按核数乘 100 毫秒周期，内存上限，进程数上限。
 
 ### 工具版本
@@ -198,7 +200,7 @@ CLI 连接 `/run/agent-os/cli.sock`，发送一帧请求，读取一帧结果，
 
 ### runsc 调用
 
-使用私有 `--root`、`--platform=systrap --overlay2=none --in-sandbox-cgroup=v2`。启动时选 `--network=none|sandbox` 并设置 `--net-raw=false`。所有调用使用参数数组。
+使用私有 `--root`、`--platform=systrap --overlay2=none --in-sandbox-cgroup=v2`。启动时选 `--network=none|sandbox` 并设置 `--net-raw=false --allow-packet-socket-write=false`（05 要求显式关闭，不依赖上游默认值）。所有调用使用参数数组。
 
 gVisor 的 `runsc-fd-parking` 进程由 `runsc run` 带出，不进沙箱的 cgroup，而是留在 `agent-os.service` 的 cgroup 里，systemd 每次停止或重启服务都报残留进程。宿主是 cgroup v2 时，每次 `runsc run` 成功后和服务启动接回沙箱时，把本服务 cgroup 里进程名以 `runsc-fd-park` 开头的进程移到 `/agent-os/fd-parking`（不设限额的叶子 cgroup，不存在就建）。只认进程名，不动服务自己和其他子进程；移动失败只记日志（自定）。
 
@@ -441,7 +443,7 @@ cni_bin_dir = "/usr/lib/cni"
 | 观察中的输出 | 每条流超过 16 KiB 时保留首尾各 8 KiB，注明总字节数和 `agent job read` |
 | `agent inbox`、`agent history` | 最近 20 条来信；每次最多 200 条记录 |
 | 上下文估计 | 字节数除以 3，默认窗口 128000 token |
-| 能力集 | Docker 默认的 14 项 |
+| 能力集 | Docker 默认能力去掉 `CAP_NET_RAW`（13 项） |
 | 实例 DNS 与主机名 | 宿主非回环名称服务器，主机名 `device` |
 | 系统提示词位置 | 接口的 system 消息 |
 | 轮数提示与上限 | 50 轮提示，200 轮停止 |

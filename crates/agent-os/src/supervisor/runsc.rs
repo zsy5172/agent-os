@@ -1,6 +1,6 @@
 //! runsc 启动器（05、06）。所有调用都用参数数组，不经 Shell。全局参数固定为
 //! `--root <data_dir>/runsc --platform=systrap --overlay2=none`，`run` 另加
-//! `--network=none|sandbox --net-raw=false`。
+//! `--network=none|sandbox --net-raw=false --allow-packet-socket-write=false`。
 
 use std::collections::HashMap;
 use std::os::unix::fs::DirBuilderExt;
@@ -269,6 +269,8 @@ impl Launcher for RunscLauncher {
                 "--network=none"
             })
             .arg("--net-raw=false")
+            // 05 要求显式关闭，不依赖上游默认值。
+            .arg("--allow-packet-socket-write=false")
             .arg("run")
             .arg("--detach")
             .arg("--bundle")
