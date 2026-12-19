@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api } from '@/api'
 import { ApiError, errorText } from '@/api/client'
-import type { CodexAccount, ConfigRevision, InstanceDetail, PromptPreview } from '@/api/types'
+import type { CodexAccount, ConfigRevision, InstanceDetail, NodeSummary, PromptPreview } from '@/api/types'
 import AppModal from '@/components/AppModal.vue'
 import InstanceForm from '@/components/InstanceForm.vue'
 import { dateTime } from '@/lib/format'
@@ -22,6 +22,7 @@ import { useInstances } from '@/stores/instances'
 
 const ctx = useInstanceContext()
 const store = useInstances()
+const nodes = ref<NodeSummary[]>([])
 const accounts = ref<CodexAccount[]>([])
 
 /** 读取时的配置及其修订号，保存时作为 If-Match。 */
@@ -180,6 +181,9 @@ async function restore() {
 }
 
 onMounted(async () => {
+  void api.nodes().then((r) => { nodes.value = r.items }).catch((e) => {
+    error.value = '无法加载执行节点的基础系统。' + errorText(e)
+  })
   void loadRevisions()
   try {
     accounts.value = (await api.accounts()).items
@@ -229,6 +233,7 @@ onBeforeUnmount(() => ctx.setDirty(false))
         v-model="form"
         :meta="ctx.meta.value"
         :accounts="accounts"
+        :nodes="nodes"
         :field-errors="fieldErrors"
         editing
         :pending-runtime="(ctx.detail.value?.runtime_diff.length ?? 0) > 0"

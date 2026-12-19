@@ -35,8 +35,12 @@ const routeError = computed(() => {
 /** 新建时列出可用节点；设置页只显示所属节点。 */
 const nodeChoices = computed(() => (props.nodes ?? []).filter((n) => n.available))
 const node = computed(() => props.nodes?.find((n) => n.id === form.value.node_id))
-/** 所选节点公布的基础系统；没有节点信息时用配置里的列表。 */
-const baseSystems = computed(() => node.value?.base_systems ?? props.meta.base_systems)
+/** 远端暂时无法上报时，保留实例当前的选择。 */
+const baseSystems = computed(() => {
+  const current = form.value.runtime.base_system
+  const list = node.value?.base_systems ?? (form.value.node_id === 'local' ? props.meta.base_systems : [])
+  return props.editing && !list.includes(current) ? [current, ...list] : list
+})
 
 function onNode() {
   const list = baseSystems.value
