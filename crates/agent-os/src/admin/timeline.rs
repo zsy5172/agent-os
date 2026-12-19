@@ -218,8 +218,8 @@ pub async fn stream(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MessageReq {
-    client_msg_id: String,
-    body: String,
+    pub(super) client_msg_id: String,
+    pub(super) body: String,
 }
 
 fn valid_client_id(s: &str) -> bool {
@@ -235,6 +235,16 @@ pub async fn send_message(
     Path(id): Path<String>,
     Body(req): Body<MessageReq>,
 ) -> ApiResult<Response> {
+    let v = deliver(&state, &a, &id, req)?;
+    let status = if v["duplicate"] == true {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+    Ok((status, Json(v)).into_response())
+}
+
+pub(super) fn deliver(state: &AppState, a: &Authed, id: &str, req: MessageReq) -> ApiResult<Value> {
     if !valid_client_id(&req.client_msg_id) {
         return Err(ApiError::bad_request(
             "invalid_field",
@@ -249,23 +259,18 @@ pub async fn send_message(
     }
     let v = state
         .ctl
-        .post_console(&id, &a.username, &req.client_msg_id, &req.body)?;
+        .post_console(id, &a.username, &req.client_msg_id, &req.body)?;
     let dup = v["duplicate"].as_bool() == Some(true);
     if !dup {
         state.ctl.audit(
             &a.actor(),
             "message.send",
-            Some(&id),
+            Some(id),
             "success",
             json!({"message_id": v["message_id"], "bytes": req.body.len()}),
         );
     }
-    let status = if dup {
-        StatusCode::OK
-    } else {
-        StatusCode::CREATED
-    };
-    Ok((status, Json(v)).into_response())
+    Ok(v)
 }
 
 pub async fn jobs(
