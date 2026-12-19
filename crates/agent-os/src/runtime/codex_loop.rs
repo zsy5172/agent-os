@@ -136,6 +136,10 @@ impl CodexLoop {
             if !self.current() || self.hub.closing() {
                 break;
             }
+            if active.is_none() && !self.hub.connected(&self.id) {
+                self.next_notice(&mut rx, TICK).await;
+                continue;
+            }
             match self.prepare(&mut bound, &mut active).await {
                 Ok(()) => {
                     noted = None;

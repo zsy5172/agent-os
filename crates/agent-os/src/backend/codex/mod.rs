@@ -118,6 +118,10 @@ impl Hub {
         })
     }
 
+    pub fn connected(&self, instance: &str) -> bool {
+        self.sup.is_connected(instance)
+    }
+
     pub fn config(&self) -> &CodexConfig {
         &self.cfg
     }
