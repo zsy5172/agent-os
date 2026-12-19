@@ -1,7 +1,7 @@
 ---
 doc_status: implemented
 doc_owner: agent-os
-status_reviewed: 2026-12-17
+status_reviewed: 2026-12-19
 ---
 
 # 管理端前端实现
@@ -203,3 +203,8 @@ scripts/build-web.sh    pnpm install --frozen-lockfile 与 pnpm build，输出 w
 ---
 
 [管理端设计](../proposals/16-admin-console.md) · [管理端后端](admin-backend.md) · [提案索引](../proposals/README.md)
+
+
+## 可选语音入口
+
+启用 [GPT-Live](live.md) 后，顶栏显示“呼叫总管”，会话页显示“语音通话”。`LiveCall.vue` 展示接听实例、字幕和通话控制，`lib/live.ts` 管理麦克风、同源 WebSocket 和 PCM 播放。切换目标、挂断或离开页面时释放音频资源。
