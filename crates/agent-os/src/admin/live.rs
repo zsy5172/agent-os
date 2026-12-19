@@ -1,4 +1,5 @@
-//! GPT-Live（21）。通话状态只在连接存活期间保留。
+//! GPT-Live（21）。通话状态只在连接存活期间保留，唯一的持久写入走网页来信路径。
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,12 +24,12 @@ use tokio_tungstenite::{
 use super::{
     ApiError, ApiResult, AppState,
     auth::{self, Authed},
+    timeline,
 };
-use crate::config::LiveConfig;
+use crate::{config::LiveConfig, util::sha256_hex};
 
 const URL: &str = "wss://api.openai.com/v1/live/sessions";
-const INSTRUCTIONS: &str =
-    "用简短自然的中文交谈。听不清就追问。只有收到执行结果后才能说事情已经办好。";
+const INSTRUCTIONS: &str = "用简短自然的中文交谈。需要查询或操作时委派给后台助手。听不清就追问。只有收到执行结果后才能说事情已经办好。";
 const PCM_LIMIT: usize = 24_000; // 500 ms
 const WRITE: Duration = Duration::from_secs(2);
 
@@ -165,7 +166,8 @@ async fn call(
         let (mut up, _) = connect_async_with_config(req, Some(config), true).await?;
         up.send(event(json!({"type":"session.start","session":{
             "model":"gpt-live-1.2","instructions":cfg.instructions.as_deref().unwrap_or(INSTRUCTIONS),
-            "audio":{"format":{"type":"audio/pcm","rate":24000},"output":{"voice":cfg.voice.as_deref().unwrap_or("marin")}}
+            "audio":{"format":{"type":"audio/pcm","rate":24000},"output":{"voice":cfg.voice.as_deref().unwrap_or("marin")}},
+            "delegation":{"type":"client"}
         }}))).await?;
         loop {
             match up.next().await.context("上游已断开")?? {
@@ -183,7 +185,7 @@ async fn call(
             }
         }
     };
-    let (mut up, _sid) = tokio::select! {
+    let (mut up, sid) = tokio::select! {
         biased;
         _=browser.recv()=>bail!("通话尚未就绪"),
         r=timeout(Duration::from_secs(15),connect)=>r??,
@@ -192,6 +194,7 @@ async fn call(
     browser
         .send(Message::Text(r#"{"type":"ready"}"#.into()))
         .await?;
+    let mut tasks = Tasks::default();
     let mut muted = false;
     let mut tick = tokio::time::interval(Duration::from_millis(200));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -227,7 +230,7 @@ async fn call(
                     Event::Ping(_) | Event::Pong(_) => continue,
                     _ => bail!("上游连接中断"),
                 };
-                if let Some(msg) = upstream(serde_json::from_str(&t)?)? {
+                if let Some(msg) = tasks.upstream(serde_json::from_str(&t)?)? {
                     timeout(WRITE, browser.send(msg)).await??;
                 }
             }
@@ -235,6 +238,10 @@ async fn call(
                 if last_check.elapsed() >= Duration::from_secs(1) {
                     binding.check()?;
                     last_check = Instant::now();
+                }
+                for update in tasks.poll(&binding, &sid)? {
+                    binding.check()?;
+                    timeout(WRITE, up.send(event(update))).await??;
                 }
             }
         }
@@ -265,31 +272,145 @@ fn pcm(b: &[u8]) -> bool {
     !b.is_empty() && b.len() <= PCM_LIMIT && b.len().is_multiple_of(2)
 }
 
-fn upstream(v: Value) -> Result<Option<Message>> {
-    let msg = match v["type"].as_str().unwrap_or_default() {
-        "session.output_audio.delta" => {
-            let data = STANDARD.decode(v["delta"].as_str().context("音频缺失")?)?;
-            ensure!(
-                !data.is_empty() && data.len().is_multiple_of(2),
-                "音频格式错误"
-            );
-            Message::Binary(data.into())
+#[derive(Default)]
+struct Tasks {
+    words: VecDeque<(u64, String)>,
+    pending: VecDeque<(String, u64, Instant)>,
+    seen: HashSet<String>,
+    last: Option<i64>,
+}
+impl Tasks {
+    /// 仅用户的转写进入任务正文。上游其余文本只作为字幕显示。
+    fn upstream(&mut self, v: Value) -> Result<Option<Message>> {
+        let offset = v["offset_ms"].as_u64();
+        let msg = match v["type"].as_str().unwrap_or_default() {
+            "session.output_audio.delta" => {
+                let data = STANDARD.decode(v["delta"].as_str().context("音频缺失")?)?;
+                ensure!(
+                    !data.is_empty() && data.len().is_multiple_of(2),
+                    "音频格式错误"
+                );
+                Message::Binary(data.into())
+            }
+            "session.input_transcript.delta" | "session.output_transcript.delta" => {
+                let text = v["delta"].as_str().context("转写缺失")?;
+                let role = if v["type"] == "session.input_transcript.delta" {
+                    self.input(offset, text)?;
+                    "user"
+                } else {
+                    "assistant"
+                };
+                Message::Text(
+                    json!({"type":"caption","role":role,"delta":text})
+                        .to_string()
+                        .into(),
+                )
+            }
+            "session.delegation.created" if v["delegation"]["target"] == "client" => {
+                self.delegate(
+                    v["delegation"]["id"].as_str().context("委派 ID 缺失")?,
+                    offset,
+                );
+                return Ok(None);
+            }
+            "session.closed" | "session.error" | "error" => bail!("上游已结束"),
+            _ => return Ok(None),
+        };
+        Ok(Some(msg))
+    }
+
+    fn input(&mut self, offset: Option<u64>, text: &str) -> Result<()> {
+        let at = offset.unwrap_or_else(|| self.words.back().map_or(0, |v| v.0));
+        if self.pending.is_empty()
+            && self
+                .words
+                .back()
+                .is_some_and(|w| at.saturating_sub(w.0) > 2000)
+        {
+            self.words.clear()
         }
-        "session.input_transcript.delta" | "session.output_transcript.delta" => {
-            let text = v["delta"].as_str().context("转写缺失")?;
-            let role = if v["type"] == "session.input_transcript.delta" {
-                "user"
-            } else {
-                "assistant"
-            };
-            Message::Text(
-                json!({"type":"caption","role":role,"delta":text})
-                    .to_string()
-                    .into(),
+        ensure!(
+            self.words.iter().map(|w| w.1.len()).sum::<usize>() + text.len()
+                <= timeline::MAX_MESSAGE,
+            "转写过长"
+        );
+        let pos = self.words.partition_point(|w| w.0 <= at);
+        self.words.insert(pos, (at, text.to_owned()));
+        if let Some((_, offset, due)) = self.pending.back_mut()
+            && at <= offset.saturating_add(1500)
+        {
+            *due = Instant::now() + Duration::from_millis(650);
+        }
+        Ok(())
+    }
+
+    fn delegate(&mut self, id: &str, offset: Option<u64>) {
+        if self.seen.insert(id.to_owned()) {
+            let at = offset.unwrap_or_else(|| self.words.back().map_or(0, |v| v.0));
+            self.pending.push_back((
+                id.to_owned(),
+                at,
+                Instant::now() + Duration::from_millis(850),
+            ));
+        }
+    }
+
+    fn poll(&mut self, b: &Binding<'_>, sid: &str) -> Result<Vec<Value>> {
+        let mut updates = Vec::new();
+        while self.pending.front().is_some_and(|p| p.2 <= Instant::now()) {
+            b.check()?;
+            let (id, at, _) = self.pending.pop_front().unwrap();
+            let end = self
+                .pending
+                .front()
+                .map_or(at.saturating_add(1500), |p| at.midpoint(p.1));
+            // 用最后一段判断整句话是否过旧，避免截掉长指令开头的限制条件。
+            let mut last_ms = 0;
+            let mut text = String::new();
+            while self.words.front().is_some_and(|w| w.0 <= end) {
+                let (ms, part) = self.words.pop_front().unwrap();
+                last_ms = ms;
+                text.push_str(&part);
+            }
+            if text.trim().is_empty() || at.saturating_sub(last_ms) > 15_000 {
+                updates.push(append(
+                    "commentary",
+                    &id,
+                    "没有听清用户的完整要求，请用户再说一遍。",
+                ));
+                continue;
+            }
+            if let Some(seq) = self.last {
+                text = format!("（接续来信 m{seq}）\n{text}")
+            }
+            let client_msg_id = format!("live-{}", sha256_hex(format!("{sid}\0{id}").as_bytes()));
+            let msg = timeline::deliver(
+                b.state,
+                b.user,
+                &b.instance,
+                timeline::MessageReq {
+                    client_msg_id,
+                    body: text,
+                },
             )
+            .map_err(|_| anyhow::anyhow!("投递失败"))?;
+            let seq = msg["message_id"]
+                .as_str()
+                .and_then(|s| s.strip_prefix('m'))
+                .context("来信 ID")?
+                .parse()?;
+            self.last = Some(seq);
         }
-        "session.closed" | "session.error" | "error" => bail!("上游已结束"),
-        _ => return Ok(None),
+        Ok(updates)
+    }
+}
+
+fn append(kind: &str, id: &str, text: &str) -> Value {
+    // UTF-8 字节数是分词数量的上界。长回复留在会话页。
+    let content = if text.len() > 500 {
+        "内容较长，请在实例会话页查看全文。"
+    } else {
+        text
     };
-    Ok(Some(msg))
+    json!({"type":format!("session.{kind}.append"),"delegation_id":id,"content":content})
 }

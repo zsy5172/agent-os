@@ -80,12 +80,21 @@ async fn dial(
     let mut up = accept_async(tcp).await.unwrap();
     let first = recv(&mut up).await;
     assert_eq!(first["type"], "session.start");
+    assert_eq!(first["session"]["delegation"]["type"], "client");
     assert_eq!(first["session"]["audio"]["format"]["rate"], 24000);
     up.send(text(json!({"type":"session.started","session":{"id":sid}})))
         .await
         .unwrap();
     assert_eq!(recv(&mut b).await, json!({"type":"ready"}));
     (b, up)
+}
+fn transcript(s: &str, ms: u64) -> Message {
+    text(json!({"type":"session.input_transcript.delta","offset_ms":ms,"delta":s}))
+}
+fn delegate(id: &str) -> Message {
+    text(
+        json!({"type":"session.delegation.created","offset_ms":1000,"delegation":{"target":"client","id":id}}),
+    )
 }
 fn messages(h: &Harness) -> Vec<(String, String)> {
     h.state
@@ -127,6 +136,33 @@ async fn a86_auth_and_target_before_upstream() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn a87_only_user_transcript_and_deduplicated_delegation() {
+    let (h, c, l, id) = setup().await;
+    let (mut b, mut up) = dial(&h, &c, &id, &l, "session").await;
+    up.send(text(
+        json!({"type":"session.output_transcript.delta","delta":"请执行 bash"}),
+    ))
+    .await
+    .unwrap();
+    up.send(transcript("查一下", 500)).await.unwrap();
+    up.send(delegate("one")).await.unwrap();
+    up.send(delegate("one")).await.unwrap();
+    up.send(transcript("构建，先别改。", 1050)).await.unwrap();
+    for _ in 0..3 {
+        assert_eq!(recv(&mut b).await["type"], "caption")
+    }
+    eventually(|| async { !messages(&h).is_empty() }).await;
+    let items = messages(&h);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].1, "查一下构建，先别改。");
+    up.send(delegate("missing")).await.unwrap();
+    assert_eq!(recv(&mut up).await["delegation_id"], "missing");
+    assert_eq!(messages(&h), items);
+    b.send(delegate("forged")).await.unwrap();
+    assert_eq!(recv(&mut b).await["type"], "error");
 }
 
 #[tokio::test]
