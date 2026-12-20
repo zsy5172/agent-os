@@ -12,6 +12,7 @@ pub mod secret;
 pub mod wecom;
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// 支持的适配器类型。
 pub const ADAPTERS: &[&str] = &["feishu", "wecom-bot"];
@@ -55,6 +56,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn im_notification_tracks_outage_not_retry() {
+        let im = Shared::default();
+        im.set_state("wecom", "connecting", None);
+        let began = im.status("wecom").unwrap().outage.unwrap().began;
+        assert!(
+            im.due_outage("wecom", began + Duration::from_secs(299))
+                .is_none()
+        );
+        im.set_state("wecom", "error", Some("连接失败".into()));
+        im.set_state("wecom", "connecting", None);
+        let due = began + PUSH_AFTER_OUTAGE;
+        let key = im.due_outage("wecom", due).unwrap();
+        im.mark_outage_notified("wecom", &key);
+        assert!(im.due_outage("wecom", due).is_none());
+        im.set_state("wecom", "connected", None);
+        assert!(im.due_outage("wecom", due).is_none());
+        im.set_state("wecom", "connecting", None);
+        let began = im.status("wecom").unwrap().outage.unwrap().began;
+        assert_ne!(
+            im.due_outage("wecom", began + PUSH_AFTER_OUTAGE).unwrap(),
+            key
+        );
+    }
+
+    #[test]
     fn entry_names() {
         assert!(valid_entry_name("feishu"));
         assert!(valid_entry_name("wecom-2"));
@@ -75,7 +101,18 @@ pub struct EntryStatus {
     pub since: String,
     /// 最近一次断线到恢复的区间。
     pub last_outage: Option<(String, String)>,
+    #[serde(skip)]
+    outage: Option<Outage>,
 }
+
+#[derive(Debug, Clone)]
+struct Outage {
+    key: String,
+    began: Instant,
+    notified: bool,
+}
+
+const PUSH_AFTER_OUTAGE: Duration = Duration::from_secs(300);
 
 /// 管理模块和网关共用的状态：入口状态和“入口设置已变”的通知。
 #[derive(Default)]
@@ -123,6 +160,19 @@ impl Shared {
         let mut b = self.board.lock().unwrap_or_else(|e| e.into_inner());
         let t = crate::util::now();
         let prev = b.get(entry).cloned();
+        let outage = if matches!(state, "connecting" | "error") {
+            Some(
+                prev.as_ref()
+                    .and_then(|state| state.outage.clone())
+                    .unwrap_or_else(|| Outage {
+                        key: crate::util::random_id("im-outage-"),
+                        began: Instant::now(),
+                        notified: false,
+                    }),
+            )
+        } else {
+            None
+        };
         let mut last_outage = prev.as_ref().and_then(|p| p.last_outage.clone());
         if state == "connected"
             && let Some(p) = &prev
@@ -141,8 +191,29 @@ impl Shared {
                 last_error: error,
                 since: t,
                 last_outage,
+                outage,
             },
         );
+    }
+
+    fn due_outage(&self, entry: &str, now: Instant) -> Option<String> {
+        let board = self.board.lock().unwrap_or_else(|e| e.into_inner());
+        let outage = board.get(entry)?.outage.as_ref()?;
+        (!outage.notified && now.saturating_duration_since(outage.began) >= PUSH_AFTER_OUTAGE)
+            .then(|| outage.key.clone())
+    }
+
+    fn mark_outage_notified(&self, entry: &str, key: &str) {
+        if let Some(outage) = self
+            .board
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(entry)
+            .and_then(|s| s.outage.as_mut())
+            && outage.key == key
+        {
+            outage.notified = true;
+        }
     }
 
     pub fn remove(&self, entry: &str) {
@@ -283,9 +354,19 @@ impl Gateway {
                 continue;
             }
             if current.as_deref() == Some(e.updated_at.as_str()) {
+                if let Some(outage) = self.ctl.im.due_outage(&e.name, Instant::now()) {
+                    crate::admin::push::queue_event(
+                        &self.ctl.store.conn(),
+                        &outage,
+                        None,
+                        "im_disconnected",
+                    )?;
+                    self.ctl.im.mark_outage_notified(&e.name, &outage);
+                }
                 continue;
             }
             running.remove(&e.name);
+            self.ctl.im.set_state(&e.name, "stopped", None);
             let adapter = factory.expect("factory").create(adapter::EntryConfig {
                 name: e.name.clone(),
                 public_id: e.public_id.clone(),
@@ -322,6 +403,8 @@ impl Gateway {
         let name = entry.to_string();
         let conn = {
             let inbox = inbox.clone();
+            let ctl = self.ctl.clone();
+            let auth_key = format!("im-auth:{}:{}", entry, entry_config.updated_at);
             tokio::spawn(async move {
                 let mut failures = 0u32;
                 loop {
@@ -335,6 +418,21 @@ impl Gateway {
                         }
                         Err(adapter::AdapterError::Auth(m)) => {
                             status.set("error", Some(format!("凭据被拒绝：{m}")));
+                            let res = crate::admin::push::queue_event(
+                                &ctl.store.conn(),
+                                &auth_key,
+                                None,
+                                "im_disconnected",
+                            );
+                            if res.is_ok() {
+                                let current =
+                                    ctl.im.status(&name).and_then(|s| s.outage.map(|o| o.key));
+                                if let Some(key) = current {
+                                    ctl.im.mark_outage_notified(&name, &key);
+                                }
+                            } else {
+                                tracing::warn!(entry = %name, "即时消息入口故障通知未排队");
+                            }
                             return;
                         }
                         Err(e) => {
