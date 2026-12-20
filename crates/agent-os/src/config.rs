@@ -677,13 +677,24 @@ pub struct Credentials {
     pub fingerprint: String,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PushConfig {
     pub enabled: bool,
     pub subject: Option<String>,
     pub detail: Option<String>,
     pub allow_endpoint_hosts: Vec<String>,
+}
+
+impl Default for PushConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            subject: None,
+            detail: None,
+            allow_endpoint_hosts: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1023,6 +1034,25 @@ mod tests {
         assert_eq!(c.admin.tls, TlsMode::SelfSigned);
         assert!(c.admin.credentials.is_none());
         assert!(c.admin.startup_problem.is_none());
+    }
+
+    #[test]
+    fn push_is_enabled_by_default_and_can_be_disabled() {
+        for text in [
+            "",
+            "[admin]",
+            "[admin.push]",
+            "[admin.push]\ndetail = \"none\"",
+        ] {
+            assert!(Config::parse(text).unwrap().admin.push.enabled, "{text}");
+        }
+        assert!(
+            !Config::parse("[admin.push]\nenabled = false")
+                .unwrap()
+                .admin
+                .push
+                .enabled
+        );
     }
 
     #[test]

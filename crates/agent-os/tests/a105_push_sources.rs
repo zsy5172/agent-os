@@ -166,3 +166,24 @@ async fn automatic_pause_queues_once_per_real_transition() {
                 && instance.as_deref() == Some(id.as_str()))
     );
 }
+
+#[tokio::test]
+async fn push_api_defaults_to_available_without_subscribing_devices() {
+    let h = Harness::start().await;
+    let c = h.admin().await;
+    let r = c.get("/api/push").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["enabled"], true);
+    assert!(r.body["public_key"].as_str().is_some_and(|k| !k.is_empty()));
+    assert_eq!(r.body["devices"], json!([]));
+
+    let h = Harness::with(Opts {
+        extra: "[admin.push]\nenabled = false\n".into(),
+        ..Default::default()
+    })
+    .await;
+    let r = h.admin().await.get("/api/push").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["enabled"], false);
+    assert!(r.body.get("public_key").is_none());
+}

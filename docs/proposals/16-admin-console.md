@@ -502,11 +502,11 @@ iOS 主屏应用与 Safari 不共享 Cookie 和存储（WebKit 称这是[有意�
 
 ### 服务端：订阅、密钥与发送
 
-**配置**。
+**配置**。服务端默认开启，无需额外配置；设备仍需管理员主动授权并订阅才能接收通知。
 
 ```toml
 [admin.push]
-# 设为 false 时不提供推送，页面说明原因
+# 默认 true；设为 false 时不提供推送，页面说明原因
 enabled = true
 # VAPID 的联系方式，必须是 https: 或 mailto: 网址。留空时取 public_origin 的第一项
 # subject = "mailto:ops@example.test"
