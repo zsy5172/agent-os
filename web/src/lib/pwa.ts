@@ -59,7 +59,7 @@ export function startPwa() {
     if (switching) window.location.reload()
   })
   void navigator.serviceWorker.register('/sw.js', { scope: '/' }).then((reg) => {
-    registration.value = reg
+    void navigator.serviceWorker.ready.then((active) => { registration.value = active })
     const noteWaiting = () => {
       waitingWorker.value = navigator.serviceWorker.controller ? reg.waiting ?? undefined : undefined
     }

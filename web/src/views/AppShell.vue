@@ -3,6 +3,7 @@ import LiveCall from '@/components/LiveCall.vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { pwa } from '@/lib/pwa'
+import { deviceId, pushDevice, syncPushDevice } from '@/lib/push-device'
 import { api } from '@/api'
 import { errorText, newKey, request } from '@/api/client'
 import StateBadge from '@/components/StateBadge.vue'
@@ -37,8 +38,22 @@ const THEMES: { value: ThemeChoice; label: string }[] = [
   { value: 'dark', label: '深色' },
 ]
 
-onMounted(() => store.start())
-onBeforeUnmount(() => store.stop())
+function refreshPush() { void syncPushDevice() }
+function serviceWorkerMessage(event: MessageEvent) {
+  if (event.data === 'agent-os-push-subscription-changed') refreshPush()
+}
+onMounted(() => {
+  store.start()
+  refreshPush()
+  document.addEventListener('visibilitychange', refreshPush)
+  navigator.serviceWorker?.addEventListener('message', serviceWorkerMessage)
+})
+watch(pwa.registration, refreshPush)
+onBeforeUnmount(() => {
+  store.stop()
+  document.removeEventListener('visibilitychange', refreshPush)
+  navigator.serviceWorker?.removeEventListener('message', serviceWorkerMessage)
+})
 watch(theme, (t) => setTheme(t))
 watch(
   () => route.fullPath,
@@ -79,9 +94,9 @@ watch(() => store.items.filter(i => needsAttention(i.state)).length, (count) => 
 })
 
 async function logout() {
-  const device = localStorage.getItem('agent-os-push-device')
+  const device = pushDevice.value
   await session.logout(device)
-  localStorage.removeItem('agent-os-push-device')
+  deviceId(null)
   if (device) {
     try { await (await pwa.registration.value?.pushManager.getSubscription())?.unsubscribe() }
     catch { /* 服务端记录已移除。 */ }

@@ -1,29 +1,14 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { errorText, request } from '@/api/client'
 import { pwa } from '@/lib/pwa'
+import { browserSubscription, deviceId, pushDevice, renewalNeeded, saveSubscription, type Device, type PushInfo } from '@/lib/push-device'
 
 const isIos = computed(() => /iPhone|iPad|iPod/.test(navigator.userAgent)
   || (/Mac/.test(navigator.userAgent) && navigator.maxTouchPoints > 1))
 const { canInstall, installed, registrationError, registration } = pwa
-const deviceStorage = 'agent-os-push-device'
-interface Device {
-  id: string
-  name: string
-  events: string[]
-  endpoint_host: string
-  last_accepted_at?: string
-  last_error?: string
-}
-interface PushInfo {
-  enabled: boolean
-  reason?: string
-  public_key?: string
-  devices?: Device[]
-  events?: string[]
-}
 const info = ref<PushInfo>()
-const own = ref(localStorage.getItem(deviceStorage))
+const own = pushDevice
 const name = ref((navigator.userAgent.includes('Mobile') ? '手机' : '浏览器') + '设备')
 const selected = ref(['reply', 'ask'])
 const error = ref('')
@@ -42,12 +27,9 @@ async function load() {
   info.value = await request<PushInfo>('/api/push')
   if (first && info.value.events) selected.value = info.value.events.filter((x) => x !== 'progress')
 }
-onMounted(() => { void load().catch((e) => { error.value = errorText(e) }) })
-
-function decoded(base64: string): Uint8Array<ArrayBuffer> {
-  const binary = atob(base64.replace(/-/g, '+').replace(/_/g, '/'))
-  return Uint8Array.from(binary, (c) => c.charCodeAt(0))
-}
+function refresh() { void load().catch((e) => { error.value = errorText(e) }) }
+onMounted(refresh)
+watch(own, refresh)
 async function act(run: () => Promise<void>) {
   if (busy.value) return
   busy.value = true
@@ -59,31 +41,16 @@ async function act(run: () => Promise<void>) {
 }
 function enable() {
   if (!registration.value || !info.value?.public_key || !supported.value) return
-  const reg = registration.value
-  const applicationServerKey = decoded(info.value.public_key)
+  const pub = info.value.public_key
+  const stored = current.value
   void act(async () => {
     // 请求权限从用户点击开始，不在加载或后台自动弹窗。
     if (await Notification.requestPermission() !== 'granted') {
       throw new Error('浏览器没有授予通知权限。')
     }
-    const existing = await reg.pushManager.getSubscription()
-    let sub = existing
-    if (existing) {
-      const old = new Uint8Array(existing.options.applicationServerKey ?? new ArrayBuffer(0))
-      if (old.length !== applicationServerKey.length || old.some((v, i) => v !== applicationServerKey[i])) {
-        await existing.unsubscribe()
-        sub = null
-      }
-    }
-    sub ??= await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey })
-    const result = await request<{ id: string }>('/api/push', {
-      method: 'POST', body: { name: name.value, events: selected.value, subscription: sub.toJSON() },
-    })
-    if (own.value && own.value !== result.id) {
-      await request('/api/push/devices/' + encodeURIComponent(own.value), { method: 'DELETE' })
-    }
-    own.value = result.id
-    localStorage.setItem(deviceStorage, result.id)
+    const reg = await navigator.serviceWorker.ready
+    const sub = await browserSubscription(reg, pub)
+    await saveSubscription(sub, pub, stored?.name ?? name.value, stored?.events ?? selected.value, stored?.id)
     await load()
     feedback.value = '已开启。可发送测试通知确认此设备能否收到。'
   })
@@ -101,8 +68,7 @@ function remove(device: Device) {
   void act(async () => {
     await request('/api/push/devices/' + encodeURIComponent(device.id), { method: 'DELETE' })
     if (device.id === own.value) {
-      own.value = null
-      localStorage.removeItem(deviceStorage)
+      deviceId(null)
       await (await registration.value?.pushManager.getSubscription())?.unsubscribe()
     }
     await load()
@@ -137,7 +103,11 @@ function testSend(device: Device) {
       <p v-else-if="isIos && !installed">先添加到主屏幕，再从主屏图标打开。</p>
       <p v-else-if="!supported || registrationError">此浏览器或地址不支持通知。</p>
       <template v-else>
-        <p v-if="current">本机已开启。通知不含消息正文。</p>
+        <template v-if="current && (current.needs_renewal || renewalNeeded)">
+          <p>这台设备需要续订通知，旧订阅不会继续发送。</p>
+          <button type="button" class="btn primary" :disabled="busy || !registration" @click="enable">续订本机通知</button>
+        </template>
+        <p v-else-if="current">本机已开启。通知不含消息正文。</p>
         <form v-else-if="info?.enabled" @submit.prevent="enable">
           <label for="notify-name">设备名称</label>
           <input id="notify-name" v-model="name" required maxlength="60" />
@@ -166,10 +136,11 @@ function testSend(device: Device) {
             </label>
           </fieldset>
           <p v-if="device.last_accepted_at" class="muted">推送服务最近接受：{{ device.last_accepted_at }}（不代表设备显示）</p>
+          <p v-if="device.needs_renewal" role="status">设备需要续订。</p>
           <p v-if="device.last_error" role="status">上次错误：{{ device.last_error }}</p>
           <div class="device-actions">
             <button type="button" class="btn" :disabled="busy" @click="save(device)">保存</button>
-            <button type="button" class="btn" :disabled="busy" @click="testSend(device)">发送测试通知</button>
+            <button type="button" class="btn" :disabled="busy || device.needs_renewal" @click="testSend(device)">发送测试通知</button>
             <button type="button" class="btn" :disabled="busy" @click="remove(device)">移除</button>
           </div>
         </li>

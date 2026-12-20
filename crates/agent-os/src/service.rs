@@ -260,6 +260,18 @@ pub fn tls_config(cfg: &Config) -> Result<Option<Arc<rustls::ServerConfig>>> {
     }
 }
 
+/// 离线更换管理推送密钥。进程锁保证不会有并发发送或另一条轮换命令。
+pub fn rotate_push_keys(config_path: &Path) -> Result<()> {
+    let cfg = Config::load(config_path)?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&cfg.runtime.data_dir)?;
+    let _lock = lock_data_dir(&cfg.runtime.data_dir)?;
+    let _db_lock = db::lock(&cfg.database.target(&cfg.runtime.data_dir)?)?;
+    crate::admin::push::rotate_key(&cfg.runtime.data_dir)
+}
+
 pub async fn run(config_path: &Path) -> Result<()> {
     let cfg = Config::load(config_path)?;
     let _lock = {

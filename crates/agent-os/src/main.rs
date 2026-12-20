@@ -106,6 +106,17 @@ enum AdminCmd {
     },
     /// 显示管理端证书的 SHA-256 指纹
     TlsFingerprint,
+    /// 管理 Web Push
+    Push {
+        #[command(subcommand)]
+        cmd: PushCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum PushCmd {
+    /// Main 停止后原子轮换密钥，旧的设备订阅需要续订
+    RotateKeys,
 }
 
 fn parse_part(s: &str) -> Result<agent_os::backup::Part, String> {
@@ -143,6 +154,13 @@ fn main() -> ExitCode {
         Cmd::Admin {
             cmd: AdminCmd::TlsFingerprint,
         } => agent_os::service::print_fingerprint(&cli.config),
+        Cmd::Admin {
+            cmd: AdminCmd::Push {
+                cmd: PushCmd::RotateKeys,
+            },
+        } => agent_os::service::rotate_push_keys(&cli.config).map(|()| {
+            println!("Web Push 密钥已更换。已开启设备下次登录后续订。");
+        }),
         Cmd::Node { cmd } => node(&cli.config, cmd),
     };
     match res {

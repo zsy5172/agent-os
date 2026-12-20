@@ -99,3 +99,49 @@ test('360px 管理页：顶栏菜单、窄屏节点卡片和记忆编辑返回',
   await expect(page.getByRole('button', { name: /AGENTS\.md/ })).toBeVisible()
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360)
 })
+
+test('已授权设备在重新登录后静默续订，不再次请求权限', async ({ page, context }) => {
+  await context.grantPermissions(['notifications'])
+  const authorizedAppKey = 'AQID'
+  await page.addInitScript(() => {
+    localStorage.setItem('agent-os-push-device', 'old-device')
+    const fake = {
+      getSubscription: async () => null,
+      subscribe: async () => ({
+        endpoint: 'https://fcm.googleapis.com/synthetic-device-not-sent',
+        toJSON: () => ({
+          endpoint: 'https://fcm.googleapis.com/synthetic-device-not-sent',
+          keys: { p256dh: 'dummy', auth: 'dummy' },
+        }),
+      }),
+    }
+    if (!('PushManager' in window)) Object.defineProperty(window, 'PushManager', { value: function PushManager() {} })
+    Object.defineProperty(ServiceWorkerRegistration.prototype, 'pushManager', { get: () => fake })
+    Object.defineProperty(Notification, 'permission', { get: () => 'granted' })
+    Notification.requestPermission = async () => { throw new Error('续订不应再请求权限') }
+  })
+  let renewed: Record<string, unknown> | undefined
+  await page.route('**/api/push', async (route) => {
+    if (route.request().method() === 'POST') {
+      expect(route.request().headers()['x-csrf-token']).toBeTruthy()
+      renewed = route.request().postDataJSON()
+      await route.fulfill({ json: { id: 'renewed-device' } })
+    } else await route.fulfill({ json: {
+      enabled: true, public_key: authorizedAppKey,
+      devices: [{ id: 'old-device', name: '测试手机', events: ['ask'], needs_renewal: true }],
+      events: ['reply', 'ask', 'progress'],
+    } })
+  })
+  await page.goto('/login')
+  await page.getByLabel('用户名').fill('admin')
+  await page.getByLabel('密码').fill('secret123')
+  await page.getByRole('button', { name: '登录' }).click()
+  await page.bringToFront()
+  await expect.poll(() => renewed).toMatchObject({
+    previous_id: 'old-device',
+    application_server_key: authorizedAppKey,
+    name: '测试手机', events: ['ask'],
+  })
+  await expect.poll(() => page.evaluate(() => localStorage.getItem('agent-os-push-device')))
+    .toBe('renewed-device')
+})

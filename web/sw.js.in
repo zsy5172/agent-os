@@ -94,3 +94,10 @@ self.addEventListener('notificationclick', (event) => {
     return self.clients.openWindow(target)
   })())
 })
+
+// 不把订阅密钥写入离线存储。没有已认证的前台页面时，等下次打开后再续订。
+self.addEventListener('pushsubscriptionchange', (event) => {
+  event.waitUntil(self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((windows) => {
+    for (const window of windows) window.postMessage('agent-os-push-subscription-changed')
+  }))
+})

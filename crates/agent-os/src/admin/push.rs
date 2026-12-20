@@ -97,12 +97,23 @@ fn ts(seconds: i64) -> String {
 }
 
 fn key(state: &AppState) -> anyhow::Result<VapidKey> {
-    let dir = state.config().runtime.data_dir.join("admin-push");
+    key_on_disk(&state.config().runtime.data_dir, false)
+}
+
+pub(crate) fn rotate_key(data_dir: &std::path::Path) -> anyhow::Result<()> {
+    key_on_disk(data_dir, true)?;
+    Ok(())
+}
+
+fn key_on_disk(data_dir: &std::path::Path, rotate: bool) -> anyhow::Result<VapidKey> {
+    let dir = data_dir.join("admin-push");
     let path = dir.join("vapid.key");
-    match fs::read_to_string(&path) {
-        Ok(value) => return Ok(value.trim().parse()?),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
+    if !rotate {
+        match fs::read_to_string(&path) {
+            Ok(value) => return Ok(value.trim().parse()?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
     }
     fs::create_dir_all(&dir)?;
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
@@ -116,15 +127,24 @@ fn key(state: &AppState) -> anyhow::Result<VapidKey> {
     let persist = (|| -> std::io::Result<()> {
         f.write_all(fresh.to_base64().as_bytes())?;
         f.sync_all()?;
-        match fs::hard_link(&tmp, &path) {
-            Ok(()) => fs::File::open(&dir)?.sync_all(),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-            Err(e) => Err(e),
+        if rotate {
+            fs::rename(&tmp, &path)?;
+        } else {
+            match fs::hard_link(&tmp, &path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
         }
+        fs::File::open(&dir)?.sync_all()
     })();
     let _ = fs::remove_file(tmp);
     persist?;
     Ok(fs::read_to_string(path)?.trim().parse()?)
+}
+
+fn key_stamp(key: &VapidKey) -> String {
+    format!("k:{}:", sha256_hex(key.public_key().as_bytes()))
 }
 
 fn enabled(state: &AppState, auth: &Authed) -> bool {
@@ -144,9 +164,10 @@ pub async fn info(State(s): State<Arc<AppState>>, auth: Authed) -> ApiResult<Jso
         ));
     }
     let vapid = key(&s).map_err(|_| ApiError::internal("无法读取 Web Push 密钥"))?;
+    let stamp = key_stamp(&vapid);
     let db = s.store.conn();
     let devices: Vec<Value> = db.prepare(
-        "SELECT id, device_name, endpoint_host, events, created_at, last_accepted_at, last_error
+        "SELECT id, device_name, endpoint_host, events, created_at, last_accepted_at, last_error, secret
          FROM admin_push_devices WHERE username=?1 AND password_fp=?2 ORDER BY created_at",
     )?.query_map(params![auth.username, fingerprint(&s)?], |r| {
         Ok(json!({
@@ -154,6 +175,7 @@ pub async fn info(State(s): State<Arc<AppState>>, auth: Authed) -> ApiResult<Jso
             "events": r.get::<String>(3)?.split(',').filter(|e| !e.is_empty()).collect::<Vec<_>>(),
             "created_at": r.get::<String>(4)?, "last_accepted_at": r.get::<Option<String>>(5)?,
             "last_error": r.get::<Option<String>>(6)?,
+            "needs_renewal": !r.get::<String>(7)?.starts_with(&stamp),
         }))
     })?.collect::<crate::db::Result<Vec<_>>>()?;
     Ok(Json(
@@ -254,6 +276,8 @@ async fn resolves(url: &Url) -> ApiResult<Vec<SocketAddr>> {
 pub struct NewDevice {
     name: String,
     subscription: Subscription,
+    application_server_key: String,
+    previous_id: Option<String>,
     events: Vec<String>,
 }
 
@@ -292,6 +316,13 @@ pub async fn subscribe(
         ));
     }
     let (name, events) = settings(&device.name, &device.events)?;
+    let vapid = key(&s).map_err(|_| ApiError::internal("无法读取 Web Push 密钥"))?;
+    if device.application_server_key != vapid.public_key() {
+        return Err(ApiError::bad_request(
+            "push_key_changed",
+            "通知公钥已更新，请重新订阅。",
+        ));
+    }
     if device.subscription.endpoint.len() > 4096 || device.subscription.validate().is_err() {
         return Err(invalid_endpoint());
     }
@@ -337,11 +368,7 @@ pub async fn subscribe(
         ));
     }
     // Verify the configuration now rather than quietly queueing unusable notifications.
-    Client::new(
-        key(&s).map_err(|_| ApiError::internal("无法读取 Web Push 密钥"))?,
-        &subject,
-    )
-    .map_err(|_| {
+    Client::new(vapid.clone(), &subject).map_err(|_| {
         ApiError::bad_request(
             "push_subject_invalid",
             "通知 subject 必须是 HTTPS 或 mailto 地址。",
@@ -349,18 +376,44 @@ pub async fn subscribe(
     })?;
     let id = sha256_hex(device.subscription.endpoint.as_bytes());
     let plain = serde_json::to_string(&device.subscription).map_err(ApiError::internal)?;
-    let sealed = secret::encrypt(&cfg.runtime.data_dir, &format!("push:{id}"), &plain)
-        .map_err(|_| ApiError::internal("无法保存设备凭据"))?;
+    let stamp = key_stamp(&vapid);
+    let sealed = format!(
+        "{stamp}{}",
+        secret::encrypt(&cfg.runtime.data_dir, &format!("push:{id}:{stamp}"), &plain)
+            .map_err(|_| ApiError::internal("无法保存设备凭据"))?
+    );
     let now = ts(0);
-    let changed = s.store.conn().execute(
+    let fp = fingerprint(&s)?;
+    let mut db = s.store.conn();
+    let tx = db.transaction()?;
+    let previous_id = device.previous_id.as_deref().unwrap_or(&id);
+    if device.previous_id.is_some() {
+        let previous_owned: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM admin_push_devices WHERE (id=?1 OR id=?2) AND username=?3 AND password_fp=?4",
+            params![previous_id,id,a.username,fp], |r| r.get(0),
+        )?;
+        if previous_owned == 0 {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "push_device_removed",
+                "原设备已撤销，请手动开启。",
+            ));
+        }
+    }
+    tx.execute(
+        "DELETE FROM admin_push_queue WHERE device_id=?1 AND state='queued'
+           AND EXISTS (SELECT 1 FROM admin_push_devices WHERE id=?1 AND username=?2 AND secret NOT LIKE ?3)",
+        params![id,a.username,format!("{stamp}%")],
+    )?;
+    let changed = tx.execute(
         "INSERT INTO admin_push_devices (id, username, password_fp, device_name, endpoint_host, secret, subject, created_at, events)
          SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9
          WHERE (SELECT COUNT(*) FROM admin_push_devices WHERE username=?2) < ?10
-            OR EXISTS (SELECT 1 FROM admin_push_devices WHERE id=?1 AND username=?2)
+            OR EXISTS (SELECT 1 FROM admin_push_devices WHERE (id=?1 OR id=?11) AND username=?2)
          ON CONFLICT(id) DO UPDATE SET device_name=excluded.device_name,
           secret=excluded.secret, subject=excluded.subject, events=excluded.events, password_fp=excluded.password_fp
          WHERE admin_push_devices.username=excluded.username",
-        params![id, a.username, fingerprint(&s)?, name, url.host_str(), sealed, subject, now, events, MAX_DEVICES],
+        params![id, a.username, fp, name, url.host_str(), sealed, subject, now, events, MAX_DEVICES, previous_id],
     )?;
     if changed == 0 {
         return Err(ApiError::bad_request(
@@ -368,6 +421,14 @@ pub async fn subscribe(
             "无法保存设备，可能已达设备数量上限。",
         ));
     }
+    if previous_id != id {
+        tx.execute(
+            "DELETE FROM admin_push_devices WHERE id=?1 AND username=?2 AND password_fp=?3",
+            params![previous_id, a.username, fp],
+        )?;
+    }
+    tx.commit()?;
+    drop(db);
     s.ctl
         .audit(&a.actor(), "push.subscribe", None, "success", json!({}));
     Ok(Json(json!({"id": id})))
@@ -380,13 +441,21 @@ pub async fn update(
     Body(device): Body<DeviceSettings>,
 ) -> ApiResult<StatusCode> {
     let (name, events) = settings(&device.name, &device.events)?;
-    let n = s.store.conn().execute(
+    let mut db = s.store.conn();
+    let tx = db.transaction()?;
+    let n = tx.execute(
         "UPDATE admin_push_devices SET device_name=?3, events=?4 WHERE id=?1 AND username=?2 AND password_fp=?5",
         params![id, a.username, name, events, fingerprint(&s)?],
     )?;
     if n == 0 {
         return Err(ApiError::not_found());
     }
+    tx.execute(
+        "DELETE FROM admin_push_queue WHERE device_id=?1 AND state='queued' AND kind!='test'
+         AND (',' || ?2 || ',') NOT LIKE ('%,' || kind || ',%')",
+        params![id, events],
+    )?;
+    tx.commit()?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -415,13 +484,14 @@ pub async fn test_send(
             "当前不能发送 Web Push。",
         ));
     }
+    let stamp = key_stamp(&key(&s).map_err(|_| ApiError::internal("无法读取 Web Push 密钥"))?);
     let mut db = s.store.conn();
     let tx = db.transaction()?;
     let now = ts(0);
     let n = tx.execute(
         "UPDATE admin_push_devices SET last_test_at=?3 WHERE id=?1 AND username=?2 AND password_fp=?5
-           AND (last_test_at IS NULL OR last_test_at<=?4)",
-        params![id, a.username, now, ts(-30), fingerprint(&s)?],
+           AND (last_test_at IS NULL OR last_test_at<=?4) AND secret LIKE ?6",
+        params![id, a.username, now, ts(-30), fingerprint(&s)?, format!("{stamp}%")],
     )?;
     if n == 0 {
         return Err(ApiError::new(
@@ -542,10 +612,18 @@ struct Row {
 }
 
 fn claim(s: &AppState) -> crate::db::Result<Option<Row>> {
-    claim_queue(&mut s.store.conn(), |id| watching(s, id))
+    let match_key =
+        key(s).map_err(|_| crate::db::DbError::Other("无法读取 Web Push 密钥".into()))?;
+    claim_queue(&mut s.store.conn(), Some(&key_stamp(&match_key)), |id| {
+        watching(s, id)
+    })
 }
 
-fn claim_queue(db: &mut Conn, watched: impl Fn(&str) -> bool) -> crate::db::Result<Option<Row>> {
+fn claim_queue(
+    db: &mut Conn,
+    stamp: Option<&str>,
+    watched: impl Fn(&str) -> bool,
+) -> crate::db::Result<Option<Row>> {
     let tx = db.transaction()?;
     let now = ts(0);
     tx.execute("DELETE FROM admin_push_queue WHERE expires_at<=?1", [&now])?;
@@ -554,7 +632,7 @@ fn claim_queue(db: &mut Conn, watched: impl Fn(&str) -> bool) -> crate::db::Resu
     let mut next = tx.query_row(
         "SELECT q.device_id,q.event_key,q.kind,q.instance_id,q.at,q.expires_at,q.attempts,d.secret,d.subject,q.count
          FROM admin_push_queue q JOIN admin_push_devices d ON d.id=q.device_id
-         WHERE q.state='queued' AND q.due_at<=?1
+         WHERE q.state='queued' AND q.due_at<=?1 AND d.secret LIKE ?4
            AND (q.kind='test' OR (',' || d.events || ',') LIKE ('%,' || q.kind || ',%'))
            AND (SELECT COUNT(*) FROM admin_push_queue sent
                 WHERE sent.device_id=q.device_id AND sent.last_attempt_at>?2) < 30
@@ -563,7 +641,7 @@ fn claim_queue(db: &mut Conn, watched: impl Fn(&str) -> bool) -> crate::db::Resu
                   AND sent.kind=q.kind AND COALESCE(sent.instance_id,'')=COALESCE(q.instance_id,'')
                   AND sent.last_attempt_at>?3))
          ORDER BY q.due_at,q.event_key LIMIT 1",
-        params![now,ts(-3600),ts(-60)],
+        params![now,ts(-3600),ts(-60),format!("{}%", stamp.unwrap_or(""))],
         |r| Ok(Row { dev:r.get(0)?, item:r.get(1)?, kind:r.get(2)?, instance:r.get(3)?,
             at:r.get(4)?, expiry:r.get(5)?, attempts:r.get(6)?, sealed:r.get(7)?, subject:r.get(8)?,count:r.get(9)? }),
     ).optional()?;
@@ -606,10 +684,16 @@ enum Outcome {
 
 async fn transmit(s: &AppState, r: &Row) -> anyhow::Result<Outcome> {
     let cfg = s.config();
+    let vapid = key(s)?;
+    let stamp = key_stamp(&vapid);
+    let sealed = r
+        .sealed
+        .strip_prefix(&stamp)
+        .ok_or_else(|| anyhow::anyhow!("推送订阅需要续订"))?;
     let subscription: Subscription = serde_json::from_str(&secret::decrypt(
         &cfg.runtime.data_dir,
-        &format!("push:{}", r.dev),
-        &r.sealed,
+        &format!("push:{}:{stamp}", r.dev),
+        sealed,
     )?)?;
     let url = endpoint(&subscription.endpoint, &cfg.admin.push.allow_endpoint_hosts)
         .map_err(|_| anyhow::anyhow!("推送端点无效"))?;
@@ -634,7 +718,7 @@ async fn transmit(s: &AppState, r: &Row) -> anyhow::Result<Outcome> {
     if ttl <= 0 {
         return Ok(Outcome::NoRetry("推送已过期"));
     }
-    let client = Client::new(key(s)?, &r.subject)?
+    let client = Client::new(vapid, &r.subject)?
         .with_ttl(Duration::from_secs(ttl as u64))
         .with_urgency(
             if matches!(r.kind.as_str(), "ask" | "attention" | "codex_blocked") {
@@ -875,11 +959,16 @@ mod tests {
         queue_console(&tx, 1, "inst-a", "ask").unwrap();
         queue_console(&tx, 2, "inst-a", "ask").unwrap();
         tx.commit().unwrap();
-        let r = claim_queue(&mut db, |_| false).unwrap().unwrap();
+        assert!(
+            claim_queue(&mut db, Some("unknown-stamp:"), |_| false)
+                .unwrap()
+                .is_none()
+        );
+        let r = claim_queue(&mut db, None, |_| false).unwrap().unwrap();
         assert_eq!(r.count, 2);
         assert_eq!(r.kind, "ask");
         assert_eq!(r.item, "console:1");
-        assert!(claim_queue(&mut db, |_| false).unwrap().is_none());
+        assert!(claim_queue(&mut db, None, |_| false).unwrap().is_none());
         settle_send(&mut db, &r, Outcome::Accepted).unwrap();
         let state: String = db
             .query_row(
@@ -898,9 +987,13 @@ mod tests {
             .unwrap();
         assert!(received.is_some());
         queue_console(&db, 3, "inst-a", "ask").unwrap();
-        assert!(claim_queue(&mut db, |_| false).unwrap().is_none());
+        assert!(claim_queue(&mut db, None, |_| false).unwrap().is_none());
         queue_console(&db, 4, "inst-b", "reply").unwrap();
-        assert!(claim_queue(&mut db, |id| id == "inst-b").unwrap().is_none());
+        assert!(
+            claim_queue(&mut db, None, |id| id == "inst-b")
+                .unwrap()
+                .is_none()
+        );
         let state: String = db
             .query_row(
                 "SELECT state FROM admin_push_queue WHERE event_key='console:4'",
@@ -911,8 +1004,8 @@ mod tests {
         assert_eq!(state, "suppressed");
         // Distinct late reply for a different instance isn't silently suppressed.
         queue_console(&db, 5, "inst-c", "reply").unwrap();
-        let r = claim_queue(&mut db, |_| false).unwrap().unwrap();
+        let r = claim_queue(&mut db, None, |_| false).unwrap().unwrap();
         settle_send(&mut db, &r, Outcome::Retry(60)).unwrap();
-        assert!(claim_queue(&mut db, |_| false).unwrap().is_none());
+        assert!(claim_queue(&mut db, None, |_| false).unwrap().is_none());
     }
 }
