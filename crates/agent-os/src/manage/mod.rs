@@ -228,6 +228,26 @@ impl Control {
         }
     }
 
+    /// 不经网页或 bridge 的操作者写审计，例如即时消息的发送人 `<入口名>:<用户 ID>`（22）。
+    pub fn audit_label(
+        &self,
+        actor: &str,
+        source: &str,
+        action: &str,
+        instance: Option<&str>,
+        detail: Value,
+    ) {
+        let res = self.store.conn().execute(
+            "INSERT INTO admin_audit (at, session, source_addr, action, instance_id, result, detail,
+               actor)
+             VALUES (?1, NULL, ?2, ?3, ?4, 'success', ?5, ?6)",
+            params![now(), source, action, instance, detail.to_string(), actor],
+        );
+        if let Err(e) = res {
+            tracing::error!("写入审计失败：{e}");
+        }
+    }
+
     pub fn instance(&self, id: &str) -> ApiResult<Instance> {
         Ok(self.store.get_instance(id)?)
     }

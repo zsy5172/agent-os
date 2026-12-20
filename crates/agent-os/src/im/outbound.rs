@@ -1,0 +1,509 @@
+//! 出站发送（im-entry.md 的“出站发送”）：按能力选择回复原消息、直接发送或更新已发消息，
+//! 请求键幂等、限频退避、进度合并，结算 `outbox` 状态。
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use super::adapter::{Adapter, AdapterError, ChatKind, Proactive, SendMode, SendRequest, Update};
+use crate::db::{OptionalExtension, params};
+use crate::manage::Control;
+use crate::util::parse_time;
+
+#[derive(Debug, Clone)]
+struct Row {
+    id: i64,
+    instance: String,
+    kind: String,
+    reply_to: i64,
+    body: String,
+    at: String,
+}
+
+/// 原来信里的即时消息信息（`message.in` 负载的 `im`）。
+#[derive(Debug, Clone)]
+pub struct Letter {
+    pub chat_key: String,
+    pub chat_kind: ChatKind,
+    pub platform_msg_id: String,
+    pub reply_token: Option<String>,
+    pub received_at: String,
+    pub text: String,
+    pub route: String,
+}
+
+pub struct Outbox {
+    ctl: Arc<Control>,
+    entry: String,
+    adapter: Arc<dyn Adapter>,
+    /// 限流时每个会话暂停到何时，以及连续退避次数。
+    backoff: Mutex<HashMap<String, (Instant, u32)>>,
+    /// 每条来信上一次发出进度的时刻。
+    last_progress: Mutex<HashMap<i64, Instant>>,
+    /// 本地按会话计数（适配器声明了 `rate` 时）：最近一小时的发送时刻。
+    sent: Mutex<HashMap<String, Vec<Instant>>>,
+}
+
+impl Outbox {
+    pub fn new(ctl: Arc<Control>, entry: &str, adapter: Arc<dyn Adapter>) -> Arc<Self> {
+        Arc::new(Self {
+            ctl,
+            entry: entry.to_string(),
+            adapter,
+            backoff: Mutex::default(),
+            last_progress: Mutex::default(),
+            sent: Mutex::default(),
+        })
+    }
+
+    pub async fn run(self: Arc<Self>) {
+        let mut rx = self.ctl.store.subscribe();
+        loop {
+            self.pass().await;
+            tokio::select! {
+                _ = rx.recv() => {}
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+        }
+    }
+
+    fn queued(&self) -> anyhow::Result<Vec<Row>> {
+        let conn = self.ctl.store.conn();
+        let rows = conn
+            .prepare(
+                "SELECT o.id, o.instance_id, o.kind, o.reply_to, o.body, o.at FROM outbox o
+                 LEFT JOIN im_deliveries d ON d.outbox_id = o.id
+                 WHERE o.route=?1 AND o.status='queued'
+                   AND (d.waiting_contact IS NULL OR d.waiting_contact = 0)
+                 ORDER BY o.id LIMIT 200",
+            )?
+            .query_map([&self.entry], |r| {
+                Ok(Row {
+                    id: r.get(0)?,
+                    instance: r.get(1)?,
+                    kind: r.get(2)?,
+                    reply_to: r.get(3)?,
+                    body: r.get(4)?,
+                    at: r.get(5)?,
+                })
+            })?
+            .collect::<crate::db::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    async fn pass(&self) {
+        let rows = match self.queued() {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(entry = %self.entry, "读取出站记录失败：{e:#}");
+                return;
+            }
+        };
+        for (i, row) in rows.iter().enumerate() {
+            // 同一来信后面还有排队的进度时，这条进度被合并。
+            if row.kind == "progress"
+                && rows[i + 1..]
+                    .iter()
+                    .any(|r| r.reply_to == row.reply_to && r.kind == "progress")
+            {
+                let _ = self.settle(row, "delivered", "merged", None, None);
+                continue;
+            }
+            if let Err(e) = self.deliver(row, None).await {
+                tracing::warn!(entry = %self.entry, outbox = row.id, "发送失败：{e:#}");
+            }
+        }
+    }
+
+    fn letter(&self, instance: &str, event_seq: i64) -> anyhow::Result<Option<Letter>> {
+        let payload: Option<String> = self
+            .ctl
+            .store
+            .conn()
+            .query_row(
+                "SELECT payload FROM timeline WHERE instance_id=?1 AND type='message.in'
+                   AND json_extract(payload,'$.event_seq')=?2",
+                params![instance, event_seq],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(payload) = payload else {
+            return Ok(None);
+        };
+        let p: Value = serde_json::from_str(&payload)?;
+        let im = &p["im"];
+        let Some(chat_key) = im["chat_key"].as_str() else {
+            return Ok(None);
+        };
+        Ok(Some(Letter {
+            chat_key: chat_key.to_string(),
+            chat_kind: serde_json::from_value(im["chat_kind"].clone())?,
+            platform_msg_id: im["platform_msg_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+            reply_token: im["reply_token"].as_str().map(str::to_string),
+            received_at: im["received_at"].as_str().unwrap_or_default().to_string(),
+            text: p["body"].as_str().unwrap_or_default().to_string(),
+            route: im["route"].as_str().unwrap_or_default().to_string(),
+        }))
+    }
+
+    fn in_backoff(&self, chat: &str) -> bool {
+        self.backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(chat)
+            .is_some_and(|(until, _)| Instant::now() < *until)
+    }
+
+    fn set_backoff(&self, chat: &str, retry_after: Option<Duration>) {
+        let mut b = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
+        let n = b.get(chat).map_or(0, |(_, n)| *n);
+        // 没有给出等待时间时按 1、2、4、8 秒退避，最长 60 秒（自定）。
+        let wait = retry_after.unwrap_or_else(|| Duration::from_secs((1u64 << n.min(6)).min(60)));
+        b.insert(chat.to_string(), (Instant::now() + wait, n + 1));
+    }
+
+    fn clear_backoff(&self, chat: &str) {
+        self.backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(chat);
+    }
+
+    /// 本地限频：达到每分钟或每小时上限时返回需要等待的时长。
+    fn local_limit(&self, chat: &str) -> Option<Duration> {
+        let (per_min, per_hour) = self.adapter.capabilities().rate?;
+        let mut s = self.sent.lock().unwrap_or_else(|e| e.into_inner());
+        let v = s.entry(chat.to_string()).or_default();
+        let t = Instant::now();
+        v.retain(|x| t.duration_since(*x) < Duration::from_secs(3600));
+        let last_min = v
+            .iter()
+            .filter(|x| t.duration_since(**x) < Duration::from_secs(60))
+            .count();
+        if last_min as u32 >= per_min {
+            let oldest = v
+                .iter()
+                .find(|x| t.duration_since(**x) < Duration::from_secs(60))?;
+            return Some(Duration::from_secs(60).saturating_sub(t.duration_since(*oldest)));
+        }
+        if v.len() as u32 >= per_hour {
+            return Some(Duration::from_secs(3600).saturating_sub(t.duration_since(v[0])));
+        }
+        None
+    }
+
+    fn note_sent(&self, chat: &str) {
+        if self.adapter.capabilities().rate.is_some() {
+            self.sent
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(chat.to_string())
+                .or_default()
+                .push(Instant::now());
+        }
+    }
+
+    /// 这条来信第一条进度消息的平台 ID、它发出的时刻和已更新次数。
+    #[allow(clippy::type_complexity)]
+    fn progress_state(
+        &self,
+        reply_to: i64,
+    ) -> anyhow::Result<(Option<(String, String)>, i64, bool)> {
+        let conn = self.ctl.store.conn();
+        let first: Option<(String, String)> = conn
+            .query_row(
+                "SELECT d.platform_msg_id, o.at FROM im_deliveries d JOIN outbox o ON o.id = d.outbox_id
+                 WHERE o.reply_to=?1 AND o.kind='progress' AND d.mode IN ('reply','direct')
+                   AND d.platform_msg_id IS NOT NULL
+                 ORDER BY o.id LIMIT 1",
+                [reply_to],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let updates: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM im_deliveries d JOIN outbox o ON o.id = d.outbox_id
+             WHERE o.reply_to=?1 AND d.mode='update'",
+            [reply_to],
+            |r| r.get(0),
+        )?;
+        let exhausted: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM im_deliveries d JOIN outbox o ON o.id = d.outbox_id
+             WHERE o.reply_to=?1 AND d.update_exhausted=1",
+            [reply_to],
+            |r| r.get(0),
+        )?;
+        Ok((first, updates, exhausted > 0))
+    }
+
+    fn update_open(&self, first_at: &str, updates: i64, exhausted: bool) -> bool {
+        if exhausted {
+            return false;
+        }
+        match self.adapter.capabilities().update {
+            Update::None => false,
+            Update::Edit { max } => updates < max as i64,
+            Update::Stream { window } => parse_time(first_at)
+                .is_some_and(|t| (chrono::Utc::now() - t).to_std().unwrap_or_default() < window),
+        }
+    }
+
+    /// 发送一条出站记录。`target` 给出时按那封来信回复（积压后发出）。
+    async fn deliver(&self, row: &Row, target: Option<Letter>) -> anyhow::Result<()> {
+        let backlog = target.is_some();
+        let letter = match target {
+            Some(l) => l,
+            None => match self.letter(&row.instance, row.reply_to)? {
+                Some(l) => l,
+                None => return Ok(()),
+            },
+        };
+        if self.in_backoff(&letter.chat_key) {
+            return Ok(());
+        }
+        if let Some(wait) = self.local_limit(&letter.chat_key) {
+            self.set_backoff(&letter.chat_key, Some(wait));
+            return Ok(());
+        }
+        let caps = self.adapter.capabilities().clone();
+        let progress = row.kind == "progress";
+        let (first, updates, exhausted) = self.progress_state(row.reply_to)?;
+        if progress {
+            if let Some(t) = self
+                .last_progress
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&row.reply_to)
+                && t.elapsed() < self.ctl.im.progress_every()
+            {
+                return Ok(());
+            }
+            if first.is_some() && exhausted {
+                return self.settle(row, "failed", "update", None, Some("update_exhausted"));
+            }
+        }
+        let in_window = match caps.reply_window {
+            None => true,
+            Some(w) => parse_time(&letter.received_at)
+                .is_some_and(|t| (chrono::Utc::now() - t).to_std().unwrap_or_default() < w),
+        };
+        let update_target = first
+            .as_ref()
+            .and_then(|(id, at)| self.update_open(at, updates, exhausted).then(|| id.clone()));
+        let stream = matches!(caps.update, Update::Stream { .. });
+        let mode = if progress && update_target.is_some() {
+            SendMode::Update
+        } else if progress
+            && first.is_some()
+            && update_target.is_none()
+            && !matches!(caps.update, Update::None)
+        {
+            // 次数或时限用尽：不再发送进度，只等最终回复（22）。
+            return self.settle(row, "failed", "update", None, Some("update_exhausted"));
+        } else if !progress && stream && update_target.is_some() {
+            // 流式消息用最终回复收尾。
+            SendMode::Update
+        } else if in_window {
+            SendMode::Reply
+        } else {
+            match caps.proactive {
+                Proactive::Always | Proactive::AfterContact => SendMode::Direct,
+                Proactive::Never => {
+                    self.ctl.store.conn().execute(
+                        "INSERT INTO im_deliveries (outbox_id, waiting_contact) VALUES (?1, 1)
+                         ON CONFLICT (outbox_id) DO UPDATE SET waiting_contact = 1",
+                        [row.id],
+                    )?;
+                    return Ok(());
+                }
+            }
+        };
+        let mut text = match row.kind.as_str() {
+            "ask" => format!("提问：{}\n\n请引用这条消息回答。", row.body),
+            _ => row.body.clone(),
+        };
+        if mode == SendMode::Direct {
+            let head: String = letter.text.chars().take(30).collect();
+            text = format!("回复：{head}\n{text}");
+        }
+        let text = self.truncate(&row.instance, &text, caps.max_text_bytes);
+        let idem_key = caps.idempotent_send.map(|(_, max)| {
+            let k = format!("ao-{}-{}", self.entry, row.id);
+            if k.len() <= max {
+                k
+            } else {
+                crate::util::sha256_hex(k.as_bytes())[..32.min(max)].to_string()
+            }
+        });
+        let req = SendRequest {
+            outbox_id: row.id,
+            chat_key: letter.chat_key.clone(),
+            chat_kind: letter.chat_kind,
+            reply_to_msg_id: letter.platform_msg_id.clone(),
+            reply_token: letter.reply_token.clone(),
+            mode,
+            text,
+            idem_key: idem_key.clone(),
+            update_target: if mode == SendMode::Update {
+                update_target.clone()
+            } else {
+                None
+            },
+            is_progress: progress,
+        };
+        let res = self.adapter.send(&req).await;
+        self.note_sent(&letter.chat_key);
+        let mode_s = match mode {
+            SendMode::Reply => "reply",
+            SendMode::Direct => "direct",
+            SendMode::Update => "update",
+        };
+        let mode_s = if backlog { "backlog" } else { mode_s };
+        match res {
+            Ok(o) => {
+                self.clear_backoff(&letter.chat_key);
+                if progress {
+                    self.last_progress
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(row.reply_to, Instant::now());
+                }
+                let pid = o.platform_msg_id.or(if mode == SendMode::Update {
+                    update_target.clone()
+                } else {
+                    None
+                });
+                self.settle(row, "delivered", mode_s, pid.as_deref(), None)
+            }
+            Err(AdapterError::RateLimited { retry_after }) => {
+                self.set_backoff(&letter.chat_key, retry_after);
+                Ok(())
+            }
+            Err(AdapterError::Permanent { code }) => {
+                self.settle(row, "failed", mode_s, None, Some(&code))
+            }
+            Err(AdapterError::UpdateExhausted) => {
+                self.ctl.store.conn().execute(
+                    "INSERT INTO im_deliveries (outbox_id, mode, update_exhausted) VALUES (?1, 'update', 1)
+                     ON CONFLICT (outbox_id) DO UPDATE SET update_exhausted = 1",
+                    [row.id],
+                )?;
+                if progress {
+                    self.settle(row, "failed", "update", None, Some("update_exhausted"))
+                } else {
+                    // 最终回复改为新消息发出：下一轮按回复或直接发送处理。
+                    Ok(())
+                }
+            }
+            Err(AdapterError::Transient(_)) => {
+                self.set_backoff(&letter.chat_key, None);
+                Ok(())
+            }
+            Err(AdapterError::Unknown(_)) => {
+                let retry_ok = caps.idempotent_send.is_some_and(|(window, _)| {
+                    parse_time(&row.at).is_some_and(|t| {
+                        (chrono::Utc::now() - t).to_std().unwrap_or_default() < window
+                    })
+                });
+                if retry_ok && !progress {
+                    self.set_backoff(&letter.chat_key, None);
+                    Ok(())
+                } else {
+                    self.settle(row, "unknown", mode_s, None, None)
+                }
+            }
+            Err(e @ (AdapterError::Replaced | AdapterError::Auth(_))) => {
+                self.set_backoff(&letter.chat_key, Some(Duration::from_secs(30)));
+                tracing::warn!(entry = %self.entry, "发送失败：{e}");
+                Ok(())
+            }
+        }
+    }
+
+    fn truncate(&self, instance: &str, text: &str, max: usize) -> String {
+        if text.len() <= max {
+            return text.to_string();
+        }
+        let link = self
+            .ctl
+            .config()
+            .admin
+            .public_origin
+            .first()
+            .map(|o| format!(" {}/i/{instance}", o.origin()))
+            .unwrap_or_default();
+        let note = format!("\n\n（全文较长，已截断{link}）");
+        let budget = max.saturating_sub(note.len());
+        let mut cut = budget.min(text.len());
+        while cut > 0 && !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        format!("{}{note}", &text[..cut])
+    }
+
+    fn settle(
+        &self,
+        row: &Row,
+        status: &str,
+        mode: &str,
+        platform_msg_id: Option<&str>,
+        error: Option<&str>,
+    ) -> anyhow::Result<()> {
+        self.ctl.store.conn().execute(
+            "INSERT INTO im_deliveries (outbox_id, platform_msg_id, mode, error_code, waiting_contact)
+             VALUES (?1, ?2, ?3, ?4, 0)
+             ON CONFLICT (outbox_id) DO UPDATE SET platform_msg_id = excluded.platform_msg_id,
+               mode = excluded.mode, error_code = excluded.error_code, waiting_contact = 0",
+            params![row.id, platform_msg_id, mode, error],
+        )?;
+        self.ctl
+            .store
+            .set_outbound_status(&row.instance, &format!("r{}", row.id), status)?;
+        Ok(())
+    }
+
+    /// 不能主动发的平台：这个会话来了新信时，先按新信发出积压的回复（22）。
+    pub async fn flush_waiting(&self, route: &str, new_letter: &Letter) {
+        let rows: Vec<Row> = {
+            let conn = self.ctl.store.conn();
+            let res = conn
+                .prepare(
+                    "SELECT o.id, o.instance_id, o.kind, o.reply_to, o.body, o.at FROM outbox o
+                     JOIN im_deliveries d ON d.outbox_id = o.id
+                     WHERE o.route=?1 AND o.status='queued' AND d.waiting_contact=1
+                     ORDER BY o.id",
+                )
+                .and_then(|st| {
+                    st.query_map([&self.entry], |r| {
+                        Ok(Row {
+                            id: r.get(0)?,
+                            instance: r.get(1)?,
+                            kind: r.get(2)?,
+                            reply_to: r.get(3)?,
+                            body: r.get(4)?,
+                            at: r.get(5)?,
+                        })
+                    })
+                    .and_then(|it| it.collect::<crate::db::Result<Vec<_>>>())
+                });
+            res.unwrap_or_default()
+        };
+        for row in rows {
+            let same_route = self
+                .letter(&row.instance, row.reply_to)
+                .ok()
+                .flatten()
+                .is_some_and(|l| l.route == route);
+            if !same_route {
+                continue;
+            }
+            if let Err(e) = self.deliver(&row, Some(new_letter.clone())).await {
+                tracing::warn!(entry = %self.entry, outbox = row.id, "积压回复发送失败：{e:#}");
+            }
+        }
+    }
+}

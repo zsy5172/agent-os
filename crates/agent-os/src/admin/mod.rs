@@ -166,6 +166,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/im/rejections", get(im::rejections))
         .route("/im/names/{entry}", get(im::names).put(im::set_names))
+        .route("/instances/{id}/attachments/{digest}", get(im::attachment))
         .route("/nodes", get(nodes::list))
         .route("/nodes/{id}", get(nodes::get))
         .route("/nodes/{id}/revoke", post(nodes::revoke))

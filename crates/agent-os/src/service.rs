@@ -275,6 +275,9 @@ pub async fn run(config_path: &Path) -> Result<()> {
     let rt = open_runtime(&cfg)?;
     rt.life.reconcile().await?;
     rt.manager.spawn();
+    // 即时消息入口（22）。
+    crate::im::register_builtin(&rt.ctl.im);
+    let _im = crate::im::Gateway::spawn(rt.ctl.clone());
     if let Some(subs) = &rt.subs {
         subs.start_all();
     }

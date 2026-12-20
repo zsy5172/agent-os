@@ -5,6 +5,7 @@
 
 pub mod codex;
 pub mod fake;
+pub mod im_mock;
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};

@@ -136,3 +136,60 @@ pub async fn set_names(
         b.names.into_iter().collect(),
     )?))
 }
+
+/// `GET /api/instances/{id}/attachments/{digest}`：读取附件原件。按文件头判断为四种图片的
+/// 以固定 MIME 内联返回，其他类型以下载返回（22）。
+pub async fn attachment(
+    State(s): State<Arc<AppState>>,
+    a: Authed,
+    Path((id, digest)): Path<(String, String)>,
+) -> ApiResult<axum::response::Response> {
+    use axum::http::header;
+    use axum::response::IntoResponse;
+    let (mime, name) = s.ctl.im_attachment(&a.actor(), &id, &digest)?;
+    let path = crate::im::attach::stored_path(s.store.data_dir(), &digest);
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|_| super::ApiError::new(axum::http::StatusCode::GONE, "purged", "原件已过期"))?;
+    let thumb = crate::im::attach::is_thumbnail_image(&mime);
+    let ctype = if thumb {
+        mime.clone()
+    } else {
+        "application/octet-stream".to_string()
+    };
+    let disposition = if thumb {
+        "inline".to_string()
+    } else {
+        let ascii: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || ".-_".contains(c) {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let encoded: String = name
+            .bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || b".-_".contains(&b) {
+                    (b as char).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect();
+        format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, ctype),
+            (header::CONTENT_DISPOSITION, disposition),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            (header::CACHE_CONTROL, "private, no-store".to_string()),
+        ],
+        bytes,
+    )
+        .into_response())
+}

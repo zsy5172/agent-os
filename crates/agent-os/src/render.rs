@@ -62,9 +62,14 @@ pub fn render(row: &TimelineRow) -> String {
             };
             // 实例间消息的信头取原发送时间，补投的消息也显示原时间（17）。
             let at = p.get("sent_at").and_then(Value::as_str).unwrap_or(&row.at);
+            // 即时消息来信的 `on` 后是绑定名（22）。
+            let on = p
+                .get("route_label")
+                .and_then(Value::as_str)
+                .unwrap_or(source);
             out.push_str(&format!(
                 "Message from {who} on {} at {} ...\n",
-                escape(source),
+                escape(on),
                 hhmm(at)
             ));
             out.push_str(&format!("[id={}]\n", escape(str_of(p, "message_id"))));
@@ -75,6 +80,10 @@ pub fn render(row: &TimelineRow) -> String {
                     _ => "reply to",
                 };
                 out.push_str(&format!("[{label} {}]\n", escape(r)));
+            }
+            for line in im_lines(p) {
+                out.push_str(&escape(&line));
+                out.push('\n');
             }
             push_block(&mut out, str_of(p, "body"));
             out.push_str("EOF\n");
@@ -182,6 +191,43 @@ pub fn render(row: &TimelineRow) -> String {
             }
         },
         _ => {}
+    }
+    out
+}
+
+/// 即时消息来信正文前的引用摘要和附件行（22 的“来信”“附件”）。
+fn im_lines(p: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(q) = p.get("quote").and_then(Value::as_str) {
+        let short: String = q.chars().filter(|c| !c.is_control()).take(80).collect();
+        out.push(format!("[引用：{short}]"));
+    }
+    for a in p
+        .get("attachments")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let idx = a.get("idx").and_then(Value::as_i64).unwrap_or(0);
+        let kind = a.get("kind").and_then(Value::as_str).unwrap_or("文件");
+        let mime = a.get("mime").and_then(Value::as_str).unwrap_or("未知类型");
+        let size = a
+            .get("size")
+            .and_then(Value::as_i64)
+            .map(crate::im::attach::fmt_size);
+        match a.get("path").and_then(Value::as_str) {
+            Some(path) => out.push(format!(
+                "[附件 {idx}: {path}, {kind}, {mime}, {}]",
+                size.unwrap_or_default()
+            )),
+            None => {
+                let note = a.get("note").and_then(Value::as_str).unwrap_or("未能处理");
+                match size {
+                    Some(sz) => out.push(format!("[附件 {idx}: {note}，{kind}，{mime}，{sz}]")),
+                    None => out.push(format!("[附件 {idx}: {note}，{kind}]")),
+                }
+            }
+        }
     }
     out
 }

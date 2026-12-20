@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::{Read, Write};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -160,6 +160,16 @@ pub trait WsOps: Send {
     ) -> Result<FileContent, MemoryError>;
     fn delete(&self, f: &MemoryFile, if_match: &str) -> Result<(), MemoryError>;
     fn snapshot(&self, auto_memory: bool) -> Result<Snapshot, MemoryError>;
+    /// 即时消息附件分块写入 `inbox/<消息 ID>/`（22）。最后一块改为正式文件名，
+    /// 同名时加 `-2`、`-3` 后缀，返回最终文件名。
+    fn inbox_put(
+        &self,
+        message_id: &str,
+        name: &str,
+        offset: u64,
+        data: &[u8],
+        last: bool,
+    ) -> Result<Option<String>, MemoryError>;
 }
 
 impl WsOps for Workspace {
@@ -182,6 +192,16 @@ impl WsOps for Workspace {
     }
     fn snapshot(&self, auto_memory: bool) -> Result<Snapshot, MemoryError> {
         Ok(Workspace::snapshot(self, auto_memory))
+    }
+    fn inbox_put(
+        &self,
+        message_id: &str,
+        name: &str,
+        offset: u64,
+        data: &[u8],
+        last: bool,
+    ) -> Result<Option<String>, MemoryError> {
+        Workspace::inbox_put(self, message_id, name, offset, data, last)
     }
 }
 
@@ -315,7 +335,94 @@ pub struct Workspace {
     root: OwnedFd,
 }
 
+/// `inbox/<消息 ID>/<文件名>` 的两段名字是否可用（22）：消息 ID 为 `m` 加数字，
+/// 文件名不含路径分隔符、NUL、控制字符，不以点开头，最长 120 字节。
+pub fn inbox_names_ok(message_id: &str, name: &str) -> bool {
+    let id_ok = message_id.len() > 1
+        && message_id.len() <= 24
+        && message_id.starts_with('m')
+        && message_id[1..].bytes().all(|b| b.is_ascii_digit());
+    let name_ok = !name.is_empty()
+        && name.len() <= 120
+        && !name.starts_with('.')
+        && !name
+            .chars()
+            .any(|c| c == '/' || c == '\\' || c.is_control());
+    id_ok && name_ok
+}
+
 impl Workspace {
+    /// 见 [`WsOps::inbox_put`]。目录和文件都经 `openat2` 的 `RESOLVE_BENEATH`、
+    /// `NO_SYMLINKS`、`NO_XDEV` 打开（05）。
+    pub fn inbox_put(
+        &self,
+        message_id: &str,
+        name: &str,
+        offset: u64,
+        data: &[u8],
+        last: bool,
+    ) -> Result<Option<String>, MemoryError> {
+        if !inbox_names_ok(message_id, name) {
+            return Err(MemoryError::Io(std::io::Error::other("附件路径不合法")));
+        }
+        let ensure_dir = |parent: BorrowedFd<'_>, n: &str| -> Result<OwnedFd, MemoryError> {
+            match rustix::fs::mkdirat(parent, n, Mode::from_raw_mode(0o755)) {
+                Ok(()) | Err(Errno::EXIST) => {}
+                Err(e) => return Err(errno_to(e)),
+            }
+            crate::safefs::open_dir_at(parent, OsStr::new(n)).map_err(errno_to)
+        };
+        let inbox = ensure_dir(self.root.as_fd(), "inbox")?;
+        let dir = ensure_dir(inbox.as_fd(), message_id)?;
+        let part = format!(".{name}.part");
+        let mut flags = OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        if offset == 0 {
+            flags |= OFlags::TRUNC;
+        }
+        let fd = rustix::fs::openat2(
+            dir.as_fd(),
+            part.as_str(),
+            flags,
+            Mode::from_raw_mode(0o644),
+            crate::safefs::resolve(),
+        )
+        .map_err(errno_to)?;
+        let mut written = 0;
+        while written < data.len() {
+            let n = rustix::io::pwrite(&fd, &data[written..], offset + written as u64)
+                .map_err(errno_to)?;
+            written += n;
+        }
+        if !last {
+            return Ok(None);
+        }
+        rustix::fs::fsync(&fd).map_err(errno_to)?;
+        drop(fd);
+        let (stem, ext) = match name.rfind('.') {
+            Some(i) if i > 0 => (&name[..i], &name[i..]),
+            _ => (name, ""),
+        };
+        for n in 1..=100 {
+            let candidate = if n == 1 {
+                name.to_string()
+            } else {
+                format!("{stem}-{n}{ext}")
+            };
+            match rustix::fs::renameat_with(
+                dir.as_fd(),
+                part.as_str(),
+                dir.as_fd(),
+                candidate.as_str(),
+                rustix::fs::RenameFlags::NOREPLACE,
+            ) {
+                Ok(()) => return Ok(Some(candidate)),
+                Err(Errno::EXIST) => continue,
+                Err(e) => return Err(errno_to(e)),
+            }
+        }
+        Err(MemoryError::Exists)
+    }
+
     pub fn open(path: &Path) -> Result<Self, MemoryError> {
         let root = rustix::fs::open(
             path,

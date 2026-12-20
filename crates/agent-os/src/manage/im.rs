@@ -193,7 +193,7 @@ impl Control {
                 "入口名须以小写字母开头，由 1 到 32 个小写字母、数字或连字符组成，不能是 console、agent 或 system",
             ));
         }
-        if !im::ADAPTERS.contains(&n.adapter.as_str()) {
+        if !self.im.adapter_known(&n.adapter) {
             return Err(ApiError::bad_request(
                 "invalid_adapter",
                 "适配器只能是 feishu 或 wecom-bot",
@@ -603,5 +603,31 @@ impl Control {
             json!({"entry": entry, "count": names.len()}),
         );
         self.im_names(actor, entry)
+    }
+
+    /// 附件属于这个实例时返回 `(格式, 文件名)`。
+    pub fn im_attachment(
+        &self,
+        actor: &Actor,
+        instance: &str,
+        digest: &str,
+    ) -> ApiResult<(String, String)> {
+        admin_only(actor)?;
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ApiError::not_found());
+        }
+        self.store
+            .conn()
+            .query_row(
+                "SELECT a.mime, e.file_name FROM event_attachments e
+                 JOIN events ev ON ev.seq = e.event_seq
+                 JOIN attachments a ON a.digest = e.digest
+                 WHERE ev.instance_id=?1 AND e.digest=?2 LIMIT 1",
+                params![instance, digest],
+                |r| Ok((r.get::<String>(0)?, r.get::<Option<String>>(1)?)),
+            )
+            .optional()?
+            .map(|(m, n)| (m, n.unwrap_or_else(|| "attachment".into())))
+            .ok_or_else(ApiError::not_found)
     }
 }

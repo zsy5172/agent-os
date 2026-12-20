@@ -304,4 +304,21 @@ impl WsOps for RemoteWs {
     fn snapshot(&self, auto_memory: bool) -> Result<Snapshot, MemoryError> {
         Self::parse(self.run(WsAction::Snapshot { auto_memory })?)
     }
+    fn inbox_put(
+        &self,
+        message_id: &str,
+        name: &str,
+        offset: u64,
+        data: &[u8],
+        last: bool,
+    ) -> Result<Option<String>, MemoryError> {
+        use base64::Engine as _;
+        Self::parse(self.run(WsAction::InboxPut {
+            message_id: message_id.to_string(),
+            name: name.to_string(),
+            offset,
+            data: base64::engine::general_purpose::STANDARD.encode(data),
+            last,
+        })?)
+    }
 }

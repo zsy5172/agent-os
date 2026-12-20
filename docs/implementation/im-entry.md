@@ -68,7 +68,9 @@ pub trait Adapter: Send + Sync {
 
 - `InboundMessage` 带入口名、会话键、会话类型、发送人 ID、是否机器人、是否 @ 了本机器人、正文、引用（平台消息 ID 或引用摘要）、附件引用列表、平台消息 ID。
 - `SendRequest` 带出站记录 ID、会话键、原平台消息 ID、方式（回复原消息、直接发送、更新已发消息）、正文、请求键。
-- `AdapterError` 分为四类：`RateLimited { retry_after }`、`Permanent { code }`（记 `failed`）、`Unknown`（发出后结果不明）、`Transient`（未发出，可以重试）。入口层只按类别处理，不看平台错误码。
+- `AdapterError` 分为几类：`RateLimited { retry_after }`、`Permanent { code }`（记 `failed`）、`UpdateExhausted`（编辑次数或时限用尽）、`Unknown`（发出后结果不明）、`Transient`（未发出，可以重试），以及连接任务用的 `Replaced`（被同一凭据的其他连接替换，不重连）和 `Auth`（凭据被拒，不重连）。入口层只按类别处理，不看平台错误码。
+- 下载附件时适配器收到入口的单个附件上限，超过时返回 `Permanent { code: "too_large" }`；临时地址过期返回 `Permanent { code: "expired" }`。
+- 适配器类型在 `im::Shared` 里注册。服务启动时注册内置类型，没有注册的类型在入口上显示“这个适配器在本版本中不可用”。测试注册模拟适配器 `mock`。
 
 ## 入口和密钥
 
@@ -100,8 +102,8 @@ sequenceDiagram
 
 1. 会话不在 `im_chats` 时插入一行“未绑定”，丢弃消息。机器人发来的丢弃。绑定指向管理实例时，群消息丢弃，私聊发送人不在 `im_operators` 时更新 `im_rejections` 后丢弃。这些都不写 `events`，不下载附件。
 2. 在一个事务里写 `events`（`source` 为入口名，`external_id` 为平台消息 ID，`ON CONFLICT DO NOTHING`）和 `im_pending`（事件序号、附件引用、正文、引用信息）。冲突说明是重推，直接返回成功，让适配器确认。事务失败时返回错误，适配器不确认，平台会重推。
-3. `Store` 的 `insert_inbound` 拆成两步：`insert_event` 写 `events` 并返回消息 ID，`publish_inbound` 写会话记录（`timeline` 的 `message.in`）和唤醒（自定）。现有的控制台和实例间消息继续在一个事务里连续调用两步，行为不变。即时消息在附件就绪后才调用第二步，所以附件多的来信可能排在之后到达的来信后面。
-4. 附件流水线按入口并发，每封来信内顺序处理。处理完或确定失败后写入会话记录。`message.in` 的负载增加 `route_label`（绑定名）、`quote`（引用摘要）和 `attachments`。
+3. `Store` 增加 `publish_inbound`，为已写入 `events` 的来信写会话记录（`timeline` 的 `message.in`）并唤醒，重复调用只写一次（自定）。现有的控制台和实例间消息仍用原来的 `insert_inbound`，行为不变。即时消息在第 2 步只写 `events`，附件就绪后才调用 `publish_inbound`，所以附件多的来信可能排在之后到达的来信后面。
+4. 附件流水线按入口并发，每封来信内顺序处理。处理完或确定失败后写入会话记录。`message.in` 的负载增加 `route_label`（绑定名）、`quote`（引用摘要）、`attachments`（序号、平台类型、文件名、摘要、工作区路径、状态、说明、格式、大小）和 `im`（会话键、会话类型、平台消息 ID、回复令牌、收到时间、发送人 ID，出站发送用它找原消息）。每封来信写一条审计 `im.message.receive`，操作者为 `<入口名>:<用户 ID>`，只记字节数和附件数。
 5. Main 重启时扫描 `im_pending`，继续未完成的附件处理。飞书凭消息 ID 可以补下，企业微信超过 5 分钟的地址记为过期。
 
 `render.rs` 的 `message.in` 增加两处：`on` 之后优先用 `route_label`，没有时仍用来源；正文前按序输出附件行和引用摘要行，格式与提案相同。回放读取的是会话记录，附件行已在负载里，不读取文件。
@@ -111,19 +113,20 @@ sequenceDiagram
 - **下载**。先写到附件库目录下的临时文件，边写边算 SHA-256 并累计大小，超过入口设置的上限立即中止并删除临时文件。完成后按摘要改名为 `<data_dir>/attachments/<前两位>/<摘要>`，已存在时删除临时文件。
 - **格式判断**（自定）。按文件头识别 PNG、JPEG、GIF、WebP、PDF、ZIP（含 Office 文档）、Ogg、MP4/MOV（`ftyp`）、WAV；前 8 KB 是合法 UTF-8 且没有 NUL 时记为 `text/plain`；其他记“未知类型”。只有前四种在页面上显示缩略图。
 - **文件名**（自定）。取平台给的文件名，按 Unicode 去掉 `/`、`\`、NUL 和控制字符，去掉开头的点和空白，截到 120 字节（不切断字符）。结果为空或平台没给时用 `<序号>.<按格式推断的扩展名>`，判断不出格式时不加扩展名。同一目录已有同名文件时在扩展名前加 `-2`、`-3`。
-- **写入工作区**。`WsOps` 增加 `inbox_put(message_id, name, src)`，本机实现用 `safefs` 从工作区句柄逐层打开 `inbox/<消息 ID>/`，以 `O_CREAT | O_EXCL` 创建文件，不跟随链接、不跨挂载。远端节点的 `Req::Workspace` 增加 `WsAction::InboxPut`，文件内容走节点会话上的独立数据流，节点端用同一套 `safefs` 写入（自定）。节点协议版本加一，旧节点返回不支持时，附件行注明“节点版本过旧，未能写入工作区”。
-- **等待写入**。节点离线或实例停用时，`im_pending` 保留，节点上线或实例启动时重试，期间来信不进入会话记录。空间不足或安全写入拒绝时记下原因，按提案写附件行后发布来信。
-- **留存**（自定）。附件库里的文件在引用它的所有来信都已写入工作区 30 天后删除，`attachments.purged_at` 记删除时间。会话页对已删除的附件显示“原件已过期”。
+- **写入工作区**。`WsOps` 增加 `inbox_put(message_id, name, offset, data, last)`，按 4 MiB 分块写入（自定）。本机实现从工作区句柄用 `openat2`（`RESOLVE_BENEATH`、`NO_SYMLINKS`、`NO_XDEV`）逐层打开或创建 `inbox/<消息 ID>/`，先写 `.<文件名>.part`，最后一块写完 `fsync` 后用 `renameat2(RENAME_NOREPLACE)` 改成正式文件名，已存在时依次试 `-2`、`-3`，不覆盖实例自己的文件。远端节点的 `Req::Workspace` 增加 `WsAction::InboxPut`，每块以 Base64 放在一个请求里，节点端调用同一个函数（自定）。不升节点协议版本：旧节点不认识这个请求时返回错误，附件行按写入失败注明原因。
+- **等待写入**。节点离线（工作区操作返回 `node_offline`）时，`im_pending` 保留，每 30 秒重试，期间来信不进入会话记录。本机工作区在实例停用时也能写，不必等启动（自定）。空间不足或安全写入拒绝时记下原因，按提案写附件行后发布来信。
+- **留存**（自定）。网关每小时清理一次：附件库里创建超过 30 天的文件在没有待处理来信时删除，`attachments.purged_at` 记删除时间。附件写入工作区通常在创建后几秒内完成，所以按创建时间计算。读取已删除的原件返回 410。
 
 ## 出站发送
 
 - 发送任务按入口轮询 `outbox` 中路由前缀为 `<入口名>:` 且状态为 `queued` 的记录，按会话键分队列串行发送，不同会话并行。新出站记录通过 `Store` 的进程内广播唤醒，不必等轮询。
 - 方式选择：原来信的时间加 `reply_window` 未过期时回复原消息，否则直接发到会话并在正文前加“回复：<原消息开头 30 字>”（自定）。`proactive` 为 `none` 且窗口已过时，记录保留 `queued`，`im_deliveries.waiting_contact` 置真，收信流程在发布下一封来信前先触发这些记录发送。
-- 进度：同一来信的 `progress` 在 10 秒窗口内只发最后一条。第一条按回复发出并记下平台消息 ID，之后用“更新已发消息”。适配器返回次数或时限用尽时，`im_deliveries.update_exhausted` 置真，后续进度不再发送。
+- 进度：同一来信的 `progress` 在 10 秒窗口内只发最后一条，被合并的记录状态为 `delivered`、`im_deliveries.mode` 为 `merged`（自定）。第一条按回复发出并记下平台消息 ID，之后用“更新已发消息”。编辑次数或流式时限用尽，或适配器返回已用尽时，`im_deliveries.update_exhausted` 置真，后续进度记 `failed`（错误码 `update_exhausted`）不再发送。平台是流式的时候，最终回复用同一条流式消息收尾。
 - 请求键：`idempotent_send` 为真时用 `ao-<入口名>-<出站记录 ID>`，长度超过平台上限时用它的 SHA-256 前 32 位十六进制（自定）。有效期内的 `Transient` 和 `Unknown` 都重试。没有请求键时，`Unknown` 记 `unknown` 不再发送。
 - 限流：`RateLimited` 按 `retry_after` 暂停该会话队列，没有时按 1、2、4、8 秒退避，最长 60 秒（自定）。
 - 长度：超过 `max_text_bytes` 时在 UTF-8 字符边界截断并追加说明和会话页链接。
 - `outbox.status` 允许 `failed`，`store.rs` 中出站状态的校验同步放开。
+- 不能主动发的平台：窗口外的回复记 `im_deliveries.waiting_contact = 1`。同一路由收到新信时，收信流程在发布新信前先按新信发出这些回复，`mode` 记为 `backlog`。
 
 ## 飞书适配器
 
@@ -218,6 +221,7 @@ sequenceDiagram
 | 批次 | 内容 | 测试 |
 | --- | --- | --- |
 | 1 | 迁移 10、密钥加密（`im/secret.rs`）、入口与绑定的管理接口（`manage/im.rs`、`admin/im.rs`）、实例路由与即时消息路由的隔离 | `tests/a92_im_bindings.rs`，SQLite 和 PostgreSQL 16 本地通过 |
+| 2 | 适配器接口、网关、收信与附件流水线、工作区分块写入（本机和节点）、出站发送、附件读取接口、附件行渲染 | `tests/a91_im_entry.rs`、`a93_im_outbound.rs`、`a94_im_attach.rs` 用模拟适配器，SQLite 和 PostgreSQL 16 本地通过。远端节点的分块写入和节点离线时的等待只有单元级代码路径，没有自动测试 |
 
 ---
 

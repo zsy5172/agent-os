@@ -993,6 +993,58 @@ impl Store {
         Ok(res)
     }
 
+    /// 为已写入 `events` 的来信写会话记录并唤醒实例（22）。即时消息在附件写入工作区后
+    /// 才调用；重复调用返回已有的会话记录序号。`extra` 合并进 `message.in` 的负载。
+    pub fn publish_inbound(
+        &self,
+        instance: &str,
+        event_seq: i64,
+        source: &str,
+        from: &str,
+        body: &str,
+        extra: Value,
+    ) -> Result<i64> {
+        let ts = now();
+        let (seq, fresh) = {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            let existing: Option<i64> = tx
+                .query_row(
+                    "SELECT seq FROM timeline WHERE instance_id=?1 AND type='message.in'
+                       AND json_extract(payload,'$.event_seq')=?2",
+                    params![instance, event_seq],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(seq) = existing {
+                (seq, false)
+            } else {
+                let mut payload = json!({
+                    "message_id": format!("m{event_seq}"),
+                    "event_seq": event_seq,
+                    "source": source,
+                    "from": from,
+                    "body": body,
+                });
+                if let (Value::Object(p), Value::Object(e)) = (&mut payload, extra) {
+                    for (k, v) in e {
+                        p.insert(k, v);
+                    }
+                }
+                let seq = insert_timeline(&tx, instance, "message.in", &ts, &payload)?;
+                tx.commit()?;
+                (seq, true)
+            }
+        };
+        if fresh {
+            self.notify(Notice::Item {
+                instance: instance.into(),
+                seq,
+            });
+        }
+        Ok(seq)
+    }
+
     /// 出站回复。按原消息的入口路由，`console` 在宿主本地，提交即送达（16）。
     pub fn record_outbound(
         &self,
@@ -1067,7 +1119,7 @@ impl Store {
     }
 
     pub fn set_outbound_status(&self, instance: &str, out_id: &str, status: &str) -> Result<()> {
-        if !matches!(status, "queued" | "delivered" | "unknown") {
+        if !matches!(status, "queued" | "delivered" | "unknown" | "failed") {
             return Err(StoreError::Invalid(format!("status {status}")));
         }
         let id: i64 = out_id

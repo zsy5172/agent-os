@@ -480,6 +480,30 @@ impl Executor {
                 WsAction::Snapshot { auto_memory } => {
                     serde_json::to_value(WsOps::snapshot(&w, auto_memory)?).unwrap_or_default()
                 }
+                WsAction::InboxPut {
+                    message_id,
+                    name,
+                    offset,
+                    data,
+                    last,
+                } => {
+                    use base64::Engine as _;
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(data)
+                        .map_err(|e| MemoryError::Io(std::io::Error::other(e)))?;
+                    if bytes.len() > 4 * 1024 * 1024 {
+                        return Err(MemoryError::TooLarge);
+                    }
+                    serde_json::to_value(WsOps::inbox_put(
+                        &w,
+                        &message_id,
+                        &name,
+                        offset,
+                        &bytes,
+                        last,
+                    )?)
+                    .unwrap_or_default()
+                }
             })
         })
         .await;
