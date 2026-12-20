@@ -411,14 +411,12 @@ async fn a90_close_timeout_late_reply_and_archive() {
 #[tokio::test]
 async fn a106_late_voice_reply_only_notifies_after_hangup() {
     let (h, c, l, id) = setup().await;
-    let db = h.state.store.conn();
-    db.execute(
+    h.state.store.conn().execute(
         "INSERT INTO admin_push_devices
            (id,username,password_fp,device_name,endpoint_host,secret,subject,created_at,events)
          VALUES ('synthetic','admin','test','test','example.invalid','not-used','mailto:test@example.invalid',?1,'live_reply,reply,ask,progress')",
         [agent_os::util::now()],
     ).unwrap();
-    drop(db);
     let (mut b, mut up) = dial(&h, &c, &id, &l, "voice-push").await;
     up.send(transcript("查看结果", 500)).await.unwrap();
     up.send(delegate("voice-push")).await.unwrap();
