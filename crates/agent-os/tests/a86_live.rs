@@ -420,6 +420,7 @@ async fn a106_late_voice_reply_only_notifies_after_hangup() {
     let (mut b, mut up) = dial(&h, &c, &id, &l, "voice-push").await;
     up.send(transcript("查看结果", 500)).await.unwrap();
     up.send(delegate("voice-push")).await.unwrap();
+    assert_eq!(recv(&mut b).await["type"], "caption");
     eventually(|| async { messages(&h).len() == 1 }).await;
     let mid = messages(&h)[0].0.clone();
     h.state
@@ -439,6 +440,7 @@ async fn a106_late_voice_reply_only_notifies_after_hangup() {
             .map(|r| r.get::<String>(0).unwrap())
             .collect::<Vec<_>>()
     };
+    assert_eq!(recv(&mut up).await["type"], "session.thinking.append");
     assert!(kinds().is_empty());
     b.send(text(json!({"type":"hangup"}))).await.unwrap();
     assert_eq!(recv(&mut up).await["type"], "session.close");
