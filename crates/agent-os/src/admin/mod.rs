@@ -21,6 +21,7 @@ mod audit;
 mod auth;
 mod codex;
 mod guard;
+mod im;
 mod instances;
 mod live;
 mod memory_api;
@@ -149,6 +150,22 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/codex/accounts/{id}/login", post(codex::login))
         .route("/codex/accounts/{id}/logout", post(codex::logout))
+        .route("/im/entries", get(im::entries).post(im::create_entry))
+        .route(
+            "/im/entries/{name}",
+            put(im::update_entry).delete(im::delete_entry),
+        )
+        .route("/im/chats", get(im::chats))
+        .route(
+            "/im/chats/{entry}/{key}/binding",
+            put(im::bind).delete(im::unbind),
+        )
+        .route(
+            "/im/chats/{entry}/{key}/operators",
+            get(im::operators).put(im::set_operators),
+        )
+        .route("/im/rejections", get(im::rejections))
+        .route("/im/names/{entry}", get(im::names).put(im::set_names))
         .route("/nodes", get(nodes::list))
         .route("/nodes/{id}", get(nodes::get))
         .route("/nodes/{id}/revoke", post(nodes::revoke))

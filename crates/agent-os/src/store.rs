@@ -540,7 +540,11 @@ impl Store {
             )?;
             insert_config_rev(&tx, id, rev)?;
             if let Some(routes) = patch.routes {
-                tx.execute("DELETE FROM instance_routes WHERE instance_id=?1", [id])?;
+                // 即时消息绑定由消息入口页管理，实例设置里的入口列表不覆盖它们（22）。
+                tx.execute(
+                    &format!("DELETE FROM instance_routes WHERE instance_id=?1 AND {NOT_IM_ROUTE}"),
+                    [id],
+                )?;
                 insert_routes(&tx, id, &routes)?;
             }
             if let Some(f) = &after_update {
@@ -791,10 +795,24 @@ impl Store {
         {
             let mut conn = self.conn();
             let tx = conn.transaction()?;
+            // 即时消息绑定在归档时解除，不随恢复归档还原（22）。
             let routes: Vec<String> = tx
-                .prepare("SELECT route FROM instance_routes WHERE instance_id=?1 ORDER BY route")?
+                .prepare(&format!(
+                    "SELECT route FROM instance_routes WHERE instance_id=?1 AND {NOT_IM_ROUTE}
+                     ORDER BY route"
+                ))?
                 .query_map([id], |r| r.get(0))?
                 .collect::<db::Result<_>>()?;
+            tx.execute(
+                "DELETE FROM im_operators WHERE route IN
+                   (SELECT route FROM instance_routes WHERE instance_id=?1)",
+                [id],
+            )?;
+            tx.execute(
+                "UPDATE im_chats SET state='unbound' WHERE entry || ':' || chat_key IN
+                   (SELECT route FROM instance_routes WHERE instance_id=?1)",
+                [id],
+            )?;
             tx.execute("DELETE FROM instance_routes WHERE instance_id=?1", [id])?;
             tx.execute(
                 "UPDATE instances SET archived=1, enabled=0, state='stopped', archived_at=?2,
@@ -1862,10 +1880,24 @@ fn insert_config_rev(tx: &Conn, id: &str, rev: i64) -> Result<()> {
     Ok(())
 }
 
+/// 不属于即时消息入口的路由（22）：入口名加冒号开头的路由由消息入口页管理。
+const NOT_IM_ROUTE: &str =
+    "NOT EXISTS (SELECT 1 FROM im_entries e WHERE route LIKE e.name || ':%')";
+
 pub(crate) fn insert_routes(tx: &Conn, id: &str, routes: &[String]) -> Result<()> {
     for r in routes {
         if r == CONSOLE {
             return Err(StoreError::Invalid("console 是保留入口".into()));
+        }
+        let im: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM im_entries WHERE ?1 LIKE name || ':%'",
+            [r],
+            |row| row.get(0),
+        )?;
+        if im > 0 {
+            return Err(StoreError::Invalid(format!(
+                "{r} 属于即时消息入口，请在消息入口页绑定"
+            )));
         }
         let res = tx.execute(
             "INSERT INTO instance_routes (route, instance_id) VALUES (?1, ?2)",

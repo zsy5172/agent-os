@@ -151,12 +151,19 @@ sequenceDiagram
 | `PUT /api/im/entries/{name}`、`DELETE /api/im/entries/{name}` | 修改（含替换密钥、启停、附件上限）；删除（须先解除全部绑定） |
 | `GET /api/im/chats?entry=` | 已绑定和未绑定的会话 |
 | `PUT /api/im/chats/{entry}/{key}/binding`、`DELETE` 同一路径 | 绑定到实例并命名；解除绑定 |
-| `GET`、`PUT /api/im/chats/{entry}/{key}/operators` | 管理实例绑定的指定人员 |
+| `GET`、`PUT /api/im/chats/{entry}/{key}/operators` | 管理实例绑定的指定人员，正文为 `{"user_ids": [...]}` |
 | `GET /api/im/rejections?entry=` | 最近被拒绝的发送人 |
-| `GET`、`PUT /api/im/names/{entry}` | 称呼 |
+| `GET`、`PUT /api/im/names/{entry}` | 称呼，正文为 `{"names": {用户 ID: 称呼}}` |
 | `GET /api/instances/{id}/attachments/{digest}` | 读取附件原件，图片返回缩略图用的原图和固定 MIME，其他类型以下载返回 |
 
-都走 16 的登录、CSRF 和 Origin 检查，修改类请求带幂等键，按 `Control` 的操作者写审计。绑定到管理实例时拒绝群会话。`agent admin` 不增加对应命令。
+都走 16 的登录、CSRF 和 Origin 检查，只接受网页管理员，按 `Control` 的操作者写审计。`PUT` 和 `DELETE` 本身幂等，指定人员和称呼都是整体替换；新增入口按入口名唯一，重复提交返回 `entry_exists`，所以不另用幂等键（自定）。只能绑定已发现的会话。绑定到管理实例时拒绝群会话。`agent admin` 不增加对应命令。
+
+会话状态有三种：`unbound`、`bound`、`unavailable`（机器人被移出群，路由保留）。
+
+即时消息路由与实例设置里的消息入口共用 `instance_routes`（自定）：
+
+- 实例设置修改入口列表时，只替换不属于即时消息入口的路由（不以某个入口名加冒号开头）。手写以入口名加冒号开头的路由会被拒绝，须在消息入口页绑定。
+- 归档实例时解除它的即时消息绑定，会话回到 `unbound`，指定人员一并删除。这些路由不写进 `archived_routes`，恢复归档时不还原。
 
 “消息入口”页按入口分区：凭据和启停、连接状态与最近错误、未绑定会话（绑定按钮选实例）、已绑定会话、管理实例绑定的指定人员与被拒绝的发送人、称呼。会话视图的来信气泡列出附件，图片显示缩略图。
 
@@ -203,6 +210,14 @@ sequenceDiagram
 8. 飞书帧手写编解码，不引入 protobuf 依赖；企业微信解密新增 `aes`、`cbc` 依赖。
 9. 节点协议新增 `WsAction::InboxPut`，文件内容走独立数据流，协议版本加一。
 10. 企业微信附件的临时地址和密钥只在内存中，Main 在下载前重启即记为过期。
+11. 管理接口不用幂等键，靠 `PUT`、`DELETE` 的语义和入口名唯一。
+12. 即时消息路由与实例设置的入口共用 `instance_routes`：实例设置只替换非即时消息路由，归档解除绑定且恢复时不还原。
+
+## 实现进度
+
+| 批次 | 内容 | 测试 |
+| --- | --- | --- |
+| 1 | 迁移 10、密钥加密（`im/secret.rs`）、入口与绑定的管理接口（`manage/im.rs`、`admin/im.rs`）、实例路由与即时消息路由的隔离 | `tests/a92_im_bindings.rs`，SQLite 和 PostgreSQL 16 本地通过 |
 
 ---
 

@@ -408,6 +408,82 @@ CREATE TABLE used_addresses (address TEXT PRIMARY KEY, released_at TEXT NOT NULL
 UPDATE nodes SET subnet = '10.88.0.0/16'
   WHERE id = 'local' AND EXISTS (SELECT 1 FROM instances);
 "#,
+    // 10：即时消息入口（docs/implementation/im-entry.md 的“数据表”）。
+    r#"
+CREATE TABLE im_entries (
+  name TEXT PRIMARY KEY,
+  adapter TEXT NOT NULL,
+  public_id TEXT NOT NULL,
+  secret TEXT,
+  max_attachment_bytes BIGINT NOT NULL,
+  enabled INTEGER NOT NULL,
+  updated_at TEXT NOT NULL,
+  updated_by TEXT NOT NULL
+);
+CREATE TABLE im_chats (
+  entry TEXT NOT NULL,
+  chat_key TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  label TEXT,
+  first_seen TEXT NOT NULL,
+  state TEXT NOT NULL,
+  PRIMARY KEY(entry, chat_key)
+);
+CREATE TABLE im_operators (
+  route TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  added_at TEXT NOT NULL,
+  added_by TEXT NOT NULL,
+  PRIMARY KEY(route, user_id)
+);
+CREATE TABLE im_names (
+  entry TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  PRIMARY KEY(entry, user_id)
+);
+CREATE TABLE im_rejections (
+  route TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  last_at TEXT NOT NULL,
+  count BIGINT NOT NULL,
+  PRIMARY KEY(route, user_id)
+);
+CREATE TABLE im_pending (
+  event_seq BIGINT PRIMARY KEY,
+  entry TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE im_deliveries (
+  outbox_id BIGINT PRIMARY KEY,
+  platform_msg_id TEXT,
+  reply_token TEXT,
+  mode TEXT,
+  updates BIGINT NOT NULL DEFAULT 0,
+  update_exhausted INTEGER NOT NULL DEFAULT 0,
+  waiting_contact INTEGER NOT NULL DEFAULT 0,
+  error_code TEXT
+);
+CREATE TABLE attachments (
+  digest TEXT PRIMARY KEY,
+  mime TEXT NOT NULL,
+  size BIGINT NOT NULL,
+  created_at TEXT NOT NULL,
+  purged_at TEXT
+);
+CREATE TABLE event_attachments (
+  event_seq BIGINT NOT NULL,
+  idx BIGINT NOT NULL,
+  platform_kind TEXT NOT NULL,
+  file_name TEXT,
+  digest TEXT,
+  workspace_path TEXT,
+  state TEXT NOT NULL,
+  note TEXT,
+  PRIMARY KEY(event_seq, idx)
+);
+"#,
 ];
 
 pub const POSTGRES: &[&str] = &[
@@ -789,5 +865,81 @@ CREATE UNIQUE INDEX instances_address ON instances(address) WHERE address IS NOT
 CREATE TABLE used_addresses (address TEXT COLLATE "C" PRIMARY KEY, released_at TEXT NOT NULL);
 UPDATE nodes SET subnet = '10.88.0.0/16'
   WHERE id = 'local' AND EXISTS (SELECT 1 FROM instances);
+"#,
+    // 10：即时消息入口（docs/implementation/im-entry.md 的“数据表”）。
+    r#"
+CREATE TABLE im_entries (
+  name TEXT COLLATE "C" PRIMARY KEY,
+  adapter TEXT COLLATE "C" NOT NULL,
+  public_id TEXT COLLATE "C" NOT NULL,
+  secret TEXT COLLATE "C",
+  max_attachment_bytes BIGINT NOT NULL,
+  enabled BIGINT NOT NULL,
+  updated_at TEXT COLLATE "C" NOT NULL,
+  updated_by TEXT COLLATE "C" NOT NULL
+);
+CREATE TABLE im_chats (
+  entry TEXT COLLATE "C" NOT NULL,
+  chat_key TEXT COLLATE "C" NOT NULL,
+  kind TEXT COLLATE "C" NOT NULL,
+  label TEXT COLLATE "C",
+  first_seen TEXT COLLATE "C" NOT NULL,
+  state TEXT COLLATE "C" NOT NULL,
+  PRIMARY KEY(entry, chat_key)
+);
+CREATE TABLE im_operators (
+  route TEXT COLLATE "C" NOT NULL,
+  user_id TEXT COLLATE "C" NOT NULL,
+  added_at TEXT COLLATE "C" NOT NULL,
+  added_by TEXT COLLATE "C" NOT NULL,
+  PRIMARY KEY(route, user_id)
+);
+CREATE TABLE im_names (
+  entry TEXT COLLATE "C" NOT NULL,
+  user_id TEXT COLLATE "C" NOT NULL,
+  name TEXT COLLATE "C" NOT NULL,
+  PRIMARY KEY(entry, user_id)
+);
+CREATE TABLE im_rejections (
+  route TEXT COLLATE "C" NOT NULL,
+  user_id TEXT COLLATE "C" NOT NULL,
+  last_at TEXT COLLATE "C" NOT NULL,
+  count BIGINT NOT NULL,
+  PRIMARY KEY(route, user_id)
+);
+CREATE TABLE im_pending (
+  event_seq BIGINT PRIMARY KEY,
+  entry TEXT COLLATE "C" NOT NULL,
+  payload TEXT COLLATE "C" NOT NULL,
+  created_at TEXT COLLATE "C" NOT NULL
+);
+CREATE TABLE im_deliveries (
+  outbox_id BIGINT PRIMARY KEY,
+  platform_msg_id TEXT COLLATE "C",
+  reply_token TEXT COLLATE "C",
+  mode TEXT COLLATE "C",
+  updates BIGINT NOT NULL DEFAULT 0,
+  update_exhausted BIGINT NOT NULL DEFAULT 0,
+  waiting_contact BIGINT NOT NULL DEFAULT 0,
+  error_code TEXT COLLATE "C"
+);
+CREATE TABLE attachments (
+  digest TEXT COLLATE "C" PRIMARY KEY,
+  mime TEXT COLLATE "C" NOT NULL,
+  size BIGINT NOT NULL,
+  created_at TEXT COLLATE "C" NOT NULL,
+  purged_at TEXT COLLATE "C"
+);
+CREATE TABLE event_attachments (
+  event_seq BIGINT NOT NULL,
+  idx BIGINT NOT NULL,
+  platform_kind TEXT COLLATE "C" NOT NULL,
+  file_name TEXT COLLATE "C",
+  digest TEXT COLLATE "C",
+  workspace_path TEXT COLLATE "C",
+  state TEXT COLLATE "C" NOT NULL,
+  note TEXT COLLATE "C",
+  PRIMARY KEY(event_seq, idx)
+);
 "#,
 ];

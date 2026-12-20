@@ -16,6 +16,7 @@ use crate::util::now;
 
 pub mod codex;
 pub mod events;
+pub mod im;
 pub mod instances;
 pub mod memory;
 pub mod node_invites;
@@ -38,6 +39,8 @@ pub struct Control {
     nodes: OnceLock<Arc<crate::supervisor::nodes::NodeRouter>>,
     /// 节点入口（19）。
     node_hub: OnceLock<Arc<crate::node::hub::NodeHub>>,
+    /// 即时消息入口的状态与变更通知（22）。
+    pub im: Arc<crate::im::Shared>,
 }
 
 impl Control {
@@ -50,6 +53,7 @@ impl Control {
             codex: OnceLock::new(),
             nodes: OnceLock::new(),
             node_hub: OnceLock::new(),
+            im: Arc::default(),
         })
     }
 
