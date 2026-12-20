@@ -484,6 +484,22 @@ CREATE TABLE event_attachments (
   PRIMARY KEY(event_seq, idx)
 );
 "#,
+    // 11：即时消息入口的跨绑定入站凭据与未结算发送。
+    r#"
+CREATE TABLE im_inbound_receipts (
+  entry TEXT NOT NULL,
+  adapter TEXT NOT NULL,
+  public_id TEXT NOT NULL,
+  platform_msg_id TEXT NOT NULL,
+  event_seq BIGINT NOT NULL UNIQUE REFERENCES events(seq) ON DELETE CASCADE,
+  PRIMARY KEY(entry, adapter, public_id, platform_msg_id)
+);
+INSERT INTO im_inbound_receipts (entry, adapter, public_id, platform_msg_id, event_seq)
+  SELECT i.name, i.adapter, i.public_id, e.external_id, MIN(e.seq)
+  FROM events e JOIN im_entries i ON i.name = e.source
+  GROUP BY i.name, i.adapter, i.public_id, e.external_id;
+ALTER TABLE im_deliveries ADD COLUMN attempt_mode TEXT;
+"#,
 ];
 
 pub const POSTGRES: &[&str] = &[
@@ -941,5 +957,21 @@ CREATE TABLE event_attachments (
   note TEXT COLLATE "C",
   PRIMARY KEY(event_seq, idx)
 );
+"#,
+    // 11：即时消息入口的跨绑定入站凭据与未结算发送。
+    r#"
+CREATE TABLE im_inbound_receipts (
+  entry TEXT COLLATE "C" NOT NULL,
+  adapter TEXT COLLATE "C" NOT NULL,
+  public_id TEXT COLLATE "C" NOT NULL,
+  platform_msg_id TEXT COLLATE "C" NOT NULL,
+  event_seq BIGINT NOT NULL UNIQUE REFERENCES events(seq) ON DELETE CASCADE,
+  PRIMARY KEY(entry, adapter, public_id, platform_msg_id)
+);
+INSERT INTO im_inbound_receipts (entry, adapter, public_id, platform_msg_id, event_seq)
+  SELECT i.name, i.adapter, i.public_id, e.external_id, MIN(e.seq)
+  FROM events e JOIN im_entries i ON i.name = e.source
+  GROUP BY i.name, i.adapter, i.public_id, e.external_id;
+ALTER TABLE im_deliveries ADD COLUMN attempt_mode TEXT COLLATE "C";
 "#,
 ];

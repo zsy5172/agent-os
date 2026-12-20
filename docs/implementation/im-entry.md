@@ -110,6 +110,8 @@ sequenceDiagram
 
 `render.rs` 的 `message.in` 增加两处：`on` 之后优先用 `route_label`，没有时仍用来源；正文前按序输出附件行和引用摘要行，格式与提案相同。回放读取的是会话记录，附件行已在负载里，不读取文件。
 
+补充：入站受理用 `im_inbound_receipts`，先按入口、适配器、平台应用或机器人 ID、平台消息 ID 查重，再读取当前绑定。受理凭据、来信和待处理附件记录同事务提交；平台重推不重新选路。迁移 11 为当前已配置入口从旧来信回填凭据：旧数据只记录入口名，回填假设这些来信来自该入口当前配置的应用或机器人。已有跨实例重复时用最早的一封建立凭据，不重写或撤销历史。每个机器人只支持一个启用的入口，不要用多个入口名重复配置。
+
 ## 附件
 
 - **下载**。先写到附件库目录下的临时文件，边写边算 SHA-256 并累计大小，超过入口设置的上限立即中止并删除临时文件。完成后按摘要改名为 `<data_dir>/attachments/<前两位>/<摘要>`，已存在时删除临时文件。
@@ -124,7 +126,7 @@ sequenceDiagram
 - 发送任务按入口轮询 `outbox` 中路由前缀为 `<入口名>:` 且状态为 `queued` 的记录，按会话键分队列串行发送，不同会话并行。新出站记录通过 `Store` 的进程内广播唤醒，不必等轮询。
 - 方式选择：原来信的时间加 `reply_window` 未过期时回复原消息，否则直接发到会话并在正文前加“回复：<原消息开头 30 字>”（自定）。`proactive` 为 `none` 且窗口已过时，记录保留 `queued`，`im_deliveries.waiting_contact` 置真，收信流程在发布下一封来信前先触发这些记录发送。
 - 进度：同一来信的 `progress` 在 10 秒窗口内只发最后一条，被合并的记录状态为 `delivered`、`im_deliveries.mode` 为 `merged`（自定）。第一条按回复发出并记下平台消息 ID，之后用“更新已发消息”。编辑次数或流式时限用尽，或适配器返回已用尽时，`im_deliveries.update_exhausted` 置真，后续进度记 `failed`（错误码 `update_exhausted`）不再发送。平台是流式的时候，最终回复用同一条流式消息收尾。
-- 请求键：`idempotent_send` 为真时用 `ao-<入口名>-<出站记录 ID>`，长度超过平台上限时用它的 SHA-256 前 32 位十六进制（自定）。有效期内的 `Transient` 和 `Unknown` 都重试。没有请求键时，`Unknown` 记 `unknown` 不再发送。
+- 请求键：`idempotent_send` 为真时用 `ao-<入口名>-<出站记录 ID>`，长度超过平台上限时用它的 SHA-256 前 32 位十六进制（自定）。有效期内的 `Transient` 和 `Unknown` 都重试。没有请求键时，交给适配器前先持久化 `im_deliveries.attempt_mode`。适配器明确未接受才清尝试并重试；回执未知或重启后发现未结算尝试均记 `unknown` 不再发送。投递状态和尝试清理在同一事务结算。
 - 限流：`RateLimited` 按 `retry_after` 暂停该会话队列，没有时按 1、2、4、8 秒退避，最长 60 秒（自定）。
 - 长度：超过 `max_text_bytes` 时在 UTF-8 字符边界截断并追加说明和会话页链接。
 - `outbox.status` 允许 `failed`，`store.rs` 中出站状态的校验同步放开。
@@ -200,7 +202,8 @@ sequenceDiagram
 | `im_names` | `entry`、`user_id`、`name` |
 | `im_rejections` | `route`、`user_id`、`last_at`、`count` |
 | `im_pending` | `event_seq` 主键、`entry`、`payload`（附件引用和引用信息，不含企业微信的临时下载地址和密钥）、`created_at` |
-| `im_deliveries` | `outbox_id` 主键、`platform_msg_id`、`reply_token`（企业微信 `req_id`）、`mode`、`updates`、`update_exhausted`、`waiting_contact`、`error_code` |
+| `im_inbound_receipts` | 入口、适配器、平台应用或机器人 ID、平台消息 ID → 首次受理的 `events.seq` |
+| `im_deliveries` | `outbox_id` 主键、`platform_msg_id`、`reply_token`（企业微信 `req_id`）、`mode`、`updates`、`update_exhausted`、`waiting_contact`、`error_code`、`attempt_mode` |
 | `attachments` | `digest` 主键、`mime`、`size`、`created_at`、`purged_at` |
 | `event_attachments` | `event_seq`、`idx`（联合主键）、`platform_kind`、`file_name`、`digest`、`workspace_path`、`state`、`note` |
 
@@ -241,7 +244,7 @@ sequenceDiagram
 | 1 | 迁移 10、密钥加密（`im/secret.rs`）、入口与绑定的管理接口（`manage/im.rs`、`admin/im.rs`）、实例路由与即时消息路由的隔离 | `tests/a92_im_bindings.rs`，SQLite 和 PostgreSQL 16 本地通过 |
 | 2 | 适配器接口、网关、收信与附件流水线、工作区分块写入（本机和节点）、出站发送、附件读取接口、附件行渲染 | `tests/a91_im_entry.rs`、`a93_im_outbound.rs`、`a94_im_attach.rs` 用模拟适配器，SQLite 和 PostgreSQL 16 本地通过。远端节点的分块写入和节点离线时的等待只有单元级代码路径，没有自动测试 |
 | 3 | 飞书适配器：令牌、长连接帧编解码、心跳、分包、确认帧、收信映射、资源下载、发信与错误分类 | `tests/a95_feishu.rs` 用本地模拟的开放平台 HTTP 接口和长连接，SQLite 和 PostgreSQL 16 本地通过。真实飞书应用尚未实测 |
-| 4 | 企业微信智能机器人适配器：订阅、心跳、被替换、收信映射、附件下载与 AES-256-CBC 解密、回复、流式进度、主动发送；`fetch` 返回平台文件名 | `tests/a96_wecom.rs` 用本地模拟的长连接和下载服务，SQLite 和 PostgreSQL 16 本地通过。真实机器人尚未实测 |
+| 4 | 企业微信智能机器人适配器：订阅、心跳、被替换、收信映射、附件下载与 AES-256-CBC 解密、回复、流式进度、主动发送；`fetch` 返回平台文件名 | `tests/a96_wecom.rs` 用本地模拟的长连接和下载服务，SQLite 和 PostgreSQL 16 本地通过。真实机器人尚未实测。回归还验证了消息重推跨绑定，以及模拟平台收帧但不回执后停止与重建投递任务：未结算的任务变为未知，不重发。这不是强杀 Main 进程的实测 |
 
 ---
 

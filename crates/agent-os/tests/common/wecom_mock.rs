@@ -1,7 +1,7 @@
 //! 本地模拟的企业微信智能机器人长连接和附件下载（A96）。不连真实企业微信。
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,6 +25,8 @@ pub struct St {
     pub frames: Mutex<Vec<Value>>,
     /// 回复和主动发送的回执脚本：errcode。空时为 0。
     pub script: Mutex<VecDeque<i64>>,
+    /// 接受下一次出站帧，但不确认，让测试能在结算前停止适配器。
+    pub lose_next_send_ack: AtomicBool,
     /// 下载地址：名字 → (响应头里的文件名, 正文)。
     pub media: Mutex<HashMap<String, Media>>,
     push: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Option<String>>>>,
@@ -138,6 +140,11 @@ async fn conn(st: Arc<St>, mut s: WebSocket) {
                         "ping" => 0,
                         _ => st.script.lock().unwrap().pop_front().unwrap_or(0),
                     };
+                    if matches!(cmd.as_str(), "aibot_respond_msg" | "aibot_send_msg")
+                        && st.lose_next_send_ack.swap(false, Ordering::SeqCst)
+                    {
+                        continue;
+                    }
                     let ack = json!({"headers": {"req_id": rid}, "errcode": code,
                                      "errmsg": if code == 0 { "ok" } else { "error" }});
                     if s.send(Message::Text(ack.to_string().into())).await.is_err() { break; }

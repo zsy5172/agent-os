@@ -544,3 +544,5 @@ pub fn columns(conn: &Conn) -> Result<Vec<(String, String)>> {
     v.sort();
     Ok(v)
 }
+#[cfg(test)]
+mod v11_tests;

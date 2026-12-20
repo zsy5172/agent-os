@@ -10,6 +10,7 @@ use serde_json::Value;
 use super::adapter::{Adapter, AdapterError, ChatKind, Proactive, SendMode, SendRequest, Update};
 use crate::db::{OptionalExtension, params};
 use crate::manage::Control;
+use crate::store::Notice;
 use crate::util::parse_time;
 
 #[derive(Debug, Clone)]
@@ -103,15 +104,11 @@ impl Outbox {
         };
         for (i, row) in rows.iter().enumerate() {
             // 同一来信后面还有排队的进度时，这条进度被合并。
-            if row.kind == "progress"
+            let merged = row.kind == "progress"
                 && rows[i + 1..]
                     .iter()
-                    .any(|r| r.reply_to == row.reply_to && r.kind == "progress")
-            {
-                let _ = self.settle(row, "delivered", "merged", None, None);
-                continue;
-            }
-            if let Err(e) = self.deliver(row, None).await {
+                    .any(|r| r.reply_to == row.reply_to && r.kind == "progress");
+            if let Err(e) = self.deliver(row, None, merged).await {
                 tracing::warn!(entry = %self.entry, outbox = row.id, "发送失败：{e:#}");
             }
         }
@@ -253,7 +250,34 @@ impl Outbox {
     }
 
     /// 发送一条出站记录。`target` 给出时按那封来信回复（积压后发出）。
-    async fn deliver(&self, row: &Row, target: Option<Letter>) -> anyhow::Result<()> {
+    async fn deliver(&self, row: &Row, target: Option<Letter>, merged: bool) -> anyhow::Result<()> {
+        let Some(_guard) = self.ctl.im.claim_send(row.id) else {
+            return Ok(());
+        };
+        let state: Option<(String, Option<String>)> = self
+            .ctl
+            .store
+            .conn()
+            .query_row(
+                "SELECT o.status, d.attempt_mode FROM outbox o
+             LEFT JOIN im_deliveries d ON d.outbox_id=o.id WHERE o.id=?1",
+                [row.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((status, attempt)) = state else {
+            return Ok(());
+        };
+        if status != "queued" {
+            return Ok(());
+        }
+        if let Some(mode) = attempt {
+            // 重启/入口替换/结算失败留下的记录：平台可能已经收到，不重发。
+            return self.settle(row, "unknown", &mode, None, Some("unsettled_send"));
+        }
+        if merged {
+            return self.settle(row, "delivered", "merged", None, None);
+        }
         let backlog = target.is_some();
         let letter = match target {
             Some(l) => l,
@@ -355,14 +379,24 @@ impl Outbox {
             },
             is_progress: progress,
         };
-        let res = self.adapter.send(&req).await;
-        self.note_sent(&letter.chat_key);
         let mode_s = match mode {
             SendMode::Reply => "reply",
             SendMode::Direct => "direct",
             SendMode::Update => "update",
         };
         let mode_s = if backlog { "backlog" } else { mode_s };
+        if req.idem_key.is_none() {
+            // 必须先持久化开始发送，再把请求交给平台。中途退出即使还没写网络，也只能保守记为未知。
+            self.ctl.store.conn().execute(
+                "INSERT INTO im_deliveries (outbox_id, attempt_mode, waiting_contact)
+                 VALUES (?1, ?2, 0)
+                 ON CONFLICT (outbox_id) DO UPDATE SET attempt_mode=excluded.attempt_mode,
+                    waiting_contact=0",
+                params![row.id, mode_s],
+            )?;
+        }
+        let res = self.adapter.send(&req).await;
+        self.note_sent(&letter.chat_key);
         match res {
             Ok(o) => {
                 self.clear_backoff(&letter.chat_key);
@@ -380,6 +414,7 @@ impl Outbox {
                 self.settle(row, "delivered", mode_s, pid.as_deref(), None)
             }
             Err(AdapterError::RateLimited { retry_after }) => {
+                self.clear_attempt(row)?;
                 self.set_backoff(&letter.chat_key, retry_after);
                 Ok(())
             }
@@ -389,7 +424,7 @@ impl Outbox {
             Err(AdapterError::UpdateExhausted) => {
                 self.ctl.store.conn().execute(
                     "INSERT INTO im_deliveries (outbox_id, mode, update_exhausted) VALUES (?1, 'update', 1)
-                     ON CONFLICT (outbox_id) DO UPDATE SET update_exhausted = 1",
+                     ON CONFLICT (outbox_id) DO UPDATE SET update_exhausted = 1, attempt_mode = NULL",
                     [row.id],
                 )?;
                 if progress {
@@ -400,6 +435,7 @@ impl Outbox {
                 }
             }
             Err(AdapterError::Transient(_)) => {
+                self.clear_attempt(row)?;
                 self.set_backoff(&letter.chat_key, None);
                 Ok(())
             }
@@ -417,6 +453,7 @@ impl Outbox {
                 }
             }
             Err(e @ (AdapterError::Replaced | AdapterError::Auth(_))) => {
+                self.clear_attempt(row)?;
                 self.set_backoff(&letter.chat_key, Some(Duration::from_secs(30)));
                 tracing::warn!(entry = %self.entry, "发送失败：{e}");
                 Ok(())
@@ -445,6 +482,15 @@ impl Outbox {
         format!("{}{note}", &text[..cut])
     }
 
+    fn clear_attempt(&self, row: &Row) -> anyhow::Result<()> {
+        // 只有适配器明确保证平台没有接受这次发送时，才可清掉记录并重试。
+        self.ctl.store.conn().execute(
+            "UPDATE im_deliveries SET attempt_mode=NULL WHERE outbox_id=?1 AND attempt_mode IS NOT NULL",
+            [row.id],
+        )?;
+        Ok(())
+    }
+
     fn settle(
         &self,
         row: &Row,
@@ -453,16 +499,34 @@ impl Outbox {
         platform_msg_id: Option<&str>,
         error: Option<&str>,
     ) -> anyhow::Result<()> {
-        self.ctl.store.conn().execute(
-            "INSERT INTO im_deliveries (outbox_id, platform_msg_id, mode, error_code, waiting_contact)
-             VALUES (?1, ?2, ?3, ?4, 0)
-             ON CONFLICT (outbox_id) DO UPDATE SET platform_msg_id = excluded.platform_msg_id,
-               mode = excluded.mode, error_code = excluded.error_code, waiting_contact = 0",
-            params![row.id, platform_msg_id, mode, error],
-        )?;
-        self.ctl
-            .store
-            .set_outbound_status(&row.instance, &format!("r{}", row.id), status)?;
+        let seq = {
+            let mut conn = self.ctl.store.conn();
+            let tx = conn.transaction()?;
+            tx.execute(
+                "INSERT INTO im_deliveries (outbox_id, platform_msg_id, mode, error_code, waiting_contact)
+                 VALUES (?1, ?2, ?3, ?4, 0)
+                 ON CONFLICT (outbox_id) DO UPDATE SET platform_msg_id = excluded.platform_msg_id,
+                   mode = excluded.mode, error_code = excluded.error_code, waiting_contact = 0,
+                   attempt_mode = NULL",
+                params![row.id, platform_msg_id, mode, error],
+            )?;
+            tx.execute(
+                "UPDATE outbox SET status=?2 WHERE id=?1",
+                params![row.id, status],
+            )?;
+            let seq: i64 = tx.query_row(
+                "SELECT timeline_seq FROM outbox WHERE id=?1",
+                [row.id],
+                |r| r.get(0),
+            )?;
+            tx.commit()?;
+            seq
+        };
+        self.ctl.store.notify(Notice::Update {
+            instance: row.instance.clone(),
+            seq,
+            status: status.into(),
+        });
         Ok(())
     }
 
@@ -501,7 +565,7 @@ impl Outbox {
             if !same_route {
                 continue;
             }
-            if let Err(e) = self.deliver(&row, Some(new_letter.clone())).await {
+            if let Err(e) = self.deliver(&row, Some(new_letter.clone()), false).await {
                 tracing::warn!(entry = %self.entry, outbox = row.id, "积压回复发送失败：{e:#}");
             }
         }

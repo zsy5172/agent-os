@@ -45,6 +45,8 @@ pub struct Pending {
 pub struct Inbox {
     pub ctl: Arc<Control>,
     pub entry: String,
+    platform: String,
+    public_id: String,
     pub adapter: Arc<dyn Adapter>,
     pub outbox: Arc<Outbox>,
 }
@@ -64,13 +66,15 @@ impl InboundSink for Inbox {
 impl Inbox {
     pub fn new(
         ctl: Arc<Control>,
-        entry: &str,
+        entry: &crate::manage::im::EntryRow,
         adapter: Arc<dyn Adapter>,
         outbox: Arc<Outbox>,
     ) -> Arc<Self> {
         Arc::new(Self {
             ctl,
-            entry: entry.to_string(),
+            entry: entry.name.clone(),
+            platform: entry.adapter.clone(),
+            public_id: entry.public_id.clone(),
             adapter,
             outbox,
         })
@@ -121,77 +125,69 @@ impl Inbox {
             return Ok(());
         }
         let route = super::route(&self.entry, &m.chat_key);
-        let (instance, label, operator, display): (
-            Option<String>,
-            Option<String>,
-            bool,
-            Option<String>,
-        ) = {
-            let conn = self.ctl.store.conn();
-            let instance: Option<String> = conn
-                .query_row(
-                    "SELECT instance_id FROM instance_routes WHERE route=?1",
-                    [&route],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let label: Option<String> = conn
-                .query_row(
-                    "SELECT label FROM im_chats WHERE entry=?1 AND chat_key=?2",
-                    params![self.entry, m.chat_key],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .flatten();
-            let operator: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM im_operators WHERE route=?1 AND user_id=?2",
-                params![route, m.sender_id],
-                |r| r.get(0),
-            )?;
-            let display: Option<String> = conn
-                .query_row(
-                    "SELECT name FROM im_names WHERE entry=?1 AND user_id=?2",
-                    params![self.entry, m.sender_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            (instance, label, operator > 0, display)
-        };
-        let Some(instance) = instance else {
-            return Ok(());
-        };
-        let inst = self.ctl.store.get_instance(&instance)?;
-        if inst.archived {
-            return Ok(());
-        }
-        if inst.can_manage && (m.chat_kind != ChatKind::P2p || !operator) {
-            // 管理实例只接受私聊里指定的人（22）。只记次数，不存正文。
-            self.ctl.store.conn().execute(
-                "INSERT INTO im_rejections (route, user_id, last_at, count) VALUES (?1, ?2, ?3, 1)
-                 ON CONFLICT (route, user_id) DO UPDATE SET last_at = excluded.last_at,
-                   count = im_rejections.count + 1",
-                params![route, m.sender_id, now()],
-            )?;
-            return Ok(());
-        }
-        let pending = Pending {
-            instance: instance.clone(),
-            route: route.clone(),
-            route_label: label.unwrap_or_else(|| m.chat_key.clone()),
-            chat_key: m.chat_key.clone(),
-            chat_kind: m.chat_kind,
-            sender_id: m.sender_id.clone(),
-            display: display.unwrap_or_else(|| m.sender_id.clone()),
-            text: m.text.clone(),
-            quote: m.quote.clone(),
-            attachments: m.attachments.clone(),
-            platform_msg_id: m.platform_msg_id.clone(),
-            reply_token: m.reply_token.clone(),
-            received_at: now(),
-        };
-        let seq = {
+        let (seq, pending) = {
             let mut conn = self.ctl.store.conn();
             let tx = conn.transaction()?;
+            let admitted: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM im_inbound_receipts
+                 WHERE entry=?1 AND adapter=?2 AND public_id=?3 AND platform_msg_id=?4",
+                params![self.entry, self.platform, self.public_id, m.platform_msg_id],
+                |r| r.get(0),
+            )?;
+            if admitted != 0 {
+                // 平台重推之前已受理的来信，不能重新选目标或重新拉取附件。
+                return Ok(());
+            }
+            let binding = tx.query_row(
+                "SELECT ir.instance_id, c.label, i.can_manage, i.archived,
+                        (SELECT COUNT(*) FROM im_operators o WHERE o.route=ir.route AND o.user_id=?4),
+                        (SELECT n.name FROM im_names n WHERE n.entry=c.entry AND n.user_id=?4)
+                 FROM instance_routes ir JOIN instances i ON i.id=ir.instance_id
+                 JOIN im_chats c ON c.entry=?1 AND c.chat_key=?3 AND c.state='bound'
+                 JOIN im_entries e ON e.name=c.entry AND e.adapter=?5 AND e.public_id=?6 AND e.enabled=1
+                 WHERE ir.route=?2",
+                params![self.entry, route, m.chat_key, m.sender_id, self.platform, self.public_id],
+                |r| Ok((
+                    r.get::<String>(0)?,
+                    r.get::<Option<String>>(1)?,
+                    r.get::<bool>(2)?,
+                    r.get::<bool>(3)?,
+                    r.get::<i64>(4)?,
+                    r.get::<Option<String>>(5)?,
+                )),
+            ).optional()?;
+            let Some((instance, label, can_manage, archived, operators, display)) = binding else {
+                return Ok(());
+            };
+            if archived {
+                return Ok(());
+            }
+            if can_manage && (m.chat_kind != ChatKind::P2p || operators == 0) {
+                // 管理实例只接受私聊里指定的人（22）。只记次数，不存正文。
+                tx.execute(
+                    "INSERT INTO im_rejections (route, user_id, last_at, count) VALUES (?1, ?2, ?3, 1)
+                     ON CONFLICT (route, user_id) DO UPDATE SET last_at = excluded.last_at,
+                        count = im_rejections.count + 1",
+                    params![route, m.sender_id, now()],
+                )?;
+                tx.commit()?;
+                return Ok(());
+            }
+            let pending = Pending {
+                instance: instance.clone(),
+                route: route.clone(),
+                route_label: label.unwrap_or_else(|| m.chat_key.clone()),
+                chat_key: m.chat_key.clone(),
+                chat_kind: m.chat_kind,
+                sender_id: m.sender_id.clone(),
+                display: display.unwrap_or_else(|| m.sender_id.clone()),
+                text: m.text.clone(),
+                quote: m.quote.clone(),
+                attachments: m.attachments.clone(),
+                platform_msg_id: m.platform_msg_id.clone(),
+                reply_token: m.reply_token.clone(),
+                received_at: now(),
+            };
             let inserted = tx.execute(
                 "INSERT INTO events (instance_id, source, external_id, body, sender, at, wake)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1) ON CONFLICT DO NOTHING",
@@ -205,7 +201,7 @@ impl Inbox {
                 ],
             )?;
             if inserted == 0 {
-                // 平台重推：已经入库，直接确认。
+                // 旧数据的本实例唯一键仍然有效。
                 return Ok(());
             }
             let seq: i64 = tx.query_row(
@@ -213,24 +209,35 @@ impl Inbox {
                 params![instance, self.entry, m.platform_msg_id],
                 |r| r.get(0),
             )?;
+            let bound = tx.execute(
+                "INSERT INTO im_inbound_receipts (entry, adapter, public_id, platform_msg_id, event_seq)
+                 VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO NOTHING",
+                params![self.entry, self.platform, self.public_id, m.platform_msg_id, seq],
+            )?;
+            if bound == 0 {
+                // 相同平台来信的并发提交先于本事务：回滚未发布的 events 行。
+                return Ok(());
+            }
             tx.execute(
                 "INSERT INTO im_pending (event_seq, entry, payload, created_at) VALUES (?1, ?2, ?3, ?4)",
                 params![seq, self.entry, serde_json::to_string(&pending)?, now()],
             )?;
             tx.commit()?;
-            seq
+            (seq, pending)
         };
         self.ctl.audit_label(
             &format!("{}:{}", self.entry, m.sender_id),
             &self.entry,
             "im.message.receive",
-            Some(&instance),
+            Some(&pending.instance),
             json!({"message_id": format!("m{seq}"), "bytes": m.text.len(),
                    "attachments": m.attachments.len()}),
         );
         let me = Inbox {
             ctl: self.ctl.clone(),
             entry: self.entry.clone(),
+            platform: self.platform.clone(),
+            public_id: self.public_id.clone(),
             adapter: self.adapter.clone(),
             outbox: self.outbox.clone(),
         };

@@ -450,6 +450,143 @@ async fn replies_streams_and_sends_directly() {
 }
 
 #[tokio::test]
+async fn replay_keeps_original_instance_after_chat_rebind() {
+    let (h, wc, c) = setup(SECRET).await;
+    wc.wait_conns(1).await;
+    let a = c.create("old", json!({})).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let b = c.create("new", json!({})).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    wc.push(&callback(
+        "discovery",
+        single(
+            "discovery",
+            "zhang",
+            "text",
+            json!({"text": {"content": "发现会话"}}),
+        ),
+    ));
+    wait_chat(&h, "u:zhang").await;
+    bind(&c, "u:zhang", &a).await;
+    letter(&h, &c, &wc, &a, "same", "first", "首次来信").await;
+
+    let r = c.delete("/api/im/chats/wc/u:zhang/binding", None).await;
+    assert!(r.status.is_success(), "{}", r.text);
+    bind(&c, "u:zhang", &b).await;
+    wc.push(&callback(
+        "retry-token",
+        single(
+            "same",
+            "zhang",
+            "text",
+            json!({"text": {"content": "首次来信"}}),
+        ),
+    ));
+    letter(
+        &h,
+        &c,
+        &wc,
+        &b,
+        "genuinely-new",
+        "new-token",
+        "换绑之后的来信",
+    )
+    .await;
+
+    // 同一 WebSocket 的回调按顺序受理；新来信已经过落盘和发布。
+    let conn = h.state.store.conn();
+    let owner: String = conn
+        .query_row(
+            "SELECT e.instance_id FROM im_inbound_receipts r JOIN events e ON e.seq=r.event_seq
+         WHERE r.entry='wc' AND r.platform_msg_id='same'",
+            (),
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(owner, a);
+    let total: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE source='wc' AND external_id='same'",
+            (),
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(total, 1);
+}
+
+#[tokio::test]
+async fn accepted_without_ack_is_not_resent_after_entry_restart() {
+    let (h, wc, c) = setup(SECRET).await;
+    wc.wait_conns(1).await;
+    let id = c.create("dev", json!({})).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    wc.push(&callback(
+        "discovery",
+        single(
+            "discovery",
+            "zhang",
+            "text",
+            json!({"text": {"content": "发现会话"}}),
+        ),
+    ));
+    wait_chat(&h, "u:zhang").await;
+    bind(&c, "u:zhang", &id).await;
+    let m = letter(&h, &c, &wc, &id, "lost", "lost-token", "查询状态").await;
+    wc.st.lose_next_send_ack.store(true, Ordering::SeqCst);
+    let (reply, _) = h
+        .state
+        .store
+        .record_outbound(&id, "reply", &m, "状态已确认")
+        .unwrap();
+    wc.wait_frames("aibot_respond_msg", 1).await;
+    assert_eq!(status(&h, &reply), "queued");
+    let reply_id: i64 = reply[1..].parse().unwrap();
+    let attempt: String = h
+        .state
+        .store
+        .conn()
+        .query_row(
+            "SELECT attempt_mode FROM im_deliveries WHERE outbox_id=?1",
+            [reply_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(attempt, "reply");
+
+    // 停止入口会取消等待中的发送任务；保持同一持久化状态，启动新的投递任务。
+    for (enabled, state) in [(false, "stopped"), (true, "connected")] {
+        let r = c
+            .send(
+                c.req(reqwest::Method::PUT, "/api/im/entries/wc")
+                    .json(&json!({"enabled": enabled})),
+            )
+            .await;
+        assert!(r.status.is_success(), "{}", r.text);
+        wait_state(&h, state).await;
+    }
+    wait_status(&h, &reply, "unknown").await;
+
+    // 另一个从未尝试的任务仍可发送；第一条始终只有一帧。
+    let m2 = letter(&h, &c, &wc, &id, "fresh", "fresh-token", "再查询一次").await;
+    let (fresh, _) = h
+        .state
+        .store
+        .record_outbound(&id, "reply", &m2, "新的结果")
+        .unwrap();
+    wait_status(&h, &fresh, "delivered").await;
+    let frames = wc.frames("aibot_respond_msg");
+    assert_eq!(frames.len(), 2, "{frames:?}");
+    assert_eq!(frames[0]["headers"]["req_id"], "lost-token");
+    assert_eq!(frames[1]["headers"]["req_id"], "fresh-token");
+}
+
+#[tokio::test]
 async fn replaced_connection_stops() {
     let (h, wc, _c) = setup(SECRET).await;
     wc.wait_conns(1).await;

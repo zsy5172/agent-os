@@ -86,9 +86,31 @@ pub struct Shared {
         std::sync::Mutex<std::collections::HashMap<String, Arc<dyn adapter::AdapterFactory>>>,
     /// 同一来信进度的最短间隔，默认 10 秒（22）。测试可以调小。
     progress_every: std::sync::Mutex<Option<std::time::Duration>>,
+    /// 同一 Main 的入口替换或积压刷新不能重复发送同一条出站记录。
+    active_sends: std::sync::Mutex<std::collections::HashSet<i64>>,
+}
+
+pub(crate) struct SendGuard<'a> {
+    shared: &'a Shared,
+    id: i64,
+}
+
+impl Drop for SendGuard<'_> {
+    fn drop(&mut self) {
+        self.shared
+            .active_sends
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+    }
 }
 
 impl Shared {
+    pub(crate) fn claim_send(&self, id: i64) -> Option<SendGuard<'_>> {
+        let mut active = self.active_sends.lock().unwrap_or_else(|e| e.into_inner());
+        active.insert(id).then(|| SendGuard { shared: self, id })
+    }
+
     pub fn status(&self, entry: &str) -> Option<EntryStatus> {
         self.board
             .lock()
@@ -273,7 +295,7 @@ impl Gateway {
                 e.name.clone(),
                 Running {
                     updated_at: e.updated_at.clone(),
-                    tasks: self.start(&e.name, adapter),
+                    tasks: self.start(&e, adapter),
                 },
             );
         }
@@ -282,11 +304,17 @@ impl Gateway {
 
     fn start(
         &self,
-        entry: &str,
+        entry_config: &crate::manage::im::EntryRow,
         adapter: Arc<dyn adapter::Adapter>,
     ) -> Vec<tokio::task::JoinHandle<()>> {
+        let entry = &entry_config.name;
         let outbox = outbound::Outbox::new(self.ctl.clone(), entry, adapter.clone());
-        let inbox = inbound::Inbox::new(self.ctl.clone(), entry, adapter.clone(), outbox.clone());
+        let inbox = inbound::Inbox::new(
+            self.ctl.clone(),
+            entry_config,
+            adapter.clone(),
+            outbox.clone(),
+        );
         let status: Arc<dyn adapter::StatusSink> = Arc::new(EntryStatusSink {
             shared: self.ctl.im.clone(),
             entry: entry.to_string(),
