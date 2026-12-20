@@ -5,6 +5,7 @@
 
 pub mod adapter;
 pub mod attach;
+pub mod feishu;
 pub mod inbound;
 pub mod outbound;
 pub mod secret;
@@ -14,8 +15,10 @@ use std::sync::Arc;
 /// 支持的适配器类型。
 pub const ADAPTERS: &[&str] = &["feishu", "wecom-bot"];
 
-/// 注册内置适配器。飞书和企业微信在后续批次加入，之前入口显示“不可用”。
-pub fn register_builtin(_shared: &Shared) {}
+/// 注册内置适配器。企业微信在后续批次加入，之前入口显示“不可用”。
+pub fn register_builtin(shared: &Shared) {
+    shared.register("feishu", Arc::new(feishu::FeishuFactory::default()));
+}
 
 /// 单个附件的默认上限：两个平台的下载上限都是 100 MB（22 的“附件”）。
 pub const DEFAULT_MAX_ATTACHMENT: i64 = 100 * 1024 * 1024;

@@ -39,7 +39,8 @@ crates/agent-os/src/
 │   ├── secret.rs     # 本机密钥文件与 AES-256-GCM
 │   ├── feishu/
 │   │   ├── mod.rs    # 能力声明、收信和发信映射
-│   │   ├── ws.rs     # 长连接：取地址、帧编解码、心跳、重连、分包拼接、确认帧
+│   │   ├── frame.rs  # 长连接帧 Frame 的手写 protobuf 编解码
+│   │   ├── ws.rs     # 长连接：取地址、握手、心跳、重连、分包拼接、确认帧
 │   │   └── api.rs    # tenant_access_token、回复、编辑、资源下载、错误分类
 │   └── wecom/
 │       ├── mod.rs    # 能力声明、收信和发信映射
@@ -136,7 +137,16 @@ sequenceDiagram
 - **收信**。只处理 `im.message.receive_v1` 和机器人进群、退群事件。正文按 `message_type` 解析：`text` 取 `text` 并替换 `@_user_N`；`post` 优先读 `content_v2`，没有时读 `content`，转纯文本，`img`、`media` 转附件引用；`image`、`file`、`audio`、`media` 转附件引用；`sticker`、`merge_forward` 等写成说明。
 - **附件**。`GET /open-apis/im/v1/messages/{message_id}/resources/{key}?type=image|file`，响应体流式写入。
 - **发信**。回复用 `POST /open-apis/im/v1/messages/{message_id}/reply`，正文为富文本 `md` 段落，超过 30 KB 改 `text`；直接发送用 `POST /open-apis/im/v1/messages?receive_id_type=chat_id`；更新用 `PUT /open-apis/im/v1/messages/{message_id}`。请求键放 `uuid`。
-- **错误分类**。230020、HTTP 429 和 99991400 为 `RateLimited`，`retry_after` 取 `x-ogw-ratelimit-reset`；230002、230013 为 `Permanent`；230072（编辑次数用尽）和 230075（超出可编辑时间）报告给出站任务停止更新；连接错误在请求发出前为 `Transient`，发出后为 `Unknown`。
+- **基地址**。适配器工厂带开放平台基地址，服务启动时注册的 `feishu` 用 `https://open.feishu.cn`。测试用同名注册替换为指向本地模拟服务的工厂。国际版 Lark（`open.larksuite.com`）这一版不支持。
+- **机器人身份**。连接前用令牌调 `GET /open-apis/bot/v3/info` 取机器人的 `open_id`，群消息的 `mentions` 里有这个 `open_id` 才算 @ 了机器人。
+- **重连参数**（实现时确定）。适配器使用服务端下发的 `PingInterval`（秒，默认 120）和 `ReconnectNonce`（秒，默认 30）：连上后断开时，先等 0 到 `ReconnectNonce` 秒的随机时长再交回网关；之后的重连间隔和次数按网关的退避（1 秒起、最长 60 秒、不限次数），不使用服务端的 `ReconnectInterval` 和 `ReconnectCount`。两倍心跳间隔加 5 秒内没有收到任何帧时视为断线。`pong` 帧带新的 `ClientConfig` 时按新值调整心跳。
+- **取地址和握手的错误**（实现时确定）。`/callback/ws/endpoint` 返回 HTTP 非 200、`code` 为 1（系统繁忙）或 1000040343（内部错误）时为暂时失败；1000040350（连接数达到上限）为暂时失败并在状态里写明原因；其他非 0 的 `code` 为凭据被拒，不再重连。握手失败时读响应头 `Handshake-Status`：403 为凭据被拒，其他为暂时失败。令牌接口返回非 0 的 `code` 也按凭据被拒处理。
+- **分包缓存**。同一 `message_id` 的分包缓存 5 秒，超时没拼齐就丢弃且不确认，由平台重推。
+- **正文长度**。能力里的 `max_text_bytes` 取 140,000 字节，比纯文本的 150 KB 上限留出 JSON 转义的余量。
+- **令牌失效**。错误码 99991661、99991663 视为令牌失效，刷新后重试一次。
+- **下载**。响应头 `Content-Length` 超过上限时不读正文，直接返回 `too_large`。接口错误码按发信的规则分类。
+- **说明行**。`sticker` 写成一个注明“表情包不能下载”的附件；`merge_forward`、`interactive`、`share_chat`、`share_user`、`location` 等写成正文里的一行说明，例如“[合并转发的消息，内容不能读取]”。
+- **错误分类**。230020、HTTP 429 和 99991400 为 `RateLimited`，`retry_after` 取 `x-ogw-ratelimit-reset`；230002、230013 为 `Permanent`；230072（编辑次数用尽）和 230075（超出可编辑时间）报告给出站任务停止更新；连接错误在请求发出前为 `Transient`，发出后为 `Unknown`。其他非 0 错误码为 `Permanent`，HTTP 5xx 为 `Unknown`。
 
 ## 企业微信适配器
 
@@ -222,6 +232,7 @@ sequenceDiagram
 | --- | --- | --- |
 | 1 | 迁移 10、密钥加密（`im/secret.rs`）、入口与绑定的管理接口（`manage/im.rs`、`admin/im.rs`）、实例路由与即时消息路由的隔离 | `tests/a92_im_bindings.rs`，SQLite 和 PostgreSQL 16 本地通过 |
 | 2 | 适配器接口、网关、收信与附件流水线、工作区分块写入（本机和节点）、出站发送、附件读取接口、附件行渲染 | `tests/a91_im_entry.rs`、`a93_im_outbound.rs`、`a94_im_attach.rs` 用模拟适配器，SQLite 和 PostgreSQL 16 本地通过。远端节点的分块写入和节点离线时的等待只有单元级代码路径，没有自动测试 |
+| 3 | 飞书适配器：令牌、长连接帧编解码、心跳、分包、确认帧、收信映射、资源下载、发信与错误分类 | `tests/a95_feishu.rs` 用本地模拟的开放平台 HTTP 接口和长连接，SQLite 和 PostgreSQL 16 本地通过。真实飞书应用尚未实测 |
 
 ---
 
