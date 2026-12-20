@@ -12,7 +12,7 @@ use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use ipnet::{IpNet, Ipv4Net};
+use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -114,7 +114,6 @@ struct Host {
     bridge: String,
     subnet: IpNet,
     gateway: Ipv4Addr,
-    deny_cidrs: Vec<Ipv4Net>,
 }
 
 struct Flow {
@@ -305,13 +304,8 @@ impl Mesh {
         true
     }
 
-    /// `Network` 调用：登记网桥、启动巡检、建立宿主边界和截获规则。安装失败时报错，巡检仍会重试。
-    pub async fn enable(
-        self: &Arc<Self>,
-        bridge: &str,
-        subnet: IpNet,
-        deny_cidrs: &[Ipv4Net],
-    ) -> anyhow::Result<()> {
+    /// `Network` 建好宿主边界后调用：登记网桥并建立规则。拒绝规则建不起来时报错。
+    pub async fn enable(self: &Arc<Self>, bridge: &str, subnet: IpNet) -> anyhow::Result<()> {
         let gateway = match crate::supervisor::network::gateway(&subnet) {
             Some(IpAddr::V4(g)) => g,
             _ => anyhow::bail!("网段 {subnet} 没有 IPv4 网关"),
@@ -324,7 +318,6 @@ impl Mesh {
                 bridge: bridge.to_string(),
                 subnet,
                 gateway,
-                deny_cidrs: deny_cidrs.to_vec(),
             })
             .is_none();
         if first {
@@ -338,26 +331,19 @@ impl Mesh {
                 }
             });
         }
-        crate::supervisor::network::install_host_rules(&subnet, deny_cidrs).await?;
         self.apply().await
     }
 
     async fn repair_rules(self: &Arc<Self>) -> anyhow::Result<()> {
         use crate::supervisor::network::{install_host_rules, rules_present};
         let table = self.table();
-        let host = self.host.lock().unwrap().as_ref().unwrap().clone();
-        if rules_present(
-            &host.subnet,
-            &host.deny_cidrs,
-            table.blocked().len(),
-            table.intercept().len(),
-        )
-        .await?
+        let subnet = self.host.lock().unwrap().as_ref().unwrap().subnet;
+        if rules_present(&subnet, table.blocked().len(), table.intercept().len()).await?
             && self.problem.lock().unwrap().is_none()
         {
             return Ok(());
         }
-        install_host_rules(&host.subnet, &host.deny_cidrs).await?;
+        install_host_rules(&subnet).await?;
         self.apply().await
     }
 

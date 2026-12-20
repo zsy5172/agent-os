@@ -12,7 +12,7 @@ use tokio::process::Command;
 
 use crate::config::NetworkConfig;
 use crate::relay::rules as relay_rules;
-use ipnet::{IpNet, Ipv4Net};
+use ipnet::IpNet;
 
 /// CNI 网络名。旧版本由插件建立的地址转换规则在注释里带着它。
 const CNI_NAME: &str = "agent-os";
@@ -166,11 +166,11 @@ impl Network {
         if built.as_ref() == Some(net) {
             return Ok(());
         }
-        // 先登记参数和巡检，再安装规则；接回实例时首次安装失败也会继续尝试恢复。
-        crate::relay::Mesh::for_dir(&self.data_dir)
-            .enable(&self.cfg.bridge, *net, &self.cfg.deny_cidrs)
-            .await?;
+        install_host_rules(net).await?;
         remove_legacy_masq().await;
+        crate::relay::Mesh::for_dir(&self.data_dir)
+            .enable(&self.cfg.bridge, *net)
+            .await?;
         *built = Some(*net);
         Ok(())
     }
@@ -237,34 +237,20 @@ impl Network {
     }
 }
 
-pub(crate) async fn install_host_rules(net: &IpNet, deny_cidrs: &[Ipv4Net]) -> Result<()> {
+pub(crate) async fn install_host_rules(net: &IpNet) -> Result<()> {
     for c in [relay_rules::FORWARD, relay_rules::INPUT] {
         relay_rules::ensure_chain("filter", c).await?;
     }
-    relay_rules::restore(&filter_payload(net, deny_cidrs)).await?;
+    relay_rules::restore(&filter_payload(net)).await?;
     relay_rules::restore(&nat_payload(net)).await?;
     relay_rules::ensure_jump("filter", "INPUT", "AOS-INPUT").await?;
     relay_rules::ensure_jump("filter", "FORWARD", "AOS-FORWARD").await?;
-    // 既有 ACCEPT 不能抢在显式拒绝前面。只插入自己的跳转；不移动其他服务的规则。
-    if !deny_cidrs.is_empty() {
-        let rules = iptables_output(&args(&["-S", "FORWARD"])).await?;
-        if !forward_jump_first(&rules)
-            && !iptables(&args(&["-I", "FORWARD", "1", "-j", "AOS-FORWARD"])).await?
-        {
-            bail!("无法把 AOS-FORWARD 放在 FORWARD 开头");
-        }
-    }
     relay_rules::ensure_jump("nat", "POSTROUTING", "AOS-POSTROUTING").await?;
     Ok(())
 }
 
 /// 一次读出本项目的规则，防火墙重载后按需恢复。忽略计数器及其他服务的链。
-pub(crate) async fn rules_present(
-    net: &IpNet,
-    deny_cidrs: &[Ipv4Net],
-    blocked: usize,
-    intercept: usize,
-) -> Result<bool> {
+pub(crate) async fn rules_present(net: &IpNet, blocked: usize, intercept: usize) -> Result<bool> {
     let out = Command::new("iptables-save").output().await?;
     if !out.status.success() {
         bail!(
@@ -273,14 +259,12 @@ pub(crate) async fn rules_present(
         );
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    let host = filter_payload(net, deny_cidrs) + &nat_payload(net);
+    let host = filter_payload(net) + &nat_payload(net);
     Ok(["INPUT", "FORWARD", "POSTROUTING"].iter().all(|p| {
         let prefix = format!("-A AOS-{p} ");
         text.contains(&format!("-A {p} -j AOS-{p}\n"))
             && text.matches(&prefix).count() == host.matches(&prefix).count()
-    }) && forward_rules_match(&text, net, deny_cidrs)
-        && (deny_cidrs.is_empty() || forward_jump_first(&text))
-        && text.contains("-A PREROUTING -j AOS-RELAY-PRE\n")
+    }) && text.contains("-A PREROUTING -j AOS-RELAY-PRE\n")
         && text.matches("-A AOS-RELAY-FORWARD ").count() == blocked
         && text.matches("-A AOS-RELAY-INPUT ").count() == intercept
         && text.matches("-A AOS-RELAY-PRE ").count() == intercept)
@@ -318,8 +302,8 @@ async fn iptables_output(a: &[String]) -> Result<String> {
 }
 
 /// filter 表：宿主访问边界。来自实例的流量先经截获端的链（20）。
-fn filter_payload(net: &IpNet, deny_cidrs: &[Ipv4Net]) -> String {
-    let mut rules = format!(
+fn filter_payload(net: &IpNet) -> String {
+    format!(
         "*filter
 :AOS-INPUT - [0:0]
 :AOS-FORWARD - [0:0]
@@ -329,55 +313,13 @@ fn filter_payload(net: &IpNet, deny_cidrs: &[Ipv4Net]) -> String {
 -A AOS-INPUT -s {net} -p tcp -m tcp --dport 53 -j ACCEPT
 -A AOS-INPUT -s {net} -j {input}
 -A AOS-INPUT -s {net} -j DROP
+-A AOS-FORWARD -s {net} -j {forward}
+-A AOS-FORWARD -s {net} -d 169.254.0.0/16 -j DROP
+COMMIT
 ",
         input = relay_rules::INPUT,
-    );
-    for rule in forward_rules(net, deny_cidrs) {
-        rules.push_str(&rule);
-        rules.push('\n');
-    }
-    rules.push_str("COMMIT\n");
-    rules
-}
-
-/// 先拒绝远端漏过截获的包和链路本地地址，再限定外部转发；本机网段继续交给宿主原有规则。
-fn forward_rules(net: &IpNet, deny_cidrs: &[Ipv4Net]) -> Vec<String> {
-    let mut rules = vec![
-        format!("-A AOS-FORWARD -s {net} -j {}", relay_rules::FORWARD),
-        format!("-A AOS-FORWARD -s {net} -d 169.254.0.0/16 -j DROP"),
-    ];
-    if !deny_cidrs.is_empty() {
-        rules.push(format!("-A AOS-FORWARD -s {net} -d {net} -j RETURN"));
-        // 规范化、去重；iptables-save 对 /0 不显示 -d 参数。
-        for cidr in deny_cidrs
-            .iter()
-            .map(Ipv4Net::trunc)
-            .collect::<BTreeSet<_>>()
-        {
-            let destination = if cidr.prefix_len() == 0 {
-                String::new()
-            } else {
-                format!(" -d {cidr}")
-            };
-            rules.push(format!("-A AOS-FORWARD -s {net}{destination} -j DROP"));
-        }
-    }
-    rules
-}
-
-fn forward_jump_first(text: &str) -> bool {
-    let filter = text
-        .split_once("*filter\n")
-        .map(|(_, rest)| rest.split_once("\nCOMMIT").map_or(rest, |(rules, _)| rules))
-        .unwrap_or(text);
-    filter.lines().find(|line| line.starts_with("-A FORWARD ")) == Some("-A FORWARD -j AOS-FORWARD")
-}
-
-/// 不能只比条数：防火墙重载后旧 CIDR 或被移到 RETURN 前面的规则同样需要恢复。
-fn forward_rules_match(text: &str, net: &IpNet, deny_cidrs: &[Ipv4Net]) -> bool {
-    text.lines()
-        .filter(|line| line.starts_with("-A AOS-FORWARD "))
-        .eq(forward_rules(net, deny_cidrs).iter().map(String::as_str))
+        forward = relay_rules::FORWARD,
+    )
 }
 
 /// nat 表：与插件的 ipMasq 相同，网段内不转换，组播不转换，其余伪装成宿主地址。
@@ -513,52 +455,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn outbound_deny_preserves_managed_network_and_detects_stale_rules() {
-        let net: IpNet = "10.90.1.0/24".parse().unwrap();
-        let deny = [
-            "10.0.0.0/8".parse().unwrap(),
-            "192.168.3.7/24".parse().unwrap(),
-            "192.168.3.0/24".parse().unwrap(),
-        ];
-        let expected = [
-            "-A AOS-FORWARD -s 10.90.1.0/24 -j AOS-RELAY-FORWARD",
-            "-A AOS-FORWARD -s 10.90.1.0/24 -d 169.254.0.0/16 -j DROP",
-            "-A AOS-FORWARD -s 10.90.1.0/24 -d 10.90.1.0/24 -j RETURN",
-            "-A AOS-FORWARD -s 10.90.1.0/24 -d 10.0.0.0/8 -j DROP",
-            "-A AOS-FORWARD -s 10.90.1.0/24 -d 192.168.3.0/24 -j DROP",
-        ];
-        assert_eq!(forward_rules(&net, &deny), expected);
-        assert_eq!(forward_rules(&net, &[]), expected[..2]);
-        let payload = filter_payload(&net, &deny);
-        assert!(forward_rules_match(&payload, &net, &deny));
-        assert!(!forward_rules_match(
-            &payload.replace("192.168.3.0", "192.168.9.0"),
-            &net,
-            &deny
-        ));
-        let swapped = [
-            expected[0],
-            expected[1],
-            expected[3],
-            expected[2],
-            expected[4],
-        ];
-        assert!(!forward_rules_match(&swapped.join("\n"), &net, &deny));
-        assert!(forward_jump_first(
-            "-A FORWARD -j AOS-FORWARD\n-A FORWARD -j ACCEPT"
-        ));
-        assert!(!forward_jump_first(
-            "-A FORWARD -j ACCEPT\n-A FORWARD -j AOS-FORWARD"
-        ));
-        assert!(!forward_rules_match(&payload, &net, &[]));
-        let all = ["0.0.0.0/0".parse().unwrap()];
-        assert_eq!(
-            forward_rules(&net, &all).last().unwrap(),
-            "-A AOS-FORWARD -s 10.90.1.0/24 -j DROP"
-        );
-    }
-
-    #[test]
     fn legacy_masq_rules_only_match_this_projects_cni_rules() {
         // `iptables -t nat -S POSTROUTING` 的输出，注释里的引号带反斜杠。
         let listing = r#"-P POSTROUTING ACCEPT
@@ -601,10 +497,6 @@ mod tests {
             return;
         }
         let net: IpNet = "10.90.1.0/24".parse().unwrap();
-        let deny = [
-            "192.168.10.0/24".parse().unwrap(),
-            "8.8.8.8/32".parse().unwrap(),
-        ];
         let script = format!(
             "set -e
 iptables -N {i}; iptables -N {f}
@@ -615,7 +507,7 @@ iptables-save",
         );
         let out = std::process::Command::new("unshare")
             .args(["-n", "sh", "-c", &script])
-            .env("F", filter_payload(&net, &deny))
+            .env("F", filter_payload(&net))
             .env("N", nat_payload(&net))
             .output()
             .unwrap();
@@ -629,6 +521,5 @@ iptables-save",
         assert_eq!(text.matches("-A AOS-INPUT").count(), 6, "{text}");
         assert_eq!(text.matches("-j AOS-RELAY-INPUT").count(), 1, "{text}");
         assert_eq!(text.matches("-j AOS-RELAY-FORWARD").count(), 1, "{text}");
-        assert!(forward_rules_match(&text, &net, &deny), "{text}");
     }
 }
