@@ -1,14 +1,16 @@
 ---
 doc_status: proposal
 doc_owner: agent-os
-status_reviewed: 2026-12-18
+status_reviewed: 2026-12-20
 ---
 
-# 16 · 管理端：登录、实例、会话与记忆
+# 16 · 管理端：登录、实例、会话、记忆与通知
 
 管理员在服务器上编辑配置文件，写入管理员账号和密码哈希，启动服务。在自己的电脑上用浏览器打开 `https://<服务器地址>:7700`，核对证书指纹后用密码登录，新建一个名为“日报”的实例，选好模型后启用。
 
 实例启动后，页面的会话视图出现一条启动通知。管理员在底部输入框写下“把 /workspace/data 里的 CSV 汇总成日报”。Agent 在终端里看到一封来信，写了几段脚本，最后用 `agent reply` 回复。管理员在同一个视图里看到来信、每段脚本和它的输出，以及最终回复。随后打开记忆页，把 Agent 记下的时区条目改成 UTC+8，保存后 Agent 在下一批事件中收到变更通知。
+
+管理员在手机上把同一个管理页添加到主屏幕，并在通知页开启通知。之后关掉页面，“日报”回复时手机收到一条只写实例名和事件的通知，点开直接进入日报的会话页。
 
 本篇定义这条路径上的管理端行为、接口、前端技术和界面。实例的生命周期见 [14](14-sandboxes.md)，记忆文件的格式见 [15](15-memory.md)，权限边界见 [05](05-root-and-gateway.md)。
 
@@ -23,8 +25,9 @@ status_reviewed: 2026-12-18
 | 记忆 | 查看和编辑 `AGENTS.md`、`MEMORY.md` 和记忆条目，新建与删除条目，发送整理请求，开关自动记忆 |
 | 管理 Agent | 授予或收回管理权，查看配置修订和记忆的历史版本并恢复，恢复归档实例，见 [17](17-main-agent.md) |
 | 第三方账号 | 新建 Codex 账号，用设备码或直连 OpenAI 官方服务的密钥引用登录，查看登录状态和关联实例，退出登录，见 [13](13-agent-backends.md) |
+| 安装与通知 | 管理页是可安装的网页应用（PWA），电脑和手机共用一套页面，窄屏和触屏完整可用。按设备开启 Web Push 通知，页面关着也能收到回复、提问和故障提醒，见[安装与推送通知](#安装与推送通知) |
 
-首版不做多用户和角色、单点登录、管理员直接进入实例 Shell、通用的工作区文件浏览器和移动端原生应用。
+首版不做多用户和角色、单点登录、管理员直接进入实例 Shell、通用的工作区文件浏览器和移动端原生应用。手机和电脑用安装到主屏或桌面的管理页代替原生应用。离线时只能打开页面外壳，不能查看或操作数据。通知只走 Web Push，不另发到聊天软件、邮件或短信。
 
 ## 配置文件与密码验证
 
@@ -214,6 +217,11 @@ L3 主后端按 [13](13-agent-backends.md) 运行时，会话视图显示来信�
 | `DELETE /api/node-invitations/{id}` | 撤销邀请 |
 | `PATCH /api/nodes/{id}`、`POST /api/nodes/{id}/revoke` | 修改名称、撤销节点。不向管理 Agent 开放 |
 | `GET /api/audit?before=N` | 管理员操作审计 |
+| `GET /api/push` | 推送是否可用及原因、VAPID 公钥与编号、事件清单、`detail` 设置 |
+| `GET /api/push/subscriptions`、`POST /api/push/subscriptions` | 已开启通知的设备列表、提交或更新本设备的订阅 |
+| `PATCH /api/push/subscriptions/{id}`、`DELETE /api/push/subscriptions/{id}` | 修改设备名和事件选择、移除设备 |
+| `POST /api/push/subscriptions/{id}/test` | 发送测试通知 |
+| `POST /api/push/presence` | 页面在前台时报告当前查看的实例 |
 
 接口不接受宿主路径、OCI 配置、runsc 参数或命令。`{file}` 只能取上表中的值，服务把它映射为工作区内的固定相对路径。
 
@@ -241,6 +249,8 @@ L3 主后端按 [13](13-agent-backends.md) 运行时，会话视图显示来信�
 | `admin_audit` | 时间、操作者（网页会话或管理实例）、来源地址、动作、目标实例、结果。不记录消息正文和文件内容。管理实例改写记忆前的旧内容另存，见 [17](17-main-agent.md) |
 | `operations` | 操作 ID、操作者、实例（新建实例在分配 ID 前为空）、类型、幂等键、请求摘要、阶段、结果、开始与结束时间。按操作者和幂等键去重，见 [17](17-main-agent.md) |
 | `backend_accounts` | 账号 ID、后端、名称、登录方式、引用的模型连接、最近状态、创建时间。不保存令牌 |
+| `push_subscriptions` | 订阅 ID、管理员账号、加密的端点与 `p256dh`、`auth`，端点主机名、VAPID 公钥编号、设备名、事件选择、创建时间、最近送达与失败及原因 |
+| `push_deliveries` | 事件、设备、去重键、合并数、状态、重试次数、下次尝试时间。送达或放弃 7 天后清理 |
 
 `console` 消息直接写入现有的 `events` 和出站队列。
 
@@ -258,6 +268,8 @@ L3 主后端按 [13](13-agent-backends.md) 运行时，会话视图显示来信�
 | 编辑器 | [CodeMirror 6](https://codemirror.net/)，Markdown 与 Bash 高亮 | 按需加载，比 Monaco 小得多，支持只读和差异合并 |
 | Markdown | markdown-it，关闭 HTML | 只用于来信和回复的对话视图 |
 | 实时通道 | 浏览器原生 `EventSource` | 单向推送足够，自带断线重连与 `Last-Event-ID` |
+| 安装与离线外壳 | Web 应用清单，手写 Service Worker，构建时写入资源清单 | 只缓存静态外壳，几十行代码足够，不引入 Workbox |
+| 推送 | 标准 Web Push（Push API、VAPID），服务端用已有的 ring 与 reqwest 实现 RFC 8291、8292 | 各主流浏览器通用，不依赖厂商 SDK，不新增加密依赖 |
 | 样式 | 自写 CSS 变量和少量组件，不引入组件库 | 页面数量少。避免组件库带来的体积和样式覆盖成本 |
 | 测试 | Vitest 做组件测试，Playwright 做端到端 | 端到端测试连同一个 Rust 服务和模拟模型 |
 
@@ -269,13 +281,13 @@ L3 主后端按 [13](13-agent-backends.md) 运行时，会话视图显示来信�
 
 仓库新增 `web/` 目录。`scripts/build-web.sh` 执行 `pnpm install --frozen-lockfile` 和 `pnpm build`，输出 `web/dist`。发布构建要求该目录存在。开发时 Vite 开发服务器把 `/api` 代理到本机的 `agent-os`。CI 在 [09](09-build-and-release.md) 的检查中加入前端类型检查、单元测试和构建。
 
-使用正式证书（`tls = "files"`）时响应带 `Strict-Transport-Security: max-age=31536000`。自签名证书不发送该头，以免更换证书后浏览器无法访问。页面的内容安全策略为 `default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'`，不使用内联脚本，不加载外部字体或 CDN 资源。
+使用正式证书（`tls = "files"`）时响应带 `Strict-Transport-Security: max-age=31536000`。自签名证书不发送该头，以免更换证书后浏览器无法访问。页面的内容安全策略为 `default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; worker-src 'self'; manifest-src 'self'; frame-ancestors 'none'`，不使用内联脚本，不加载外部字体或 CDN 资源。`/sw.js` 和 `/manifest.webmanifest` 带 `Cache-Control: no-cache`，图标与其他带哈希的资源一样长期缓存。
 
 ## 界面设计
 
 ### 布局
 
-桌面宽度下，左侧是固定宽度的实例侧栏，右侧是当前实例的工作区。顶部一条细栏显示服务名、服务状态和退出按钮。宽度小于 768 像素时，侧栏收进抽屉，从左上角按钮打开。
+桌面宽度下，左侧是固定宽度的实例侧栏，右侧是当前实例的工作区。顶部一条细栏显示服务名、服务状态和退出按钮。宽度小于 768 像素时，侧栏收进抽屉，从左上角按钮打开，其余页面的窄屏做法见[窄屏与触屏](#窄屏与触屏)。
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────┐
@@ -359,6 +371,10 @@ L3 主后端按 [13](13-agent-backends.md) 运行时，会话视图显示来信�
 
 页面居中一个卡片，包含服务名、用户名、密码和“登录”按钮。失败时在卡片内显示“用户名或密码错误”。限速期间按钮显示需要等待的秒数。未配置管理员时，卡片改为说明如何用 `agent-os admin hash-password` 生成哈希并写入配置文件。
 
+### 通知页
+
+顶栏菜单中的“通知”。上半部分是这台设备：是否支持、是否已安装、是否已开启，以及“安装”“开启通知”“发送测试通知”按钮或不能使用的原因。下半部分是所有已开启通知的设备列表和各自的事件选择，见[开启通知](#开启通知)。
+
 ### 视觉规范
 
 | 项目 | 约定 |
@@ -371,6 +387,165 @@ L3 主后端按 [13](13-agent-backends.md) 运行时，会话视图显示来信�
 | 无障碍 | 所有操作可用键盘完成，焦点可见，对比度满足 WCAG 2.1 AA，时间线新内容通过 `aria-live="polite"` 通知 |
 | 语言 | 首版界面为简体中文，所有文字集中在一个字符串表中，后续可加其他语言 |
 
+## 安装与推送通知
+
+管理页按渐进式网页应用（PWA）设计。电脑和手机用同一套页面和接口，可以装到桌面或主屏幕，以独立窗口打开。管理员在某台设备上开启通知后，即使页面关着，实例回复管理员、提问或出错时，这台设备也会收到一条系统通知。点开通知进入对应页面查看详情。
+
+### 前提：浏览器信任的 HTTPS
+
+Service Worker、安装和 Web Push 都只在安全上下文中可用。浏览器不信任证书时，Chrome 拒绝注册 Service Worker（报 “An SSL certificate error occurred when fetching the script”，见[这篇记录](https://deanhume.com/testing-service-workers-locally-with-self-signed-certificates/)），点过证书警告也一样。所以：
+
+| 访问方式 | 安装与通知 |
+| --- | --- |
+| `tls = "files"`，用正式证书和 `public_origin` 中的域名访问 | 可用 |
+| 反向代理终止 TLS，代理使用浏览器信任的证书 | 可用 |
+| 本机 `http://127.0.0.1:7700` 或 `http://localhost:7700` | 可用，回环地址属于安全上下文。只覆盖 Main 所在的这台电脑 |
+| `tls = "self-signed"`，在浏览器中点过证书警告 | 不可用。其余功能照常 |
+
+自签名证书每年更换，且需要在每台设备上手动信任，首版不把它作为推送的支持路径。页面检测到 `isSecureContext` 为假或 Service Worker 注册失败时，在通知页说明原因和上表的做法，不反复重试，不弹出权限请求。
+
+### Web 应用清单与图标
+
+- 服务在 `/manifest.webmanifest` 提供清单，类型为 `application/manifest+json`，`index.html` 用 `<link rel="manifest">` 引用。
+- 清单字段：`id` 和 `start_url` 为 `/`，`scope` 为 `/`，`name` 与 `short_name` 为 “Agent OS”，`display` 为 `standalone`，`lang` 为 `zh-CN`，背景色和主题色取浅色主题的值。`index.html` 另有两条按 `prefers-color-scheme` 区分的 `theme-color`。
+- 图标放在 `web/public/icons/`：192 与 512 像素的 PNG、一张 512 像素的 `maskable` PNG、180 像素的 `apple-touch-icon` 和一个 SVG 网站图标。图标由项目自行绘制，随构建产物嵌入二进制。
+- 这些字段满足 Chrome 的[安装条件](https://web.dev/articles/install-criteria)（HTTPS、名称、192 与 512 像素图标、`start_url`、`display`），也满足 iOS 把主屏图标作为[独立网页应用](https://webkit.org/blog/13878/web-push-for-web-apps-on-ios-and-ipados/)打开的条件（`display` 为 `standalone`）。
+
+各平台的安装方式：
+
+| 平台 | 方式 |
+| --- | --- |
+| Windows、macOS、Linux 上的 Chrome 和 Edge | 地址栏的安装按钮或菜单“安装 Agent OS”。页面捕获 `beforeinstallprompt`，在通知页显示“安装到这台电脑” |
+| Android 上的 Chrome | 浏览器自带的安装提示，或通知页的“安装到主屏幕” |
+| iPhone 和 iPad 上的 Safari | 没有安装事件。通知页按设备显示“分享 → 添加到主屏幕”的说明 |
+| macOS 上的 Safari | “文件 → 添加到程序坞”。不安装也能接收通知 |
+| Firefox | 按浏览器自身支持情况。不安装也能在浏览器中接收通知 |
+
+iOS 主屏应用与 Safari 不共享 Cookie 和存储（WebKit 称这是[有意的设计](https://bugs.webkit.org/show_bug.cgi?id=181849)），装到主屏后要在里面重新登录一次。登录页的输入框带 `autocomplete="username"` 和 `autocomplete="current-password"`，便于密码管理器填写。
+
+### Service Worker
+
+- 脚本为同源的 `/sw.js`，作用域 `/`。响应带 `Cache-Control: no-cache`，内容里写入本次构建的 ID 和静态资源清单。手写，不引入 Workbox。
+- **只缓存应用外壳**。安装时缓存 `index.html`、清单、图标和本次构建 `assets/` 下的全部文件。带内容哈希的资源按缓存优先返回。页面导航先走网络，网络失败时返回缓存的 `index.html`，页面据此显示“连不上 Main”和重试按钮。
+- **不碰数据**。`/api/` 下的请求、会话 SSE、[21](21-gpt-live.md) 的通话 WebSocket 和 [19](19-node-connection.md) 的 `/node/` 路径都不经过 Service Worker 处理，直接走网络。接口数据不写入 Cache Storage 或 IndexedDB。退出登录后设备上只剩静态代码。
+- **更新**。浏览器在导航时检查 `/sw.js`，页面重新可见时也调用一次 `registration.update()`。新版本装好后等待，不立即接管。页面顶部显示“管理页已更新，刷新后使用新版本”，管理员点击后才切换并刷新，避免丢掉记忆编辑器里未保存的修改。旧版本缓存在新版本接管后删除。
+- **内容安全策略**。Service Worker 和清单都是同源文件。策略中显式加入 `worker-src 'self'` 和 `manifest-src 'self'`，见上文。
+
+### 窄屏与触屏
+
+现有页面在 768 像素以下只把侧栏收进抽屉。首版补齐以下几处，最窄支持 360 像素宽。
+
+| 位置 | 窄屏做法 |
+| --- | --- |
+| 视口 | `viewport` 增加 `viewport-fit=cover` 和 `interactive-widget=resizes-content`。独立窗口中顶栏和输入框按 `env(safe-area-inset-*)` 留出刘海与底部手势区。iOS 不支持后者，用 `visualViewport` 让输入框保持在软键盘之上 |
+| 顶栏 | “呼叫总管”、主题切换和退出收进一个菜单 |
+| 实例标签页 | 会话、概览、作业、记忆、设置排成可横向滑动的一行 |
+| 会话 | 气泡最宽占 85%。代码块和终端视图横向滚动，不撑宽页面。保留“发送”按钮，回车换行 |
+| 表格 | 节点、账号、审计、已归档、配置修订、记忆旧版本等表格改为每行一张卡片，按“列名：值”排列 |
+| 作业 | 输出抽屉改为全屏面板，带返回按钮 |
+| 记忆 | 文件列表和编辑器分两屏，选中文件后进入编辑器，左上角返回。冲突对比改为“磁盘上的内容”和“我的修改”两个可切换的标签 |
+| 对话框 | 全屏显示，仍把焦点限制在对话框内 |
+| 表单 | 单列，提示词编辑器占满宽度 |
+| 悬停信息 | 侧栏 `▲` 的错误原因不只靠悬停显示，点按实例后在概览中可见 |
+| 触控目标 | 按钮和可点击行不小于 44×44 CSS 像素 |
+
+电脑上的布局不变。安装后以独立窗口打开，内容与浏览器标签页相同。
+
+### 开启通知
+
+通知按设备开启。顶栏菜单进入“通知”页：
+
+1. 页面显示这台设备是否支持、是否已安装、是否已开启，以及上文“前提”中的原因。iPhone 和 iPad 未从主屏打开时，只显示“先添加到主屏幕，再从主屏图标打开”。
+2. 管理员点击“在这台设备上开启通知”。页面在这次点击的处理函数里调用 `Notification.requestPermission()` 和 `pushManager.subscribe()`，不在页面加载时自动请求。Apple 和 [MDN](https://developer.mozilla.org/docs/Web/API/PushManager/subscribe) 都要求由用户手势触发。
+3. 订阅参数为 `userVisibleOnly: true` 和服务给出的 VAPID 公钥。Chrome 和 Edge 只接受 `userVisibleOnly: true`，Safari 不允许收到推送后不显示通知，否则收回权限，见 Apple 的[网页推送说明](https://developer.apple.com/documentation/usernotifications/sending-web-push-notifications-in-web-apps-and-browsers)。
+4. 页面把订阅的端点、`p256dh`、`auth` 和设备名（按浏览器与系统自动生成，可修改）提交给服务，并选择这台设备接收哪些事件，默认全选下表中默认开启的项。
+5. 页面提供“发送测试通知”。
+
+同一页列出所有已开启通知的设备：设备名、开启时间、最近一次送达和最近一次失败的原因。可以改名、改事件选择、发送测试通知和移除。
+
+### 推送哪些事件
+
+只推送需要管理员知道或处理的事，不推送过程。
+
+| 事件 | 来源 | 默认 |
+| --- | --- | --- |
+| 实例回复了管理员 | 路由到 `console` 的 `reply` 送达，包括 L3 的自动回复和[总管](17-main-agent.md)的回复 | 开 |
+| 实例向管理员提问 | 路由到 `console` 的 `ask` | 开，紧急 |
+| 实例的进度 | 路由到 `console` 的 `progress` | 关 |
+| 通话结束后才到的回复 | [21](21-gpt-live.md) 中回复本通话来信、但通话已挂断的出站消息 | 开 |
+| 实例需要处理 | 实例进入 `paused` 或 `error`，包括反复故障后停止自动恢复，即 [17](17-main-agent.md) 中会唤醒管理实例的那类事件。进入一次推送一次，离开后再进入才再推 | 开，紧急 |
+| 实例间往来被暂停 | [17](17-main-agent.md) 的每小时上限触发暂停 | 开 |
+| Codex 账号需要重新登录 | [13](13-agent-backends.md) 的账号退出、过期或进程异常，关联会话变为 `blocked` | 开，紧急 |
+| 节点离线 | [18](18-execution-nodes.md) 的心跳超时。恢复在线不推送 | 开 |
+| 有待领取的节点邀请 | 管理 Agent 执行 `agent admin node invite`，见 [19](19-node-connection.md) | 开 |
+| 消息入口断开 | [22](22-im-entry.md) 的某个入口凭据错误或连续 5 分钟连不上平台 | 开 |
+
+- 管理员在网页上自己发起的操作不推送。路由到即时消息会话、其他实例的回复不推送。
+- **与 22 的关系**。即时消息入口的来信和回复都在聊天软件里，平台自己会提醒，Web Push 不再重复。绑定到管理实例的私聊也一样：总管回复的是那条私聊，不是 `console`，不会两头都响。22 不向聊天软件发送系统告警，实例出错等事件只走 Web Push。
+- **正在看就不推**。页面在前台、获得焦点并停在某个实例时，每 30 秒向服务报告一次当前实例。45 秒内有报告时，该实例的事件不推送到任何设备。节点、账号和入口这类全局事件照常推送。
+
+### 通知内容
+
+推送内容按 [RFC 8291](https://www.rfc-editor.org/rfc/rfc8291) 加密，推送服务读不到。但通知会显示在锁屏上，所以只放最少的信息：
+
+```json
+{"v": 1, "kind": "ask", "instance_id": "inst-q7m2k9x4tz3a",
+ "instance_name": "日报", "at": "2026-12-20T09:12:03Z", "count": 1, "attention": 2}
+```
+
+- Service Worker 按 `kind` 从本地文字表生成标题和正文，例如“日报 向你提问”“抓取 已暂停，需要处理”。`count` 大于 1 时写“日报 有 3 条新回复”。
+- 不含消息正文、提问内容、错误详情、文件名、节点地址或任何密钥。看详情要点开通知、登录后在页面里看。
+- `[admin.push]` 的 `detail = "none"` 时连实例名也不带，标题统一为“Agent OS 有新通知”。
+- 通知的 `tag` 为“实例 + 事件类型”，同一实例的同类通知在设备上替换旧的。
+- 点开通知时，Service Worker 只按 `kind` 和 `instance_id` 拼出站内路径，如 `/i/<实例 ID>`、`/nodes`、`/accounts`、`/notifications`，校验实例 ID 的格式，不使用推送内容里的任何网址。已有打开的窗口时聚焦并跳转，没有时新开一个。登录已过期时先到登录页，登录后回到该路径。
+- `attention` 是处于 `paused` 或 `error` 的实例数，与侧栏的 `▲` 一致。支持 [Badging API](https://developer.apple.com/documentation/usernotifications/sending-web-push-notifications-in-web-apps-and-browsers) 的平台用 `navigator.setAppBadge()` 把它显示在应用图标上，为 0 时清除。页面打开时按实例列表刷新同一个数字。
+
+### 服务端：订阅、密钥与发送
+
+**配置**。
+
+```toml
+[admin.push]
+# 设为 false 时不提供推送，页面说明原因
+enabled = true
+# VAPID 的联系方式，必须是 https: 或 mailto: 网址。留空时取 public_origin 的第一项
+# subject = "mailto:ops@example.test"
+# name：通知带实例名（默认）。none：不带
+detail = "name"
+# 允许的推送服务端点主机后缀，默认值见下文
+# allow_endpoint_hosts = []
+```
+
+**VAPID 密钥**。首次启用时生成 P-256 密钥对，私钥存于 `/var/lib/agent-os/admin-push/vapid.key`（`0600`），随 [备份](../implementation/backup.md) 一起保存。`agent-os admin push rotate-keys` 生成新密钥。公钥变化后旧订阅全部失效，页面下次打开时发现公钥不同，重新订阅并提交。订阅时浏览器已授权的，不必再次点击；浏览器要求重新授权时显示按钮。`subject` 和 `public_origin` 都为空时，用该订阅提交时页面的来源作为 `sub`。
+
+**订阅记录**。按管理员账号和设备保存。首版只有一个管理员账号，记录仍写入账号名，便于以后支持多用户。
+
+- 提交时校验：端点必须是 `https`，主机属于允许列表，解析结果不能是回环、私有或链路本地地址；`p256dh` 是 65 字节的未压缩 P-256 公钥，`auth` 是 16 字节。同一端点重复提交时更新原记录。
+- 端点和 `auth` 能直接向设备发通知，按敏感数据处理：与 [22](22-im-entry.md) 的入口凭据一样，用 Main 本机的密钥文件加密后写入数据库。接口和日志只显示端点的主机名和设备名。
+- 登录会话过期不影响订阅，否则手机每周都会断一次通知。在某台设备上“退出登录”时，同时移除这台设备的订阅。修改密码哈希使所有会话失效时，也删除全部订阅，各设备登录后需重新开启。
+- 浏览器触发 `pushsubscriptionchange` 时，Service Worker 带 Cookie 提交新订阅。登录已过期而提交失败时，页面下次登录后按当前订阅重新同步。
+
+**默认允许的端点**：`*.googleapis.com`（Chrome 和 Android 使用的 FCM）、`*.push.services.mozilla.com`（Firefox）、`*.notify.windows.com`（Windows 上的 Edge）、`*.push.apple.com`（Safari，Apple 要求放行这个范围）。除 Apple 外，其余主机按各浏览器当前的端点整理，需要逐个实测（A107）。管理员可以改这个列表。
+
+**发送**。按 [RFC 8030](https://www.rfc-editor.org/rfc/rfc8030)、[RFC 8291](https://www.rfc-editor.org/rfc/rfc8291) 和 [RFC 8292](https://www.rfc-editor.org/rfc/rfc8292)：
+
+1. 事件提交时，在同一事务中为每台选择了该事件的设备写一条待发记录，去重键为“事件 + 设备”。Main 重启后继续发送未完成的记录，已送达的不重发。
+2. 同一实例的同类事件 60 秒内合并为一条，`count` 记合并数。每台设备每小时最多 30 条，超出后改为一条“还有 N 条通知，打开查看”。
+3. 请求头：`Content-Encoding: aes128gcm`；`TTL` 默认 86400 秒，测试通知 60 秒；`Urgency` 为表中“紧急”的事件取 `high`，其余 `normal`；`Topic` 取“实例 + 事件类型”的哈希，32 个 Base64url 字符，推送服务据此替换尚未送达的旧通知。
+4. VAPID JWT 的 `aud` 为端点的来源，`exp` 不超过 12 小时，同一 `aud` 的令牌复用到过期前 1 小时。Apple 要求 `exp` 不超过一天、不要每小时刷新多于一次，`sub` 必须是网址或 `mailto:`。
+5. 加密和签名用已有的 ring（P-256 ECDH、HKDF、AES-128-GCM、ECDSA），发送用已有的 reqwest 和 rustls，不新增加密依赖。推送内容不超过 4 KB。
+6. 处理结果：`201` 记为送达；`404`、`410` 删除该订阅；`403` 且原因为公钥不匹配时删除订阅，其他 `400`、`403`、`413` 记录原因不重试；`429` 按 `Retry-After` 重试；`5xx` 和网络错误指数退避，超过 TTL 后放弃。失败原因显示在通知页的设备列表中。
+
+推送由 Main 进程发出，经宿主网络访问推送服务，与实例网络无关。Main 连不上推送服务（比如离线部署，或所在网络访问不了 FCM）时，只影响通知，实例和页面照常工作，设备列表显示最近的失败原因。审计记录开启、移除通知和密钥更换，不记录端点和推送内容。
+
+### 已知限制
+
+- iPhone 和 iPad 需要 iOS / iPadOS 16.4 及以上，并且从主屏图标打开后才能开启通知。
+- Chrome 和 Android 的推送经 Google 的 FCM 送达，设备和 Main 都要能访问 Google 的服务。在访问不了的网络里，这部分通知收不到，Safari 走 Apple 的推送服务不受影响。这一点需要按实际网络验证。
+- 通知的显示和送达时机由浏览器和系统决定，省电模式、勿扰模式和系统通知设置都可能让通知延迟或不显示。
+- Safari 18.4 起的声明式推送（Declarative Web Push）可以不经 Service Worker 显示通知。首版统一用 Service Worker 处理，不用这一格式。
+- 未在真实设备上验证。以上浏览器行为来自官方文档和公开记录，以 A107 的实测为准。
+
 ## 待确认
 
 以下做法已按默认写入本篇，需要维护者确认。管理端默认远程可访问已于 2026-12-15 确认，前端技术选型已于 2026-12-17 确认，均写入上文。
@@ -379,9 +554,24 @@ L3 主后端按 [13](13-agent-backends.md) 运行时，会话视图显示来信�
 2. 首版只有一个管理员账号，不分角色。
 3. 管理页作为每个实例固定的 `console` 消息入口，不占用可配置的消息路由。
 
+以下是 PWA 与推送一节的默认做法（2026-12-20 加入）：
+
+4. 安装与通知只支持浏览器信任的 HTTPS 和本机回环地址。自签名证书下不提供，页面说明原因。
+5. Service Worker 只缓存静态外壳，接口数据不缓存。离线只显示“连不上 Main”。
+6. 新版本不自动刷新，由管理员点击横幅后切换。
+7. 推送的事件和默认开关按“推送哪些事件”一表。进度默认关，节点恢复在线不推送。
+8. 通知只带实例名和事件类型，不带正文。`detail = "none"` 时连实例名也不带。
+9. 页面在前台并停在某实例时，该实例的事件不推送到任何设备。
+10. 同一实例的同类事件 60 秒内合并，每台设备每小时最多 30 条。
+11. 登录过期不删除订阅；在设备上退出登录时移除该设备的订阅；修改密码时删除全部订阅。
+12. 订阅的端点和密钥用本机密钥文件加密后入库，与 22 的入口凭据相同。
+13. 推送端点只允许四家浏览器推送服务的主机，管理员可改。
+14. 应用图标显示需要处理的实例数（`paused` 与 `error`）。
+15. 即时消息入口的来信和回复不发 Web Push，系统告警也不发到聊天软件。
+
 ## 验收
 
-见 [12](12-implementation-plan.md) 的 A38–A43、A69–A80 及 [20](20-instance-network.md) 的 A81–A85。
+见 [12](12-implementation-plan.md) 的 A38–A43、A69–A80、A101–A107 及 [20](20-instance-network.md) 的 A81–A85。
 
 ---
 
