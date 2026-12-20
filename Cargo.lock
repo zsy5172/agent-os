@@ -33,6 +33,8 @@ dependencies = [
  "futures",
  "hex",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "if-addrs",
  "ipnet",
  "mime_guess",

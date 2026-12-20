@@ -52,6 +52,8 @@ yamux = "0.13.10"
 tokio-util = { version = "0.7.20", features = ["compat"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
 rustls-webpki = { version = "0.103.17", default-features = false, features = ["std", "ring"] }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake", "connect", "rustls-tls-webpki-roots"] }
 aes = "0.9.4"
 cbc = "0.2.1"

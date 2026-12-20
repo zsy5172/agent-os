@@ -154,7 +154,7 @@ include_local = false
 1. 在 `127.0.0.1:0` 监听，生成 32 字节随机令牌（十六进制）。
 2. `environment/add {environmentId, execServerUrl: "ws://127.0.0.1:<端口>/", authBearerToken}`，随后 `environment/info` 检查可达。
 3. 中继只接受回环来源。握手时用常数时间比较 `Authorization: Bearer <令牌>`，再核对实例仍在该代次运行。不符返回 401 或 410。
-4. 每条接受的连接经 `Supervisor::exec` 在实例内启动一个 `env AGENT_OS_RELAY=<连接标记> <exec_server> exec-server --listen stdio`（连接标记是每条连接新生成的随机串，用来在实例内找到这个进程，自定）。WebSocket 的一条文本或二进制消息写为一行，消息内含换行时断开连接（一行 JSON-RPC 不能含换行），实例输出的一行发为一条文本消息。单条消息上限 16 MiB，每个方向最多缓冲 64 条，写入等待 30 秒（自定），超出即断开。stderr 逐行记调试日志，每条连接最多 64 KiB。连接断开时结束该进程，残帧丢弃。
+4. 每条接受的连接经 `Supervisor::exec` 在实例内启动一个 `env AGENT_OS_RELAY=<连接标记> <exec_server> exec-server --listen stdio`（连接标记是每条连接新生成的随机串，用来在实例内找到这个进程，自定）。WebSocket 的一条文本或二进制消息写为一行，消息内含换行时断开连接（一行 JSON-RPC 不能含换行），实例输出的一行发为一条文本消息。入站单条消息上限 16 MiB，出站逻辑上限 64 MiB，出站较大消息使用最多 1 MiB 的 WebSocket 连续帧。每方向最多组装或写入一条消息，无多消息队列。Main 共享 16 条连接槽；单条出站超过 256 KiB 时，先占用最多两个共享响应槽之一（两条合计最多 128 MiB），满额停读 stdout。等待共享槽、组装长行和发送长行合计限时 30 秒，短消息写入也限时 30 秒。stderr 分块记调试日志，每条连接最多 64 KiB。连接断开时结束该进程，残帧丢弃。
 5. 停止、重建、归档或换代时撤销绑定：关闭监听，断开已有连接并结束进程。旧端口和令牌从此无效。
 
 结束执行服务时先关闭它的 stdin（stdio 服务读到 EOF 就退出），5 秒后仍未退出再结束宿主上的 `runsc exec` 进程（自定）。结束宿主上的 `runsc exec` 不一定结束实例内的进程：标准流由沙箱直接持有（见[真实 Codex 验证记录](#真实-codex-验证记录)）。所以每条连接结束后，不论 `runsc exec` 是否已退出，再经 `Supervisor::exec` 在实例内运行一段 `sh` 脚本：找出环境变量带本连接标记、而父进程不带的进程（即执行服务本身，不含它启动的命令），发 `SIGKILL`。执行服务已经退出时脚本什么也不做。脚本最多等 10 秒，失败只记日志（自定）。停机时的关机流程和沙箱删除会结束剩余进程。
@@ -164,6 +164,10 @@ include_local = false
 ### 版本核对
 
 注册环境前用 `Supervisor::exec` 在实例内运行 `<exec_server> --version`，输出中的版本必须等于 `[codex] version`。不符或无法运行时，该实例的会话为 `blocked`，诊断写进会话记录，不注册环境。
+
+中继不改变固定 Codex 的 WebSocket 逻辑上限，原文件边界低于 48 MiB（Base64 和 JSON 后的上限才是 64 MiB）。较大响应不会阻塞另一连接的短响应；同一逻辑消息不能被其他消息插队。额度覆盖进程内中继载荷，不等于 RSS 上限；WebSocket 和内核缓冲仍产生额外固定／有界开销。
+
+回环模拟测试用 stock tungstenite 接收超过 16 MiB 的 JSON 响应，并同时保持另一连接的短命令响应；同连接的后一条响应保持顺序。未验证真实 Codex、节点网络或大文件 API。
 
 ## 线程绑定
 
@@ -329,7 +333,7 @@ Runtime 每次读状态时检查这个路径是不是可执行的普通文件（
 | 进程重启退避 | 1、2、4 … 60 秒 |
 | 设备码验证地址 | 只接受 `https://auth.openai.com/`、`https://chatgpt.com/` |
 | 官方 API 地址 | `https://api.openai.com/v1`，或连接未设置 `base_url` |
-| 中继限额 | 单条 16 MiB，每方向 64 条，写入等待 30 秒，stderr 每连接 64 KiB |
+| 中继限额 | 入站 16 MiB，出站逻辑 64 MiB、物理片段 1 MiB，宿主共享 16 条连接及 2 个大出站槽，超限等待 30 秒，stderr 每连接 64 KiB |
 | 执行服务的结束 | 先关 stdin，5 秒后结束 `runsc exec` 进程；再在实例内按连接标记结束执行服务 |
 | 执行服务的工作目录 | `/workspace` |
 | 输入信头 | `自动回复目标：mN` 或 `自动回复目标：none` |
