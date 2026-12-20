@@ -13,6 +13,25 @@ use crate::store::{
 };
 use crate::util::now;
 
+/// 只在实际进入 blocked 时排队通知；会话恢复后再次阻塞是新事件。
+fn mark_backend_session_blocked(tx: &Conn, id: i64) -> Result<bool> {
+    let backend: Option<String> = tx
+        .query_row(
+            "UPDATE backend_sessions SET status='blocked', updated_at=?2
+         WHERE id=?1 AND status NOT IN ('blocked','closed','handed_off')
+         RETURNING backend",
+            params![id, now()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if backend.as_deref() == Some("codex") {
+        let event_key = format!("codex-block:{id}:{}", crate::util::random_token(12));
+        // 账号状态是全局通知，不受某个实例页前台停留影响。
+        crate::admin::push::queue_event(tx, &event_key, None, "codex_blocked")?;
+    }
+    Ok(backend.is_some())
+}
+
 /// 每个会话保留的事件条数（自定）。
 pub const EVENT_KEEP: i64 = 2000;
 /// 请求的终态。
@@ -672,6 +691,13 @@ impl Store {
 
     /// 修改会话状态。已 `closed` 或 `handed_off` 的会话不再改变，返回是否修改。
     pub fn set_backend_session_status(&self, id: i64, status: &str) -> Result<bool> {
+        if status == "blocked" {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            let changed = mark_backend_session_blocked(&tx, id)?;
+            tx.commit()?;
+            return Ok(changed);
+        }
         Ok(self.conn().execute(
             "UPDATE backend_sessions SET status=?2, updated_at=?3
              WHERE id=?1 AND status NOT IN ('closed','handed_off')",
@@ -712,10 +738,7 @@ impl Store {
             .query_map([account], |r| r.get(0))?
             .collect::<db::Result<_>>()?;
         for id in &ids {
-            tx.execute(
-                "UPDATE backend_sessions SET status='blocked', updated_at=?2 WHERE id=?1",
-                params![id, now()],
-            )?;
+            mark_backend_session_blocked(&tx, *id)?;
         }
         tx.commit()?;
         Ok(ids)

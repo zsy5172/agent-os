@@ -134,12 +134,23 @@ impl Control {
                     let id = random_id("inv-");
                     let t = now();
                     let deadline = fmt_time(chrono::Utc::now() + CLAIM_TTL);
-                    self.store.conn().execute(
-                        "INSERT INTO node_invites (id, status, created_by, claim_deadline,
-                           created_at, updated_at)
-                         VALUES (?1, 'pending_claim', ?2, ?3, ?4, ?4)",
-                        params![id, actor.label(), deadline, t],
-                    )?;
+                    {
+                        let mut conn = self.store.conn();
+                        let tx = conn.transaction()?;
+                        tx.execute(
+                            "INSERT INTO node_invites (id, status, created_by, claim_deadline,
+                               created_at, updated_at)
+                             VALUES (?1, 'pending_claim', ?2, ?3, ?4, ?4)",
+                            params![id, actor.label(), deadline, t],
+                        )?;
+                        crate::admin::push::queue_event(
+                            &tx,
+                            &format!("node-invite:{id}"),
+                            None,
+                            "node_invite",
+                        )?;
+                        tx.commit()?;
+                    }
                     self.audit(
                         actor,
                         "node_invite_create",

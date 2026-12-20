@@ -1,0 +1,168 @@
+//! A105: side effects queue opaque notifications only at the owning state transition.
+//! A synthetic stored device avoids contacting any push service.
+mod common;
+
+use agent_os::runtime::store_backend::NewSession;
+use common::*;
+use reqwest::{Method, StatusCode};
+use serde_json::{Value, json};
+
+fn subscribe(h: &Harness) {
+    h.state.store.conn().execute(
+        "INSERT INTO admin_push_devices
+         (id, username, password_fp, device_name, endpoint_host, secret, subject, created_at, events)
+         VALUES ('synthetic', 'test', 'test', 'test', 'push.invalid', 'unused', 'mailto:test@example.invalid',
+                 '', 'peer_paused,codex_blocked,node_invite,node_offline,attention')",
+        (),
+    ).unwrap();
+}
+
+fn queued(h: &Harness, kind: &str) -> Vec<(String, Option<String>)> {
+    h.state
+        .store
+        .conn()
+        .prepare(
+            "SELECT event_key, instance_id FROM admin_push_queue
+         WHERE device_id='synthetic' AND kind=?1 ORDER BY event_key",
+        )
+        .unwrap()
+        .query_map([kind], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn peer_pause_transition_and_pending_agent_invite_queue_once() {
+    let h = Harness::with(Opts {
+        extra: "[messages]\npeer_per_hour = 1\n".into(),
+        ..Default::default()
+    })
+    .await;
+    subscribe(&h);
+    let c = h.admin().await;
+    let a = c.running("甲").await;
+    let b = c.running("乙").await;
+    for (key, status) in [
+        ("one", "delivered"),
+        ("two", "held"),
+        ("three", "held"),
+        ("two", "held"),
+    ] {
+        let r = h
+            .cli(&a, &["send", &b, "--key", key], "不可进入通知正文")
+            .await;
+        assert_eq!(r.code, 0, "{r:?}");
+        assert!(r.out.starts_with(status), "{r:?}");
+    }
+    let pause = queued(&h, "peer_paused");
+    assert_eq!(pause.len(), 1);
+    assert!(pause[0].0.starts_with("peer-pause:"));
+    assert_eq!(pause[0].1.as_deref(), Some(a.as_str()));
+
+    let r = c
+        .send(
+            c.req(Method::PUT, "/api/node-endpoints")
+                .json(&json!({"endpoints": ["192.0.2.1:7700"]})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = c.post("/api/node-invites", json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["status"], "ready");
+    assert!(queued(&h, "node_invite").is_empty());
+
+    assert_eq!(c.set_manager(&a, true).await.status, StatusCode::OK);
+    let mut expected = None;
+    for _ in 0..2 {
+        let r = h
+            .cli(
+                &a,
+                &["admin", "node", "invite", "--key", "same", "--json"],
+                "",
+            )
+            .await;
+        assert_eq!(r.code, 0, "{r:?}");
+        let pending: Value = serde_json::from_str(&r.out).unwrap();
+        assert_eq!(pending["status"], "pending_claim");
+        assert!(pending.get("invite").is_none());
+        let id = pending["id"].as_str().unwrap();
+        let key = format!("node-invite:{id}");
+        assert_eq!(expected.get_or_insert(key.clone()), &key);
+    }
+    assert_eq!(queued(&h, "node_invite"), vec![(expected.unwrap(), None)]);
+    assert!(queued(&h, "node_offline").is_empty());
+}
+
+#[tokio::test]
+async fn codex_push_observes_transitions_without_instance_suppression() {
+    let h = Harness::start().await;
+    subscribe(&h);
+    let c = h.admin().await;
+    let id = c.running("本地实例").await;
+    let store = &h.state.store;
+    let epoch = store.get_instance(&id).unwrap().epoch;
+    let s = store
+        .create_backend_session(&NewSession {
+            instance: &id,
+            role: "sub",
+            parent: None,
+            backend: "codex",
+            version: "synthetic",
+            account: None,
+            identity: None,
+            cwd: "/workspace",
+            epoch,
+            instructions_sha: None,
+            handoff_summary: None,
+        })
+        .unwrap();
+    for (status, changed, count) in [
+        ("running", true, 0),
+        ("blocked", true, 1),
+        ("blocked", false, 1),
+        ("idle", true, 1),
+        ("blocked", true, 2),
+        ("closed", true, 2),
+        ("blocked", false, 2),
+    ] {
+        assert_eq!(
+            store.set_backend_session_status(s.id, status).unwrap(),
+            changed
+        );
+        let entries = queued(&h, "codex_blocked");
+        assert_eq!(entries.len(), count);
+        assert!(
+            entries
+                .iter()
+                .all(|(key, instance)| key.starts_with("codex-block:") && instance.is_none())
+        );
+    }
+}
+
+#[tokio::test]
+async fn automatic_pause_queues_once_per_real_transition() {
+    let h = Harness::start().await;
+    subscribe(&h);
+    let c = h.admin().await;
+    let id = c.running("本地实例").await;
+    let store = &h.state.store;
+    let epoch = store.get_instance(&id).unwrap().epoch;
+    assert!(
+        store
+            .pause_loop(&id, epoch, "不应出现在推送中的错误详情")
+            .unwrap()
+    );
+    assert!(!store.pause_loop(&id, epoch, "没有状态变化").unwrap());
+    assert_eq!(queued(&h, "attention").len(), 1);
+    assert!(store.resume_paused(&id, Some(epoch)).unwrap());
+    assert!(store.pause_loop(&id, epoch, "二次进入暂停").unwrap());
+    let events = queued(&h, "attention");
+    assert_eq!(events.len(), 2);
+    assert!(
+        events
+            .iter()
+            .all(|(key, instance)| key.starts_with("attention:")
+                && instance.as_deref() == Some(id.as_str()))
+    );
+}

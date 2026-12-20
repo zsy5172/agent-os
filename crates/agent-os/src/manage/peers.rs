@@ -276,10 +276,17 @@ pub(crate) fn deliver_tx(
         let n = recent_count(tx, m.from, m.target)?;
         if n >= limit {
             let (a, b) = pair(m.from, m.target);
-            tx.execute(
+            let pause_id: i64 = tx.query_row(
                 "INSERT INTO peer_pauses (instance_a, instance_b, paused_at)
-                 VALUES (?1, ?2, ?3)",
+                 VALUES (?1, ?2, ?3) RETURNING id",
                 params![a, b, now()],
+                |r| r.get(0),
+            )?;
+            crate::admin::push::queue_event(
+                tx,
+                &format!("peer-pause:{pause_id}"),
+                Some(m.from),
+                "peer_paused",
             )?;
             held = true;
             paused = Some(n);

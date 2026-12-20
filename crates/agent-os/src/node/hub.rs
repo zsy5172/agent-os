@@ -684,13 +684,13 @@ impl NodeHub {
                     }
                 }
                 _ = beat.tick() => {
+                    if last.elapsed() >= DEAD_AFTER {
+                        tracing::warn!("节点 {node} {} 秒没有消息，关闭会话", DEAD_AFTER.as_secs());
+                        break Some("heartbeat_timeout");
+                    }
                     if let Some(m) = self.table_msg(&mut sent_rev)
                         && wire::write(&mut wr, &m).await.is_err()
                     {
-                        break None;
-                    }
-                    if last.elapsed() >= DEAD_AFTER {
-                        tracing::warn!("节点 {node} {} 秒没有消息，关闭会话", DEAD_AFTER.as_secs());
                         break None;
                     }
                     if tokio::time::timeout(
@@ -714,6 +714,9 @@ impl NodeHub {
                 false
             }
         };
+        if ended && end_code == Some("heartbeat_timeout") {
+            self.queue_heartbeat_timeout(&node, &session);
+        }
         if ended && let Some(e) = self.events.get() {
             e.disconnected(&node);
         }
@@ -724,6 +727,30 @@ impl NodeHub {
             "节点 {node} 的会话 {session} 已结束{}",
             end_code.map(|c| format!("（{c}）")).unwrap_or_default()
         );
+    }
+
+    fn queue_heartbeat_timeout(&self, node: &str, session: &str) {
+        fn queue(store: &crate::store::Store, node: &str, session: &str) -> crate::db::Result<()> {
+            let mut conn = store.conn();
+            let tx = conn.transaction()?;
+            let active: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM nodes WHERE id=?1 AND status='active'",
+                [node],
+                |r| r.get(0),
+            )?;
+            if active != 0 {
+                crate::admin::push::queue_event(
+                    &tx,
+                    &format!("node-heartbeat:{session}"),
+                    None,
+                    "node_offline",
+                )?;
+            }
+            tx.commit()
+        }
+        if let Err(e) = queue(&self.store, node, session) {
+            tracing::warn!("无法记录节点心跳超时通知：{e}");
+        }
     }
 
     /// 表的修订号与上次发给这个会话的不同时，给出 `subnets`。

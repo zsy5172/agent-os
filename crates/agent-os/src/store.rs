@@ -599,8 +599,9 @@ impl Store {
     /// 进入，不覆盖握手暂停等其他原因。返回是否改变了状态。
     pub fn pause_loop(&self, id: &str, epoch: i64, why: &str) -> Result<bool> {
         let name: Option<String> = {
-            let conn = self.conn();
-            let n = conn.execute(
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            let n = tx.execute(
                 "UPDATE instances SET state='paused', last_error=?3, updated_at=?4
                  WHERE id=?1 AND epoch=?2 AND enabled=1 AND state IN ('waiting','thinking','executing')",
                 params![id, epoch, why, now()],
@@ -608,8 +609,13 @@ impl Store {
             if n == 0 {
                 return Ok(false);
             }
-            conn.query_row("SELECT name FROM instances WHERE id=?1", [id], |r| r.get(0))
-                .optional()?
+            let name = tx
+                .query_row("SELECT name FROM instances WHERE id=?1", [id], |r| r.get(0))
+                .optional()?;
+            let key = format!("attention:{id}:{}", crate::util::random_token(12));
+            crate::admin::push::queue_event(&tx, &key, Some(id), "attention")?;
+            tx.commit()?;
+            name
         };
         self.notify(Notice::State {
             instance: id.into(),
