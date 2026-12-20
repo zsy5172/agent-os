@@ -56,7 +56,8 @@ pub async fn guard(State(state): State<Arc<AppState>>, mut req: Request, next: N
         Err(e) => e.into_response(),
     };
     let h = resp.headers_mut();
-    h.insert(
+    // Send both the common policy and any stricter route policy (e.g. media sandbox).
+    h.append(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(CSP),
     );
