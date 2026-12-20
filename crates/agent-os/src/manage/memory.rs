@@ -594,10 +594,37 @@ impl Control {
         client_id: &str,
         body: &str,
     ) -> ApiResult<Value> {
+        self.post_console_inner(id, sender, client_id, body, None)
+    }
+
+    pub(crate) fn post_live_console(
+        &self,
+        id: &str,
+        sender: &str,
+        internal_id: &str,
+        body: &str,
+        call_id: &str,
+    ) -> ApiResult<Value> {
+        self.post_console_inner(id, sender, internal_id, body, Some(call_id))
+    }
+
+    fn post_console_inner(
+        &self,
+        id: &str,
+        sender: &str,
+        client_id: &str,
+        body: &str,
+        live_call_id: Option<&str>,
+    ) -> ApiResult<Value> {
         let inst = self.live_instance(id)?;
-        let inbound = self
-            .store
-            .insert_inbound(id, store::CONSOLE, sender, client_id, body)?;
+        let inbound = match live_call_id {
+            Some(call_id) => self
+                .store
+                .insert_live_inbound(id, sender, client_id, body, call_id)?,
+            None => self
+                .store
+                .insert_inbound(id, store::CONSOLE, sender, client_id, body)?,
+        };
         let alive = self.life.sup.is_connected(id);
         if !inbound.duplicate && alive {
             self.life.wake(id, &inbound, store::CONSOLE, body);

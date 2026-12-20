@@ -251,15 +251,42 @@ pub(super) fn deliver(state: &AppState, a: &Authed, id: &str, req: MessageReq) -
             "client_msg_id 须为 1 到 128 个字母、数字或 -_.:",
         ));
     }
-    if req.body.trim().is_empty() || req.body.len() > MAX_MESSAGE {
+    deliver_console(state, a, id, &req.client_msg_id, &req.body, None)
+}
+
+pub(super) fn deliver_voice(
+    state: &AppState,
+    a: &Authed,
+    id: &str,
+    internal_id: &str,
+    body: &str,
+    call_id: &str,
+) -> ApiResult<Value> {
+    deliver_console(state, a, id, internal_id, body, Some(call_id))
+}
+
+fn deliver_console(
+    state: &AppState,
+    a: &Authed,
+    id: &str,
+    message_key: &str,
+    body: &str,
+    call: Option<&str>,
+) -> ApiResult<Value> {
+    if body.trim().is_empty() || body.len() > MAX_MESSAGE {
         return Err(ApiError::bad_request(
             "invalid_field",
             "消息不能为空，且不超过 64 KB",
         ));
     }
-    let v = state
-        .ctl
-        .post_console(id, &a.username, &req.client_msg_id, &req.body)?;
+    let v = match call {
+        Some(call_id) => {
+            state
+                .ctl
+                .post_live_console(id, &a.username, message_key, body, call_id)?
+        }
+        None => state.ctl.post_console(id, &a.username, message_key, body)?,
+    };
     let dup = v["duplicate"].as_bool() == Some(true);
     if !dup {
         state.ctl.audit(
@@ -267,7 +294,7 @@ pub(super) fn deliver(state: &AppState, a: &Authed, id: &str, req: MessageReq) -
             "message.send",
             Some(id),
             "success",
-            json!({"message_id": v["message_id"], "bytes": req.body.len()}),
+            json!({"message_id": v["message_id"], "bytes": body.len()}),
         );
     }
     Ok(v)

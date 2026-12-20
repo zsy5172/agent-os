@@ -23,7 +23,7 @@ mod codex;
 mod guard;
 mod im;
 mod instances;
-mod live;
+pub(crate) mod live;
 mod memory_api;
 mod nodes;
 pub(crate) mod push;

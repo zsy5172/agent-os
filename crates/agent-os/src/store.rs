@@ -947,6 +947,37 @@ impl Store {
         body: &str,
         sent_at: Option<&str>,
     ) -> Result<Inbound> {
+        self.insert_inbound_inner(instance, source, sender, external_id, body, (sent_at, None))
+    }
+
+    /// 内部语音委派仍是 console 来信；原始通话标记与入库、唤醒记录在同一事务中提交。
+    pub(crate) fn insert_live_inbound(
+        &self,
+        instance: &str,
+        sender: &str,
+        external_id: &str,
+        body: &str,
+        call_id: &str,
+    ) -> Result<Inbound> {
+        self.insert_inbound_inner(
+            instance,
+            CONSOLE,
+            sender,
+            external_id,
+            body,
+            (None, Some(call_id)),
+        )
+    }
+
+    fn insert_inbound_inner(
+        &self,
+        instance: &str,
+        source: &str,
+        sender: &str,
+        external_id: &str,
+        body: &str,
+        (sent_at, live_call_id): (Option<&str>, Option<&str>),
+    ) -> Result<Inbound> {
         let ts = now();
         let res = {
             let mut conn = self.conn();
@@ -972,6 +1003,9 @@ impl Store {
                 });
                 if let Some(at) = sent_at {
                     payload["sent_at"] = json!(at);
+                }
+                if let Some(call_id) = live_call_id {
+                    payload["live_call_id"] = json!(call_id);
                 }
                 insert_timeline(&tx, instance, "message.in", &ts, &payload)?
             } else {

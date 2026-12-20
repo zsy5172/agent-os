@@ -194,6 +194,44 @@ async fn a87_documented_transcript_is_fresh_late_in_session() {
     let items = messages(&h);
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].1, "查一下上次构建状态");
+    let seq: i64 = items[0].0.strip_prefix('m').unwrap().parse().unwrap();
+    let (origin, call): (String, String) = h
+        .state
+        .store
+        .conn()
+        .query_row(
+            "SELECT json_extract(payload, '$.source'), json_extract(payload, '$.live_call_id')
+         FROM timeline WHERE instance_id=?1 AND type='message.in'
+           AND json_extract(payload, '$.event_seq')=?2",
+            agent_os::db::params![id, seq],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(origin, "console");
+    assert!(!call.is_empty());
+    assert_ne!(
+        call, "late-transcript",
+        "use Main identity, not upstream session ID"
+    );
+
+    c.post(
+        &format!("/api/instances/{id}/messages"),
+        json!({"client_msg_id":"live-synthetic","body":"文字来信"}),
+    )
+    .await;
+    let tagged: i64 = h
+        .state
+        .store
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM timeline WHERE instance_id=?1 AND type='message.in'
+           AND json_extract(payload, '$.live_call_id') IS NOT NULL",
+            agent_os::db::params![id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(messages(&h).len(), 2);
+    assert_eq!(tagged, 1);
 }
 
 #[tokio::test]
