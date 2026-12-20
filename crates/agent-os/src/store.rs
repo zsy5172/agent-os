@@ -2093,8 +2093,18 @@ pub(crate) fn insert_outbound(tx: &Conn, o: &OutboundRow<'_>) -> Result<(i64, i6
         ],
         |r| r.get(0),
     )?;
-    if route == CONSOLE {
-        crate::admin::push::queue_console(tx, id, o.instance, o.kind)?;
+    if route == CONSOLE && matches!(o.kind, "reply" | "ask" | "progress") {
+        let voice = crate::admin::live::push_reply_state(tx, o.instance, o.event_seq)?;
+        match (voice, o.kind) {
+            (Some(true), _) | (Some(false), "progress") => {}
+            (Some(false), "reply") => crate::admin::push::queue_event(
+                tx,
+                &format!("console:{id}"),
+                Some(o.instance),
+                "live_reply",
+            )?,
+            _ => crate::admin::push::queue_console(tx, id, o.instance, o.kind)?,
+        }
     }
     let mut payload = json!({
         "out_id": format!("r{id}"),

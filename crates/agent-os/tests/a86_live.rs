@@ -409,6 +409,53 @@ async fn a90_close_timeout_late_reply_and_archive() {
 }
 
 #[tokio::test]
+async fn a106_late_voice_reply_only_notifies_after_hangup() {
+    let (h, c, l, id) = setup().await;
+    let db = h.state.store.conn();
+    db.execute(
+        "INSERT INTO admin_push_devices
+           (id,username,password_fp,device_name,endpoint_host,secret,subject,created_at,events)
+         VALUES ('synthetic','admin','test','test','example.invalid','not-used','mailto:test@example.invalid',?1,'live_reply,reply,ask,progress')",
+        [agent_os::util::now()],
+    ).unwrap();
+    drop(db);
+    let (mut b, mut up) = dial(&h, &c, &id, &l, "voice-push").await;
+    up.send(transcript("查看结果", 500)).await.unwrap();
+    up.send(delegate("voice-push")).await.unwrap();
+    eventually(|| async { messages(&h).len() == 1 }).await;
+    let mid = messages(&h)[0].0.clone();
+    h.state
+        .store
+        .record_outbound(&id, "progress", &mid, "还在执行")
+        .unwrap();
+    let kinds = || {
+        h.state
+            .store
+            .conn()
+            .query(
+                "SELECT kind FROM admin_push_queue WHERE device_id='synthetic'",
+                (),
+            )
+            .unwrap()
+            .iter()
+            .map(|r| r.get::<String>(0).unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert!(kinds().is_empty());
+    b.send(text(json!({"type":"hangup"}))).await.unwrap();
+    assert_eq!(recv(&mut up).await["type"], "session.close");
+    up.send(text(json!({"type":"session.closed"})))
+        .await
+        .unwrap();
+    assert_eq!(recv(&mut b).await["type"], "closed");
+    h.state
+        .store
+        .record_outbound(&id, "reply", &mid, "已完成")
+        .unwrap();
+    assert_eq!(kinds(), ["live_reply"]);
+}
+
+#[tokio::test]
 async fn a89_stalled_upstream_stops_upload_and_prompts_redial() {
     let (h, c, l, id) = setup().await;
     let (b, _unread) = dial(&h, &c, &id, &l, "stalled").await;
