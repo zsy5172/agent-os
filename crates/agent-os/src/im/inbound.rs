@@ -477,10 +477,13 @@ impl Inbox {
             .fetch(&p.platform_msg_id, a, max, &mut dl)
             .await;
         match res {
-            Ok(()) => {
+            Ok(given) => {
                 let (digest, mime, size) = dl.finish(&data_dir).await?;
-                let name =
-                    attach::sanitize_name(a.file_name.as_deref(), idx as usize, mime.as_deref());
+                let name = attach::sanitize_name(
+                    a.file_name.as_deref().or(given.as_deref()),
+                    idx as usize,
+                    mime.as_deref(),
+                );
                 self.ctl.store.conn().execute(
                     "INSERT INTO attachments (digest, mime, size, created_at, purged_at)
                      VALUES (?1, ?2, ?3, ?4, NULL)

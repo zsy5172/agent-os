@@ -287,7 +287,7 @@ impl Adapter for Feishu {
         r: &AttachmentRef,
         limit: i64,
         dest: &mut (dyn AsyncWrite + Unpin + Send),
-    ) -> Result<(), AdapterError> {
+    ) -> Result<Option<String>, AdapterError> {
         let key = r.resource["key"].as_str().filter(|k| !k.is_empty()).ok_or(
             AdapterError::Permanent {
                 code: "no_key".into(),
@@ -299,7 +299,8 @@ impl Adapter for Feishu {
         };
         self.api
             .download(platform_msg_id, key, ty, limit, dest)
-            .await
+            .await?;
+        Ok(None)
     }
 
     async fn send(&self, req: &SendRequest) -> Result<SendOutcome, AdapterError> {

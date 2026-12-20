@@ -62,7 +62,7 @@ pub trait Adapter: Send + Sync {
     /// 维持长连接，把收到的消息交给 sink。sink 返回后才向平台确认。
     async fn run(&self, sink: &dyn InboundSink, status: &StatusCell) -> Result<(), AdapterError>;
     /// 按引用取回一个附件，写进 dest，返回平台给的类型和文件名。
-    async fn fetch(&self, r: &AttachmentRef, dest: &mut dyn AsyncWrite) -> Result<Fetched, AdapterError>;
+    async fn fetch(&self, msg_id: &str, r: &AttachmentRef, limit: i64, dest: &mut dyn AsyncWrite) -> Result<Option<String>, AdapterError>;
     async fn send(&self, req: &SendRequest) -> Result<SendOutcome, AdapterError>;
 }
 ```
@@ -70,6 +70,7 @@ pub trait Adapter: Send + Sync {
 - `InboundMessage` 带入口名、会话键、会话类型、发送人 ID、是否机器人、是否 @ 了本机器人、正文、引用（平台消息 ID 或引用摘要）、附件引用列表、平台消息 ID。
 - `SendRequest` 带出站记录 ID、会话键、原平台消息 ID、方式（回复原消息、直接发送、更新已发消息）、正文、请求键。
 - `AdapterError` 分为几类：`RateLimited { retry_after }`、`Permanent { code }`（记 `failed`）、`UpdateExhausted`（编辑次数或时限用尽）、`Unknown`（发出后结果不明）、`Transient`（未发出，可以重试），以及连接任务用的 `Replaced`（被同一凭据的其他连接替换，不重连）和 `Auth`（凭据被拒，不重连）。入口层只按类别处理，不看平台错误码。
+- `fetch` 返回平台在下载时给出的文件名（企业微信的 `Content-Disposition`），来信里已有文件名时以来信为准。
 - 下载附件时适配器收到入口的单个附件上限，超过时返回 `Permanent { code: "too_large" }`；临时地址过期返回 `Permanent { code: "expired" }`。
 - 适配器类型在 `im::Shared` 里注册。服务启动时注册内置类型，没有注册的类型在入口上显示“这个适配器在本版本中不可用”。测试注册模拟适配器 `mock`。
 
@@ -154,7 +155,14 @@ sequenceDiagram
 - **收信**。处理 `aibot_msg_callback`。`chattype` 为 `single` 时会话键 `u:<from.userid>`，为 `group` 时 `g:<chatid>`。`text` 去掉开头的 `@机器人名`；`mixed` 的文字拼接为正文，图片转附件引用；`image`、`file`、`video` 转附件引用；`voice` 的转写文字作为正文，加“[语音转写]”；`quote` 转引用摘要。
 - **附件**。下载地址只在内存中，收到消息后立即排队下载。用每项自带的 `aeskey` 做 AES-256-CBC 解密，IV 为 `aeskey` 前 16 字节，去除 PKCS#7 填充，填充不合法时记下载失败。解密用 RustCrypto 的 `aes` 和 `cbc` 两个 crate，是新增依赖（自定）。
 - **发信**。回复用 `aibot_respond_msg`，带原回调的 `req_id`，正文为 Markdown。进度用同一 `req_id` 的流式消息，`stream.id` 取出站记录 ID 派生，10 分钟后不再更新。超过 24 小时或原 `req_id` 已失效时，用 `aibot_send_msg` 直接发到会话。`req_id` 在 `im_deliveries` 中保存，Main 重启后仍可回复。每条请求等待同一 `req_id` 的应答帧，超时为 `Unknown`。
-- **限流**。适配器在本地按每会话 30 条/分钟、1000 条/小时计数，达到时返回 `RateLimited`，不等平台报错（自定）。
+- **限流**。能力声明每会话 30 条/分钟、1000 条/小时，由出站发送任务按能力在本地计数，达到时暂停该会话队列，不等平台报错（自定；第 2 批起计数放在出站任务，适配器不再重复计数）。平台回执的 45009（调用频率超限）为 `RateLimited`。
+- **地址和心跳**（实现时确定）。适配器工厂带长连接地址和心跳间隔，服务启动时注册的 `wecom-bot` 用 `wss://openws.work.weixin.qq.com` 和 30 秒。测试用同名注册替换为本地模拟服务和更短的心跳。两倍心跳间隔加 5 秒内没有收到任何帧时视为断线。
+- **订阅和回执**。帧格式按企业微信官方 Node.js SDK（`@wecom/aibot-node-sdk` 1.0.7，MIT）核对：请求帧为 `{"cmd","headers":{"req_id"},"body"}`，回执帧没有 `cmd`，按 `req_id` 对应。订阅、心跳和主动发送的 `req_id` 为 `<cmd>_<毫秒时间>_<随机串>`；回复用原回调的 `req_id`。订阅回执 `errcode` 非 0 按凭据被拒处理，不再重连。每个请求等 5 秒回执，超时为 `Unknown`；连接未建立时为 `Transient`。
+- **被替换**。收到 `aibot_event_callback` 且 `event.eventtype` 为 `disconnected_event` 时返回 `Replaced`。`enter_chat` 事件让私聊会话出现在未绑定列表，不发欢迎语。群会话在第一次收到 @ 消息时出现。
+- **收信细节**。群里只有 @ 机器人的消息才会推送，所以群消息都算 @ 了机器人；正文开头的 `@名字` 按“`@` 加到第一个空白为止”去掉。`mixed` 的图片在正文对应位置写“[附件 N]”。`quote` 按类型写成摘要：文字和语音取内容，图片、文件、视频写“[图片]”等，`mixed` 取其中的文字。带 `compat_info` 的消息照常处理。
+- **附件解密**。`aeskey` 为 Base64 编码的 32 字节密钥。PKCS#7 填充按 32 字节块计算（官方 SDK 同样处理），填充值须在 1–32 之间且各填充字节相同。下载时边收边解密，留住末尾两块到最后再去填充。文件名取下载响应头 `Content-Disposition` 的 `filename*=UTF-8''…` 或 `filename=…`，没有时按格式推断。
+- **流式回复**。进度的第一条用 `aibot_respond_msg` 发 `stream`，`stream.id` 为 `ao<出站记录 ID>`，`finish` 为假；之后的进度用同一 `stream.id` 刷新内容；最终回复在流式窗口内时用同一 `stream.id` 加 `finish` 为真收尾。没有进度时最终回复发 `markdown`。回复原消息失败（回执 `errcode` 非 0 且不是限流）时改用 `aibot_send_msg` 直接发到会话一次。
+- **会话键和主动发送**。`u:<userid>` 对应 `chat_type` 1、`chatid` 为用户 ID；`g:<chatid>` 对应 `chat_type` 2。
 
 ## 管理端接口
 
@@ -233,6 +241,7 @@ sequenceDiagram
 | 1 | 迁移 10、密钥加密（`im/secret.rs`）、入口与绑定的管理接口（`manage/im.rs`、`admin/im.rs`）、实例路由与即时消息路由的隔离 | `tests/a92_im_bindings.rs`，SQLite 和 PostgreSQL 16 本地通过 |
 | 2 | 适配器接口、网关、收信与附件流水线、工作区分块写入（本机和节点）、出站发送、附件读取接口、附件行渲染 | `tests/a91_im_entry.rs`、`a93_im_outbound.rs`、`a94_im_attach.rs` 用模拟适配器，SQLite 和 PostgreSQL 16 本地通过。远端节点的分块写入和节点离线时的等待只有单元级代码路径，没有自动测试 |
 | 3 | 飞书适配器：令牌、长连接帧编解码、心跳、分包、确认帧、收信映射、资源下载、发信与错误分类 | `tests/a95_feishu.rs` 用本地模拟的开放平台 HTTP 接口和长连接，SQLite 和 PostgreSQL 16 本地通过。真实飞书应用尚未实测 |
+| 4 | 企业微信智能机器人适配器：订阅、心跳、被替换、收信映射、附件下载与 AES-256-CBC 解密、回复、流式进度、主动发送；`fetch` 返回平台文件名 | `tests/a96_wecom.rs` 用本地模拟的长连接和下载服务，SQLite 和 PostgreSQL 16 本地通过。真实机器人尚未实测 |
 
 ---
 

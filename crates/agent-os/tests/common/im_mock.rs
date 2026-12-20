@@ -121,7 +121,7 @@ impl Adapter for MockAdapter {
         r: &AttachmentRef,
         limit: i64,
         dest: &mut (dyn AsyncWrite + Unpin + Send),
-    ) -> Result<(), AdapterError> {
+    ) -> Result<Option<String>, AdapterError> {
         let id = r.resource["id"].as_str().unwrap_or_default().to_string();
         if id == "expired" {
             return Err(AdapterError::Permanent {
@@ -143,7 +143,7 @@ impl Adapter for MockAdapter {
         dest.write_all(&data)
             .await
             .map_err(|e| AdapterError::Transient(e.to_string()))?;
-        Ok(())
+        Ok(None)
     }
 
     async fn send(&self, req: &SendRequest) -> Result<SendOutcome, AdapterError> {

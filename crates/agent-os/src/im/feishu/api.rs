@@ -372,7 +372,7 @@ pub fn enc(s: &str) -> String {
     out
 }
 
-fn is_loopback(url: &str) -> bool {
+pub(crate) fn is_loopback(url: &str) -> bool {
     reqwest::Url::parse(url).is_ok_and(|u| match u.host_str() {
         Some("localhost") => true,
         Some(h) => h

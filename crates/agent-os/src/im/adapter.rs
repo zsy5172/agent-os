@@ -209,14 +209,15 @@ pub trait Adapter: Send + Sync {
         sink: Arc<dyn InboundSink>,
         status: Arc<dyn StatusSink>,
     ) -> Result<(), AdapterError>;
-    /// 取回一个附件，写进 `dest`。超过 `limit` 字节时返回 `Permanent { code: "too_large" }`。
+    /// 取回一个附件，写进 `dest`，返回平台在下载时给出的文件名。超过 `limit` 字节时返回
+    /// `Permanent { code: "too_large" }`。
     async fn fetch(
         &self,
         platform_msg_id: &str,
         r: &AttachmentRef,
         limit: i64,
         dest: &mut (dyn AsyncWrite + Unpin + Send),
-    ) -> Result<(), AdapterError>;
+    ) -> Result<Option<String>, AdapterError>;
     async fn send(&self, req: &SendRequest) -> Result<SendOutcome, AdapterError>;
 }
 
