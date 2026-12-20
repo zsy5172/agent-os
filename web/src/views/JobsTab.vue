@@ -98,7 +98,7 @@ function stateText(j: Job): string {
     <div class="page list">
       <p v-if="error" class="banner error">{{ error }}</p>
       <p v-if="!jobs.length" class="muted">没有后台作业。脚本运行过久或被来信打断时会转为后台作业。</p>
-      <table v-else class="data">
+      <table data-mobile="cards" v-else class="data">
         <thead>
           <tr><th>作业</th><th>命令</th><th>状态</th><th>开始</th><th>操作</th></tr>
         </thead>
@@ -112,13 +112,13 @@ function stateText(j: Job): string {
             @click="selected = j.job_id"
             @keydown.enter="selected = j.job_id"
           >
-            <td class="mono">{{ j.job_id }}</td>
-            <td class="mono cmd">{{ j.command }}</td>
-            <td>
+            <td data-label="作业" class="mono">{{ j.job_id }}</td>
+            <td data-label="命令" class="mono cmd">{{ j.command }}</td>
+            <td data-label="状态">
               <span class="tag" :class="j.state === 'running' ? 'green' : j.exit_code ? 'red' : ''">{{ stateText(j) }}</span>
             </td>
-            <td>{{ dateTime(j.started_at) }}</td>
-            <td>
+            <td data-label="开始">{{ dateTime(j.started_at) }}</td>
+            <td data-label="操作">
               <button
                 v-if="j.state === 'running'"
                 type="button"

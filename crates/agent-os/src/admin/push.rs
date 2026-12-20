@@ -542,7 +542,10 @@ struct Row {
 }
 
 fn claim(s: &AppState) -> crate::db::Result<Option<Row>> {
-    let mut db = s.store.conn();
+    claim_queue(&mut s.store.conn(), |id| watching(s, id))
+}
+
+fn claim_queue(db: &mut Conn, watched: impl Fn(&str) -> bool) -> crate::db::Result<Option<Row>> {
     let tx = db.transaction()?;
     let now = ts(0);
     tx.execute("DELETE FROM admin_push_queue WHERE expires_at<=?1", [&now])?;
@@ -565,10 +568,7 @@ fn claim(s: &AppState) -> crate::db::Result<Option<Row>> {
             at:r.get(4)?, expiry:r.get(5)?, attempts:r.get(6)?, sealed:r.get(7)?, subject:r.get(8)?,count:r.get(9)? }),
     ).optional()?;
     if let Some(r) = next.as_mut() {
-        if r.instance
-            .as_deref()
-            .is_some_and(|instance| watching(s, instance))
-        {
+        if r.instance.as_deref().is_some_and(watched) {
             tx.execute("UPDATE admin_push_queue SET state='suppressed' WHERE device_id=?1 AND event_key=?2",params![r.dev,r.item])?;
             tx.commit()?;
             return Ok(None);
@@ -704,7 +704,11 @@ async fn send_next(s: &AppState) -> crate::db::Result<bool> {
     let outcome = transmit(s, &r)
         .await
         .unwrap_or(Outcome::NoRetry("无法生成或发送推送"));
-    let mut conn = s.store.conn();
+    settle_send(&mut s.store.conn(), &r, outcome)?;
+    Ok(true)
+}
+
+fn settle_send(conn: &mut Conn, r: &Row, outcome: Outcome) -> crate::db::Result<()> {
     let tx = conn.transaction()?;
     match outcome {
         Outcome::Accepted => {
@@ -742,7 +746,7 @@ async fn send_next(s: &AppState) -> crate::db::Result<bool> {
         }
     }
     tx.commit()?;
-    Ok(true)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -837,5 +841,78 @@ mod tests {
         let restored: Value =
             serde_json::from_slice(&receiver.decrypt(request.body()).unwrap()).unwrap();
         assert_eq!(restored, note);
+    }
+
+    #[test]
+    fn push_queue_claim_coalesces_and_tracks_acceptance() {
+        let mut db = if let Ok(url) = std::env::var("AGENT_OS_TEST_PG_URL") {
+            let _ =
+                rustls::crypto::CryptoProvider::install_default((*crate::tls::provider()).clone());
+            let schema = format!(
+                "test_push_{}_{}",
+                std::process::id(),
+                Utc::now().timestamp_micros()
+            );
+            let ca = std::env::var_os("AGENT_OS_TEST_PG_CA_FILE").map(std::path::PathBuf::from);
+            let settings = crate::db::PgSettings::new(
+                &url,
+                &schema,
+                None,
+                ca.as_deref(),
+                Duration::from_secs(8),
+            )
+            .unwrap();
+            crate::db::open(&crate::db::Target::Postgres(Box::new(settings))).unwrap()
+        } else {
+            crate::db::open_in_memory().unwrap()
+        };
+        db.execute(
+            "INSERT INTO admin_push_devices(id,username,password_fp,device_name,endpoint_host,secret,subject,created_at,events)
+             VALUES ('local','admin','fp','phone','test.invalid','sealed','mailto:test@example.invalid',?1,'reply,ask')",
+            [ts(0)],
+        ).unwrap();
+        let tx = db.transaction().unwrap();
+        queue_console(&tx, 1, "inst-a", "ask").unwrap();
+        queue_console(&tx, 2, "inst-a", "ask").unwrap();
+        tx.commit().unwrap();
+        let r = claim_queue(&mut db, |_| false).unwrap().unwrap();
+        assert_eq!(r.count, 2);
+        assert_eq!(r.kind, "ask");
+        assert_eq!(r.item, "console:1");
+        assert!(claim_queue(&mut db, |_| false).unwrap().is_none());
+        settle_send(&mut db, &r, Outcome::Accepted).unwrap();
+        let state: String = db
+            .query_row(
+                "SELECT state FROM admin_push_queue WHERE event_key='console:1'",
+                (),
+                |x| x.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "accepted");
+        let received: Option<String> = db
+            .query_row(
+                "SELECT last_accepted_at FROM admin_push_devices WHERE id='local'",
+                (),
+                |x| x.get(0),
+            )
+            .unwrap();
+        assert!(received.is_some());
+        queue_console(&db, 3, "inst-a", "ask").unwrap();
+        assert!(claim_queue(&mut db, |_| false).unwrap().is_none());
+        queue_console(&db, 4, "inst-b", "reply").unwrap();
+        assert!(claim_queue(&mut db, |id| id == "inst-b").unwrap().is_none());
+        let state: String = db
+            .query_row(
+                "SELECT state FROM admin_push_queue WHERE event_key='console:4'",
+                (),
+                |x| x.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "suppressed");
+        // Distinct late reply for a different instance isn't silently suppressed.
+        queue_console(&db, 5, "inst-c", "reply").unwrap();
+        let r = claim_queue(&mut db, |_| false).unwrap().unwrap();
+        settle_send(&mut db, &r, Outcome::Retry(60)).unwrap();
+        assert!(claim_queue(&mut db, |_| false).unwrap().is_none());
     }
 }

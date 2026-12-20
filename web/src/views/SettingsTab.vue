@@ -205,16 +205,16 @@ onBeforeUnmount(() => ctx.setDirty(false))
 
     <section v-if="conflicts.length" class="card conflicts" aria-label="配置冲突">
       <h2>选择保留哪一方</h2>
-      <table class="data">
+      <table data-mobile="cards" class="data">
         <thead>
           <tr><th>字段</th><th>对方的值</th><th>你的值</th><th>保留</th></tr>
         </thead>
         <tbody>
           <tr v-for="c in conflicts" :key="c.field">
-            <td>{{ FIELD_LABELS[c.field] }}</td>
-            <td class="mono">{{ shortValue(c.theirs) }}</td>
-            <td class="mono">{{ shortValue(c.mine) }}</td>
-            <td>
+            <td data-label="字段">{{ FIELD_LABELS[c.field] }}</td>
+            <td data-label="对方的值" class="mono">{{ shortValue(c.theirs) }}</td>
+            <td data-label="你的值" class="mono">{{ shortValue(c.mine) }}</td>
+            <td data-label="保留">
               <label><input v-model="choices[c.field]" type="radio" value="theirs" /> 对方</label>
               <label><input v-model="choices[c.field]" type="radio" value="mine" /> 我的</label>
             </td>
@@ -279,18 +279,18 @@ onBeforeUnmount(() => ctx.setDirty(false))
     <section class="card">
       <h2>配置修订</h2>
       <p v-if="!revisions.length" class="muted">没有修订记录。</p>
-      <table v-else class="data">
+      <table data-mobile="cards" v-else class="data">
         <thead>
           <tr><th>修订</th><th>时间</th><th>后端</th><th>模型</th><th>自动记忆</th><th /></tr>
         </thead>
         <tbody>
           <tr v-for="r in revisions" :key="r.rev">
-            <td>{{ r.rev }}<span v-if="r.rev === baseRev" class="tag green">当前</span></td>
-            <td>{{ dateTime(r.created_at) }}</td>
-            <td>{{ r.backend }}</td>
-            <td class="mono">{{ r.model_connection }} / {{ r.model }}</td>
-            <td>{{ r.auto_memory ? '开' : '关' }}</td>
-            <td>
+            <td data-label="修订">{{ r.rev }}<span v-if="r.rev === baseRev" class="tag green">当前</span></td>
+            <td data-label="时间">{{ dateTime(r.created_at) }}</td>
+            <td data-label="后端">{{ r.backend }}</td>
+            <td data-label="模型" class="mono">{{ r.model_connection }} / {{ r.model }}</td>
+            <td data-label="自动记忆">{{ r.auto_memory ? '开' : '关' }}</td>
+            <td data-label="操作">
               <button
                 v-if="r.rev !== baseRev"
                 type="button"

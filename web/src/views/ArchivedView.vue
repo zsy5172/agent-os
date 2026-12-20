@@ -48,19 +48,19 @@ onMounted(() => void load())
     <p class="muted">归档的实例已停止并释放消息入口，工作区和会话记录保留。恢复后实例处于停用状态，需要时再启动。</p>
     <p v-if="error" class="banner error" role="alert">{{ error }}</p>
     <p v-if="loaded && !items.length" class="muted">没有已归档的实例。</p>
-    <table v-else-if="items.length" class="data">
+    <table data-mobile="cards" v-else-if="items.length" class="data">
       <thead>
         <tr><th>实例</th><th>简介</th><th>最近活动</th><th /></tr>
       </thead>
       <tbody>
         <tr v-for="i in items" :key="i.id">
-          <td>
+          <td data-label="实例">
             {{ i.name }}
             <div class="muted small mono">{{ i.id }}</div>
           </td>
-          <td>{{ i.description }}</td>
-          <td>{{ i.last_activity_at ? dateTime(i.last_activity_at) : '—' }}</td>
-          <td>
+          <td data-label="简介">{{ i.description }}</td>
+          <td data-label="最近活动">{{ i.last_activity_at ? dateTime(i.last_activity_at) : '—' }}</td>
+          <td data-label="操作">
             <button type="button" class="btn small" :disabled="busy === i.id" @click="unarchive(i)">恢复</button>
           </td>
         </tr>

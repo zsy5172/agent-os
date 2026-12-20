@@ -175,25 +175,25 @@ const FIELD: Record<string, string> = {
           <dt>线程</dt><dd class="mono">{{ backend.main_session.thread_id ?? '—' }}</dd>
         </dl>
         <h3 v-if="backend.sub_sessions.length">子会话</h3>
-        <table v-if="backend.sub_sessions.length" class="data">
+        <table data-mobile="cards" v-if="backend.sub_sessions.length" class="data">
           <thead><tr><th>会话</th><th>状态</th><th>更新时间</th></tr></thead>
           <tbody>
             <tr v-for="s in backend.sub_sessions" :key="s.id">
-              <td>s{{ s.id }}</td><td>{{ s.status }}</td><td>{{ dateTime(s.updated_at) }}</td>
+              <td data-label="会话">s{{ s.id }}</td><td data-label="状态">{{ s.status }}</td><td data-label="更新时间">{{ dateTime(s.updated_at) }}</td>
             </tr>
           </tbody>
         </table>
         <h3 v-if="backend.recent_requests.length">最近的请求</h3>
-        <table v-if="backend.recent_requests.length" class="data">
+        <table data-mobile="cards" v-if="backend.recent_requests.length" class="data">
           <thead><tr><th>#</th><th>类型</th><th>阶段</th><th>说明</th><th>时间</th></tr></thead>
           <tbody>
             <tr v-for="r in backend.recent_requests" :key="r.id">
-              <td>{{ r.id }}</td><td>{{ r.kind }}</td><td>{{ r.phase }}</td>
-              <td>
+              <td data-label="#">{{ r.id }}</td><td data-label="类型">{{ r.kind }}</td><td data-label="阶段">{{ r.phase }}</td>
+              <td data-label="说明">
                 <span v-if="r.retrying" class="tag blue" :title="dateTime(r.retrying.at)">正在重试：{{ r.retrying.message }}</span>
                 {{ r.diagnostic ?? '' }}
               </td>
-              <td>{{ dateTime(r.updated_at) }}</td>
+              <td data-label="时间">{{ dateTime(r.updated_at) }}</td>
             </tr>
           </tbody>
         </table>
@@ -203,20 +203,20 @@ const FIELD: Record<string, string> = {
     <section class="card">
       <h2>最近操作</h2>
       <p v-if="!d.recent_operations.length" class="muted">没有记录。</p>
-      <table v-else class="data">
+      <table data-mobile="cards" v-else class="data">
         <thead><tr><th>操作</th><th>结果</th><th>操作者</th><th>开始</th><th>结束</th></tr></thead>
         <tbody>
           <tr v-for="o in d.recent_operations" :key="o.id">
-            <td>{{ OPERATION_LABELS[o.kind] ?? o.kind }}<span v-if="o.params.force" class="muted">（强制）</span></td>
-            <td>
+            <td data-label="操作">{{ OPERATION_LABELS[o.kind] ?? o.kind }}<span v-if="o.params.force" class="muted">（强制）</span></td>
+            <td data-label="结果">
               <span class="tag" :class="o.phase === 'failed' ? 'red' : o.phase === 'succeeded' ? 'green' : 'blue'">
                 {{ o.phase === 'succeeded' ? '成功' : o.phase === 'failed' ? '失败' : o.phase }}
               </span>
               <span v-if="o.error" class="muted"> {{ o.error }}</span>
             </td>
-            <td>{{ o.actor }}</td>
-            <td>{{ dateTime(o.started_at) }}</td>
-            <td>{{ dateTime(o.finished_at) }}</td>
+            <td data-label="操作者">{{ o.actor }}</td>
+            <td data-label="开始">{{ dateTime(o.started_at) }}</td>
+            <td data-label="结束">{{ dateTime(o.finished_at) }}</td>
           </tr>
         </tbody>
       </table>

@@ -175,25 +175,25 @@ function identityText(a: CodexAccount): string {
     <p v-if="error" class="banner error" role="alert">{{ error }}</p>
 
     <p v-if="!accounts.length" class="muted">还没有账号。每个账号对应一个独立的 Codex 登录，可供多个实例共用。</p>
-    <table v-else class="data">
+    <table data-mobile="cards" v-else class="data">
       <thead>
         <tr><th>账号</th><th>方式</th><th>状态</th><th>账号进程</th><th>使用的实例</th><th>操作</th></tr>
       </thead>
       <tbody>
         <tr v-for="a in accounts" :key="a.id">
-          <td>
+          <td data-label="账号">
             <div>{{ a.name || a.id }}</div>
             <div class="muted mono small">{{ a.id }}</div>
           </td>
-          <td>{{ a.method === 'chatgpt' ? 'ChatGPT 设备码' : `API 密钥（${a.api_key_connection}）` }}</td>
-          <td>
+          <td data-label="方式">{{ a.method === 'chatgpt' ? 'ChatGPT 设备码' : `API 密钥（${a.api_key_connection}）` }}</td>
+          <td data-label="状态">
             <span class="tag" :class="statusTone(a.status)">{{ statusText(a.status) }}</span>
             <div v-if="identityText(a)" class="small">{{ identityText(a) }}</div>
             <div v-if="a.diagnostic" class="small error">{{ a.diagnostic }}</div>
           </td>
-          <td>{{ PROCESS[a.process] ?? a.process }}</td>
-          <td>{{ userNames(a) || '—' }}</td>
-          <td class="ops">
+          <td data-label="账号进程">{{ PROCESS[a.process] ?? a.process }}</td>
+          <td data-label="使用的实例">{{ userNames(a) || '—' }}</td>
+          <td data-label="操作" class="ops">
             <button
               v-if="a.status !== 'logged_in'"
               type="button"

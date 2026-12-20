@@ -59,25 +59,25 @@ onMounted(() => void load(true))
     </div>
     <p v-if="error" class="banner error" role="alert">{{ error }}</p>
     <p v-if="!items.length && !loading" class="muted">没有审计记录。</p>
-    <table v-else class="data">
+    <table data-mobile="cards" v-else class="data">
       <thead>
         <tr><th>时间</th><th>操作者</th><th>动作</th><th>实例</th><th>结果</th><th>详情</th></tr>
       </thead>
       <tbody>
         <tr v-for="e in items" :key="e.id">
-          <td class="nowrap">{{ dateTime(e.at) }}</td>
-          <td>
+          <td data-label="时间" class="nowrap">{{ dateTime(e.at) }}</td>
+          <td data-label="操作者">
             {{ e.actor }}
             <div v-if="e.source_addr" class="muted small mono">{{ e.source_addr }}</div>
           </td>
-          <td class="mono">{{ e.action }}</td>
-          <td>{{ instanceName(e.instance_id) }}</td>
-          <td>
+          <td data-label="动作" class="mono">{{ e.action }}</td>
+          <td data-label="实例">{{ instanceName(e.instance_id) }}</td>
+          <td data-label="结果">
             <span class="tag" :class="e.result === 'failure' || e.result === 'denied' ? 'red' : ''">
               {{ RESULTS[e.result] ?? e.result }}
             </span>
           </td>
-          <td class="mono small detail">{{ detailText(e.detail) }}</td>
+          <td data-label="详情" class="mono small detail">{{ detailText(e.detail) }}</td>
         </tr>
       </tbody>
     </table>

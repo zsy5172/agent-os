@@ -512,17 +512,17 @@ onBeforeUnmount(() => ctx.setDirty(false))
     <AppModal :open="showVersions" title="旧版本" wide @close="showVersions = false">
       <p class="muted small">管理 Agent 改写或删除记忆前保存的内容。载入后需要你确认保存。</p>
       <p v-if="!versions.length" class="muted">没有旧版本。</p>
-      <table v-else class="data">
+      <table data-mobile="cards" v-else class="data">
         <thead>
           <tr><th>文件</th><th>时间</th><th>改写者</th><th>大小</th><th /></tr>
         </thead>
         <tbody>
           <tr v-for="v in versions" :key="v.id">
-            <td class="mono">{{ v.file }}</td>
-            <td>{{ dateTime(v.created_at) }}</td>
-            <td>{{ v.actor }}</td>
-            <td>{{ bytes(utf8Length(v.content)) }}</td>
-            <td><button type="button" class="btn small" @click="loadVersion(v)">载入编辑器</button></td>
+            <td data-label="文件" class="mono">{{ v.file }}</td>
+            <td data-label="时间">{{ dateTime(v.created_at) }}</td>
+            <td data-label="改写者">{{ v.actor }}</td>
+            <td data-label="大小">{{ bytes(utf8Length(v.content)) }}</td>
+            <td data-label="操作"><button type="button" class="btn small" @click="loadVersion(v)">载入编辑器</button></td>
           </tr>
         </tbody>
       </table>

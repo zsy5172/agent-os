@@ -185,17 +185,17 @@ function failedChecks(n: NodeSummary): string {
 
     <section v-if="openInvites.length">
       <h2>邀请</h2>
-      <table class="data">
+      <table data-mobile="cards" class="data">
         <thead>
           <tr><th>邀请</th><th>状态</th><th>发起</th><th>期限</th><th>操作</th></tr>
         </thead>
         <tbody>
           <tr v-for="i in openInvites" :key="i.id">
-            <td class="mono small">{{ i.id }}</td>
-            <td>{{ inviteStatusText(i.status) }}</td>
-            <td class="small">{{ i.created_by }}</td>
-            <td class="small">{{ dateTime((i.status === 'ready' ? i.expires_at : i.claim_deadline) ?? '') }}</td>
-            <td class="ops">
+            <td data-label="邀请" class="mono small">{{ i.id }}</td>
+            <td data-label="状态">{{ inviteStatusText(i.status) }}</td>
+            <td data-label="发起" class="small">{{ i.created_by }}</td>
+            <td data-label="期限" class="small">{{ dateTime((i.status === 'ready' ? i.expires_at : i.claim_deadline) ?? '') }}</td>
+            <td data-label="操作" class="ops">
               <button v-if="i.status === 'pending_claim'" type="button" class="btn small" :disabled="busy === i.id" @click="claim(i)">
                 领取
               </button>
@@ -208,30 +208,30 @@ function failedChecks(n: NodeSummary): string {
 
     <section>
       <h2>节点</h2>
-      <table class="data">
+      <table data-mobile="cards" class="data">
         <thead>
           <tr><th>节点</th><th>状态</th><th>在线</th><th>可用</th><th>架构 / 版本</th><th>地址同步</th><th>最后上报</th><th>操作</th></tr>
         </thead>
         <tbody>
           <tr v-for="n in nodes" :key="n.id">
-            <td>
+            <td data-label="节点">
               <div>{{ n.name }}</div>
               <div class="muted mono small">{{ n.id }}</div>
             </td>
-            <td>{{ STATUS[n.status] ?? n.status }}</td>
-            <td>
+            <td data-label="状态">{{ STATUS[n.status] ?? n.status }}</td>
+            <td data-label="在线">
               <span class="tag" :class="n.online ? 'green' : ''">{{ n.online ? '在线' : '离线' }}</span>
             </td>
-            <td>
+            <td data-label="可用">
               <span class="tag" :class="n.available ? 'green' : 'yellow'">{{ n.available ? '可用' : '不可用' }}</span>
               <div v-if="n.problem" class="small">{{ problemText(n.problem) }}</div>
               <div v-if="failedChecks(n)" class="small error">检查未通过：{{ failedChecks(n) }}</div>
               <div v-for="line in relayLines(n.relay)" :key="line" class="small muted">{{ line }}</div>
             </td>
-            <td class="small">{{ n.arch ?? '—' }} / {{ n.version ?? '—' }}</td>
-            <td>{{ n.kind === 'local' ? '—' : n.endpoints_synced ? '已同步' : '未同步' }}</td>
-            <td class="small">{{ n.last_seen_at ? dateTime(n.last_seen_at) : '—' }}</td>
-            <td class="ops">
+            <td data-label="架构 / 版本" class="small">{{ n.arch ?? '—' }} / {{ n.version ?? '—' }}</td>
+            <td data-label="地址同步">{{ n.kind === 'local' ? '—' : n.endpoints_synced ? '已同步' : '未同步' }}</td>
+            <td data-label="最后上报" class="small">{{ n.last_seen_at ? dateTime(n.last_seen_at) : '—' }}</td>
+            <td data-label="操作" class="ops">
               <button
                 v-if="n.kind === 'remote' && n.status === 'active'"
                 type="button"

@@ -73,3 +73,29 @@ test('合成 Push 事件交给浏览器的内容仅是通知摘要', async ({ pa
     data: { kind: 'ask', id: 'inst-abcdefghijkm' },
   })
 })
+
+test('360px 管理页：顶栏菜单、窄屏节点卡片和记忆编辑返回', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 720 })
+  await page.goto('/login')
+  await page.getByLabel('用户名').fill('admin')
+  await page.getByLabel('密码').fill('secret123')
+  await page.getByRole('button', { name: '登录' }).click()
+  await page.locator('summary[aria-label="管理页选项"]').click()
+  await expect(page.locator('.device-options').getByRole('link', { name: '安装与通知' })).toBeVisible()
+
+  await page.goto('/nodes')
+  await expect(page.locator('table[data-mobile="cards"] td[data-label="节点"]').first()).toBeVisible()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360)
+
+  await page.goto('/new')
+  await page.getByLabel('显示名').fill('mobile-pwa')
+  await page.getByRole('button', { name: '创建', exact: true }).click()
+  await expect(page).toHaveURL(/\/i\/inst-[a-z0-9]+$/)
+  await page.getByRole('link', { name: '记忆', exact: true }).click()
+  await page.getByRole('button', { name: /AGENTS\.md/ }).click()
+  await expect(page.getByRole('button', { name: '返回记忆文件' })).toBeVisible()
+  await expect(page.locator('aside[aria-label="记忆文件"]')).toBeHidden()
+  await page.getByRole('button', { name: '返回记忆文件' }).click()
+  await expect(page.getByRole('button', { name: /AGENTS\.md/ })).toBeVisible()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360)
+})
