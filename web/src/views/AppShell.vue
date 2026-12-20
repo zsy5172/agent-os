@@ -2,8 +2,9 @@
 import LiveCall from '@/components/LiveCall.vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { pwa } from '@/lib/pwa'
 import { api } from '@/api'
-import { errorText } from '@/api/client'
+import { errorText, newKey, request } from '@/api/client'
 import StateBadge from '@/components/StateBadge.vue'
 import { needsAttention } from '@/lib/states'
 import { savedTheme, setTheme, type ThemeChoice } from '@/lib/theme'
@@ -16,6 +17,16 @@ const router = useRouter()
 const route = useRoute()
 
 const drawer = ref(false)
+const compact = window.matchMedia('(max-width: 767px)')
+const narrow = ref(compact.matches)
+const deviceMenu = ref<HTMLDetailsElement>()
+function syncCompact() {
+  narrow.value = compact.matches
+  if (deviceMenu.value) deviceMenu.value.open = !narrow.value
+}
+function closeDeviceMenu() { if (narrow.value && deviceMenu.value) deviceMenu.value.open = false }
+onMounted(() => { compact.addEventListener('change', syncCompact); syncCompact() })
+onBeforeUnmount(() => compact.removeEventListener('change', syncCompact))
 const theme = ref<ThemeChoice>(savedTheme())
 const pauseError = ref<string | null>(null)
 const resuming = ref<number | null>(null)
@@ -37,9 +48,44 @@ watch(
 const currentId = computed(() => (typeof route.params.id === 'string' ? route.params.id : null))
 const counts = computed(() => store.list?.counts)
 const pauses = computed(() => store.list?.peer_pauses ?? [])
+const pageKey = newKey()
+let presenceTimer: number | undefined
+let sentPresence: string | null = null
+function presence() {
+  const instance = document.visibilityState === 'visible' && document.hasFocus() ? currentId.value : null
+  if (!instance && !sentPresence) return
+  sentPresence = instance
+  void request('/api/push/presence', {
+    method: 'POST', body: { page: pageKey, instance_id: instance },
+  }).catch(() => { /* 浏览器失联时，服务端的报告会自行过期。 */ })
+}
+watch(currentId, presence)
+onMounted(() => {
+  presence()
+  presenceTimer = window.setInterval(presence, 30_000)
+  window.addEventListener('focus', presence)
+  window.addEventListener('blur', presence)
+  document.addEventListener('visibilitychange', presence)
+})
+onBeforeUnmount(() => {
+  window.clearInterval(presenceTimer)
+  window.removeEventListener('focus', presence)
+  window.removeEventListener('blur', presence)
+  document.removeEventListener('visibilitychange', presence)
+})
+watch(() => store.items.filter(i => needsAttention(i.state)).length, (count) => {
+  const nav = navigator as Navigator & { setAppBadge?: (count: number) => Promise<void> }
+  void nav.setAppBadge?.(count).catch(() => {})
+})
 
 async function logout() {
-  await session.logout()
+  const device = localStorage.getItem('agent-os-push-device')
+  await session.logout(device)
+  localStorage.removeItem('agent-os-push-device')
+  if (device) {
+    try { await (await pwa.registration.value?.pushManager.getSubscription())?.unsubscribe() }
+    catch { /* 服务端记录已移除。 */ }
+  }
   await router.push({ name: 'login' })
 }
 
@@ -70,19 +116,25 @@ async function resume(p: { id: number; a: string; b: string }) {
         ☰<span class="visually-hidden">实例列表</span>
       </button>
       <RouterLink to="/" class="brand">Agent OS</RouterLink>
-      <LiveCall v-if="session.info?.live" entry="home" :target="store.items.find(i => i.can_manage)" />
       <span class="spacer" />
       <span class="service" :class="{ bad: store.error }" role="status">
         {{ store.error ? `服务无响应：${store.error}` : '服务正常' }}
       </span>
-      <label class="theme">
-        <span class="visually-hidden">主题</span>
-        <select v-model="theme">
-          <option v-for="t in THEMES" :key="t.value" :value="t.value">{{ t.label }}</option>
-        </select>
-      </label>
-      <span class="user">{{ session.info?.username }}</span>
-      <button type="button" class="btn small" @click="logout">退出</button>
+      <details ref="deviceMenu" class="device-menu" :open="!narrow" @keydown.esc="closeDeviceMenu">
+        <summary class="btn" aria-label="管理页选项">⋯</summary>
+        <div class="device-options">
+          <LiveCall v-if="session.info?.live" entry="home" :target="store.items.find(i => i.can_manage)" />
+          <RouterLink v-if="narrow" class="btn" to="/notifications" @click="closeDeviceMenu">安装与通知</RouterLink>
+          <label class="theme">
+            <span class="visually-hidden">主题</span>
+            <select v-model="theme">
+              <option v-for="t in THEMES" :key="t.value" :value="t.value">{{ t.label }}</option>
+            </select>
+          </label>
+          <span class="user">{{ session.info?.username }}</span>
+          <button type="button" class="btn small" @click="logout">退出</button>
+        </div>
+      </details>
     </header>
 
     <nav id="sidebar" class="sidebar" aria-label="实例">
@@ -114,6 +166,7 @@ async function resume(p: { id: number; a: string; b: string }) {
       </p>
       <div class="side-links">
         <RouterLink to="/archived">已归档</RouterLink>
+        <RouterLink to="/notifications">安装与通知</RouterLink>
         <RouterLink to="/accounts">Codex 账号</RouterLink>
         <RouterLink to="/nodes">节点</RouterLink>
         <RouterLink to="/audit">审计记录</RouterLink>
@@ -153,6 +206,8 @@ async function resume(p: { id: number; a: string; b: string }) {
   border-bottom: 1px solid var(--border);
   background: var(--bg-soft);
 }
+.device-menu summary { display: none; }
+.device-options { display: flex; align-items: center; gap: 12px; }
 .brand {
   font-weight: 600;
   color: var(--text);
@@ -257,7 +312,28 @@ async function resume(p: { id: number; a: string; b: string }) {
 
 @media (max-width: 767px) {
   .shell {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: calc(48px + env(safe-area-inset-top)) minmax(0, 1fr);
+  }
+  .topbar {
+    gap: 6px;
+    padding: env(safe-area-inset-top) max(8px, env(safe-area-inset-right)) 0 max(8px, env(safe-area-inset-left));
+  }
+  .topbar { position: relative; }
+  .device-menu summary { display: inline-flex; list-style: none; cursor: pointer; }
+  .device-menu summary::-webkit-details-marker { display: none; }
+  .device-options {
+    position: absolute; top: 100%; right: max(8px, env(safe-area-inset-right)); z-index: 25;
+    align-items: stretch; flex-direction: column; padding: 8px; gap: 4px;
+    border: 1px solid var(--border); background: var(--surface); border-radius: var(--radius);
+    box-shadow: var(--shadow);
+  }
+  .device-options select { width: 100%; min-height: 44px; }
+  .topbar .btn, .inst {
+    min-height: 44px;
+  }
+  .main {
+    padding-bottom: env(safe-area-inset-bottom);
   }
   .menu-btn {
     display: inline-flex;
@@ -268,7 +344,7 @@ async function resume(p: { id: number; a: string; b: string }) {
   }
   .sidebar {
     position: fixed;
-    top: 44px;
+    top: calc(48px + env(safe-area-inset-top));
     bottom: 0;
     left: 0;
     width: 260px;
@@ -282,7 +358,7 @@ async function resume(p: { id: number; a: string; b: string }) {
   .scrim {
     display: block;
     position: fixed;
-    inset: 44px 0 0 0;
+    inset: calc(48px + env(safe-area-inset-top)) 0 0 0;
     background: rgba(0, 0, 0, 0.35);
     z-index: 10;
   }

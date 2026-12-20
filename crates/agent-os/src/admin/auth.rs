@@ -460,11 +460,31 @@ pub async fn login(
     Ok(resp)
 }
 
-pub async fn logout(State(state): State<Arc<AppState>>, a: Authed) -> ApiResult<Response> {
-    state.store.conn().execute(
-        "DELETE FROM admin_sessions WHERE token_hash=?1",
-        [&a.token_hash],
-    )?;
+#[derive(serde::Deserialize)]
+pub struct LogoutQuery {
+    push_device: Option<String>,
+}
+
+pub async fn logout(
+    State(state): State<Arc<AppState>>,
+    a: Authed,
+    axum::extract::Query(q): axum::extract::Query<LogoutQuery>,
+) -> ApiResult<Response> {
+    {
+        let mut db = state.store.conn();
+        let tx = db.transaction()?;
+        if let Some(device) = q.push_device {
+            tx.execute(
+                "DELETE FROM admin_push_devices WHERE id=?1 AND username=?2",
+                params![device, a.username],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM admin_sessions WHERE token_hash=?1",
+            [&a.token_hash],
+        )?;
+        tx.commit()?;
+    }
     audit::record(
         &state,
         &a.ctx,

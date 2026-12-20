@@ -94,7 +94,7 @@ function stateText(j: Job): string {
 </script>
 
 <template>
-  <div class="jobs">
+  <div class="jobs" :class="{ viewing: !!current }">
     <div class="page list">
       <p v-if="error" class="banner error">{{ error }}</p>
       <p v-if="!jobs.length" class="muted">没有后台作业。脚本运行过久或被来信打断时会转为后台作业。</p>
@@ -138,7 +138,7 @@ function stateText(j: Job): string {
       <div class="row">
         <h2>作业 {{ current.job_id }}</h2>
         <span class="spacer" />
-        <button type="button" class="btn small" @click="selected = null">关闭</button>
+        <button type="button" class="btn small" @click="selected = null">返回作业列表</button>
       </div>
       <p class="mono cmd muted">{{ current.command }}</p>
       <p v-if="outputError" class="error">{{ outputError }}</p>
@@ -209,10 +209,13 @@ function stateText(j: Job): string {
   .jobs {
     flex-direction: column;
   }
+  .jobs.viewing .list { display: none; }
   .drawer {
     width: 100%;
+    flex: 1;
     border-left: none;
-    border-top: 1px solid var(--border);
+    padding-inline: 10px;
   }
+  .drawer .btn { min-height: 44px; }
 }
 </style>

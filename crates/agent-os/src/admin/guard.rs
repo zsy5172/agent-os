@@ -13,7 +13,7 @@ use crate::config::{
     AdminConfig, TlsMode, canonical_ip, default_port, format_authority, split_authority,
 };
 
-pub const CSP: &str = "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'";
+pub const CSP: &str = "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; worker-src 'self'; manifest-src 'self'; frame-ancestors 'none'";
 
 /// 监听器的属性，由 `serve` 注入。
 #[derive(Debug, Clone, Copy)]

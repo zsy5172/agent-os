@@ -22,9 +22,9 @@ export const useSession = defineStore('session', () => {
     apply(await api.login(username, password))
   }
 
-  async function logout(): Promise<void> {
+  async function logout(pushDevice?: string | null): Promise<void> {
     try {
-      await api.logout()
+      await api.logout(pushDevice)
     } finally {
       clear()
     }

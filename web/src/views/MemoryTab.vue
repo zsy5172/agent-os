@@ -21,6 +21,8 @@ const ctx = useInstanceContext()
 const listing = ref<MemoryListing | null>(null)
 const listError = ref<string | null>(null)
 const notice = ref<string | null>(null)
+const mobileEditing = ref(false)
+const mobileDiff = ref<'mine' | 'disk'>('mine')
 
 // 编辑器状态
 const file = ref<MemoryFileName | null>(null)
@@ -90,8 +92,10 @@ function confirmDiscard(): boolean {
 }
 
 async function open(f: MemoryFileName) {
-  if (f === file.value) return
+  if (f === file.value) { mobileEditing.value = true; return }
   if (!confirmDiscard()) return
+  mobileEditing.value = true
+  mobileDiff.value = 'mine'
   conflict.value = null
   warning.value = null
   editError.value = null
@@ -301,7 +305,7 @@ onBeforeUnmount(() => ctx.setDirty(false))
 </script>
 
 <template>
-  <div class="memory">
+  <div class="memory" :class="{ editing: mobileEditing }">
     <aside class="files" aria-label="记忆文件">
       <div class="toolbar">
         <button type="button" class="btn small" @click="openNew">新建条目</button>
@@ -360,6 +364,7 @@ onBeforeUnmount(() => ctx.setDirty(false))
     </aside>
 
     <section class="editor-pane">
+      <button type="button" class="btn memory-back" @click="mobileEditing = false">返回记忆文件</button>
       <p v-if="listError" class="banner error">{{ listError }}</p>
       <p v-if="notice" class="banner" role="status">
         {{ notice }}
@@ -411,11 +416,20 @@ onBeforeUnmount(() => ctx.setDirty(false))
             </button>
           </div>
           <MergeEditor
+            class="desktop-merge"
             :key="conflict.current?.sha256 ?? 'none'"
             :current="conflict.current?.content ?? ''"
             :mine="content"
             @update:mine="onInput"
           />
+          <div class="mobile-merge">
+            <div class="row">
+              <button type="button" class="btn" :aria-pressed="mobileDiff === 'disk'" @click="mobileDiff = 'disk'">磁盘上的内容</button>
+              <button type="button" class="btn" :aria-pressed="mobileDiff === 'mine'" @click="mobileDiff = 'mine'">我的修改</button>
+            </div>
+            <CodeEditor v-if="mobileDiff === 'disk'" :model-value="conflict.current?.content ?? ''" readonly label="磁盘上的内容" />
+            <CodeEditor v-else :model-value="content" label="我的修改" @update:model-value="onInput" />
+          </div>
         </template>
         <p v-else-if="loading" class="muted">读取中…</p>
         <CodeEditor
@@ -612,7 +626,14 @@ h3 {
 .error {
   color: var(--danger);
 }
+.memory-back, .mobile-merge { display: none; }
 @media (max-width: 767px) {
+  .memory:not(.editing) .editor-pane, .memory.editing .files, .desktop-merge { display: none; }
+  .memory-back, .mobile-merge { display: block; }
+  .memory .btn, .memory .item { min-height: 44px; }
+  .memory .head { flex-wrap: wrap; }
+  .editor-pane { min-width: 0; }
+
   .memory {
     flex-direction: column;
   }

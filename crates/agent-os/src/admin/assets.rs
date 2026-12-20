@@ -13,12 +13,23 @@ pub async fn serve(uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
     let (file, name) = match Dist::get(path) {
         Some(f) if !path.is_empty() => (f, path.to_string()),
+        _ if path == "sw.js"
+            || path == "manifest.webmanifest"
+            || path.starts_with("assets/")
+            || path.starts_with("icons/") =>
+        {
+            return StatusCode::NOT_FOUND.into_response();
+        }
         _ => match Dist::get("index.html") {
             Some(f) => (f, "index.html".to_string()),
             None => return placeholder(),
         },
     };
-    let mime = mime_guess::from_path(&name).first_or_octet_stream();
+    let mime = if name == "manifest.webmanifest" {
+        "application/manifest+json".parse().expect("manifest MIME")
+    } else {
+        mime_guess::from_path(&name).first_or_octet_stream()
+    };
     let mut resp = (StatusCode::OK, file.data.into_owned()).into_response();
     if let Ok(v) = HeaderValue::from_str(mime.as_ref()) {
         resp.headers_mut().insert(header::CONTENT_TYPE, v);

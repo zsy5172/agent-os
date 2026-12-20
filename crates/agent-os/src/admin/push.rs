@@ -1,0 +1,841 @@
+//! 管理员设备的 Web Push。发送与实例执行分离，推送负载不含业务正文。
+use std::collections::HashMap;
+use std::fs;
+use std::io::Write;
+use std::net::{IpAddr, SocketAddr};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use chrono::{SecondsFormat, Utc};
+use reqwest::Url;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use webpush::{Client, Subscription, Urgency, VapidKey};
+
+use super::{ApiError, ApiResult, AppState, Body, auth::Authed};
+use crate::db::{Conn, OptionalExtension, params};
+use crate::im::secret;
+use crate::util::{random_token, sha256_hex};
+
+const DEFAULT_HOSTS: &[&str] = &[
+    "googleapis.com",
+    "push.services.mozilla.com",
+    "notify.windows.com",
+    "push.apple.com",
+];
+const EVENTS: &[&str] = &[
+    "reply",
+    "ask",
+    "progress",
+    "live_reply",
+    "attention",
+    "peer_paused",
+    "codex_blocked",
+    "node_offline",
+    "node_invite",
+    "im_disconnected",
+];
+
+pub(super) type Presence = Mutex<HashMap<String, (String, Instant)>>;
+pub(super) type VapidCache =
+    Mutex<HashMap<(String, String, String), (reqwest::header::HeaderValue, Instant)>>;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Seen {
+    page: String,
+    instance_id: Option<String>,
+}
+
+pub async fn presence(
+    State(s): State<Arc<AppState>>,
+    a: Authed,
+    Body(seen): Body<Seen>,
+) -> ApiResult<StatusCode> {
+    if !enabled(&s, &a) {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    if !(seen.page.len() <= 64
+        && seen
+            .page
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+    {
+        return Err(ApiError::bad_request("bad_page_id", "页面标识无效"));
+    }
+    if let Some(id) = &seen.instance_id {
+        s.store.get_instance(id)?;
+    }
+    let mut pages = s.push_presence.lock().unwrap_or_else(|p| p.into_inner());
+    pages.retain(|_, (_, when)| when.elapsed() < Duration::from_secs(45));
+    let key = format!("{}:{}", a.token_hash, seen.page);
+    if let Some(id) = seen.instance_id {
+        if pages.len() < 256 || pages.contains_key(&key) {
+            pages.insert(key, (id, Instant::now()));
+        }
+    } else {
+        pages.remove(&key);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn watching(s: &AppState, instance: &str) -> bool {
+    s.push_presence
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .values()
+        .any(|(id, when)| id == instance && when.elapsed() < Duration::from_secs(45))
+}
+const MAX_DEVICES: i64 = 32;
+
+fn ts(seconds: i64) -> String {
+    (Utc::now() + chrono::Duration::seconds(seconds)).to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+fn key(state: &AppState) -> anyhow::Result<VapidKey> {
+    let dir = state.config().runtime.data_dir.join("admin-push");
+    let path = dir.join("vapid.key");
+    match fs::read_to_string(&path) {
+        Ok(value) => return Ok(value.trim().parse()?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    fs::create_dir_all(&dir)?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    let fresh = VapidKey::generate();
+    let tmp = dir.join(format!(".vapid.{}", random_token(12)));
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    let persist = (|| -> std::io::Result<()> {
+        f.write_all(fresh.to_base64().as_bytes())?;
+        f.sync_all()?;
+        match fs::hard_link(&tmp, &path) {
+            Ok(()) => fs::File::open(&dir)?.sync_all(),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => Err(e),
+        }
+    })();
+    let _ = fs::remove_file(tmp);
+    persist?;
+    Ok(fs::read_to_string(path)?.trim().parse()?)
+}
+
+fn enabled(state: &AppState, auth: &Authed) -> bool {
+    let loopback = Url::parse(&auth.ctx.origin).ok().is_some_and(|u| {
+        u.host_str() == Some("localhost")
+            || u.host_str()
+                .and_then(|x| x.trim_matches(['[', ']']).parse::<IpAddr>().ok())
+                .is_some_and(|x| x.is_loopback())
+    });
+    state.config().admin.push.enabled && (auth.ctx.https || loopback)
+}
+
+pub async fn info(State(s): State<Arc<AppState>>, auth: Authed) -> ApiResult<Json<Value>> {
+    if !enabled(&s, &auth) {
+        return Ok(Json(
+            json!({"enabled": false, "reason": "服务未启用通知，或当前地址不是安全来源。"}),
+        ));
+    }
+    let vapid = key(&s).map_err(|_| ApiError::internal("无法读取 Web Push 密钥"))?;
+    let db = s.store.conn();
+    let devices: Vec<Value> = db.prepare(
+        "SELECT id, device_name, endpoint_host, events, created_at, last_accepted_at, last_error
+         FROM admin_push_devices WHERE username=?1 AND password_fp=?2 ORDER BY created_at",
+    )?.query_map(params![auth.username, fingerprint(&s)?], |r| {
+        Ok(json!({
+            "id": r.get::<String>(0)?, "name": r.get::<String>(1)?, "endpoint_host": r.get::<String>(2)?,
+            "events": r.get::<String>(3)?.split(',').filter(|e| !e.is_empty()).collect::<Vec<_>>(),
+            "created_at": r.get::<String>(4)?, "last_accepted_at": r.get::<Option<String>>(5)?,
+            "last_error": r.get::<Option<String>>(6)?,
+        }))
+    })?.collect::<crate::db::Result<Vec<_>>>()?;
+    Ok(Json(
+        json!({"enabled": true, "public_key": vapid.public_key(), "devices": devices, "events": EVENTS}),
+    ))
+}
+
+fn fingerprint(state: &AppState) -> ApiResult<String> {
+    state
+        .config()
+        .admin
+        .credentials
+        .as_ref()
+        .map(|c| c.fingerprint.clone())
+        .ok_or_else(|| ApiError::internal("管理员未配置"))
+}
+
+fn invalid_endpoint() -> ApiError {
+    ApiError::bad_request(
+        "invalid_push_endpoint",
+        "推送端点无效，或主机不在允许列表。",
+    )
+}
+
+fn endpoint(url: &str, custom: &[String]) -> ApiResult<Url> {
+    let url = Url::parse(url).map_err(|_| invalid_endpoint())?;
+    let host = url
+        .host_str()
+        .filter(|h| !h.starts_with('[') && h.parse::<IpAddr>().is_err())
+        .ok_or_else(invalid_endpoint)?;
+    let suffix_ok = |suffix: &str| {
+        let suffix = suffix.strip_prefix("*.").unwrap_or(suffix);
+        !suffix.is_empty()
+            && (host == suffix
+                || host
+                    .strip_suffix(suffix)
+                    .is_some_and(|pre| pre.ends_with('.')))
+    };
+    let allowed = if custom.is_empty() {
+        DEFAULT_HOSTS.iter().copied().any(suffix_ok)
+    } else {
+        custom.iter().map(String::as_str).any(suffix_ok)
+    };
+    if !allowed
+        || url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || url.port_or_known_default() != Some(443)
+    {
+        return Err(invalid_endpoint());
+    }
+    Ok(url)
+}
+
+fn public(ip: IpAddr) -> bool {
+    match crate::config::canonical_ip(ip) {
+        IpAddr::V4(ip) => {
+            let [a, b, c, _] = ip.octets();
+            !ip.is_private()
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_documentation()
+                && !ip.is_broadcast()
+                && a != 0
+                && a < 224
+                && !(a == 100 && (64..128).contains(&b))
+                && !(a == 198 && (b == 18 || b == 19))
+                && !(a == 192 && b == 0 && c == 0)
+        }
+        IpAddr::V6(ip) => {
+            let o = ip.segments();
+            // 只允许全球单播，并拒绝文档、转换和特殊用途前缀。
+            (o[0] & 0xe000) == 0x2000
+                && (o[0] & 0xff00) != 0x3f00
+                && o[0] != 0x2002
+                && !(o[0] == 0x2001 && (o[1] < 0x0200 || o[1] == 0x0db8))
+        }
+    }
+}
+
+async fn resolves(url: &Url) -> ApiResult<Vec<SocketAddr>> {
+    let host = url.host_str().ok_or_else(invalid_endpoint)?;
+    let addrs: Vec<_> =
+        tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host((host, 443)))
+            .await
+            .map_err(|_| invalid_endpoint())?
+            .map_err(|_| invalid_endpoint())?
+            .collect();
+    if addrs.is_empty() || addrs.iter().any(|a| !public(a.ip())) {
+        return Err(invalid_endpoint());
+    }
+    Ok(addrs)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewDevice {
+    name: String,
+    subscription: Subscription,
+    events: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceSettings {
+    name: String,
+    events: Vec<String>,
+}
+
+fn settings(name: &str, events: &[String]) -> ApiResult<(String, String)> {
+    let name = name.trim();
+    if name.is_empty()
+        || name.len() > 100
+        || name.chars().any(char::is_control)
+        || events.len() > EVENTS.len()
+        || events.iter().any(|e| !EVENTS.contains(&e.as_str()))
+    {
+        return Err(ApiError::bad_request(
+            "invalid_push_settings",
+            "设备名称或通知类型无效。",
+        ));
+    }
+    Ok((name.to_owned(), events.join(",")))
+}
+
+pub async fn subscribe(
+    State(s): State<Arc<AppState>>,
+    a: Authed,
+    Body(device): Body<NewDevice>,
+) -> ApiResult<Json<Value>> {
+    if !enabled(&s, &a) {
+        return Err(ApiError::bad_request(
+            "push_disabled",
+            "当前不能订阅 Web Push。",
+        ));
+    }
+    let (name, events) = settings(&device.name, &device.events)?;
+    if device.subscription.endpoint.len() > 4096 || device.subscription.validate().is_err() {
+        return Err(invalid_endpoint());
+    }
+    let cfg = s.config();
+    let url = endpoint(
+        &device.subscription.endpoint,
+        &cfg.admin.push.allow_endpoint_hosts,
+    )?;
+    let _ = resolves(&url).await?;
+    let subject = cfg
+        .admin
+        .push
+        .subject
+        .clone()
+        .or_else(|| {
+            cfg.admin
+                .public_origin
+                .iter()
+                .find(|o| o.scheme == "https")
+                .map(|o| o.origin())
+        })
+        .or_else(|| {
+            a.ctx
+                .origin
+                .starts_with("https:")
+                .then_some(a.ctx.origin.clone())
+        })
+        .ok_or_else(|| {
+            ApiError::bad_request(
+                "push_subject_required",
+                "本机回环启用通知时，请在 [admin.push] 配置 subject。",
+            )
+        })?;
+    let valid_subject = Url::parse(&subject).ok().is_some_and(|u| match u.scheme() {
+        "https" => u.host_str().is_some() && u.username().is_empty() && u.password().is_none(),
+        "mailto" => !u.path().is_empty() && u.path().contains('@'),
+        _ => false,
+    });
+    if !valid_subject {
+        return Err(ApiError::bad_request(
+            "push_subject_invalid",
+            "通知 subject 必须是 HTTPS 或 mailto 地址。",
+        ));
+    }
+    // Verify the configuration now rather than quietly queueing unusable notifications.
+    Client::new(
+        key(&s).map_err(|_| ApiError::internal("无法读取 Web Push 密钥"))?,
+        &subject,
+    )
+    .map_err(|_| {
+        ApiError::bad_request(
+            "push_subject_invalid",
+            "通知 subject 必须是 HTTPS 或 mailto 地址。",
+        )
+    })?;
+    let id = sha256_hex(device.subscription.endpoint.as_bytes());
+    let plain = serde_json::to_string(&device.subscription).map_err(ApiError::internal)?;
+    let sealed = secret::encrypt(&cfg.runtime.data_dir, &format!("push:{id}"), &plain)
+        .map_err(|_| ApiError::internal("无法保存设备凭据"))?;
+    let now = ts(0);
+    let changed = s.store.conn().execute(
+        "INSERT INTO admin_push_devices (id, username, password_fp, device_name, endpoint_host, secret, subject, created_at, events)
+         SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9
+         WHERE (SELECT COUNT(*) FROM admin_push_devices WHERE username=?2) < ?10
+            OR EXISTS (SELECT 1 FROM admin_push_devices WHERE id=?1 AND username=?2)
+         ON CONFLICT(id) DO UPDATE SET device_name=excluded.device_name,
+          secret=excluded.secret, subject=excluded.subject, events=excluded.events, password_fp=excluded.password_fp
+         WHERE admin_push_devices.username=excluded.username",
+        params![id, a.username, fingerprint(&s)?, name, url.host_str(), sealed, subject, now, events, MAX_DEVICES],
+    )?;
+    if changed == 0 {
+        return Err(ApiError::bad_request(
+            "push_device_limit",
+            "无法保存设备，可能已达设备数量上限。",
+        ));
+    }
+    s.ctl
+        .audit(&a.actor(), "push.subscribe", None, "success", json!({}));
+    Ok(Json(json!({"id": id})))
+}
+
+pub async fn update(
+    State(s): State<Arc<AppState>>,
+    a: Authed,
+    Path(id): Path<String>,
+    Body(device): Body<DeviceSettings>,
+) -> ApiResult<StatusCode> {
+    let (name, events) = settings(&device.name, &device.events)?;
+    let n = s.store.conn().execute(
+        "UPDATE admin_push_devices SET device_name=?3, events=?4 WHERE id=?1 AND username=?2 AND password_fp=?5",
+        params![id, a.username, name, events, fingerprint(&s)?],
+    )?;
+    if n == 0 {
+        return Err(ApiError::not_found());
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn remove(
+    State(s): State<Arc<AppState>>,
+    a: Authed,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    s.store.conn().execute(
+        "DELETE FROM admin_push_devices WHERE id=?1 AND username=?2",
+        params![id, a.username],
+    )?;
+    s.ctl
+        .audit(&a.actor(), "push.remove", None, "success", json!({}));
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn test_send(
+    State(s): State<Arc<AppState>>,
+    a: Authed,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    if !enabled(&s, &a) {
+        return Err(ApiError::bad_request(
+            "push_disabled",
+            "当前不能发送 Web Push。",
+        ));
+    }
+    let mut db = s.store.conn();
+    let tx = db.transaction()?;
+    let now = ts(0);
+    let n = tx.execute(
+        "UPDATE admin_push_devices SET last_test_at=?3 WHERE id=?1 AND username=?2 AND password_fp=?5
+           AND (last_test_at IS NULL OR last_test_at<=?4)",
+        params![id, a.username, now, ts(-30), fingerprint(&s)?],
+    )?;
+    if n == 0 {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "push_test_wait",
+            "设备不存在或请等待 30 秒再试。",
+        ));
+    }
+    tx.execute(
+        "INSERT INTO admin_push_queue(device_id,event_key,kind,at,due_at,expires_at)
+         VALUES (?1,?2,'test',?3,?3,?4)",
+        params![id, format!("test:{}", random_token(12)), now, ts(60)],
+    )?;
+    tx.commit()?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+/// 与 console 出站在同一事务提交，仅保存去重键和必要元数据。不复制正文。
+pub(crate) fn queue_console(
+    tx: &Conn,
+    out: i64,
+    instance: &str,
+    kind: &str,
+) -> crate::db::Result<()> {
+    if !matches!(kind, "reply" | "ask" | "progress") {
+        return Ok(());
+    }
+    queue_event(tx, &format!("console:{out}"), Some(instance), kind)
+}
+
+pub(crate) fn queue_event(
+    tx: &Conn,
+    event_key: &str,
+    instance: Option<&str>,
+    kind: &str,
+) -> crate::db::Result<()> {
+    if !EVENTS.contains(&kind) {
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT INTO admin_push_queue(device_id,event_key,kind,instance_id,at,due_at,expires_at)
+         SELECT id,?1,?2,?3,?4,?4,?5 FROM admin_push_devices
+         WHERE (',' || events || ',') LIKE ?6 ON CONFLICT DO NOTHING",
+        params![
+            event_key,
+            kind,
+            instance,
+            ts(0),
+            ts(86_400),
+            format!("%,{kind},%")
+        ],
+    )?;
+    Ok(())
+}
+
+pub(super) fn prune(state: &AppState) {
+    state
+        .push_presence
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clear();
+    let cfg = state.config();
+    let conn = state.store.conn();
+    let _ = match &cfg.admin.credentials {
+        Some(c) => conn.execute(
+            "DELETE FROM admin_push_devices WHERE username!=?1 OR password_fp!=?2",
+            params![c.username, c.fingerprint],
+        ),
+        None => conn.execute("DELETE FROM admin_push_devices", ()),
+    };
+}
+
+pub(crate) fn start(state: &Arc<AppState>) {
+    prune(state);
+    // A crash after starting a send has an ambiguous outcome; make it visible and do not blindly retry.
+    {
+        let conn = state.store.conn();
+        let _ = conn.execute("UPDATE admin_push_devices SET last_error='上次推送结果未知' WHERE id IN (SELECT device_id FROM admin_push_queue WHERE state='sending')", ());
+        let _ = conn.execute(
+            "UPDATE admin_push_queue SET state='unknown' WHERE state='sending'",
+            (),
+        );
+    }
+    let weak = Arc::downgrade(state);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let Some(state) = weak.upgrade() else { break };
+            if state.config().admin.push.enabled {
+                for _ in 0..8 {
+                    match send_next(&state).await {
+                        Ok(true) => {}
+                        Ok(false) => break,
+                        Err(_) => {
+                            tracing::warn!("Web Push 队列处理失败");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+struct Row {
+    dev: String,
+    item: String,
+    kind: String,
+    instance: Option<String>,
+    at: String,
+    expiry: String,
+    attempts: i32,
+    sealed: String,
+    subject: String,
+    count: i64,
+}
+
+fn claim(s: &AppState) -> crate::db::Result<Option<Row>> {
+    let mut db = s.store.conn();
+    let tx = db.transaction()?;
+    let now = ts(0);
+    tx.execute("DELETE FROM admin_push_queue WHERE expires_at<=?1", [&now])?;
+    // New rows for the same device/instance/kind aggregate behind the one-minute
+    // send window. A separate rolling device cap prevents notification floods.
+    let mut next = tx.query_row(
+        "SELECT q.device_id,q.event_key,q.kind,q.instance_id,q.at,q.expires_at,q.attempts,d.secret,d.subject,q.count
+         FROM admin_push_queue q JOIN admin_push_devices d ON d.id=q.device_id
+         WHERE q.state='queued' AND q.due_at<=?1
+           AND (q.kind='test' OR (',' || d.events || ',') LIKE ('%,' || q.kind || ',%'))
+           AND (SELECT COUNT(*) FROM admin_push_queue sent
+                WHERE sent.device_id=q.device_id AND sent.last_attempt_at>?2) < 30
+           AND (q.kind='test' OR q.attempts>0 OR NOT EXISTS (
+                SELECT 1 FROM admin_push_queue sent WHERE sent.device_id=q.device_id
+                  AND sent.kind=q.kind AND COALESCE(sent.instance_id,'')=COALESCE(q.instance_id,'')
+                  AND sent.last_attempt_at>?3))
+         ORDER BY q.due_at,q.event_key LIMIT 1",
+        params![now,ts(-3600),ts(-60)],
+        |r| Ok(Row { dev:r.get(0)?, item:r.get(1)?, kind:r.get(2)?, instance:r.get(3)?,
+            at:r.get(4)?, expiry:r.get(5)?, attempts:r.get(6)?, sealed:r.get(7)?, subject:r.get(8)?,count:r.get(9)? }),
+    ).optional()?;
+    if let Some(r) = next.as_mut() {
+        if r.instance
+            .as_deref()
+            .is_some_and(|instance| watching(s, instance))
+        {
+            tx.execute("UPDATE admin_push_queue SET state='suppressed' WHERE device_id=?1 AND event_key=?2",params![r.dev,r.item])?;
+            tx.commit()?;
+            return Ok(None);
+        }
+        if r.kind != "test" && r.attempts == 0 {
+            let merged = tx.execute(
+                "UPDATE admin_push_queue SET state='merged' WHERE device_id=?1 AND event_key!=?2
+                  AND kind=?3 AND COALESCE(instance_id,'')=?4 AND state='queued' AND due_at<=?5
+                  AND attempts=0",
+                params![
+                    r.dev,
+                    r.item,
+                    r.kind,
+                    r.instance.as_deref().unwrap_or(""),
+                    now
+                ],
+            )?;
+            r.count += merged as i64;
+        }
+        tx.execute(
+            "UPDATE admin_push_queue SET state='sending',last_attempt_at=?3,count=?4 WHERE device_id=?1 AND event_key=?2",
+            params![r.dev,r.item,now,r.count],
+        )?;
+    }
+    tx.commit()?;
+    Ok(next)
+}
+
+enum Outcome {
+    Accepted,
+    Removed,
+    Retry(u64),
+    NoRetry(&'static str),
+}
+
+async fn transmit(s: &AppState, r: &Row) -> anyhow::Result<Outcome> {
+    let cfg = s.config();
+    let subscription: Subscription = serde_json::from_str(&secret::decrypt(
+        &cfg.runtime.data_dir,
+        &format!("push:{}", r.dev),
+        &r.sealed,
+    )?)?;
+    let url = endpoint(&subscription.endpoint, &cfg.admin.push.allow_endpoint_hosts)
+        .map_err(|_| anyhow::anyhow!("推送端点无效"))?;
+    let addrs = resolves(&url)
+        .await
+        .map_err(|_| anyhow::anyhow!("推送端点 DNS 无效"))?;
+    let name = if cfg.admin.push.detail.as_deref() != Some("none") {
+        r.instance
+            .as_ref()
+            .and_then(|id| s.store.get_instance(id).ok())
+            .map(|i| i.name)
+    } else {
+        None
+    };
+    let mut payload =
+        json!({"v":1, "kind":r.kind, "at":r.at, "count":r.count, "instance_id":r.instance});
+    if let Some(name) = name {
+        payload["instance_name"] = json!(name);
+    }
+    let ttl =
+        (chrono::DateTime::parse_from_rfc3339(&r.expiry)?.to_utc() - Utc::now()).num_seconds();
+    if ttl <= 0 {
+        return Ok(Outcome::NoRetry("推送已过期"));
+    }
+    let client = Client::new(key(s)?, &r.subject)?
+        .with_ttl(Duration::from_secs(ttl as u64))
+        .with_urgency(
+            if matches!(r.kind.as_str(), "ask" | "attention" | "codex_blocked") {
+                Urgency::High
+            } else {
+                Urgency::Normal
+            },
+        )
+        .with_topic(
+            sha256_hex(format!("{}:{}", r.instance.as_deref().unwrap_or(""), r.kind).as_bytes())
+                [..32]
+                .to_owned(),
+        );
+    let mut request = client.request(&subscription, &serde_json::to_vec(&payload)?)?;
+    // 复用已签发的 VAPID 头；库生成的密文仍独立于身份头并为每条通知生成。
+    if let Some(generated) = request
+        .headers()
+        .get(reqwest::header::AUTHORIZATION)
+        .cloned()
+    {
+        let cache_key = (
+            url.origin().ascii_serialization(),
+            r.subject.clone(),
+            client.public_key().to_owned(),
+        );
+        let mut cache = s.push_vapid.lock().unwrap_or_else(|p| p.into_inner());
+        cache.retain(|_, (_, when)| when.elapsed() < Duration::from_secs(11 * 3600));
+        if let Some((header, _)) = cache.get(&cache_key) {
+            request
+                .headers_mut()
+                .insert(reqwest::header::AUTHORIZATION, header.clone());
+        } else if cache.len() < 128 {
+            cache.insert(cache_key, (generated, Instant::now()));
+        }
+    }
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
+        .resolve_to_addrs(url.host_str().expect("validated"), &addrs)
+        .build()?;
+    let resp = match http.execute(request.try_into()?).await {
+        Ok(r) => r,
+        Err(e) if e.is_connect() => return Ok(Outcome::Retry(0)),
+        Err(_) => return Ok(Outcome::NoRetry("推送回执未知")),
+    };
+    Ok(match resp.status().as_u16() {
+        201 => Outcome::Accepted,
+        404 | 410 => Outcome::Removed,
+        429 => Outcome::Retry(
+            resp.headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(60),
+        ),
+        500..=599 => Outcome::Retry(0),
+        _ => Outcome::NoRetry("推送服务拒绝请求"),
+    })
+}
+
+async fn send_next(s: &AppState) -> crate::db::Result<bool> {
+    let Some(r) = claim(s)? else {
+        return Ok(false);
+    };
+    let outcome = transmit(s, &r)
+        .await
+        .unwrap_or(Outcome::NoRetry("无法生成或发送推送"));
+    let mut conn = s.store.conn();
+    let tx = conn.transaction()?;
+    match outcome {
+        Outcome::Accepted => {
+            tx.execute(
+                "UPDATE admin_push_devices SET last_accepted_at=?2,last_error=NULL WHERE id=?1",
+                params![r.dev, ts(0)],
+            )?;
+            tx.execute(
+                "UPDATE admin_push_queue SET state='accepted' WHERE device_id=?1 AND event_key=?2",
+                params![r.dev, r.item],
+            )?;
+        }
+        Outcome::Removed => {
+            tx.execute("DELETE FROM admin_push_devices WHERE id=?1", [&r.dev])?;
+        }
+        Outcome::Retry(after) => {
+            let delay = after
+                .clamp(0, 86_400)
+                .max(2u64.pow((r.attempts + 1).clamp(1, 10) as u32));
+            tx.execute(
+                "UPDATE admin_push_devices SET last_error='推送服务暂时不可用' WHERE id=?1",
+                [&r.dev],
+            )?;
+            tx.execute("UPDATE admin_push_queue SET state='queued',due_at=?3,attempts=attempts+1 WHERE device_id=?1 AND event_key=?2", params![r.dev,r.item,ts(delay as i64)])?;
+        }
+        Outcome::NoRetry(reason) => {
+            tx.execute(
+                "UPDATE admin_push_devices SET last_error=?2 WHERE id=?1",
+                params![r.dev, reason],
+            )?;
+            tx.execute(
+                "UPDATE admin_push_queue SET state='failed' WHERE device_id=?1 AND event_key=?2",
+                params![r.dev, r.item],
+            )?;
+        }
+    }
+    tx.commit()?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_policy_is_explicit_and_dns_addresses_must_be_public() {
+        for allowed in [
+            "https://fcm.googleapis.com/example",
+            "https://web.push.apple.com/a",
+        ] {
+            assert!(endpoint(allowed, &[]).is_ok());
+        }
+        for rejected in [
+            "http://fcm.googleapis.com/a",
+            "https://fcm.googleapis.com:9443/a",
+            "https://fcm.googleapis.com.invalid/a",
+            "https://x@fcm.googleapis.com/a",
+            "https://127.0.0.1/a",
+        ] {
+            assert!(endpoint(rejected, &[]).is_err());
+        }
+        for rejected in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "169.254.1.1",
+            "100.64.0.1",
+            "::1",
+            "::ffff:192.168.1.1",
+            "fd00::1",
+            "2001:db8::1",
+        ] {
+            assert!(!public(rejected.parse().unwrap()));
+        }
+    }
+
+    #[test]
+    fn console_queue_is_atomic_deduplicated_and_filtered() {
+        let mut db = crate::db::open_in_memory().unwrap();
+        db.execute(
+            "INSERT INTO admin_push_devices(id,username,password_fp,device_name,endpoint_host,secret,subject,created_at,events)
+             VALUES ('device','admin','fp','phone','test.invalid','sealed','mailto:test@example.invalid',?1,'reply,ask')",
+            [ts(0)],
+        ).unwrap();
+        {
+            let tx = db.transaction().unwrap();
+            queue_console(&tx, 3, "inst-example", "reply").unwrap();
+            drop(tx);
+        }
+        let tx = db.transaction().unwrap();
+        queue_console(&tx, 4, "inst-example", "reply").unwrap();
+        queue_console(&tx, 4, "inst-example", "reply").unwrap();
+        queue_console(&tx, 5, "inst-example", "progress").unwrap();
+        tx.commit().unwrap();
+        let row = db
+            .query_row("SELECT event_key,kind FROM admin_push_queue", (), |r| {
+                Ok((r.get::<String>(0)?, r.get::<String>(1)?))
+            })
+            .unwrap();
+        assert_eq!(row, ("console:4".into(), "reply".into()));
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM admin_push_queue", (), |r| r
+                .get::<i64>(0))
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn interoperable_local_push_payload_has_no_business_text() {
+        let receiver = webpush::UserAgent::generate();
+        let sub = receiver.subscription("https://fcm.googleapis.com/a-dummy-endpoint");
+        let sender = Client::new(VapidKey::generate(), "mailto:test@example.invalid")
+            .unwrap()
+            .with_ttl(Duration::from_secs(60))
+            .with_topic("synthetic")
+            .with_urgency(Urgency::High);
+        let note = json!({"v": 1, "kind": "ask", "count": 1});
+        let request = sender
+            .request(&sub, &serde_json::to_vec(&note).unwrap())
+            .unwrap();
+        assert_eq!(request.headers()["content-encoding"], "aes128gcm");
+        assert_eq!(request.headers()["ttl"], "60");
+        assert_eq!(request.headers()["urgency"], "high");
+        assert!(
+            request.headers()["authorization"]
+                .to_str()
+                .unwrap()
+                .starts_with("vapid ")
+        );
+        let restored: Value =
+            serde_json::from_slice(&receiver.decrypt(request.body()).unwrap()).unwrap();
+        assert_eq!(restored, note);
+    }
+}

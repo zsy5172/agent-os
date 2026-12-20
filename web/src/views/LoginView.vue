@@ -23,14 +23,16 @@ function next() {
   return typeof n === 'string' && n.startsWith('/') && !n.startsWith('//') ? n : '/'
 }
 
-onMounted(async () => {
+async function retry() {
+  loadError.value = null
   try {
     const s = await session.load()
     if (s.authenticated) await router.replace(next())
   } catch (e) {
     loadError.value = e instanceof Error ? e.message : String(e)
   }
-})
+}
+onMounted(retry)
 
 function startWait(secs: number) {
   wait.value = Math.max(1, Math.ceil(secs))
@@ -99,7 +101,8 @@ async function submit() {
           />
         </div>
         <p v-if="error" class="error" role="alert">{{ error }}</p>
-        <p v-if="loadError" class="error" role="alert">{{ loadError }}</p>
+        <p v-if="loadError" class="error" role="alert">连不上 Main：{{ loadError }}</p>
+        <button v-if="loadError" type="button" class="btn submit" @click="retry">重试连接</button>
         <button class="btn primary submit" type="submit" :disabled="busy || wait > 0">
           {{ wait > 0 ? `请等待 ${wait} 秒` : busy ? '正在登录…' : '登录' }}
         </button>

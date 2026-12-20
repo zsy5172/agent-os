@@ -79,4 +79,14 @@ onMounted(sync)
   padding: 12px 16px;
   border-top: 1px solid var(--border);
 }
+@media (max-width: 767px) {
+  .modal, .modal.wide {
+    width: 100vw; max-width: none; height: 100dvh; max-height: none; margin: 0; border-radius: 0;
+  }
+  .modal[open] { display: flex; flex-direction: column; }
+  .modal-head { padding-top: max(12px, env(safe-area-inset-top)); }
+  .modal-body { flex: 1; min-height: 0; max-height: none; }
+  .modal-foot { padding-bottom: max(12px, env(safe-area-inset-bottom)); flex-wrap: wrap; }
+  .modal .btn { min-height: 44px; }
+}
 </style>

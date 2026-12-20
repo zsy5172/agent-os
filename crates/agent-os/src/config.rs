@@ -677,8 +677,18 @@ pub struct Credentials {
     pub fingerprint: String,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PushConfig {
+    pub enabled: bool,
+    pub subject: Option<String>,
+    pub detail: Option<String>,
+    pub allow_endpoint_hosts: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct AdminConfig {
+    pub push: PushConfig,
     pub listen: Vec<SocketAddr>,
     pub public_origin: Vec<PublicOrigin>,
     pub tls: TlsMode,
@@ -701,6 +711,8 @@ impl Default for AdminConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawAdmin {
+    #[serde(default)]
+    push: PushConfig,
     #[serde(default)]
     listen: Option<OneOrMany>,
     #[serde(default)]
@@ -826,6 +838,7 @@ impl AdminConfig {
         };
 
         Self {
+            push: raw.push,
             listen,
             public_origin,
             tls,

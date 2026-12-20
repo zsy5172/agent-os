@@ -2,8 +2,10 @@
 import { onBeforeUnmount } from 'vue'
 import { useRouter } from 'vue-router'
 import { onUnauthorized } from './api/client'
+import { pwa } from './lib/pwa'
 import { useSession } from './stores/session'
 
+const { updateReady } = pwa
 const router = useRouter()
 const session = useSession()
 
@@ -18,4 +20,15 @@ onBeforeUnmount(off)
 
 <template>
   <RouterView />
+  <aside v-if="updateReady" role="status" class="banner pwa-update">
+    管理页已更新。保存当前编辑后再刷新。
+    <button type="button" class="btn small" @click="pwa.update()">切换并刷新</button>
+  </aside>
 </template>
+
+<style scoped>
+.pwa-update {
+  position: fixed; inset-inline: max(12px, env(safe-area-inset-left)) max(12px, env(safe-area-inset-right));
+  bottom: max(12px, env(safe-area-inset-bottom)); z-index: 50; max-width: 400px;
+}
+</style>

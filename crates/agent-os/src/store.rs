@@ -2053,6 +2053,9 @@ pub(crate) fn insert_outbound(tx: &Conn, o: &OutboundRow<'_>) -> Result<(i64, i6
         ],
         |r| r.get(0),
     )?;
+    if route == CONSOLE {
+        crate::admin::push::queue_console(tx, id, o.instance, o.kind)?;
+    }
     let mut payload = json!({
         "out_id": format!("r{id}"),
         "kind": o.kind,

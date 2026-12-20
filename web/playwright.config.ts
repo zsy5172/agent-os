@@ -20,7 +20,7 @@ export default defineConfig({
   },
   projects: [{ name: 'chromium', use: {
     ...devices['Desktop Chrome'],
-    launchOptions: { args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] },
+    launchOptions: { executablePath: process.env.AGENT_OS_E2E_CHROMIUM, args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] },
   } }],
   webServer: {
     command: `bash tests/e2e/serve.sh ${port}`,

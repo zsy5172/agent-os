@@ -76,3 +76,9 @@ session_max_hours = 168
 # api_key_file = "/etc/agent-os/keys/live"  # 与 api_key_env 二选一
 # voice = "marin"
 # instructions = "用简短自然的中文交谈。需要查询或操作时委派给后台助手。听不清就追问。只有收到执行结果后才能说事情已经办好。"
+
+# 管理页的设备通知（默认关闭；安装管理页不依赖 Web Push）。
+# [admin.push]
+# enabled = true
+# subject = "mailto:ops@example.test" # 在本机回环 HTTP 上必须显式填写 HTTPS 或 mailto
+# detail = "name" # 或 "none"，不在锁屏显示实例名

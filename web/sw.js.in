@@ -1,0 +1,96 @@
+// Vite inserts the build ID and the complete list of static files.
+const build = __BUILD_ID__
+const shell = __APP_SHELL__
+const allowed = new Set(shell)
+const prefix = 'agent-os-shell-'
+const cacheName = prefix + build
+
+self.addEventListener('install', (event) => {
+  event.waitUntil((async () => {
+    const cache = await caches.open(cacheName)
+    try {
+      await cache.addAll(shell.map((path) => new Request(path, { cache: 'reload', credentials: 'omit' })))
+    } catch (error) {
+      await caches.delete(cacheName)
+      throw error
+    }
+  })())
+})
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil((async () => {
+    const keys = await caches.keys()
+    await Promise.all(keys.filter((key) => key.startsWith(prefix) && key !== cacheName).map((key) => caches.delete(key)))
+    await self.clients.claim()
+  })())
+})
+
+self.addEventListener('message', (event) => {
+  if (event.data === 'agent-os-update') event.waitUntil(self.skipWaiting())
+})
+
+self.addEventListener('fetch', (event) => {
+  const request = event.request
+  const url = new URL(request.url)
+  if (request.method !== 'GET' || url.origin !== self.location.origin) return
+  if (/^\/(?:api|node)(?:\/|$)/.test(url.pathname)) return
+  if (request.mode === 'navigate') {
+    event.respondWith(fetch(request).catch(async () => (await caches.match('/index.html', { cacheName })) || Response.error()))
+  } else if (allowed.has(url.pathname)) {
+    event.respondWith(caches.match(url.pathname, { cacheName }).then((cached) => cached || fetch(request)))
+  }
+})
+
+const kinds = Object.freeze({
+  reply: '有新回复',
+  ask: '向你提问',
+  progress: '有新进度',
+  live_reply: '有通话后的回复',
+  attention: '需要处理',
+  peer_paused: '实例间往来暂停',
+  codex_blocked: 'Codex 账号需要处理',
+  node_offline: '有节点离线',
+  node_invite: '有待领取的节点邀请',
+  im_disconnected: '有消息入口断开',
+  test: '测试通知',
+})
+const instancePattern = /^inst-[a-z0-9]{12}$/
+
+self.addEventListener('push', (event) => {
+  let data = {}
+  try { if (event.data) data = event.data.json() } catch {}
+  const kind = data?.v === 1 && Object.hasOwn(kinds, data.kind) ? data.kind : ''
+  const id = typeof data?.instance_id === 'string' && instancePattern.test(data.instance_id) ? data.instance_id : ''
+  const name = typeof data?.instance_name === 'string' ? data.instance_name.slice(0, 100) : ''
+  const title = name && kind ? name + ' ' + kinds[kind] : 'Agent OS 有新通知'
+  const count = Number.isSafeInteger(data?.count) && data.count > 1 ? data.count : 1
+  event.waitUntil((async () => {
+    await self.registration.showNotification(title, {
+      body: kind === 'test' ? '此设备可以接收通知。' : count > 1 ? '有 ' + count + ' 条提醒，打开查看。' : '打开管理页查看。',
+      icon: '/icons/icon-192.png',
+      tag: 'agent-os:' + kind + ':' + id,
+      data: { kind, id },
+    })
+    if (Number.isSafeInteger(data?.attention) && data.attention >= 0 && self.navigator.setAppBadge) {
+      try { await self.navigator.setAppBadge(data.attention) } catch {}
+    }
+  })())
+})
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close()
+  const { kind, id } = event.notification.data || {}
+  const path = typeof id === 'string' && instancePattern.test(id) ? '/i/' + id
+    : kind === 'node_offline' || kind === 'node_invite' ? '/nodes'
+    : kind === 'codex_blocked' ? '/accounts' : '/notifications'
+  const target = new URL(path, self.location.origin).href
+  event.waitUntil((async () => {
+    const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true })
+    for (const window of windows) {
+      if (new URL(window.url).origin !== self.location.origin) continue
+      const client = window.url === target ? window : await window.navigate(target)
+      if (client) return client.focus()
+    }
+    return self.clients.openWindow(target)
+  })())
+})

@@ -375,4 +375,8 @@ const opText = computed(() => {
   display: flex;
   flex-direction: column;
 }
+@media (max-width: 767px) {
+  .tabs { padding-inline: 8px; overflow-x: auto; }
+  .tabs a { flex: none; display: flex; align-items: center; min-height: 44px; white-space: nowrap; }
+}
 </style>

@@ -282,6 +282,7 @@ pub async fn run(config_path: &Path) -> Result<()> {
         subs.start_all();
     }
     let state = AppState::new(rt.ctl.clone());
+    crate::admin::push::start(&state);
 
     let mut handles = Vec::new();
     let mut rustls_cfg: Option<RustlsConfig> = None;

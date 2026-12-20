@@ -500,6 +500,23 @@ INSERT INTO im_inbound_receipts (entry, adapter, public_id, platform_msg_id, eve
   GROUP BY i.name, i.adapter, i.public_id, e.external_id;
 ALTER TABLE im_deliveries ADD COLUMN attempt_mode TEXT;
 "#,
+    // 12：管理页 Web Push 设备和持久队列。
+    r#"
+CREATE TABLE admin_push_devices (
+ id TEXT PRIMARY KEY, username TEXT NOT NULL, password_fp TEXT NOT NULL,
+ device_name TEXT NOT NULL, endpoint_host TEXT NOT NULL, secret TEXT NOT NULL,
+ subject TEXT NOT NULL, created_at TEXT NOT NULL, events TEXT NOT NULL,
+ last_accepted_at TEXT, last_error TEXT, last_test_at TEXT
+);
+CREATE TABLE admin_push_queue (
+ device_id TEXT NOT NULL REFERENCES admin_push_devices(id) ON DELETE CASCADE,
+ event_key TEXT NOT NULL, kind TEXT NOT NULL, instance_id TEXT, at TEXT NOT NULL,
+ due_at TEXT NOT NULL, expires_at TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+ state TEXT NOT NULL DEFAULT 'queued', count BIGINT NOT NULL DEFAULT 1, last_attempt_at TEXT,
+ PRIMARY KEY (device_id, event_key)
+);
+CREATE INDEX admin_push_ready ON admin_push_queue (state, due_at);
+"#,
 ];
 
 pub const POSTGRES: &[&str] = &[
@@ -973,5 +990,22 @@ INSERT INTO im_inbound_receipts (entry, adapter, public_id, platform_msg_id, eve
   FROM events e JOIN im_entries i ON i.name = e.source
   GROUP BY i.name, i.adapter, i.public_id, e.external_id;
 ALTER TABLE im_deliveries ADD COLUMN attempt_mode TEXT COLLATE "C";
+"#,
+    // 12：管理页 Web Push 设备和持久队列。
+    r#"
+CREATE TABLE admin_push_devices (
+ id TEXT PRIMARY KEY, username TEXT NOT NULL, password_fp TEXT NOT NULL,
+ device_name TEXT NOT NULL, endpoint_host TEXT NOT NULL, secret TEXT NOT NULL,
+ subject TEXT NOT NULL, created_at TEXT NOT NULL, events TEXT NOT NULL,
+ last_accepted_at TEXT, last_error TEXT, last_test_at TEXT
+);
+CREATE TABLE admin_push_queue (
+ device_id TEXT NOT NULL REFERENCES admin_push_devices(id) ON DELETE CASCADE,
+ event_key TEXT NOT NULL, kind TEXT NOT NULL, instance_id TEXT, at TEXT NOT NULL,
+ due_at TEXT NOT NULL, expires_at TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+ state TEXT NOT NULL DEFAULT 'queued', count BIGINT NOT NULL DEFAULT 1, last_attempt_at TEXT,
+ PRIMARY KEY (device_id, event_key)
+);
+CREATE INDEX admin_push_ready ON admin_push_queue (state, due_at);
 "#,
 ];

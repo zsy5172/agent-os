@@ -26,6 +26,7 @@ mod instances;
 mod live;
 mod memory_api;
 mod nodes;
+pub(crate) mod push;
 mod split;
 pub(crate) mod timeline;
 pub(crate) mod validate;
@@ -40,6 +41,8 @@ pub struct AppState {
     pub ctl: Arc<Control>,
     /// 用户名错误时用来校验的哈希，使两种失败耗时相同。
     dummy_hash: String,
+    push_presence: push::Presence,
+    push_vapid: push::VapidCache,
 }
 
 impl AppState {
@@ -49,6 +52,8 @@ impl AppState {
             life: ctl.life.clone(),
             ctl,
             dummy_hash: auth::dummy_hash(),
+            push_presence: Default::default(),
+            push_vapid: Default::default(),
         })
     }
 
@@ -64,6 +69,7 @@ impl AppState {
             .as_ref()
             .map(|c| c.fingerprint.clone());
         self.ctl.set_config(cfg);
+        push::prune(self);
         let conn = self.store.conn();
         let res = match fp {
             Some(fp) => conn.execute("DELETE FROM admin_sessions WHERE password_fp != ?1", [fp]),
@@ -85,6 +91,10 @@ pub fn router(state: Arc<AppState>) -> Router {
                 .post(auth::login)
                 .delete(auth::logout),
         )
+        .route("/push", get(push::info).post(push::subscribe))
+        .route("/push/presence", post(push::presence))
+        .route("/push/devices/{id}", put(push::update).delete(push::remove))
+        .route("/push/devices/{id}/test", post(push::test_send))
         .route("/meta", get(instances::meta))
         .route("/instances", get(instances::list).post(instances::create))
         .route(

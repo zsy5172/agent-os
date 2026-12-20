@@ -37,7 +37,7 @@ export const api = {
   session: () => request<SessionInfo>('/api/session'),
   login: (username: string, password: string) =>
     request<SessionInfo>('/api/session', { method: 'POST', body: { username, password } }),
-  logout: () => request<void>('/api/session', { method: 'DELETE' }),
+  logout: (device?: string | null) => request<void>('/api/session', { method: 'DELETE', query: { push_device: device } }),
 
   meta: () => request<Meta>('/api/meta'),
   instances: (archived = false) =>
