@@ -16,6 +16,7 @@ Agent OS 是安装在现有 Linux 上的 Rust 应用。管理员在同一服务�
 - [15 · 工作约定与长期记忆](15-memory.md)
 - [21 · GPT-Live 语音对话与任务委派](21-gpt-live.md) · [实现与验证](../implementation/live.md)
 - [22 · 即时消息入口：飞书、企业微信与附件](22-im-entry.md) · [实现计划](../implementation/im-entry.md)
+- [23 · 读取图片、音频等二进制文件](23-media-input.md)
 
 ## 应用与隔离
 

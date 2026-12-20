@@ -246,4 +246,4 @@ EOF
 
 ---
 
-[上一篇](21-gpt-live.md) · [提案索引](README.md)
+[上一篇](21-gpt-live.md) · [提案索引](README.md) · [下一篇](23-media-input.md)
