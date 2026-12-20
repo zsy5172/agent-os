@@ -15,6 +15,8 @@ pub const HELP: &str = "agent：本机与 Agent OS 宿主之间的接口
   agent peers                   本机上的其他实例：ID、名称、状态、地址、简介
   agent wait                    本次脚本结束后等待新事件
   agent inbox                   最近的来信
+  agent attach PATH...          给原生模型附带本机图片（最多 20 个）
+  agent attach --id a<N>        再次附带已保存的图片
   agent history --after N       序号大于 N 的会话记录
   agent job list                本次开机的作业：转到后台的脚本
   agent job read ID [--after N] 作业输出，N 为输出块序号
@@ -117,7 +119,125 @@ pub fn prepare(
     Ok((args, stdin, key))
 }
 
+async fn attach_call(
+    path: &std::path::Path,
+    job: Option<String>,
+    args: Vec<String>,
+    bytes: Vec<u8>,
+) -> std::io::Result<i32> {
+    let mut s = UnixStream::connect(path).await?;
+    write_frame(&mut s, &Frame::with(Msg::Cli { args, job }, bytes)).await?;
+    let Some(Frame {
+        msg: Msg::CliOut { code, stderr },
+        payload,
+    }) = read_frame(&mut s).await?
+    else {
+        return Err(std::io::Error::other("daemon 没有回应"));
+    };
+    std::io::stdout().write_all(&payload)?;
+    std::io::stderr().write_all(stderr.as_bytes())?;
+    Ok(code)
+}
+
+async fn attach(args: &[String]) -> std::io::Result<i32> {
+    let socket = super::run_dir().join("cli.sock");
+    let job = std::env::var("AGENT_JOB").ok();
+    let call = |mut args: Vec<String>, bytes| {
+        args.insert(0, "attach".into());
+        attach_call(&socket, job.clone(), args, bytes)
+    };
+    if let [flag, id] = args
+        && flag == "--id"
+    {
+        return call(vec!["id".into(), id.clone()], Vec::new()).await;
+    }
+    if args.is_empty() || args.len() > 20 || args.iter().any(|a| a.starts_with("--")) {
+        eprintln!("用法：agent attach PATH... | agent attach --id a<N>");
+        return Ok(2);
+    }
+    let code = call(vec!["check".into()], Vec::new()).await?;
+    if code != 0 {
+        return Ok(code);
+    }
+    let mut failed = false;
+    for arg in args {
+        let (bytes, _) = match crate::media::normalize(std::path::Path::new(arg)) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("agent attach {}: {e}", crate::render::escape(arg));
+                failed = true;
+                continue;
+            }
+        };
+        let token = new_key();
+        let code = call(
+            vec![
+                "begin".into(),
+                token.clone(),
+                arg.clone(),
+                bytes.len().to_string(),
+            ],
+            Vec::new(),
+        )
+        .await?;
+        if code != 0 {
+            if code == 75 || code == 76 {
+                return Ok(code);
+            }
+            failed = true;
+            continue;
+        }
+        let mut ok = true;
+        for (i, part) in bytes.chunks(crate::media::CHUNK).enumerate() {
+            let code = call(
+                vec![
+                    "part".into(),
+                    token.clone(),
+                    (i * crate::media::CHUNK).to_string(),
+                ],
+                part.to_vec(),
+            )
+            .await?;
+            if code != 0 {
+                if code == 75 || code == 76 {
+                    return Ok(code);
+                }
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            let code = call(vec!["finish".into(), token], Vec::new()).await?;
+            if code == 75 || code == 76 {
+                return Ok(code);
+            }
+            ok = code == 0;
+        }
+        failed |= !ok;
+    }
+    Ok(i32::from(failed))
+}
+
 pub fn main(args: Vec<String>) -> i32 {
+    if args.first().is_some_and(|a| a == "attach") {
+        let rt = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("agent: {e}");
+                return 1;
+            }
+        };
+        return match rt.block_on(attach(&args[1..])) {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("agent: 无法连接本机 daemon：{e}");
+                1
+            }
+        };
+    }
     let (args, stdin, key) = match prepare(args, || {
         let mut buf = Vec::new();
         std::io::stdin().read_to_end(&mut buf).map(|_| buf)

@@ -378,11 +378,7 @@ impl Gateway {
             return;
         }
         for d in digests {
-            let _ = std::fs::remove_file(attach::stored_path(self.ctl.store.data_dir(), &d));
-            let _ = self.ctl.store.conn().execute(
-                "UPDATE attachments SET purged_at=?2 WHERE digest=?1",
-                crate::db::params![d, crate::util::now()],
-            );
+            let _ = self.ctl.store.purge_im_media(&d, &cutoff);
         }
     }
 }

@@ -88,6 +88,17 @@ pub fn render(row: &TimelineRow) -> String {
             push_block(&mut out, str_of(p, "body"));
             out.push_str("EOF\n");
         }
+        "attachment" => {
+            out.push_str(&format!(
+                "[image a{}: {}, {}, {}, {}x{}]\n",
+                row.seq,
+                escape(str_of(p, "path")),
+                escape(str_of(p, "mime")),
+                crate::im::attach::fmt_size(p["bytes"].as_i64().unwrap_or_default()),
+                p["width"].as_u64().unwrap_or_default(),
+                p["height"].as_u64().unwrap_or_default(),
+            ));
+        }
         "script" => {
             out.push_str(PROMPT);
             let body = str_of(p, "body");

@@ -146,6 +146,30 @@ pub async fn attachment(
 ) -> ApiResult<axum::response::Response> {
     use axum::http::header;
     use axum::response::IntoResponse;
+    // Access is scoped to an attachment referenced by this exact instance.
+    if let Some(mime) = s.store.native_media_mime(&id, &digest)? {
+        if !matches!(mime.as_str(), "image/png" | "image/jpeg") {
+            return Err(super::ApiError::not_found());
+        }
+        let bytes = s.store.native_media(&digest)?.ok_or_else(|| {
+            super::ApiError::new(axum::http::StatusCode::GONE, "purged", "原件不可用")
+        })?;
+        return Ok((
+            [
+                (header::CONTENT_TYPE, mime),
+                (header::CONTENT_DISPOSITION, "inline".to_string()),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+                (header::CONTENT_SECURITY_POLICY, "sandbox".to_string()),
+                (
+                    header::HeaderName::from_static("cross-origin-resource-policy"),
+                    "same-origin".to_string(),
+                ),
+                (header::CACHE_CONTROL, "private, no-store".to_string()),
+            ],
+            bytes,
+        )
+            .into_response());
+    }
     let (mime, name) = s.ctl.im_attachment(&a.actor(), &id, &digest)?;
     let path = crate::im::attach::stored_path(s.store.data_dir(), &digest);
     let bytes = tokio::fs::read(&path)

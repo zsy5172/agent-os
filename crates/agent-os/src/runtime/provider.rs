@@ -5,6 +5,7 @@
 
 use std::time::Duration;
 
+use base64::Engine as _;
 use serde_json::{Value, json};
 
 use crate::config::{ModelConnection, ProviderKind};
@@ -15,6 +16,27 @@ pub enum Role {
     Assistant,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct ImageSlot {
+    pub seq: i64,
+    pub after: usize,
+    pub digest: String,
+    pub mime: String,
+    pub bytes: usize,
+    pub encoded: Option<std::sync::Arc<str>>,
+    pub disposition: &'static str,
+}
+
+impl std::fmt::Debug for ImageSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImageSlot")
+            .field("seq", &self.seq)
+            .field("digest", &self.digest)
+            .field("disposition", &self.disposition)
+            .finish_non_exhaustive()
+    }
+}
+
 /// 一条对话消息。`call` 在 assistant 消息上是这条脚本的 `bash` 调用 ID，在 user
 /// 消息上是这段终端记录回答的调用；`phase` 只用于 assistant 消息（Responses）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +45,7 @@ pub struct Message {
     pub text: String,
     pub call: Option<String>,
     pub phase: Option<String>,
+    pub images: Vec<ImageSlot>,
 }
 
 impl Message {
@@ -32,6 +55,7 @@ impl Message {
             text: text.into(),
             call: None,
             phase: None,
+            images: Vec::new(),
         }
     }
 
@@ -41,6 +65,7 @@ impl Message {
             text: text.into(),
             call: None,
             phase: None,
+            images: Vec::new(),
         }
     }
 }
@@ -52,6 +77,124 @@ pub struct ChatRequest {
     pub max_tokens: u64,
     /// 注册单一 `bash` 工具（01）。关闭时带调用 ID 的脚本按普通文本重放。
     pub bash_tool: bool,
+}
+
+impl ChatRequest {
+    pub fn image_dispositions(&self) -> Vec<Value> {
+        self.messages
+            .iter()
+            .enumerate()
+            .flat_map(|(message, m)| {
+                m.images.iter().map(move |slot| {
+                    json!({"id":format!("a{}",slot.seq), "seq":slot.seq, "digest":slot.digest,
+                "message":message, "after_text_bytes":slot.after, "disposition":slot.disposition})
+                })
+            })
+            .collect()
+    }
+
+    pub fn reject_images(&mut self, rejected: &std::collections::HashSet<i64>) {
+        for slot in self.messages.iter_mut().flat_map(|m| &mut m.images) {
+            if rejected.contains(&slot.seq) {
+                slot.encoded = None;
+                slot.disposition = "rejected";
+            }
+        }
+    }
+
+    /// Provider-specific wire budget includes text, JSON overhead and base64, not raw bytes.
+    pub fn project_images(
+        &mut self,
+        store: &crate::store::Store,
+        conn: &ModelConnection,
+        model: &str,
+        excluded: &std::collections::HashSet<i64>,
+    ) -> usize {
+        self.project_images_with_limit(
+            store,
+            conn,
+            model,
+            excluded,
+            conn.max_request_attachment_bytes
+                .unwrap_or(crate::media::REQUEST_MAX),
+        )
+    }
+
+    fn project_images_with_limit(
+        &mut self,
+        store: &crate::store::Store,
+        conn: &ModelConnection,
+        model: &str,
+        excluded: &std::collections::HashSet<i64>,
+        limit: usize,
+    ) -> usize {
+        let enabled = conn.images(model);
+        for slot in self.messages.iter_mut().flat_map(|m| &mut m.images) {
+            slot.encoded = None;
+            slot.disposition = if !enabled {
+                "unsupported"
+            } else if excluded.contains(&slot.seq) {
+                "rejected"
+            } else {
+                "budget"
+            };
+        }
+        if !enabled {
+            return 0;
+        }
+        let mut remaining =
+            limit.saturating_sub(wire_body(conn.kind, model, self).to_string().len());
+        let mut kept = 0;
+        for slot in self
+            .messages
+            .iter_mut()
+            .rev()
+            .flat_map(|m| m.images.iter_mut().rev())
+        {
+            let minimum = slot.bytes.div_ceil(3) * 4;
+            if slot.disposition != "budget"
+                || kept == crate::media::IMAGE_COUNT
+                || remaining < minimum
+            {
+                continue;
+            }
+            let Some(bytes) = store
+                .native_media(&slot.digest)
+                .ok()
+                .flatten()
+                .filter(|data| {
+                    data.len() == slot.bytes && crate::util::sha256_hex(data) == slot.digest
+                })
+            else {
+                slot.disposition = "unavailable";
+                continue;
+            };
+            slot.encoded = Some(
+                base64::engine::general_purpose::STANDARD
+                    .encode(bytes)
+                    .into(),
+            );
+            slot.disposition = "included";
+            remaining -= minimum;
+            kept += 1;
+        }
+        // The sizing above avoids repeatedly serializing large candidates. Check the final
+        // body, including provider-specific block envelopes and grouping, before dispatch.
+        while kept > 0 && wire_body(conn.kind, model, self).to_string().len() > limit {
+            let Some(slot) = self
+                .messages
+                .iter_mut()
+                .flat_map(|m| &mut m.images)
+                .find(|slot| slot.disposition == "included")
+            else {
+                break;
+            };
+            slot.encoded = None;
+            slot.disposition = "budget";
+            kept -= 1;
+        }
+        kept
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -138,6 +281,8 @@ pub enum ProviderError {
     /// 其他错误：写失败记录，不重发。
     #[error("{0}")]
     Fatal(String),
+    #[error("提供方拒绝图片附件")]
+    ImageRejected,
 }
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
@@ -231,12 +376,15 @@ impl Client {
             })?
             .trim_end_matches('/');
         let key = read_key(conn)?;
-        let (url, body) = match conn.kind {
-            ProviderKind::Openai => (format!("{base}/chat/completions"), openai_body(model, req)),
-            ProviderKind::Anthropic => (format!("{base}/messages"), anthropic_body(model, req)),
-            ProviderKind::Responses => (format!("{base}/responses"), responses_body(model, req)),
+        let url = match conn.kind {
+            ProviderKind::Openai => format!("{base}/chat/completions"),
+            ProviderKind::Anthropic => format!("{base}/messages"),
+            ProviderKind::Responses => format!("{base}/responses"),
         };
-        let mut rb = self.http(&url).post(&url).json(&body);
+        let mut rb = self
+            .http(&url)
+            .post(&url)
+            .json(&wire_body(conn.kind, model, req));
         rb = match conn.kind {
             ProviderKind::Openai | ProviderKind::Responses => rb.bearer_auth(&key),
             ProviderKind::Anthropic => rb
@@ -259,14 +407,55 @@ impl Client {
             retry_after: None,
         })?;
         if !status.is_success() {
-            let detail: String = text.chars().take(500).collect();
+            let used_image = req
+                .messages
+                .iter()
+                .flat_map(|m| &m.images)
+                .any(|i| i.encoded.is_some());
+            if matches!(status.as_u16(), 400 | 413 | 422)
+                && used_image
+                && serde_json::from_str::<Value>(&text).is_ok_and(|v| {
+                    let error = &v["error"];
+                    matches!(
+                        error["code"].as_str(),
+                        Some(
+                            "invalid_image"
+                                | "invalid_image_format"
+                                | "invalid_image_url"
+                                | "image_parse_error"
+                                | "image_too_large"
+                                | "image_too_small"
+                                | "image_codec_error"
+                                | "unsupported_image_media_type"
+                                | "invalid_base64_image"
+                        )
+                    ) || (error["type"] == "invalid_request_error"
+                        && error["message"].as_str().is_some_and(|m| {
+                            let m = m.to_ascii_lowercase();
+                            m.contains("image")
+                                && (m.contains("dimensions")
+                                    || m.contains("media type")
+                                    || m.contains("format")
+                                    || m.contains("could not process"))
+                        }))
+                })
+            {
+                return Err(ProviderError::ImageRejected);
+            }
+            // A provider can quote part of the request in its error reply; do not record
+            // transformed file bytes or any portion of an image data URL in host logs.
+            let detail: String = if used_image {
+                "媒体请求失败".into()
+            } else {
+                text.chars().take(500).collect()
+            };
             if status.as_u16() == 429 || status.is_server_error() {
                 return Err(ProviderError::Retryable {
                     message: format!("HTTP {status}: {detail}"),
                     retry_after,
                 });
             }
-            let lower = detail.to_lowercase();
+            let lower = text.chars().take(500).collect::<String>().to_lowercase();
             if lower.contains("context") && (lower.contains("length") || lower.contains("long"))
                 || lower.contains("too many tokens")
                 || lower.contains("prompt is too long")
@@ -318,10 +507,74 @@ fn call_of(req: &ChatRequest, m: &Message) -> Option<String> {
     if req.bash_tool { m.call.clone() } else { None }
 }
 
+fn wire_body(kind: ProviderKind, model: &str, req: &ChatRequest) -> Value {
+    match kind {
+        ProviderKind::Openai => openai_body(model, req),
+        ProviderKind::Anthropic => anthropic_body(model, req),
+        ProviderKind::Responses => responses_body(model, req),
+    }
+}
+
+fn text_block(kind: ProviderKind, text: &str) -> Value {
+    let tag = if kind == ProviderKind::Responses {
+        "input_text"
+    } else {
+        "text"
+    };
+    json!({"type":tag, "text":text})
+}
+
+/// Preserve terminal-derived text verbatim; these provider-only blocks are a projection.
+fn image_blocks(m: &Message, kind: ProviderKind, with_text: bool) -> Vec<Value> {
+    let mut content = Vec::new();
+    let mut cursor = 0;
+    for i in &m.images {
+        if i.disposition == "unsupported" || i.disposition == "unprojected" {
+            continue;
+        }
+        if with_text && i.after > cursor {
+            content.push(text_block(kind, &m.text[cursor..i.after]));
+            cursor = i.after;
+        }
+        if let Some(encoded) = &i.encoded {
+            content.push(match kind {
+                ProviderKind::Openai => json!({"type":"image_url", "image_url":{"url":format!("data:{};base64,{}",i.mime,encoded)}}),
+                ProviderKind::Anthropic => json!({"type":"image", "source":{"type":"base64", "media_type":i.mime, "data":encoded.as_ref()}}),
+                ProviderKind::Responses => json!({"type":"input_image", "image_url":format!("data:{};base64,{}",i.mime,encoded), "detail":"auto"}),
+            });
+        } else {
+            let reason = match i.disposition {
+                "rejected" => "提供方拒绝",
+                "unavailable" => "附件内容不可用",
+                _ => "超出请求预算",
+            };
+            content.push(text_block(
+                kind,
+                &format!(
+                    "[a{} 未附带（{reason}），重新附带: agent attach --id a{}]\n",
+                    i.seq, i.seq
+                ),
+            ));
+        }
+    }
+    if with_text && cursor < m.text.len() {
+        content.push(text_block(kind, &m.text[cursor..]));
+    }
+    content
+}
+
+fn images_present(m: &Message) -> bool {
+    m.images
+        .iter()
+        .any(|slot| !matches!(slot.disposition, "unsupported" | "unprojected"))
+}
+
 fn openai_body(model: &str, req: &ChatRequest) -> Value {
     let mut messages = vec![json!({"role": "system", "content": req.system})];
     for m in &req.messages {
-        messages.push(match (m.role, call_of(req, m)) {
+        let call = call_of(req, m);
+        let separates_images = m.role == Role::User && call.is_some() && images_present(m);
+        messages.push(match (m.role, call) {
             (Role::Assistant, Some(id)) => json!({
                 "role": "assistant",
                 "content": null,
@@ -334,9 +587,17 @@ fn openai_body(model: &str, req: &ChatRequest) -> Value {
             (Role::User, Some(id)) => {
                 json!({"role": "tool", "tool_call_id": id, "content": m.text})
             }
+            (Role::User, None) if images_present(m) => {
+                json!({"role":"user", "content":image_blocks(m, ProviderKind::Openai,true)})
+            }
             (Role::User, None) => json!({"role": "user", "content": m.text}),
             (Role::Assistant, None) => json!({"role": "assistant", "content": m.text}),
         });
+        if separates_images {
+            messages.push(
+                json!({"role":"user", "content":image_blocks(m, ProviderKind::Openai,false)}),
+            );
+        }
     }
     let mut body = json!({
         "model": model,
@@ -365,10 +626,13 @@ fn anthropic_body(model: &str, req: &ChatRequest) -> Value {
                 "role": "assistant",
                 "content": [{"type": "tool_use", "id": id, "name": TOOL, "input": {"script": m.text}}],
             }),
-            (Role::User, Some(id)) => json!({
-                "role": "user",
-                "content": [{"type": "tool_result", "tool_use_id": id, "content": m.text}],
-            }),
+            (Role::User, Some(id)) => {
+                let mut blocks = vec![json!({"type":"tool_result", "tool_use_id":id, "content":m.text})];
+                blocks.extend(image_blocks(m, ProviderKind::Anthropic, false));
+                json!({"role":"user", "content":blocks})
+            },
+            (Role::User, None) if images_present(m) =>
+                json!({"role":"user", "content":image_blocks(m, ProviderKind::Anthropic,true)}),
             (Role::User, None) => json!({"role": "user", "content": m.text}),
             (Role::Assistant, None) => json!({"role": "assistant", "content": m.text}),
         })
@@ -393,7 +657,9 @@ fn anthropic_body(model: &str, req: &ChatRequest) -> Value {
 fn responses_body(model: &str, req: &ChatRequest) -> Value {
     let mut input = Vec::new();
     for m in &req.messages {
-        input.push(match (m.role, call_of(req, m)) {
+        let call = call_of(req, m);
+        let separates_images = m.role == Role::User && call.is_some() && images_present(m);
+        input.push(match (m.role, call) {
             (Role::Assistant, Some(id)) => json!({
                 "type": "function_call",
                 "call_id": id,
@@ -404,6 +670,9 @@ fn responses_body(model: &str, req: &ChatRequest) -> Value {
                 "type": "function_call_output",
                 "call_id": id,
                 "output": m.text,
+            }),
+            (Role::User, None) if images_present(m) => json!({
+                "type":"message", "role":"user", "content":image_blocks(m, ProviderKind::Responses,true),
             }),
             (Role::User, None) => json!({
                 "type": "message",
@@ -422,6 +691,9 @@ fn responses_body(model: &str, req: &ChatRequest) -> Value {
                 v
             }
         });
+        if separates_images {
+            input.push(json!({"type":"message", "role":"user", "content":image_blocks(m, ProviderKind::Responses,false)}));
+        }
     }
     let mut body = json!({
         "model": model,
@@ -659,6 +931,129 @@ fn parse_responses(v: &Value, tool: bool) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_media_wire_formats_keep_order_and_tool_result() {
+        let mut output = Message::user("prefix\n[image a1]\nsuffix");
+        output.images.push(ImageSlot {
+            seq: 1,
+            after: "prefix\n[image a1]\n".len(),
+            digest: "abc".into(),
+            mime: "image/png".into(),
+            bytes: 3,
+            encoded: Some("eHl6".into()),
+            disposition: "included",
+        });
+        let canonical = output.text.clone();
+        let mut req = ChatRequest {
+            system: "system".into(),
+            messages: vec![output],
+            max_tokens: 10,
+            bash_tool: false,
+        };
+        for kind in [
+            ProviderKind::Openai,
+            ProviderKind::Anthropic,
+            ProviderKind::Responses,
+        ] {
+            let p = wire_body(kind, "sample", &req).to_string();
+            assert!(p.find("[image a1]").unwrap() < p.find("eHl6").unwrap());
+            assert!(p.find("eHl6").unwrap() < p.find("suffix").unwrap());
+            let expected = match kind {
+                ProviderKind::Openai => "image_url",
+                ProviderKind::Anthropic => "base64",
+                ProviderKind::Responses => "input_image",
+            };
+            assert!(p.contains(expected), "{p}");
+        }
+        req.bash_tool = true;
+        req.messages[0].call = Some("call_1".into());
+        for kind in [
+            ProviderKind::Openai,
+            ProviderKind::Anthropic,
+            ProviderKind::Responses,
+        ] {
+            let p = wire_body(kind, "sample", &req).to_string();
+            assert!(p.find("call_1").unwrap() < p.find("eHl6").unwrap());
+            assert_eq!(p.matches("eHl6").count(), 1);
+        }
+        req.reject_images(&[1].into_iter().collect());
+        assert!(
+            !wire_body(ProviderKind::Openai, "sample", &req)
+                .to_string()
+                .contains("eHl6")
+        );
+        assert_eq!(req.messages[0].text, canonical);
+        assert_eq!(req.image_dispositions()[0]["disposition"], "rejected");
+    }
+
+    #[test]
+    fn native_media_retention_and_missing_payload_are_independent_of_history() {
+        let fx = crate::testutil::fixture();
+        let image = image::RgbImage::from_pixel(1, 1, image::Rgb([10, 20, 30]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let png = png.into_inner();
+        let digest = crate::util::sha256_hex(&png);
+        fx.store
+            .conn()
+            .execute(
+                "INSERT INTO attachments(digest,mime,size,created_at,purged_at)
+             VALUES (?1,'image/png',?2,'2000-01-01T00:00:00Z',NULL)",
+                crate::db::params![digest, png.len() as i64],
+            )
+            .unwrap();
+        let row = fx.store.record_media(
+            &fx.id, fx.epoch, &digest, Some(&png),
+            json!({"digest":digest,"path":"fixture.png","mime":"image/png","bytes":png.len(),"width":1,"height":1}),
+        ).unwrap();
+        fx.store
+            .purge_im_media(&digest, "2026-12-20T00:00:00Z")
+            .unwrap();
+        assert_eq!(fx.store.native_media(&digest).unwrap(), Some(png));
+        assert_eq!(
+            fx.store
+                .native_media_mime("another-instance", &digest)
+                .unwrap(),
+            None
+        );
+        let mut c = ModelConnection {
+            name: "synthetic".into(),
+            models: vec!["synthetic".into()],
+            kind: ProviderKind::Openai,
+            base_url: None,
+            api_key_env: None,
+            api_key_file: None,
+            context_tokens: 1000,
+            max_output_tokens: 10,
+            bash_tool_models: vec![],
+            media: Default::default(),
+            max_request_attachment_bytes: None,
+        };
+        c.media.insert("synthetic".into(), vec!["image".into()]);
+        let mut req = ChatRequest {
+            system: "system".into(),
+            messages: super::super::context::transcript("", &[row]),
+            max_tokens: 10,
+            bash_tool: false,
+        };
+        assert_eq!(
+            req.project_images(&fx.store, &c, "synthetic", &Default::default()),
+            1
+        );
+        let exact_before = wire_body(c.kind, "synthetic", &req);
+        assert_eq!(
+            req.project_images(&fx.store, &c, "synthetic", &Default::default()),
+            1
+        );
+        assert_eq!(wire_body(c.kind, "synthetic", &req), exact_before);
+        std::fs::remove_file(crate::im::attach::stored_path(fx.store.data_dir(), &digest)).unwrap();
+        assert_eq!(
+            req.project_images(&fx.store, &c, "synthetic", &Default::default()),
+            0
+        );
+        assert_eq!(req.image_dispositions()[0]["disposition"], "unavailable");
+        assert!(req.messages[0].text.contains("fixture.png"));
+    }
 
     fn script(o: &Outcome) -> Option<&Script> {
         match &o.kind {

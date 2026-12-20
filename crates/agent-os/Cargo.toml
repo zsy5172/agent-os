@@ -6,6 +6,7 @@ license = "AGPL-3.0-only"
 publish = false
 
 [dependencies]
+image = { version = "0.25.9", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 anyhow = "1.0.105"
 argon2 = "0.6.0"
 async-trait = "0.1.92"

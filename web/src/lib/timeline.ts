@@ -1,6 +1,7 @@
 // 会话记录的合并与对话视图的分组（见 admin-frontend.md 的“对话视图”）。纯函数，单独测试。
 
 import type {
+  AttachmentItem,
   GenerationItem,
   JobItem,
   MessageInItem,
@@ -35,6 +36,7 @@ export interface ScriptStep {
 export type Block =
   | { kind: 'in'; key: string; item: MessageInItem }
   | { kind: 'out'; key: string; item: MessageOutItem }
+  | { kind: 'attachment'; key: string; item: AttachmentItem }
   | { kind: 'system'; key: string; item: SystemItem }
   | { kind: 'generation'; key: string; item: GenerationItem }
   | {
@@ -116,6 +118,10 @@ export function groupBlocks(items: TimelineItem[]): Block[] {
       case 'message.out':
         flush()
         blocks.push({ kind: 'out', key: `out-${it.seq}`, item: it })
+        break
+      case 'attachment':
+        flush()
+        blocks.push({ kind: 'attachment', key: `img-${it.seq}`, item: it })
         break
       case 'generation':
         flush()

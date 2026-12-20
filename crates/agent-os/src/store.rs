@@ -1174,6 +1174,158 @@ impl Store {
         Ok(seq)
     }
 
+    /// Commit only a reference to an already durable shared content-addressed file.
+    pub fn record_media(
+        &self,
+        instance: &str,
+        epoch: i64,
+        digest: &str,
+        bytes: Option<&[u8]>,
+        payload: Value,
+    ) -> Result<TimelineRow> {
+        let at = now();
+        let seq = {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            let owner = load_instance(&tx, instance)?.ok_or(StoreError::NotFound)?;
+            if owner.epoch != epoch || owner.backend != "native" || owner.archived {
+                return Err(StoreError::Conflict("实例已变更".into()));
+            }
+            let path = self.native_media_path(digest)?;
+            if let Some(bytes) = bytes {
+                use std::io::Write as _;
+                use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+                let parent = path.parent().expect("attachment directory");
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)?;
+                let temporary = parent.join(random_id(".upload-"));
+                let write = (|| -> std::io::Result<()> {
+                    let mut file = std::fs::OpenOptions::new()
+                        .create_new(true)
+                        .write(true)
+                        .mode(0o600)
+                        .open(&temporary)?;
+                    file.write_all(bytes)?;
+                    file.sync_all()?;
+                    std::fs::rename(&temporary, &path)?;
+                    // Cover newly created digest bucket and attachment store directories.
+                    std::fs::File::open(parent)?.sync_all()?;
+                    std::fs::File::open(parent.parent().expect("attachment store"))?.sync_all()?;
+                    std::fs::File::open(&self.data_dir)?.sync_all()?;
+                    Ok(())
+                })();
+                if write.is_err() {
+                    let _ = std::fs::remove_file(&temporary);
+                    write?;
+                }
+            } else if !path.is_file() {
+                return Err(StoreError::NotFound);
+            }
+            let seq = insert_timeline(&tx, instance, "attachment", &at, &payload)?;
+            tx.commit()?;
+            seq
+        };
+        self.notify(Notice::Item {
+            instance: instance.into(),
+            seq,
+        });
+        Ok(TimelineRow {
+            seq,
+            instance_id: instance.into(),
+            kind: "attachment".into(),
+            at,
+            payload,
+        })
+    }
+
+    fn native_media_path(&self, digest: &str) -> Result<PathBuf> {
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(StoreError::Invalid("invalid media digest".into()));
+        }
+        Ok(crate::im::attach::stored_path(&self.data_dir, digest))
+    }
+
+    pub fn native_media(&self, digest: &str) -> Result<Option<Vec<u8>>> {
+        use std::io::Read as _;
+        let path = self.native_media_path(digest)?;
+        let file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let mut data = Vec::new();
+        file.take((crate::media::IMAGE_MAX + 1) as u64)
+            .read_to_end(&mut data)?;
+        if data.len() > crate::media::IMAGE_MAX || crate::util::sha256_hex(&data) != digest {
+            return Err(StoreError::Invalid("media integrity".into()));
+        }
+        Ok(Some(data))
+    }
+
+    pub fn native_media_mime(&self, instance: &str, digest: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT json_extract(payload,'$.mime') FROM timeline WHERE instance_id=?1
+                AND type='attachment' AND json_extract(payload,'$.digest')=?2 LIMIT 1",
+                params![instance, digest],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// IM expiration must never delete content retained by a native timeline reference.
+    pub(crate) fn purge_im_media(&self, digest: &str, cutoff: &str) -> Result<()> {
+        let conn = self.conn();
+        let eligible: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM attachments WHERE digest=?1 AND purged_at IS NULL AND created_at < ?2
+             AND NOT EXISTS (SELECT 1 FROM im_pending)
+             AND NOT EXISTS (SELECT 1 FROM timeline WHERE type='attachment'
+                            AND json_extract(payload,'$.digest')=?1)",
+            params![digest, cutoff], |r| r.get(0),
+        )?;
+        if eligible > 0 {
+            match std::fs::remove_file(self.native_media_path(digest)?) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            conn.execute(
+                "UPDATE attachments SET purged_at=?2 WHERE digest=?1",
+                params![digest, now()],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn record_media_attempt(&self, instance: &str, payload: Value) -> Result<i64> {
+        self.record_plain(instance, "media.attempt", payload)
+    }
+
+    pub fn rejected_media(
+        &self,
+        instance: &str,
+        start: i64,
+        connection: &str,
+        model: &str,
+    ) -> Result<std::collections::HashSet<i64>> {
+        let conn = self.conn();
+        let rows = conn.prepare(
+            "SELECT payload FROM timeline WHERE instance_id=?1 AND seq>?2 AND type='media.attempt'
+             AND json_extract(payload,'$.connection')=?3 AND json_extract(payload,'$.model')=?4"
+        )?
+        .query_map(params![instance, start, connection, model], |r| r.get::<String>(0))?
+        .collect::<db::Result<Vec<_>>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| serde_json::from_str::<Value>(&r).ok())
+            .flat_map(|v| v["rejected"].as_array().cloned().unwrap_or_default())
+            .filter_map(|v| v.as_i64())
+            .collect())
+    }
+
     pub fn record_generation(&self, instance: &str, payload: Value) -> Result<i64> {
         self.record_plain(instance, "generation", payload)
     }

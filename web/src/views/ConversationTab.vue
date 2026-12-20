@@ -202,6 +202,15 @@ function genText(g: Extract<TimelineItem, { type: 'generation' }>): string {
 
           <ExecBlock v-else-if="b.kind === 'exec'" :block="b" :instance-id="ctx.id.value" />
 
+          <figure v-else-if="b.kind === 'attachment'" class="attachment">
+            <img
+              :src="`/api/instances/${encodeURIComponent(ctx.id.value)}/attachments/${encodeURIComponent(b.item.digest)}`"
+              :alt="`附件 a${b.item.seq}`"
+              loading="lazy"
+            />
+            <figcaption class="meta">{{ b.item.terminal?.trim() }}</figcaption>
+          </figure>
+
           <p v-else-if="b.kind === 'generation'" class="gen muted">{{ genText(b.item) }} · {{ clock(b.item.at) }}</p>
 
           <div v-else-if="b.kind === 'system'" class="sys">
@@ -235,6 +244,9 @@ function genText(g: Extract<TimelineItem, { type: 'generation' }>): string {
 </template>
 
 <style scoped>
+.attachment { margin: 0; }
+.attachment img { display: block; max-width: min(100%, 23rem); max-height: 16rem; object-fit: contain; }
+
 .conv {
   position: relative;
   display: flex;

@@ -15,6 +15,7 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::post;
+use base64::Engine as _;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -63,6 +64,8 @@ pub struct CaseConnection {
     pub kind: ProviderKind,
     #[serde(default)]
     pub bash_tool: bool,
+    #[serde(default)]
+    pub image: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -95,11 +98,21 @@ pub struct Receipt {
     #[serde(default)]
     pub calls: Vec<Call>,
     #[serde(default)]
+    pub images: Vec<ReceiptImage>,
+    #[serde(default)]
     pub stdout: String,
     #[serde(default)]
     pub stderr: String,
     #[serde(default)]
     pub exit: Option<i32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReceiptImage {
+    pub path: String,
+    /// Synthetic normalized PNG/JPEG bytes in the fixture, never the live vault.
+    pub base64: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -300,6 +313,24 @@ impl ReplaySup {
             stderr.push_str(&r.stderr);
             last = r.code;
         }
+        for image in &receipt.images {
+            if image.base64.len() > crate::media::IMAGE_MAX.div_ceil(3) * 4 {
+                return Err(DriverError::Failed("回放图片超过上限".into()));
+            }
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(&image.base64)
+                .map_err(|e| DriverError::Failed(format!("回放图片 Base64 无效：{e}")))?;
+            let (mime, w, h) = crate::media::validate(&bytes)
+                .map_err(|e| DriverError::Failed(format!("回放图片无效：{e}")))?;
+            let digest = crate::util::sha256_hex(&bytes);
+            let payload = json!({"digest":digest,"path":image.path,"mime":mime,
+                "bytes":bytes.len(),"width":w,"height":h});
+            let row = self
+                .store
+                .record_media(instance, epoch, &digest, Some(&bytes), payload)
+                .map_err(|e| DriverError::Failed(format!("回放附件记录失败：{e}")))?;
+            stdout.extend_from_slice(crate::render::render(&row).as_bytes());
+        }
         stdout.extend_from_slice(substitute(&receipt.stdout, &ids).as_bytes());
         stderr.push_str(&substitute(&receipt.stderr, &ids));
         let exit = receipt.exit.unwrap_or(last);
@@ -393,6 +424,12 @@ pub async fn run_case(case: &Case) -> anyhow::Result<Value> {
         } else {
             vec![]
         },
+        media: if case.connection.image {
+            [(MODEL.into(), vec!["image".into()])].into_iter().collect()
+        } else {
+            Default::default()
+        },
+        max_request_attachment_bytes: None,
     };
 
     // 数据库和实例。
@@ -623,6 +660,9 @@ fn outbound_rows(store: &Store, id: &str) -> anyhow::Result<Vec<Value>> {
 /// 去掉易变字段（记录时间、耗时），替换随机 ID，系统提示词换成摘要。
 fn normalize(trace: &mut Value, instance: &str, workspace: &str) -> anyhow::Result<()> {
     strip(trace);
+    for req in trace["requests"].as_array_mut().into_iter().flatten() {
+        redact_image_bytes(req)?;
+    }
     let mut scripts = Vec::new();
     for item in trace["timeline"].as_array().into_iter().flatten() {
         if let Some(s) = item["payload"]["script_id"].as_str()
@@ -640,6 +680,38 @@ fn normalize(trace: &mut Value, instance: &str, workspace: &str) -> anyhow::Resu
     *trace = serde_json::from_str(&text)?;
     for req in trace["requests"].as_array_mut().into_iter().flatten() {
         digest_system(req);
+    }
+    Ok(())
+}
+
+// Compare the actual provider payload's order, role, media type, and digest, without
+// exposing the attachment bytes in a replay result or its first-difference report.
+fn redact_image_bytes(v: &mut Value) -> anyhow::Result<()> {
+    if let Some(o) = v.as_object_mut() {
+        let kind = o.get("type").and_then(Value::as_str);
+        let field = match kind {
+            Some("image_url") => o.get_mut("image_url").and_then(|x| x.get_mut("url")),
+            Some("input_image") => o.get_mut("image_url"),
+            Some("image") => o.get_mut("source").and_then(|x| x.get_mut("data")),
+            _ => None,
+        };
+        if let Some(Value::String(s)) = field {
+            let (prefix, encoded) = s.split_once(";base64,").unwrap_or(("", s.as_str()));
+            let bytes = base64::engine::general_purpose::STANDARD.decode(encoded)?;
+            let digest = crate::util::sha256_hex(&bytes);
+            *s = if prefix.is_empty() {
+                format!("sha256:{digest}")
+            } else {
+                format!("{prefix};sha256,{digest}")
+            };
+        }
+        for x in o.values_mut() {
+            redact_image_bytes(x)?;
+        }
+    } else if let Some(a) = v.as_array_mut() {
+        for x in a {
+            redact_image_bytes(x)?;
+        }
     }
     Ok(())
 }

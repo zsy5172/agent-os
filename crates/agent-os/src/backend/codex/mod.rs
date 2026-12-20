@@ -718,6 +718,8 @@ mod tests {
             context_tokens: 1,
             max_output_tokens: 1,
             bash_tool_models: vec![],
+            media: Default::default(),
+            max_request_attachment_bytes: None,
         };
         let e = t.hub.login_api_key("a1", &m).await.unwrap_err();
         assert!(e.contains("自定义地址"), "{e}");

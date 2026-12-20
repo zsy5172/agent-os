@@ -1,0 +1,54 @@
+{
+  "name": "native-image",
+  "description": "合成 PNG 的附件记录和模型实际请求按摘要验证",
+  "connection": {
+    "kind": "responses",
+    "image": true
+  },
+  "events": [
+    {
+      "message": {
+        "body": "查看样本图片"
+      }
+    }
+  ],
+  "responses": [
+    {
+      "text": "agent wait"
+    },
+    {
+      "text": "agent attach sample.png"
+    },
+    {
+      "text": "agent wait"
+    }
+  ],
+  "receipts": [
+    {
+      "calls": [
+        {
+          "args": [
+            "wait"
+          ]
+        }
+      ]
+    },
+    {
+      "images": [
+        {
+          "path": "sample.png",
+          "base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQUDAAAACkAGE0Zn1yAAAAAElFTkSuQmCC"
+        }
+      ]
+    },
+    {
+      "calls": [
+        {
+          "args": [
+            "wait"
+          ]
+        }
+      ]
+    }
+  ]
+}

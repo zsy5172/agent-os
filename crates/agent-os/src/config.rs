@@ -526,9 +526,21 @@ pub struct ModelConnection {
     /// 改用单一 `bash` 工具传送脚本的模型（01），必须同时列在 `models` 里。默认为空。
     #[serde(default)]
     pub bash_tool_models: Vec<String>,
+    /// Explicitly enabled native input media, keyed by model ID.
+    #[serde(default)]
+    pub media: std::collections::BTreeMap<String, Vec<String>>,
+    /// Optional lower bound for the total serialized provider request with attachments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_request_attachment_bytes: Option<usize>,
 }
 
 impl ModelConnection {
+    pub fn images(&self, model: &str) -> bool {
+        self.media
+            .get(model)
+            .is_some_and(|kinds| kinds.iter().any(|kind| kind == "image"))
+    }
+
     /// 该模型是否用单一 `bash` 工具传送脚本。
     pub fn bash_tool(&self, model: &str) -> bool {
         self.bash_tool_models.iter().any(|m| m == model)
@@ -909,6 +921,22 @@ impl Config {
         for c in &raw.model_connections {
             if !names.insert(c.name.clone()) {
                 bail!("模型连接重名: {}", c.name);
+            }
+            if c.max_request_attachment_bytes
+                .is_some_and(|n| n == 0 || n > crate::media::REQUEST_MAX)
+            {
+                bail!(
+                    "模型连接 {} 的附件请求上限须为 1 到 20 MiB（字节数）",
+                    c.name
+                );
+            }
+            for (model, kinds) in &c.media {
+                if !c.models.contains(model) || kinds.iter().any(|kind| kind != "image") {
+                    bail!(
+                        "模型连接 {} 的 {model} 具有未知模型或不支持的 media 类型",
+                        c.name
+                    );
+                }
             }
             if let Some(m) = c.bash_tool_models.iter().find(|m| !c.models.contains(m)) {
                 bail!(

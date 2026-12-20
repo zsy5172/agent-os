@@ -27,3 +27,5 @@ pub mod supervisor;
 pub(crate) mod testutil;
 pub mod tls;
 pub mod util;
+
+pub mod media;

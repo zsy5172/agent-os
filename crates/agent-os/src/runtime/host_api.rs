@@ -1,7 +1,9 @@
 //! 实例内 CLI 经 bridge 发来的请求（02、14）。`job list`、`job read`、
 //! `job cancel` 与本机暂存部分由 daemon 自己处理；这里处理需要宿主数据的命令。
 
-use std::sync::{Arc, OnceLock, Weak};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde_json::json;
@@ -22,7 +24,17 @@ pub const HISTORY_LIMIT: i64 = 200;
 /// `agent job read` 每次从宿主取回的块数上限。
 const READ_BLOCKS: i64 = 1024;
 
+struct Upload {
+    epoch: i64,
+    token: String,
+    path: String,
+    total: usize,
+    data: Vec<u8>,
+    touched: Instant,
+}
+
 pub struct Api {
+    uploads: Mutex<HashMap<String, Upload>>,
     store: Arc<Store>,
     life: OnceLock<Weak<Lifecycle>>,
     control: OnceLock<Weak<Control>>,
@@ -33,6 +45,7 @@ pub struct Api {
 impl Api {
     pub fn new(store: Arc<Store>) -> Arc<Self> {
         Arc::new(Self {
+            uploads: Mutex::new(HashMap::new()),
             store,
             life: OnceLock::new(),
             control: OnceLock::new(),
@@ -236,6 +249,142 @@ impl Api {
         }
     }
 
+    fn attach(&self, instance: &str, epoch: i64, args: &[&str], bytes: &[u8]) -> CallReply {
+        let Ok(inst) = self.store.get_instance(instance) else {
+            return CallReply::err(1, "agent: 找不到本实例\n");
+        };
+        if inst.backend != "native" {
+            return CallReply::err(3, "agent: 当前后端使用自己的读图方式\n");
+        }
+        if inst.archived || inst.epoch != epoch {
+            return CallReply::err(76, "agent: 实例代次已改变\n");
+        }
+        let ok = self.control().is_some_and(|ctl| {
+            ctl.config()
+                .model_connections
+                .iter()
+                .any(|c| c.name == inst.model_connection && c.images(&inst.model))
+        });
+        if !ok {
+            return CallReply::err(1, "agent: 当前模型不接受 image\n");
+        }
+        let reject = |msg: &str| CallReply::err(1, format!("agent: {msg}\n"));
+        if args == ["check"] && bytes.is_empty() {
+            return CallReply::ok("");
+        }
+        if let ["id", input] = args {
+            let Some(seq) = input
+                .strip_prefix('a')
+                .and_then(|id| id.parse::<i64>().ok())
+                .filter(|n| *n > 0)
+            else {
+                return reject("需要附件编号 a<N>");
+            };
+            let Ok(rows) = self.store.timeline_page(instance, None, Some(seq - 1), 1) else {
+                return reject("无法读取附件记录");
+            };
+            let Some(row) = rows
+                .into_iter()
+                .next()
+                .filter(|r| r.seq == seq && r.kind == "attachment")
+            else {
+                return reject("本实例没有该附件");
+            };
+            let digest = row.payload["digest"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            return match self
+                .store
+                .record_media(instance, epoch, &digest, None, row.payload)
+            {
+                Ok(r) => CallReply::ok(render(&r)),
+                Err(e) => reject(&e.to_string()),
+            };
+        }
+        let mut uploads = self.uploads.lock().unwrap_or_else(|e| e.into_inner());
+        uploads.retain(|_, u| u.touched.elapsed() < Duration::from_secs(30));
+        match args {
+            ["begin", token, path, total] => {
+                let Some(total) = total
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| (1..=crate::media::IMAGE_MAX).contains(n))
+                else {
+                    return reject("图片大小不在允许范围");
+                };
+                if !bytes.is_empty()
+                    || token.len() > 64
+                    || path.len() > 4096
+                    || path.chars().any(char::is_control)
+                {
+                    return reject("上传参数无效");
+                }
+                if uploads.get(instance).is_some_and(|u| u.epoch == epoch) || uploads.len() >= 8 {
+                    return reject("正在上传其他附件，请稍后再试");
+                }
+                uploads.insert(
+                    instance.into(),
+                    Upload {
+                        epoch,
+                        token: (*token).into(),
+                        path: (*path).into(),
+                        total,
+                        data: Vec::new(),
+                        touched: Instant::now(),
+                    },
+                );
+                CallReply::ok("")
+            }
+            ["part", token, offset] => {
+                let Some(u) = uploads
+                    .get_mut(instance)
+                    .filter(|u| u.epoch == epoch && &u.token == token)
+                else {
+                    return reject("没有正在进行的上传");
+                };
+                if offset.parse::<usize>().ok() != Some(u.data.len())
+                    || bytes.is_empty()
+                    || bytes.len() > crate::media::CHUNK
+                    || u.data.len() + bytes.len() > u.total
+                {
+                    return reject("上传分块偏移或大小无效");
+                }
+                u.data.extend_from_slice(bytes);
+                u.touched = Instant::now();
+                CallReply::ok("")
+            }
+            ["finish", token] => {
+                if !bytes.is_empty()
+                    || !uploads
+                        .get(instance)
+                        .is_some_and(|u| u.epoch == epoch && &u.token == token)
+                {
+                    return reject("没有正在进行的上传");
+                }
+                let u = uploads.remove(instance).expect("under uploads lock");
+                drop(uploads);
+                if u.data.len() != u.total {
+                    return reject("上传内容不完整");
+                }
+                let (mime, w, h) = match crate::media::validate(&u.data) {
+                    Ok(v) => v,
+                    Err(e) => return reject(&e.to_string()),
+                };
+                let digest = crate::util::sha256_hex(&u.data);
+                let payload = json!({"digest":digest, "path":u.path, "mime":mime, "bytes":u.data.len(), "width":w, "height":h});
+                match self
+                    .store
+                    .record_media(instance, epoch, &digest, Some(&u.data), payload)
+                {
+                    Ok(r) => CallReply::ok(render(&r)),
+                    Err(e) => reject(&e.to_string()),
+                }
+            }
+            _ => CallReply::err(2, "用法：agent attach PATH... | agent attach --id a<N>\n"),
+        }
+    }
+
     fn reset(&self, instance: &str) -> CallReply {
         let Some(life) = self.life.get().and_then(Weak::upgrade) else {
             return CallReply::err(75, "agent: 宿主暂时不可用\n");
@@ -305,6 +454,7 @@ impl HostApi for Api {
                 None if rest == ["list"] => CallReply::ok(""),
                 None => CallReply::err(1, "agent: 宿主没有配置 Codex 后端\n"),
             },
+            ["attach", rest @ ..] => self.attach(instance, epoch, rest, &stdin),
             ["inbox"] => self.inbox(instance),
             ["history"] => self.history(instance, 0),
             ["history", "--after", n] => match n.parse() {

@@ -333,6 +333,16 @@ export interface SystemItem extends ItemBase {
   epoch?: number
 }
 
+export interface AttachmentItem extends ItemBase {
+  type: 'attachment'
+  digest: string
+  path: string
+  mime: 'image/png' | 'image/jpeg'
+  bytes: number
+  width: number
+  height: number
+}
+
 export type TimelineItem =
   | MessageInItem
   | MessageOutItem
@@ -341,6 +351,7 @@ export type TimelineItem =
   | JobItem
   | GenerationItem
   | SystemItem
+  | AttachmentItem
 
 export interface TimelinePage {
   items: TimelineItem[]

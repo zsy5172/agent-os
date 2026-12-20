@@ -81,3 +81,26 @@ async fn missing_response_or_receipt_fails() {
     let e = run_case(&case).await.unwrap_err().to_string();
     assert!(e.contains("还剩 1 条回答"), "{e}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_image_compares_digest_without_printing_media_bytes() {
+    let case =
+        load_case(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/replay/native-image.fixture"))
+            .unwrap();
+    let first = run_case(&case).await.unwrap();
+    let second = run_case(&case).await.unwrap();
+    assert_eq!(diff(&first, &second), None);
+    assert_eq!(first["model_calls"], 3);
+    let out = first.to_string();
+    assert!(out.contains(
+        "data:image/png;sha256,d220355abb4483298addfcae6959dcadbb69552c422a0f005176197133fe6122"
+    ));
+    assert!(!out.contains("data:image/png;base64,"));
+    assert!(
+        first["timeline"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["type"] == "media.attempt")
+    );
+}

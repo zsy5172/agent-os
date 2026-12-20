@@ -79,6 +79,8 @@ agent-os restore --instance <ID> --from <文件> [--only workspace|system]
 
 命令不备份数据库，按 [06](../proposals/06-system-images.md) 另行处理：本地 SQLite 备份数据目录中的 `agent-os.db`（服务停止时直接复制，运行时用 `sqlite3 agent-os.db ".backup 目标"`）；远端 PostgreSQL 用 `pg_dump`。Codex 账号目录（`<data_dir>/codex/`）和线程记录与数据库配套备份，按敏感数据保护（[13](../proposals/13-agent-backends.md#凭据与备份)），不能放进实例工作区，也不在实例归档里。
 
+对 22／23 的持久附件，应把 Main 的 `<data_dir>/attachments/` 和数据库作为一组备份与恢复。建议先停止 Main，再取得数据库与该目录的同一时点副本；恢复时先把二者放回并保护权限，再启动 Main。实例工作区归档不包含这个共享库。只恢复数据库时，UI 仍保留说明，丢失的媒体不会重新读取实例原件，回放也不能声称还原了附件输入。
+
 ## 宿主上的 setuid
 
 归档和恢复都保留 setuid 位，它只对实例内有意义。宿主侧靠两点让它无效：恢复出的目录位于 `0700`、root 所有的上级目录之下（数据目录、`workspaces/`、`instances/<id>/`、暂存目录；恢复时把后两者重新设为 `0700`），非 root 用户走不到；实例里通过 `nosuid,nodev` 的绑定挂载使用工作区（见 [runtime](runtime.md#oci-模板)）。
