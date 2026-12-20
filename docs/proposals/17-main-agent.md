@@ -1,7 +1,7 @@
 ---
 doc_status: proposal
 doc_owner: agent-os
-status_reviewed: 2026-12-18
+status_reviewed: 2026-12-20
 ---
 
 # 17 · 管理 Agent 与实例间消息
@@ -244,7 +244,7 @@ Runtime 不解释这些文件。分工、汇报关系和何时新建或归档实
 - 多个管理 Agent，以及分级或按实例授予的管理权。
 - 在其他实例执行命令，读写记忆以外的工作区文件。
 - 群发和订阅。需要时由 Agent 自己循环调用 `agent send`。
-- 消息附件。
+- 实例间消息的附件。外部消息入口的图片见 [22](22-im-entry.md)。
 - A2A 消息入口。
 - 跨独立 Main 的实例管理与消息互通。
 
