@@ -256,6 +256,7 @@ impl Supervisor for FakeSup {
 pub struct FakeModel {
     pub requests: Arc<Mutex<Vec<Value>>>,
     pub summaries: Arc<Mutex<Vec<Option<String>>>>,
+    pub summary_delay: Arc<Mutex<Duration>>,
     #[allow(clippy::type_complexity)]
     pub on_summary: Arc<Mutex<Option<Box<dyn FnMut() + Send>>>>,
 }
@@ -298,6 +299,8 @@ async fn chat(
         if let Some(cb) = f.on_summary.lock().unwrap().as_mut() {
             cb();
         }
+        let delay = *f.summary_delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
         let next = {
             let mut q = f.summaries.lock().unwrap();
             if q.is_empty() { None } else { q.remove(0) }

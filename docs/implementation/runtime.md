@@ -53,7 +53,8 @@ crates/agent-os/
     provider.rs               模型接口适配：openai、anthropic、responses，可选的单一 bash 工具
     host_api.rs               处理实例内 CLI 经 bridge 发来的请求
     schedule.rs               提醒
-    store_ext.rs              循环、作业与提醒用到的数据库操作
+    store_ext.rs              Runtime 存储公共类型与共享工具
+    store_ext/                上下文窗口、派发、作业、记录、启动恢复、提醒
 scripts/
   build-tools.sh              构建工具目录（静态 agent 与静态 Bash）
   build-rootfs.sh             用 mmdebstrap 构建 Debian 13 基础系统归档
@@ -224,7 +225,7 @@ gVisor 的 `runsc-fd-parking` 进程由 `runsc run` 带出，不进沙箱的 cgr
 宿主访问边界和地址转换用 iptables 实现（[05](../proposals/05-root-and-gateway.md)）：
 
 - 链 `AOS-INPUT`（挂在 `INPUT`）：来自实例网段、目的为本机的包，只放行已建立的连接、DHCP 与 DNS（UDP/TCP 53），其余丢弃。这同时挡住管理端口和宿主上其他服务。
-- 链 `AOS-FORWARD`（挂在 `FORWARD`）：来自实例网段、目的为 `169.254.0.0/16` 的包丢弃，其余不处理，实例之间、实例到外部的转发是否放行取决于宿主原有规则（见[限制](#限制)）。
+- 链 `AOS-FORWARD`（挂在 `FORWARD`）：来自实例网段、目的为 `169.254.0.0/16` 的包丢弃；可用 `[runtime.network] deny_cidrs` 追加外部 IPv4 目的网段拒绝列表（默认空）。跨节点 TCP 已在 PREROUTING 截获，同网段互访返回宿主原有规则，漏过截获的远端受管网段仍拒绝。其它转发是否放行取决于宿主原有规则（见[限制](#限制)）。拒绝列表作用于 FORWARD（目的地址按 DNAT 后的 IPv4 地址），不改变 INPUT 的 DHCP/DNS 放行，也不限制 Main、Node 等宿主进程；不替代宿主防火墙。每个执行节点分别配置，重启服务生效；巡检比对拒绝链的内容和顺序，火墙重载后恢复。IPv6 CIDR 配置直接报错，当前实例网络只支持 IPv4。
 - 链 `AOS-POSTROUTING`（挂在 nat 表的 `POSTROUTING`）：来自实例网段的包，目的在网段内的不转换，组播不转换，其余伪装成宿主地址，与插件的 `ipMasq` 相同。
 
 规则在服务内第一次建立实例网络时按固定参数建立，只增删本项目的链，不改动其他规则（自定的实现方式；提案只要求结果）。建好之后删除旧版本留下的插件地址转换规则：`POSTROUTING` 中注释为 `name: "agent-os" id: "aos-…"` 的规则及其跳转的 `CNI-…` 链。`network = "offline"` 的实例用 `--network=none`，仍可经 bridge 使用 CLI。
@@ -412,6 +413,8 @@ message_grace_secs = 10
 bridge = "aos0"
 # subnet 不写时由 Main 分配，见 nodes.md 的“固定地址”
 cni_bin_dir = "/usr/lib/cni"
+# 可选：拒绝外部 IPv4 目的网段，不影响受管实例之间的通信
+# deny_cidrs = ["192.168.10.0/24", "172.16.5.10/32"]
 ```
 
 将 `cni_bin_dir` 设为宿主上实际安装 `bridge`、`static` 和 `host-local` 的目录（`host-local` 只用于删除升级前建立的接口）。Debian 或 Ubuntu 可用 `dpkg -L containernetworking-plugins` 查询。

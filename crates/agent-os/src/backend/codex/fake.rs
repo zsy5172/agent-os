@@ -103,6 +103,8 @@ struct State {
     tasks: Vec<tokio::task::AbortHandle>,
     /// `turn/interrupt` 只改回合状态、不发 `turn/completed`（模拟中断后通知送达前进程退出）。
     mute_interrupt: bool,
+    hold_steer_ack: bool,
+    steer_ack: Option<Value>,
 }
 
 /// 模拟 app-server 的共享状态：每次“启动进程”得到一条新连接，状态在重启之间保留
@@ -130,6 +132,8 @@ impl FakeCodex {
                 out: None,
                 tasks: Vec::new(),
                 mute_interrupt: false,
+                hold_steer_ack: false,
+                steer_ack: None,
             }),
         })
     }
@@ -185,6 +189,18 @@ impl FakeCodex {
 
     pub fn mute_interrupt(&self, on: bool) {
         self.st().mute_interrupt = on;
+    }
+
+    pub fn hold_steer_ack(&self) {
+        self.st().hold_steer_ack = true;
+    }
+
+    pub fn release_steer_ack(&self) {
+        let mut st = self.st();
+        st.hold_steer_ack = false;
+        if let Some(resp) = st.steer_ack.take() {
+            send(&st, resp);
+        }
     }
 
     pub fn push_reply(&self, r: Reply) {
@@ -664,7 +680,14 @@ impl Spawner for FakeSpawner {
                         Ok(res) => json!({"id": id, "result": res}),
                         Err(e) => json!({"id": id, "error": {"code": -32000, "message": e}}),
                     };
-                    let _ = tx.send(resp.to_string());
+                    {
+                        let mut st = fake.st();
+                        if method == "turn/steer" && st.hold_steer_ack {
+                            st.steer_ack = Some(resp);
+                        } else {
+                            let _ = tx.send(resp.to_string());
+                        }
+                    }
                     for n in notes {
                         let _ = tx.send(n.to_string());
                     }

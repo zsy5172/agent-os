@@ -546,3 +546,43 @@ async fn verification_failure_pauses_until_it_succeeds() {
         "{notes:?}"
     );
 }
+
+#[tokio::test]
+async fn steer_wait_records_notes_and_merges_before_early_terminal() {
+    let t = setup().await;
+    t.fake.push_reply(Reply::Hold);
+    t.fake.hold_steer_ack();
+    t.fx.message("e1", "first");
+    until("running", || {
+        phases(&t) == vec![("turn".into(), "running".into())]
+    })
+    .await;
+    t.fx.message("e2", "second");
+    until("steer submitted", || t.fake.calls("turn/steer").len() == 1).await;
+    let req = first_request(&t).id;
+    let thread = main_thread(&t);
+    assert!(
+        t.fake
+            .notify_error(&thread, "retry while awaiting steer", true)
+    );
+    until("notes while awaiting ack", || {
+        t.fx.store
+            .retrying(req)
+            .unwrap()
+            .is_some_and(|(m, _)| m == "retry while awaiting steer")
+    })
+    .await;
+    assert!(t.fake.finish(&thread, Reply::Answer("both".into())));
+    // The terminal notification precedes acknowledgement on the fake wire.
+    t.fake.release_steer_ack();
+    until("settled", || outbox(&t).len() == 1).await;
+    assert_eq!(
+        phases(&t),
+        vec![
+            ("turn".into(), "completed".into()),
+            ("steer".into(), "completed".into())
+        ]
+    );
+    assert_eq!(outbox(&t)[0].1, "both");
+    assert_eq!(starts(&t).len(), 1);
+}

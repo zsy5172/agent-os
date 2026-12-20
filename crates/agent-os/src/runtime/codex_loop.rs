@@ -229,14 +229,9 @@ impl CodexLoop {
         {
             self.stop_turn(b, a).await;
         }
-        self.hub.revoke_epoch(&self.id, self.epoch).await;
-        if self
-            .store
-            .get_instance(&self.id)
-            .is_ok_and(|i| i.epoch != self.epoch || !i.is_up())
-        {
-            let _ = self.store.detach_sub_sessions(&self.id);
-        }
+        // 执行环境由同代主、子会话共享，不因主后端交接而撤销。真正终止的
+        // 代次才撤销中继并脱离该代子会话，后续代次的绑定不受影响。
+        self.hub.retire_epoch(&self.id, self.epoch).await;
         tracing::info!(instance = %self.id, epoch = self.epoch, "Codex 主后端循环结束");
     }
 
@@ -888,35 +883,69 @@ impl CodexLoop {
             return;
         };
         let params = proto::turn_steer(&b.thread, &req.client_id, &input, &turn);
-        match b
-            .conn
-            .rpc
-            .request("turn/steer", params, DISPATCH_TIMEOUT)
-            .await
-        {
-            Ok(v) if v["turnId"].as_str() == Some(turn.as_str()) => {
-                let _ = self.store.merge_steer(req.id, a.req.id, &turn);
-            }
-            Ok(_) => {
-                let _ = self.store.fail_steer(req.id, "追加并入了别的回合");
-            }
-            Err(RpcError::Remote { message, .. }) => {
-                let _ = self.store.fail_steer(req.id, &message);
-            }
-            Err(_) => {
-                // 回执丢失：看当前回合里有没有这条追加。
-                let merged = binding::read_thread(&b.conn, &b.thread, true)
-                    .await
-                    .ok()
-                    .map(|t| proto::turns(&t))
-                    .and_then(|ts| ts.into_iter().find(|t| t.id == turn))
-                    .is_some_and(|t| t.has_client_message(&req.client_id));
-                if merged {
-                    let _ = self.store.merge_steer(req.id, a.req.id, &turn);
-                } else {
-                    let _ = self.store.fail_steer(req.id, "追加的回执丢失");
+        let original = a.req.id;
+        let conn = b.conn.clone();
+        let thread = b.thread.clone();
+        // An acknowledgement may arrive after turn/completed. Keep draining notes,
+        // but defer the matching terminal note until the durable merge is decided.
+        // Otherwise settle() could finish the original request before merge_steer().
+        let steer = async {
+            match conn
+                .rpc
+                .request("turn/steer", params, DISPATCH_TIMEOUT)
+                .await
+            {
+                Ok(v) if v["turnId"].as_str() == Some(turn.as_str()) => Ok(()),
+                Ok(_) => Err("追加并入了别的回合".to_string()),
+                Err(RpcError::Remote { message, .. }) => Err(message),
+                Err(_) => {
+                    // 回执丢失：看当前回合里有没有这条追加。
+                    let merged = binding::read_thread(&conn, &thread, true)
+                        .await
+                        .ok()
+                        .map(|t| proto::turns(&t))
+                        .and_then(|ts| ts.into_iter().find(|t| t.id == turn))
+                        .is_some_and(|t| t.has_client_message(&req.client_id));
+                    if merged {
+                        Ok(())
+                    } else {
+                        Err("追加的回执丢失".to_string())
+                    }
                 }
             }
+        };
+        tokio::pin!(steer);
+        let mut terminal = None;
+        let mut lagged = false;
+        let mut closed = false;
+        let result = loop {
+            tokio::select! {
+                r = &mut steer => break r,
+                n = b.notes.recv(), if !closed => match n {
+                    Ok(n) if n.method == "turn/completed"
+                        && n.params["threadId"].as_str() == Some(thread.as_str())
+                        && n.params["turn"]["id"].as_str() == Some(turn.as_str()) => {
+                        terminal = Some(n);
+                    }
+                    Ok(n) => self.on_note(b, active, n).await,
+                    Err(broadcast::error::RecvError::Lagged(_)) => lagged = true,
+                    Err(broadcast::error::RecvError::Closed) => closed = true,
+                },
+            }
+        };
+        match result {
+            Ok(()) => {
+                let _ = self.store.merge_steer(req.id, original, &turn);
+            }
+            Err(message) => {
+                let _ = self.store.fail_steer(req.id, &message);
+            }
+        }
+        if let Some(n) = terminal {
+            self.on_note(b, active, n).await;
+        }
+        if lagged && active.is_some() {
+            *active = self.reconcile(b).await;
         }
     }
 }

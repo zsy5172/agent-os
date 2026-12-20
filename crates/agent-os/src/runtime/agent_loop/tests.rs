@@ -248,3 +248,21 @@ fn retry_backoff_grows_and_honours_retry_after() {
         RETRY_MAX
     );
 }
+
+#[tokio::test]
+async fn stopped_instance_cancels_compaction_in_flight() {
+    let e = env().await;
+    e.fx.message("a", "summary input");
+    *e.model.summary_delay.lock().unwrap() = Duration::from_secs(30);
+    let (store, id) = (e.fx.store.clone(), e.fx.id.clone());
+    *e.model.on_summary.lock().unwrap() = Some(Box::new(move || {
+        store.set_enabled(&id, false).unwrap();
+        store.set_state(&id, "stopped", None).unwrap();
+    }));
+    let before = e.st().window_start;
+    tokio::time::timeout(Duration::from_secs(3), e.compact())
+        .await
+        .expect("stopped instance must not wait for provider response");
+    assert_eq!(e.st().window_start, before);
+    assert_eq!(e.model.summary_requests().len(), 1);
+}

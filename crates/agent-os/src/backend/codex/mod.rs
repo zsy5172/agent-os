@@ -470,13 +470,64 @@ impl Hub {
         }
     }
 
-    /// 撤销某实例某代次的执行环境（代次之后的绑定不受影响）。
-    pub async fn revoke_epoch(&self, instance: &str, epoch: i64) {
+    /// 主后端已经切回原生时，也要在其沙箱真正结束后回收共享中继。
+    /// 独立巡检不阻塞主循环，也覆盖只有 L2 子会话的实例。
+    pub fn spawn_env_reaper(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(5));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                let Some(hub) = weak.upgrade() else { break };
+                if hub.closing() {
+                    break;
+                }
+                hub.reap_retired_envs().await;
+            }
+        });
+    }
+
+    async fn reap_retired_envs(&self) {
+        let bindings: Vec<_> = self
+            .envs
+            .lock()
+            .await
+            .iter()
+            .map(|(id, b)| (id.clone(), b.epoch))
+            .collect();
+        if bindings.is_empty() {
+            return;
+        }
+        let Ok(instances) = self.store.list_instances(false) else {
+            return;
+        };
+        for (id, epoch) in bindings {
+            if !instances
+                .iter()
+                .any(|i| i.id == id && i.epoch == epoch && (i.is_up() || i.state == "starting"))
+            {
+                // 这里只是快照；撤销前会重新核对，后来的绑定不受影响。
+                self.retire_epoch(&id, epoch).await;
+            }
+        }
+    }
+
+    /// 主循环退出时回收已结束代次。主后端切换不是沙箱换代：仍运行的同代
+    /// L2 子会话可以继续使用此执行环境。锁住注册表直到核对与撤销完成，
+    /// 避免在核对后误删另一代的登记。
+    pub async fn retire_epoch(&self, instance: &str, epoch: i64) {
         let mut envs = self.envs.lock().await;
-        if envs.get(instance).is_some_and(|b| b.epoch == epoch)
-            && let Some(b) = envs.remove(instance)
-        {
-            b.relay.revoke();
+        match self.store.detach_retired_sub_sessions(instance, epoch) {
+            Ok(true) => {
+                if envs.get(instance).is_some_and(|b| b.epoch == epoch)
+                    && let Some(b) = envs.remove(instance)
+                {
+                    b.relay.revoke();
+                }
+            }
+            Ok(false) => {}
+            Err(e) => tracing::warn!(instance, epoch, "核对 Codex 退出代次失败：{e}"),
         }
     }
 
@@ -779,6 +830,66 @@ mod tests {
         assert!(b.relay().revoked());
         t.hub.revoke(&t.fx.id).await;
         assert!(b3.relay().revoked());
+    }
+
+    #[tokio::test]
+    async fn exiting_main_preserves_same_epoch_subs_and_never_retires_new_epoch() {
+        let t = setup();
+        t.fake.log_in("e@example.com");
+        t.hub.ensure_account("a1");
+        t.hub.wait_conn("a1", Duration::from_secs(2)).await.unwrap();
+        let (old, _) = t.hub.env(&t.fx.id, t.fx.epoch, "a1").await.unwrap();
+        let sub = |epoch| {
+            t.fx.store
+                .create_backend_session(&NewSession {
+                    instance: &t.fx.id,
+                    role: "sub",
+                    parent: None,
+                    backend: "codex",
+                    version: V,
+                    account: Some("a1"),
+                    identity: None,
+                    cwd: WORKSPACE,
+                    epoch,
+                    instructions_sha: None,
+                    handoff_summary: None,
+                })
+                .unwrap()
+        };
+        let first = sub(t.fx.epoch);
+        // Fixture 正以 native 主后端运行。模拟旧 Codex 主循环在交接后收尾。
+        t.hub.retire_epoch(&t.fx.id, t.fx.epoch).await;
+        assert!(!old.relay().revoked());
+        assert_eq!(t.fx.store.backend_session(first.id).unwrap().status, "idle");
+        let (same, _) = t.hub.env(&t.fx.id, t.fx.epoch, "a1").await.unwrap();
+        assert!(Arc::ptr_eq(&old, &same));
+        assert_eq!(t.fake.calls("environment/add").len(), 1);
+
+        let (epoch, _) = t.fx.store.begin_boot(&t.fx.id).unwrap();
+        t.fx.store.finish_boot(&t.fx.id, epoch, json!({})).unwrap();
+        let next_sub = sub(epoch);
+        let (next, _) = t.hub.env(&t.fx.id, epoch, "a1").await.unwrap();
+        // 上一代迟到的退出不能撤销新一代中继，也不能脱离新一代子会话。
+        t.hub.retire_epoch(&t.fx.id, t.fx.epoch).await;
+        assert!(old.relay().revoked());
+        assert!(!next.relay().revoked());
+        assert_eq!(
+            t.fx.store.backend_session(first.id).unwrap().status,
+            "detached"
+        );
+        assert_eq!(
+            t.fx.store.backend_session(next_sub.id).unwrap().status,
+            "idle"
+        );
+
+        t.fx.store.set_state(&t.fx.id, "stopped", None).unwrap();
+        // 已没有旧主循环来收尾，巡检仍能回收原生主后端退出后的共享中继。
+        t.hub.reap_retired_envs().await;
+        assert!(next.relay().revoked());
+        assert_eq!(
+            t.fx.store.backend_session(next_sub.id).unwrap().status,
+            "detached"
+        );
     }
 
     #[tokio::test]

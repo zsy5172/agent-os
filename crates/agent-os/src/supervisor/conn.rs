@@ -24,6 +24,16 @@ const BACKOFF_MAX: Duration = Duration::from_secs(30);
 const CTRL_QUEUE: usize = 1024;
 /// 调用结果队列的长度。结果可能带大段输出，满了调用任务就等，不再无限堆积（自定）。
 const DATA_QUEUE: usize = 32;
+/// 待持久化的作业事件：每帧最多 MAX_FRAME；满后断开并由 daemon 重放，不阻塞读端。
+const EVENT_QUEUE: usize = 16;
+
+/// 与 daemon 帧同序的写入工作；CLI 调用需等待之前的事件已提交，
+/// 但不需要在读取连接的任务中等待数据库。
+#[derive(Debug)]
+enum EventWork {
+    Event(Frame),
+    Barrier(oneshot::Sender<()>),
+}
 /// 每条连接同时处理的实例内 CLI 调用上限，超出的立即返回“宿主正忙”（自定）。
 const MAX_CALLS: usize = 64;
 
@@ -367,12 +377,11 @@ async fn session(
     *link.refused.lock().unwrap_or_else(|e| e.into_inner()) = None;
     link.protocol.store(version, Ordering::SeqCst);
     link.state.send_replace(true);
-    // 接回时握手未完成而暂停的实例，握手成功后恢复派发。
+    // 接回时握手未完成而暂停的实例，握手成功后恢复派发；阻塞区交还 Tokio 调度核心。
     if let Err(e) = store.resume_paused(&link.instance, Some(link.epoch)) {
         tracing::warn!(instance = %link.instance, "恢复暂停的实例失败：{e}");
     }
     tracing::info!(instance = %link.instance, epoch = link.epoch, conn = conn_no, protocol = version, "已连接 daemon");
-    tokio::spawn(redispatch(link.clone(), store.clone()));
 
     let writer = tokio::spawn(async move {
         loop {
@@ -394,9 +403,27 @@ async fn session(
         }
     });
 
+    // 只有一个 FIFO 写入者，确认按作业累计。读端仍能消费心跳和请求回应。
+    let (event_tx, event_rx) = mpsc::channel(EVENT_QUEUE);
+    tokio::spawn(redispatch(link.clone(), store.clone()));
+    let mut event_worker = tokio::spawn(persist_events(
+        link.instance.clone(),
+        store.clone(),
+        event_rx,
+        tx.clone(),
+    ));
+    let mut worker_done = false;
     let mut store_failed = false;
     loop {
-        let f = match read_frame(&mut r).await {
+        let f = match tokio::select! {
+            biased;
+            result = &mut event_worker => {
+                worker_done = true;
+                store_failed = !matches!(result, Ok(true));
+                break;
+            }
+            frame = read_frame(&mut r) => frame,
+        } {
             Ok(Some(f)) => f,
             Ok(None) => break,
             Err(e) => {
@@ -431,11 +458,22 @@ async fn session(
                     }
                     continue;
                 };
+                // CLI 的读写（如 history、作业查询）不能越过之前收到的事件。
+                let (ready, wait) = oneshot::channel();
+                if event_tx.try_send(EventWork::Barrier(ready)).is_err() {
+                    tracing::warn!(instance = %link.instance, "作业事件队列已满或写入失败，断开连接以重放");
+                    store_failed = true;
+                    break;
+                }
                 let api = api.clone();
                 let link2 = link.clone();
                 let tx = data_tx.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
+                    if wait.await.is_err() {
+                        // 前面的事件没有确认提交，不执行可能有副作用的 CLI。
+                        return;
+                    }
                     let CallReply {
                         code,
                         stdout,
@@ -467,30 +505,63 @@ async fn session(
             Msg::Error { message } => {
                 tracing::warn!(instance = %link.instance, "daemon 报告：{message}");
             }
-            msg => match apply_event(store, &link.instance, msg, &f.payload) {
-                Ok(Some((job, n))) => {
-                    // 确认丢了 daemon 会重发事件；队列满说明写端卡住，断开重连。
-                    if tx.try_send(Frame::new(Msg::Ack { job, n })).is_err() {
-                        tracing::warn!(instance = %link.instance, "控制帧队列已满，断开连接");
-                        break;
-                    }
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    // 不确认，也不再处理本连接上的后续事件：确认是按作业累计的，
-                    // 确认后面的事件会让 daemon 一并释放这条没写进去的。断开后按退避
-                    // 重连，daemon 在新连接上重发所有未确认事件。
-                    tracing::warn!(instance = %link.instance, "作业事件写入失败，不确认并断开连接：{e}");
+            msg => {
+                if event_tx
+                    .try_send(EventWork::Event(Frame::with(msg, f.payload)))
+                    .is_err()
+                {
+                    tracing::warn!(instance = %link.instance, "作业事件队列已满或写入失败，断开连接以重放");
                     store_failed = true;
                     break;
                 }
-            },
+            }
         }
     }
+    drop(event_tx);
     drop(tx);
     writer.abort();
     let _ = child.kill().await;
+    // 不允许本连接的写入和重连后的重放交错。未确认的已提交事件可幂等重放。
+    if !worker_done {
+        store_failed |= !matches!(event_worker.await, Ok(true));
+    }
     !store_failed
+}
+
+/// 串行提交事件：一个事件失败就停止消费，绝不确认其后的累计序号。
+async fn persist_events(
+    instance: String,
+    store: Arc<Store>,
+    mut rx: mpsc::Receiver<EventWork>,
+    ack: mpsc::Sender<Frame>,
+) -> bool {
+    while let Some(work) = rx.recv().await {
+        let frame = match work {
+            EventWork::Event(frame) => frame,
+            EventWork::Barrier(ready) => {
+                let _ = ready.send(());
+                continue;
+            }
+        };
+        let s = store.clone();
+        let id = instance.clone();
+        let result =
+            tokio::task::spawn_blocking(move || apply_event(&s, &id, frame.msg, &frame.payload))
+                .await;
+        match result {
+            Ok(Ok(Some((job, n)))) => {
+                if ack.try_send(Frame::new(Msg::Ack { job, n })).is_err() {
+                    return false;
+                }
+            }
+            Ok(Ok(None)) => {}
+            _ => {
+                tracing::warn!(instance = %instance, "作业事件写入失败，不确认并断开连接");
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// 握手后核对本代尚未结算的作业（04）。一代只有一个 daemon，它不认识的脚本就是
@@ -645,6 +716,90 @@ mod tests {
             n,
             block,
             stream: Stream::Stdout,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn event_worker_acks_in_order_and_stops_after_failed_write() {
+        let fx = fixture();
+        fx.store
+            .job_started(&fx.id, "j1", "script", "echo")
+            .unwrap();
+        let (tx, rx) = mpsc::channel(EVENT_QUEUE);
+        let (ack, mut seen) = mpsc::channel(CTRL_QUEUE);
+        let worker = tokio::spawn(persist_events(fx.id.clone(), fx.store.clone(), rx, ack));
+        tx.send(EventWork::Event(Frame::with(
+            output(1, 0),
+            b"first".to_vec(),
+        )))
+        .await
+        .unwrap();
+        assert!(matches!(
+            seen.recv().await.unwrap().msg,
+            Msg::Ack { n: 1, .. }
+        ));
+        fx.fail_inserts("job_output");
+        tx.send(EventWork::Event(Frame::with(
+            output(2, 1),
+            b"second".to_vec(),
+        )))
+        .await
+        .unwrap();
+        let _ = tx
+            .send(EventWork::Event(Frame::with(
+                output(3, 2),
+                b"third".to_vec(),
+            )))
+            .await;
+        drop(tx);
+        assert!(!worker.await.unwrap());
+        assert!(seen.recv().await.is_none());
+        assert_eq!(
+            fx.count("SELECT COUNT(*) FROM job_output WHERE instance_id=?1"),
+            1
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn cli_barrier_follows_durable_event_and_drops_on_failure() {
+        let fx = fixture();
+        fx.store
+            .job_started(&fx.id, "j1", "script", "echo")
+            .unwrap();
+
+        for (block, fail) in [(0, false), (1, true)] {
+            if fail {
+                fx.fail_inserts("job_output");
+            }
+            let (tx, rx) = mpsc::channel(EVENT_QUEUE);
+            let (ack, mut seen) = mpsc::channel(CTRL_QUEUE);
+            let n = block + 1;
+            let (ready, wait) = oneshot::channel();
+            assert!(
+                tx.try_send(EventWork::Event(Frame::with(
+                    output(n, block),
+                    b"synthetic".to_vec(),
+                )))
+                .is_ok()
+            );
+            assert!(tx.try_send(EventWork::Barrier(ready)).is_ok());
+            drop(tx);
+            let worker = tokio::spawn(persist_events(fx.id.clone(), fx.store.clone(), rx, ack));
+            assert_eq!(wait.await.is_err(), fail);
+            // CLI 可以在收到 barrier 后立刻读取之前的已提交记录。
+            assert_eq!(
+                fx.count("SELECT COUNT(*) FROM job_output WHERE instance_id=?1"),
+                1,
+            );
+            assert_eq!(worker.await.unwrap(), !fail);
+            if fail {
+                assert!(seen.recv().await.is_none());
+            } else {
+                assert!(matches!(
+                    seen.recv().await.unwrap().msg,
+                    Msg::Ack { n: 1, .. }
+                ));
+            }
         }
     }
 

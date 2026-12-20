@@ -259,7 +259,9 @@ impl AgentLoop {
             .project_images(&self.store, &conn, &inst.model, &rejected);
         let estimated = built.tokens.saturating_add((images as u64) * 1600);
         if estimated * 10 >= ctx * 8 {
-            self.compact(&inst, &st, &conn).await;
+            if !self.compact(&inst, &st, &conn).await {
+                return None;
+            }
             st = self.store.loop_state(&self.id).ok()?;
             built = context::build(
                 &self.store,
@@ -309,7 +311,9 @@ impl AgentLoop {
                 Gen::Done(Err(ProviderError::ContextTooLong(m))) if !compacted_once => {
                     tracing::info!(instance = %self.id, "{m}，压缩后重试");
                     compacted_once = true;
-                    self.compact(&inst, &st, &conn).await;
+                    if !self.compact(&inst, &st, &conn).await {
+                        return None;
+                    }
                     st = self.store.loop_state(&self.id).ok()?;
                     built = context::build(
                         &self.store,
@@ -547,13 +551,25 @@ impl AgentLoop {
         inst: &Instance,
         st: &super::store_ext::LoopState,
         conn: &ModelConnection,
-    ) {
+    ) -> bool {
+        // Subscribe before checking state to close the race between the check and waiting.
+        let mut rx = self.store.subscribe();
+        let current = || {
+            self.current()
+                && self
+                    .store
+                    .get_instance(&self.id)
+                    .is_ok_and(|i| i.backend == "native")
+        };
+        if !current() {
+            return false;
+        }
         let upto = self.store.latest_timeline_seq(&self.id).unwrap_or(0);
         let Ok(rows) = self.store.window_rows(&self.id, st.window_start, upto) else {
-            return;
+            return true;
         };
         let (Some(first), Some(last)) = (rows.first(), rows.last()) else {
-            return;
+            return true;
         };
         let (a, b) = (first.seq, last.seq);
         let open: Vec<String> = self
@@ -566,7 +582,23 @@ impl AgentLoop {
             .collect();
         let previous = st.window_summary.as_deref();
         let req = context::summary_request(inst, previous, &rows, &open, conn.max_output_tokens);
-        let summary = match self.client.complete(conn, &inst.model, &req).await {
+        let completion = self.client.complete(conn, &inst.model, &req);
+        tokio::pin!(completion);
+        let result = loop {
+            tokio::select! {
+                r = &mut completion => break r,
+                _ = self.next_notice(&mut rx, Duration::from_secs(5)) => {
+                    if !current() {
+                        return false;
+                    }
+                    // New messages do not cancel compaction; they belong to the next window.
+                }
+            }
+        };
+        if !current() {
+            return false;
+        }
+        let summary = match result {
             Ok(o) => o.into_text(),
             Err(e) => {
                 tracing::warn!(instance = %self.id, "摘要请求失败，使用确定性截断：{e}");
@@ -590,6 +622,7 @@ impl AgentLoop {
             Ok(false) => tracing::info!(instance = %self.id, "实例已变化，丢弃这次压缩"),
             Err(e) => tracing::warn!(instance = %self.id, "写入压缩结果失败：{e}"),
         }
+        current()
     }
 }
 

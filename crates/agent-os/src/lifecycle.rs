@@ -13,6 +13,17 @@ use crate::supervisor::{DriverError, StartRequest, SupEvent, Supervisor};
 /// 启动核对时同时核对的实例数（自定）。
 const RECONCILE_PARALLEL: usize = 8;
 
+fn recovery_slots(ordinary_empty: bool, reset_empty: bool) -> (usize, usize) {
+    // buffer_unordered requires a nonzero size even for an empty stream.
+    if reset_empty {
+        (RECONCILE_PARALLEL, 1)
+    } else if ordinary_empty {
+        (1, RECONCILE_PARALLEL)
+    } else {
+        (RECONCILE_PARALLEL / 2, RECONCILE_PARALLEL / 2)
+    }
+}
+
 /// 30 分钟内 沙箱意外退出超过这么多次后不再自动恢复。
 const CRASH_LIMIT: usize = 5;
 const CRASH_WINDOW_SECS: i64 = 30 * 60;
@@ -351,16 +362,22 @@ impl Lifecycle {
             .into_iter()
             .filter(|i| !self.sup.is_alive(&i.id) && !resetting.contains(&i.id))
             .collect();
-        for op in resets {
-            if resetting.remove(&op.instance_id) {
-                self.continue_reset(&op).await;
-            }
-        }
-        let results: Vec<anyhow::Result<()>> = futures::stream::iter(list)
+        let resets: Vec<_> = resets
+            .into_iter()
+            .filter(|op| resetting.remove(&op.instance_id))
+            .collect();
+        // Reserve slots for both kinds of work, so stalled resets cannot occupy
+        // every slot and delay recovery of healthy instances. Total concurrency stays at 8.
+        let (ordinary_slots, reset_slots) = recovery_slots(list.is_empty(), resets.is_empty());
+        let ordinary = futures::stream::iter(list)
             .map(|inst| async move { self.reconcile_local(&inst).await })
-            .buffer_unordered(RECONCILE_PARALLEL)
-            .collect()
-            .await;
+            .buffer_unordered(ordinary_slots)
+            .collect::<Vec<anyhow::Result<()>>>();
+        let reset = futures::stream::iter(resets)
+            .map(|op| async move { self.continue_reset(&op).await })
+            .buffer_unordered(reset_slots)
+            .collect::<Vec<()>>();
+        let (results, _) = futures::future::join(ordinary, reset).await;
         results.into_iter().collect()
     }
 
@@ -610,12 +627,23 @@ mod tests {
     use crate::supervisor::{CallReply, HostApi, SandboxSupervisor, Stats};
     use crate::testutil::fixture;
 
+    #[test]
+    fn resets_cannot_take_all_recovery_slots() {
+        let (ordinary, reset) = recovery_slots(false, false);
+        assert!(ordinary > 0 && reset > 0);
+        assert_eq!(ordinary + reset, RECONCILE_PARALLEL);
+        assert_eq!(recovery_slots(false, true).0, RECONCILE_PARALLEL);
+        assert_eq!(recovery_slots(true, false).1, RECONCILE_PARALLEL);
+    }
+
     /// 只记沙箱状态的假启动器。
     #[derive(Default)]
     struct FakeLauncher {
         sandboxes: Mutex<HashMap<String, SandboxState>>,
         /// 设置时 bridge 先输出这个文件里的帧，然后保持打开。
         frames: Mutex<Option<std::path::PathBuf>>,
+        /// Hold state inspection of one sandbox until the test releases it.
+        state_gate: Mutex<Option<(String, Arc<tokio::sync::Semaphore>)>>,
     }
 
     #[async_trait]
@@ -638,6 +666,12 @@ mod tests {
             BridgeIo::spawn(cmd)
         }
         async fn state(&self, runsc_id: &str) -> SandboxState {
+            let gate = self.state_gate.lock().unwrap().clone();
+            if let Some((id, gate)) = gate
+                && id == runsc_id
+            {
+                gate.acquire().await.unwrap().forget();
+            }
             self.sandboxes
                 .lock()
                 .unwrap()
@@ -713,6 +747,48 @@ mod tests {
             fx.count("SELECT COUNT(*) FROM jobs WHERE instance_id=?1 AND state='running'"),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn ordinary_recovery_progresses_while_reset_is_stalled() {
+        let fx = fixture();
+        let other = fx.manager();
+        fx.store.set_enabled(&other, false).unwrap();
+        fx.store.set_state(&other, "stopping", None).unwrap();
+        let (op, created) = fx
+            .store
+            .create_operation("admin", &fx.id, "reset", "r1", &json!({}))
+            .unwrap();
+        assert!(created);
+        fx.store.set_operation_phase(&op, "stopping").unwrap();
+        fx.store.set_state(&fx.id, "resetting", None).unwrap();
+        let launcher = Arc::new(FakeLauncher::default());
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *launcher.state_gate.lock().unwrap() = Some((fx.runsc_id.clone(), gate.clone()));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let sup = SandboxSupervisor::new(
+            fx.store.clone(),
+            launcher.clone(),
+            Arc::new(NoApi),
+            tx,
+            Duration::from_secs(4),
+        );
+        let lc = Lifecycle::new(fx.store.clone(), sup, Duration::from_secs(5));
+        let recovery = tokio::spawn(async move { lc.reconcile().await });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if fx.store.get_instance(&other).unwrap().state == "stopped" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("ordinary instance cannot wait for a stalled reset");
+        assert!(!recovery.is_finished());
+        *launcher.state_gate.lock().unwrap() = None;
+        gate.add_permits(1);
+        recovery.await.unwrap().unwrap();
     }
 
     fn frames_file(

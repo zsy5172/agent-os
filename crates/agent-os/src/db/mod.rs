@@ -319,6 +319,19 @@ enum Inner {
     Pg(Box<pg::PgConn>),
 }
 
+/// 同步存储 API 的兼容边界。Main 使用多线程 Tokio：进入阻塞区前将调度核心
+/// 交还运行时，使网络、计时器等其他任务可以继续。离线命令和单线程测试不使用该边界。
+/// 这里不改变连接、事务或锁的所有权，也不把同一个 future 内的等待变成可取消操作。
+pub(crate) fn blocking<T>(f: impl FnOnce() -> T) -> T {
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(f)
+    } else {
+        f()
+    }
+}
+
 /// 一条数据库连接。调用都是同步的；`Store` 用互斥锁保证同一时刻只有一个调用者。
 pub struct Conn {
     inner: Inner,
@@ -335,19 +348,19 @@ impl Conn {
     /// 执行一条语句，返回受影响的行数。
     pub fn execute(&self, sql: &str, params: impl Params) -> Result<usize> {
         let p = params.into_values();
-        match &self.inner {
+        blocking(|| match &self.inner {
             Inner::Sqlite(c) => c.execute(sql, &p),
             Inner::Pg(c) => c.execute(sql, &p),
-        }
+        })
     }
 
     /// 执行查询并取回全部行。
     pub fn query(&self, sql: &str, params: impl Params) -> Result<Vec<Row>> {
         let p = params.into_values();
-        let rows = match &self.inner {
-            Inner::Sqlite(c) => c.query(sql, &p)?,
-            Inner::Pg(c) => c.query(sql, &p)?,
-        };
+        let rows = blocking(|| match &self.inner {
+            Inner::Sqlite(c) => c.query(sql, &p),
+            Inner::Pg(c) => c.query(sql, &p),
+        })?;
         Ok(rows.into_iter().map(|values| Row { values }).collect())
     }
 
@@ -367,18 +380,18 @@ impl Conn {
 
     /// 执行多条不带参数的语句。按原文执行，不做方言改写。
     pub fn execute_batch(&self, sql: &str) -> Result<()> {
-        match &self.inner {
+        blocking(|| match &self.inner {
             Inner::Sqlite(c) => c.batch(sql),
             Inner::Pg(c) => c.batch(sql),
-        }
+        })
     }
 
     /// 开始事务。未提交的事务在析构时回滚。
     pub fn transaction(&mut self) -> Result<Transaction<'_>> {
-        match &self.inner {
-            Inner::Sqlite(c) => c.batch("BEGIN")?,
-            Inner::Pg(c) => c.begin()?,
-        }
+        blocking(|| match &self.inner {
+            Inner::Sqlite(c) => c.batch("BEGIN"),
+            Inner::Pg(c) => c.begin(),
+        })?;
         Ok(Transaction {
             conn: self,
             done: false,
@@ -386,10 +399,10 @@ impl Conn {
     }
 
     fn end(&self, commit: bool) -> Result<()> {
-        match &self.inner {
+        blocking(|| match &self.inner {
             Inner::Sqlite(c) => c.batch(if commit { "COMMIT" } else { "ROLLBACK" }),
             Inner::Pg(c) => c.end(commit),
-        }
+        })
     }
 }
 
@@ -546,3 +559,64 @@ pub fn columns(conn: &Conn) -> Result<Vec<(String, String)>> {
 }
 #[cfg(test)]
 mod v11_tests;
+
+#[cfg(test)]
+mod blocking_tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    /// 单个 Tokio worker 下慢库操作/锁等待仍不能占住调度核心。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn synchronous_db_wait_returns_scheduler_core() {
+        let fx = crate::testutil::fixture();
+        let s = fx.store.clone();
+        let (holding, held) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let lock = Arc::new(Mutex::new(()));
+        let lock2 = lock.clone();
+        let guard_thread = std::thread::spawn(move || {
+            let _db = s.conn();
+            let _guard = lock2.lock().unwrap();
+            holding.send(()).unwrap();
+            // 防止旧实现令整个测试无限挂起。
+            let _ = released.recv_timeout(Duration::from_secs(5));
+        });
+        held.await.unwrap();
+        let s = fx.store.clone();
+        let (started, begin) = tokio::sync::oneshot::channel();
+        let waiter = tokio::spawn(async move {
+            started.send(()).unwrap();
+            let _db = s.conn();
+        });
+        begin.await.unwrap();
+        // 调度等待锁任务，然后保证另一任务能在锁仍被持有时运行。
+        let responsive = tokio::spawn(async move { lock.try_lock().is_err() })
+            .await
+            .unwrap();
+        assert!(responsive, "数据库锁等待阻塞了唯一工作线程");
+        release.send(()).unwrap();
+        waiter.await.unwrap();
+        guard_thread.join().unwrap();
+    }
+
+    /// PostgreSQL 测试任务中实际等待远端 SQL，其他任务不应等到该查询结束。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn slow_postgres_query_does_not_starve_scheduler() {
+        let fx = crate::testutil::fixture();
+        if fx.store.conn().backend() != super::Backend::Postgres {
+            return;
+        }
+        let s = fx.store.clone();
+        let (started, begin) = tokio::sync::oneshot::channel();
+        let slow = tokio::spawn(async move {
+            let conn = s.conn();
+            started.send(()).unwrap();
+            conn.query("SELECT 1 FROM pg_sleep(1)", ()).unwrap();
+        });
+        begin.await.unwrap();
+        let responsive = tokio::spawn(async {}).await;
+        assert!(responsive.is_ok());
+        assert!(!slow.is_finished(), "SQL 等待占用了唯一工作线程");
+        slow.await.unwrap();
+    }
+}

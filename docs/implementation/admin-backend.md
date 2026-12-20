@@ -29,7 +29,8 @@ crates/agent-os/
   src/main.rs                 命令行：serve（默认）、admin hash-password、admin tls-fingerprint
   src/config.rs               配置文件与重新加载
   src/db/                     数据库：默认 SQLite，可选 PostgreSQL（见 storage）
-  src/store.rs                实例、事件、会话记录、出站、作业、操作的读写
+  src/store.rs                Store 公共类型、连接与事务共享工具
+  src/store/                  实例、节点、消息、会话记录、作业、操作、记忆的领域模块
   src/render.rs               终端渲染与控制字符转义
   src/memory.rs               工作区记忆文件与记忆快照
   src/prompt.rs               默认系统提示词与记忆说明

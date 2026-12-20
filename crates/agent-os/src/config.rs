@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use argon2::password_hash::phc::PasswordHash;
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv4Net};
 use serde::Deserialize;
 
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/agent-os/agent-os.toml";
@@ -422,6 +422,9 @@ pub struct NetworkConfig {
     /// 跨节点 TCP 的截获端口，监听在网桥地址上（20，自定）。
     #[serde(default = "default_relay_port")]
     pub relay_port: u16,
+    /// 可选的外部 IPv4 目的网段拒绝列表；同一受管网络内及跨节点 TCP 不受影响。
+    #[serde(default)]
+    pub deny_cidrs: Vec<Ipv4Net>,
 }
 
 impl Default for NetworkConfig {
@@ -431,6 +434,7 @@ impl Default for NetworkConfig {
             subnet: None,
             cni_bin_dir: default_cni_bin_dir(),
             relay_port: default_relay_port(),
+            deny_cidrs: Vec::new(),
         }
     }
 }
@@ -1053,6 +1057,33 @@ mod tests {
                 .push
                 .enabled
         );
+    }
+
+    #[test]
+    fn outbound_deny_cidrs_are_optional_and_ipv4_only() {
+        assert!(
+            Config::parse("")
+                .unwrap()
+                .runtime
+                .network
+                .deny_cidrs
+                .is_empty()
+        );
+        let cfg =
+            Config::parse("[runtime.network]\ndeny_cidrs = [\"10.0.0.0/8\", \"192.168.8.1/32\"]")
+                .unwrap();
+        assert_eq!(
+            cfg.runtime.network.deny_cidrs,
+            [
+                "10.0.0.0/8".parse::<Ipv4Net>().unwrap(),
+                "192.168.8.1/32".parse().unwrap()
+            ]
+        );
+        for value in ["fd00::/8", "192.168.0.0/33", "not-a-cidr"] {
+            assert!(
+                Config::parse(&format!("[runtime.network]\ndeny_cidrs = [\"{value}\"]")).is_err()
+            );
+        }
     }
 
     #[test]

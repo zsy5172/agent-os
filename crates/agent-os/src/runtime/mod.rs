@@ -91,6 +91,7 @@ impl Manager {
         schedule::spawn(self.store.clone());
         if let Some(hub) = self.codex() {
             hub.start_all();
+            hub.spawn_env_reaper();
         }
         if !self.sup.supports_dispatch() {
             tracing::info!("当前驱动不执行脚本，模型循环不启动");
@@ -136,15 +137,16 @@ impl Manager {
             {
                 continue;
             }
-            if let Some((_, backend, old)) = loops.remove(&inst.id) {
-                if backend == "codex" {
-                    // 不强行中止 Codex 循环：它自己发现换代或改后端后退出，退出前中断回合、
-                    // 撤销本代中继、脱离子会话（agent-backends.md“换代与停机”）。中止会跳过
-                    // 这些收尾。
-                    drop(old);
-                } else {
-                    old.abort();
-                }
+            // 保留尚在收尾的 Codex 循环，直到其任务真正退出。丢弃 JoinHandle 只会
+            // 脱离任务而不停止它，立即启动新循环会让两者并行操作主会话。
+            if loops
+                .get(&inst.id)
+                .is_some_and(|(_, backend, _)| backend == "codex")
+            {
+                continue;
+            }
+            if let Some((_, _, old)) = loops.remove(&inst.id) {
+                old.abort();
             }
             let task = if inst.backend == "codex" {
                 // 没有配置 `[codex]` 时不启动任何循环；交接预检会拒绝这种配置。
@@ -175,3 +177,47 @@ impl Manager {
     }
 }
 pub use crate::manage::peers::auto_reply_allowed;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::{FakeSup, fixture};
+
+    #[tokio::test]
+    async fn replacement_waits_for_old_codex_cleanup() {
+        let fx = fixture();
+        let m = Manager::new(
+            fx.store.clone(),
+            Arc::new(FakeSup::default()),
+            Settings {
+                models: RwLock::new(vec![]),
+                foreground_timeout: Duration::from_secs(1),
+                message_grace: Duration::ZERO,
+            },
+        )
+        .unwrap();
+        // 同代已切回原生，旧 Codex 循环还在收尾。
+        let (done, wait) = tokio::sync::oneshot::channel::<()>();
+        let old = tokio::spawn(async move {
+            let _ = wait.await;
+        });
+        m.loops
+            .lock()
+            .unwrap()
+            .insert(fx.id.clone(), (fx.epoch, "codex".into(), old));
+        m.scan();
+        assert_eq!(m.loops.lock().unwrap()[&fx.id].1, "codex");
+        done.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !m.loops.lock().unwrap()[&fx.id].2.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        m.scan();
+        let loops = m.loops.lock().unwrap();
+        assert_eq!(loops[&fx.id].1, "native");
+        loops[&fx.id].2.abort();
+    }
+}
