@@ -169,6 +169,7 @@ async function resume(p: { id: number; a: string; b: string }) {
         <RouterLink to="/notifications">安装与通知</RouterLink>
         <RouterLink to="/accounts">Codex 账号</RouterLink>
         <RouterLink to="/nodes">节点</RouterLink>
+        <RouterLink to="/im">消息入口</RouterLink>
         <RouterLink to="/audit">审计记录</RouterLink>
       </div>
     </nav>
