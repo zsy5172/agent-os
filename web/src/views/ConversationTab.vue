@@ -6,7 +6,8 @@ import type { SendResult, TimelineItem } from '@/api/types'
 import ExecBlock from '@/components/ExecBlock.vue'
 import MarkdownBody from '@/components/MarkdownBody.vue'
 import MessageComposer from '@/components/MessageComposer.vue'
-import { clock, duration } from '@/lib/format'
+import { bytes, clock, duration } from '@/lib/format'
+import { attachmentLine, attachmentUrl, canDownload, isThumb } from '@/lib/imAttachments'
 import { useInstanceContext } from '@/lib/instanceContext'
 import { deliveryHint, stateInfo } from '@/lib/states'
 import {
@@ -112,7 +113,7 @@ async function onScroll() {
 function sourceLabel(it: Extract<TimelineItem, { type: 'message.in' }>): string {
   if (it.source === 'console') return it.from === 'admin' || !it.from ? '管理员' : it.from
   if (it.sender_instance) return it.from
-  return `${it.from} · ${it.source}`
+  return `${it.from} · ${it.route_label || it.source}`
 }
 
 function onSent(r: SendResult) {
@@ -168,7 +169,26 @@ function genText(g: Extract<TimelineItem, { type: 'generation' }>): string {
         <li v-for="b in blocks" :key="b.key" :class="`b-${b.kind}`">
           <template v-if="b.kind === 'in'">
             <div class="bubble me" :class="{ other: b.item.source !== 'console' }">
+              <div v-if="b.item.quote" class="quote">引用：{{ b.item.quote }}</div>
               <MarkdownBody :source="b.item.body" />
+              <div v-if="b.item.attachments?.length" class="im-atts">
+                <template v-for="a in b.item.attachments" :key="a.idx">
+                  <a
+                    v-if="isThumb(a)"
+                    class="im-thumb"
+                    :href="attachmentUrl(ctx.id.value, a.digest!)"
+                    target="_blank"
+                    rel="noopener"
+                    :title="attachmentLine(a, bytes)"
+                  >
+                    <img :src="attachmentUrl(ctx.id.value, a.digest!)" :alt="a.name ?? a.kind" loading="lazy" />
+                  </a>
+                  <a v-else-if="canDownload(a)" class="im-att" :href="attachmentUrl(ctx.id.value, a.digest!)">
+                    {{ attachmentLine(a, bytes) }}
+                  </a>
+                  <span v-else class="im-att failed">{{ attachmentLine(a, bytes) }}</span>
+                </template>
+              </div>
             </div>
             <div class="meta">
               <RouterLink
@@ -245,6 +265,24 @@ function genText(g: Extract<TimelineItem, { type: 'generation' }>): string {
 
 <style scoped>
 .attachment { margin: 0; }
+.quote {
+  font-size: 12px;
+  color: var(--text-soft);
+  border-left: 3px solid var(--border);
+  padding-left: 6px;
+  margin-bottom: 4px;
+}
+.im-atts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.im-thumb img {
+  display: block;
+  max-width: 160px;
+  max-height: 120px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  object-fit: cover;
+}
+.im-att { font-size: 12px; padding: 2px 6px; border: 1px solid var(--border); border-radius: 6px; }
+.im-att.failed { color: var(--text-soft); border-style: dashed; }
 .attachment img { display: block; max-width: min(100%, 23rem); max-height: 16rem; object-fit: contain; }
 
 .conv {

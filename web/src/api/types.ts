@@ -265,6 +265,23 @@ export interface MessageInItem extends ItemBase {
   sender_instance?: string
   reply_ref?: string
   kind?: string
+  /** 即时消息来信（22）：绑定名、引用摘要和附件。 */
+  route_label?: string | null
+  quote?: string
+  attachments?: ImAttachment[]
+}
+
+/** 即时消息来信里的一个附件（22）。`state` 为 `stored` 时可用 `digest` 读原件。 */
+export interface ImAttachment {
+  idx: number
+  kind: string
+  name: string | null
+  digest: string | null
+  path: string | null
+  state: string
+  note: string | null
+  mime: string | null
+  size: number | null
 }
 
 export interface MessageOutItem extends ItemBase {
