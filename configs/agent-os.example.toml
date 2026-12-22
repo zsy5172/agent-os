@@ -56,6 +56,7 @@ models = ["example-model"]
 # password_file = "/etc/agent-os/keys/db"
 # ca_file = "/etc/agent-os/db-ca.pem"     # 自签名 CA；写了就只信任它，不写时用公共根证书
 # connect_timeout_secs = 10
+# statement_timeout_secs = 30            # 单条语句的上限；客户端最多再多等 5 秒
 
 [admin]
 # 默认监听所有地址的 7700 端口，并启用自签名 TLS。

@@ -1,7 +1,7 @@
 ---
 doc_status: implemented
 doc_owner: agent-os
-status_reviewed: 2026-12-19
+status_reviewed: 2026-12-22
 ---
 
 # 执行节点（18、19、20）
@@ -191,7 +191,7 @@ local = true
 2. 分配 `session_id`，原子替换该节点的当前会话：旧会话收到 `closing`（`replaced`）后关闭。旧会话之后到达的消息不再写库。
 3. 答复 `welcome`，带当前地址列表。Node 原子保存非空的列表。
 4. Node 随即发 `report`，之后每 60 秒一次；每 10 秒发 `heartbeat`。Main 每 10 秒也发 `heartbeat`。任一端 45 秒没有收到任何消息就关闭连接（自定）。一次心跳延迟不判定离线。
-5. `report` 和 `heartbeat` 更新 `last_seen_at`；`report` 还更新 `arch`、`version` 和 `report` 列。节点页的“在线”取 Main 内存里是否有当前会话。
+5. `report` 和 `heartbeat` 更新 `last_seen_at`；`report` 还更新 `arch`、`version` 和 `report` 列。`report` 在会话循环里同步写库；`heartbeat` 只记进内存，由单独的线程合并写入，`last_seen_at` 只往后推，数据库卡住时不拖住会话循环和心跳（见 [storage](storage.md) 的“超时与断线探测”）。节点页的“在线”取 Main 内存里是否有当前会话。
 6. 地址列表修改后，Main 向所有会话推送 `endpoints`。Node 心跳带上已保存列表的摘要，节点页据此显示是否已同步。
 
 Node 在 `node_unknown`、`node_revoked`、`node_left`、`protocol_unsupported` 或收到 `closing`（`revoked`、`left`）时停止重连，以退出码 78 结束（自定）；节点服务的 systemd unit 设 `RestartPreventExitStatus=78`。其他失败（不可达、超时、公钥不符、连接中断）换下一个地址或退避重试。
