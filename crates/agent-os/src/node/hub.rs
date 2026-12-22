@@ -70,6 +70,8 @@ pub struct NodeHub {
     pool: ipnet::IpNet,
     /// 跨节点 TCP 的对接端（第 5 批）。
     relay: std::sync::OnceLock<Arc<super::relay::Relay>>,
+    /// 心跳时间的后台写入，会话循环不等数据库。
+    seen: super::seen::SeenWriter,
 }
 
 impl NodeHub {
@@ -77,8 +79,10 @@ impl NodeHub {
         let identity =
             Identity::load_or_create(&data_dir.join("node-identity").join("key.pem"), "main")?;
         let tls = super::tls::server_config(&identity)?;
+        let seen = super::seen::SeenWriter::start(Arc::downgrade(&store));
         Ok(Arc::new(Self {
             store,
+            seen,
             identity,
             tls,
             pending: Arc::new(Semaphore::new(MAX_PENDING)),
@@ -595,7 +599,7 @@ impl NodeHub {
                                 if let Some(d) = endpoints_digest {
                                     self.digests.lock().unwrap().insert(node.clone(), d);
                                 }
-                                self.seen(&node, None);
+                                self.seen.record(&node, now());
                             }
                             Msg::Report { version, arch, boot_id: b, base_systems, checks, instances, relay } => {
                                 if !b.is_empty() {
@@ -609,7 +613,7 @@ impl NodeHub {
                                     "relay": relay,
                                     "reported_at": now(),
                                 });
-                                self.seen(&node, Some((&version, &arch, &report)));
+                                self.reported(&node, &version, &arch, &report);
                                 if !reported {
                                     reported = true;
                                     if let Some(s) = self.sessions.lock().unwrap().get_mut(&node)
@@ -829,26 +833,20 @@ impl NodeHub {
             .is_some_and(|s| s.id == session)
     }
 
-    fn seen(&self, node: &str, report: Option<(&str, &str, &Value)>) {
+    /// 上报同步写库：随后按库里的检查结果核对节点上的实例。
+    fn reported(&self, node: &str, version: &str, arch: &str, report: &Value) {
         let t = now();
-        let conn = self.store.conn();
-        let res = match report {
-            None => conn.execute(
-                "UPDATE nodes SET last_seen_at=?2 WHERE id=?1",
-                params![node, t],
-            ),
-            Some((version, arch, report)) => conn.execute(
-                "UPDATE nodes SET last_seen_at=?2, version=?3, arch=?4, report=?5, updated_at=?2
-                 WHERE id=?1",
-                params![
-                    node,
-                    t,
-                    version.chars().take(64).collect::<String>(),
-                    arch.chars().take(64).collect::<String>(),
-                    report.to_string()
-                ],
-            ),
-        };
+        let res = self.store.conn().execute(
+            "UPDATE nodes SET last_seen_at=?2, version=?3, arch=?4, report=?5, updated_at=?2
+             WHERE id=?1",
+            params![
+                node,
+                t,
+                version.chars().take(64).collect::<String>(),
+                arch.chars().take(64).collect::<String>(),
+                report.to_string()
+            ],
+        );
         if let Err(e) = res {
             tracing::warn!("更新节点 {node} 失败：{e}");
         }

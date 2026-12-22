@@ -8,7 +8,7 @@ pub mod translate;
 
 use std::path::{Path, PathBuf};
 
-pub use pg::{DbLock, PgSettings, lock};
+pub use pg::{DEFAULT_STATEMENT_TIMEOUT, DbLock, PgSettings, lock};
 
 /// 一个参数或一列的值。布尔值存为 0 和 1。
 #[derive(Debug, Clone, PartialEq)]

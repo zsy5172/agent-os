@@ -11,6 +11,7 @@ pub mod procstream;
 pub mod relay;
 pub mod remote;
 pub mod rpc;
+mod seen;
 pub mod serve;
 pub mod tls;
 pub mod wire;

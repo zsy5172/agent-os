@@ -7,7 +7,8 @@ use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::future::Future;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use bytes::{BufMut, BytesMut};
@@ -25,6 +26,14 @@ use super::{DbError, Result, Target, Value, translate};
 const LOCK_CLASS: i32 = 1634100079;
 /// 语句缓存上限。存储层的语句是固定文本，正常用不到这么多。
 const STMT_CACHE: usize = 512;
+/// 服务器端 `statement_timeout` 的默认值，见“超时与断线探测”。
+pub const DEFAULT_STATEMENT_TIMEOUT: Duration = Duration::from_secs(30);
+/// 客户端在服务器端语句超时之外多等的时间。服务器取消语句后错误要能传回来。
+const DEADLINE_MARGIN: Duration = Duration::from_secs(5);
+/// 重连失败后这段时间内的语句直接报错，不再逐个等连接超时。
+const RECONNECT_PAUSE: Duration = Duration::from_secs(5);
+/// 结束自己的旧会话后，重新取得咨询锁最多等这么久。
+const TAKEOVER_WAIT: Duration = Duration::from_secs(5);
 
 /// 打开 PostgreSQL 所需的全部设置。密码已从环境变量或文件读入，
 /// `Debug` 不输出密码。
@@ -34,6 +43,7 @@ pub struct PgSettings {
     tls: Option<MakeRustlsConnect>,
     pub schema: String,
     describe: String,
+    statement_timeout: Duration,
 }
 
 impl std::fmt::Debug for PgSettings {
@@ -127,12 +137,15 @@ impl PgSettings {
         if let Some(p) = password {
             config.password(p);
         }
-        config.options(format!("-c search_path={schema}"));
         config.application_name("agent-os");
         config.connect_timeout(connect_timeout);
+        // 断线要尽快发现：持有咨询锁的就是这条连接（见“多进程保护”），语句等待期间
+        // Store 的连接锁也一直被持有（见“超时与断线探测”）。Unix socket 不使用这些设置。
         config.keepalives(true);
-        // 断线要尽快发现：持有咨询锁的就是这条连接（见“多进程保护”）。
-        config.keepalives_idle(Duration::from_secs(30));
+        config.keepalives_idle(Duration::from_secs(15));
+        config.keepalives_interval(Duration::from_secs(5));
+        config.keepalives_retries(3);
+        config.tcp_user_timeout(Duration::from_secs(30));
         let unix_only = !config.get_hosts().is_empty()
             && config
                 .get_hosts()
@@ -164,12 +177,35 @@ impl PgSettings {
                 .get_dbname()
                 .unwrap_or(config.get_user().unwrap_or(""))
         );
-        Ok(Self {
+        let mut s = Self {
             config,
             tls,
             schema: schema.to_string(),
             describe,
-        })
+            statement_timeout: DEFAULT_STATEMENT_TIMEOUT,
+        };
+        s.set_options();
+        Ok(s)
+    }
+
+    /// 服务器端语句超时（`statement_timeout`）。客户端每次往返最多等这个时间再加 5 秒。
+    pub fn with_statement_timeout(mut self, d: Duration) -> Self {
+        self.statement_timeout = d.max(Duration::from_millis(1));
+        self.set_options();
+        self
+    }
+
+    fn set_options(&mut self) {
+        self.config.options(format!(
+            "-c search_path={} -c statement_timeout={}",
+            self.schema,
+            self.statement_timeout.as_millis()
+        ));
+    }
+
+    /// 客户端等一次往返的上限。
+    fn deadline(&self) -> Duration {
+        self.statement_timeout + DEADLINE_MARGIN
     }
 
     pub fn describe(&self) -> &str {
@@ -249,9 +285,63 @@ fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
-/// 建立一条连接：专用线程跑连接任务，直到客户端被丢弃或连接断开。
-fn connect(s: &PgSettings) -> Result<Client> {
+/// 计时线程的运行时：客户端等待期限在这里计时，调用方不需要自己的 Tokio 运行时。
+fn timer() -> Option<&'static tokio::runtime::Handle> {
+    static TIMER: OnceLock<Option<tokio::runtime::Handle>> = OnceLock::new();
+    TIMER
+        .get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::Builder::new()
+                .name("agent-os-pg-timer".into())
+                .spawn(move || match runtime() {
+                    Ok(rt) => {
+                        let _ = tx.send(Some(rt.handle().clone()));
+                        rt.block_on(std::future::pending::<()>());
+                    }
+                    Err(e) => {
+                        tracing::error!("无法创建 PostgreSQL 计时线程的运行时：{e}");
+                        let _ = tx.send(None);
+                    }
+                })
+                .ok()?;
+            rx.recv().ok().flatten()
+        })
+        .as_ref()
+}
+
+/// 等一个 future，最多等 `limit`。到期返回 `None`，future 被丢弃。计时线程不可用时
+/// 不设期限（只在创建线程失败时发生，已记录错误）。
+fn wait<T>(fut: impl Future<Output = T>, limit: Option<Duration>) -> Option<T> {
+    use futures::future::{Either, select};
+    let (Some(limit), Some(h)) = (limit, timer()) else {
+        return Some(block_on(fut));
+    };
+    let sleep = h.spawn(async move { tokio::time::sleep(limit).await });
+    let stop = sleep.abort_handle();
+    let fut = std::pin::pin!(fut);
+    match block_on(select(fut, sleep)) {
+        Either::Left((v, _)) => {
+            stop.abort();
+            Some(v)
+        }
+        Either::Right((Ok(()), _)) => None,
+        Either::Right((Err(_), fut)) => Some(block_on(fut)),
+    }
+}
+
+/// 一条新连接：客户端和结束连接任务的句柄。
+type Connected = (Client, tokio::task::AbortHandle);
+
+/// 建立一条连接：专用线程跑连接任务，直到客户端被丢弃、连接断开或任务被结束。
+/// 最多等连接超时再加 5 秒（TLS 握手和认证不在 `connect_timeout` 之内）。
+fn connect(s: &PgSettings) -> Result<Connected> {
     let (tx, rx) = std::sync::mpsc::channel();
+    let limit = s
+        .config
+        .get_connect_timeout()
+        .copied()
+        .unwrap_or(Duration::from_secs(10))
+        + DEADLINE_MARGIN;
     let s = s.clone();
     std::thread::Builder::new()
         .name("agent-os-pg".into())
@@ -266,7 +356,7 @@ fn connect(s: &PgSettings) -> Result<Client> {
             rt.block_on(async move {
                 match connect_here(&s).await {
                     Ok((client, task)) => {
-                        let _ = tx.send(Ok(client));
+                        let _ = tx.send(Ok((client, task.abort_handle())));
                         let _ = task.await;
                     }
                     Err(e) => {
@@ -280,13 +370,29 @@ fn connect(s: &PgSettings) -> Result<Client> {
             });
         })
         .map_err(|e| DbError::Other(format!("无法创建连接线程: {e}")))?;
-    rx.recv()
-        .map_err(|_| DbError::Other("PostgreSQL 连接线程意外退出".into()))?
+    match rx.recv_timeout(limit) {
+        Ok(r) => r,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(DbError::Other(format!(
+            "连接 PostgreSQL 超过 {} 秒没有完成",
+            limit.as_secs()
+        ))),
+        Err(_) => Err(DbError::Other("PostgreSQL 连接线程意外退出".into())),
+    }
 }
 
 pub struct PgConn {
     settings: PgSettings,
     client: RefCell<Option<Client>>,
+    /// 结束当前连接任务的句柄。等待超时时用它丢弃连接，不需要可变借用客户端。
+    task: RefCell<Option<tokio::task::AbortHandle>>,
+    /// 当前连接已被丢弃（等待超时）。连接任务结束前 `is_closed` 可能还是假。
+    dead: Cell<bool>,
+    /// 当前连接在服务器上的进程号。重连时用来认出自己的旧会话。
+    pid: Cell<Option<i32>>,
+    /// 上一次重连失败的时间。
+    connect_failed_at: Cell<Option<Instant>>,
+    /// 迁移期间不设客户端等待期限。
+    no_deadline: Cell<bool>,
     stmts: RefCell<HashMap<String, Statement>>,
     in_tx: Cell<bool>,
     /// 事务内有语句失败。PostgreSQL 此时整个事务已作废，提交改为回滚并报错。
@@ -297,14 +403,25 @@ pub struct PgConn {
 
 impl PgConn {
     pub fn open(s: &PgSettings) -> anyhow::Result<Self> {
+        let (client, task) = connect(s)?;
         let conn = Self {
             settings: s.clone(),
-            client: RefCell::new(Some(connect(s)?)),
+            client: RefCell::new(Some(client)),
+            task: RefCell::new(Some(task)),
+            dead: Cell::new(false),
+            pid: Cell::new(None),
+            connect_failed_at: Cell::new(None),
+            no_deadline: Cell::new(false),
             stmts: RefCell::new(HashMap::new()),
             in_tx: Cell::new(false),
             tx_failed: Cell::new(false),
             locked: Cell::new(false),
         };
+        {
+            let guard = conn.client.borrow();
+            let pid = conn.wait_db(backend_pid(guard.as_ref().expect("connected")))?;
+            conn.pid.set(Some(pid));
+        }
         // 服务进程（先取得了 `DbLock`）里，咨询锁从锁连接移到这条业务连接上，读写和
         // 锁在同一个会话里：锁丢了，这条连接也就断了，不会在锁被别人取得后继续写。
         if let Some(release) = take_handover(s) {
@@ -314,7 +431,7 @@ impl PgConn {
             }
             let got = {
                 let guard = conn.client.borrow();
-                block_on(try_lock(guard.as_ref().expect("connected"), s))?
+                conn.wait_db(try_lock(guard.as_ref().expect("connected"), s))?
             };
             if !got {
                 bail!(
@@ -338,31 +455,87 @@ impl PgConn {
         Ok(conn)
     }
 
+    /// 等一次往返，最多等 `statement_timeout + 5` 秒。到期丢弃当前连接并返回错误。
+    fn wait_db<T, E: Into<DbError>>(
+        &self,
+        fut: impl Future<Output = std::result::Result<T, E>>,
+    ) -> Result<T> {
+        let limit = (!self.no_deadline.get()).then(|| self.settings.deadline());
+        match wait(fut, limit) {
+            Some(r) => r.map_err(Into::into),
+            None => {
+                self.discard();
+                let secs = self.settings.deadline().as_secs();
+                tracing::warn!(
+                    "等待 PostgreSQL {} 超过 {secs} 秒，丢弃这条连接",
+                    self.settings.describe
+                );
+                Err(DbError::Other(format!(
+                    "等待 PostgreSQL 超过 {secs} 秒，连接已丢弃"
+                )))
+            }
+        }
+    }
+
+    /// 丢弃当前连接：结束连接任务，下一条语句（事务外）重连。可以在借用客户端时调用。
+    fn discard(&self) {
+        self.dead.set(true);
+        if let Some(t) = self.task.borrow().as_ref() {
+            t.abort();
+        }
+    }
+
+    fn alive(&self) -> bool {
+        !self.dead.get()
+            && self
+                .client
+                .borrow()
+                .as_ref()
+                .is_some_and(|c| !c.is_closed())
+    }
+
     fn client(&self) -> Result<Ref<'_, Client>> {
-        let closed = self.client.borrow().as_ref().is_none_or(Client::is_closed);
-        if closed {
+        if !self.alive() {
             if self.in_tx.get() {
                 return Err(DbError::Other("与 PostgreSQL 的连接在事务中断开".into()));
             }
+            self.discard();
             self.stmts.borrow_mut().clear();
             *self.client.borrow_mut() = None;
-            let c = connect(&self.settings)?;
-            if self.locked.get() {
-                match block_on(try_lock(&c, &self.settings)) {
-                    Ok(true) => {}
-                    // 断线期间锁被另一个服务取得：本服务不能再写，立即退出。新连接上还
-                    // 没有执行过任何语句。
-                    Ok(false) => {
-                        tracing::error!(
-                            "PostgreSQL {} 的 schema {} 已被另一个 agent-os 使用，本服务退出",
-                            self.settings.describe,
-                            self.settings.schema
-                        );
-                        std::process::exit(1);
-                    }
-                    Err(e) => return Err(e),
-                }
+            *self.task.borrow_mut() = None;
+            if self
+                .connect_failed_at
+                .get()
+                .is_some_and(|t| t.elapsed() < RECONNECT_PAUSE)
+            {
+                return Err(DbError::Other(format!(
+                    "PostgreSQL {} 暂时不可用：刚才重连失败，{} 秒内不再重试",
+                    self.settings.describe,
+                    RECONNECT_PAUSE.as_secs()
+                )));
             }
+            let (c, task) = match connect(&self.settings) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.connect_failed_at.set(Some(Instant::now()));
+                    return Err(e);
+                }
+            };
+            *self.task.borrow_mut() = Some(task);
+            self.dead.set(false);
+            let ready = self.wait_db(backend_pid(&c)).and_then(|pid| {
+                let old = self.pid.replace(Some(pid));
+                if self.locked.get() {
+                    self.relock(&c, old)?;
+                }
+                Ok(())
+            });
+            if let Err(e) = ready {
+                self.discard();
+                self.connect_failed_at.set(Some(Instant::now()));
+                return Err(e);
+            }
+            self.connect_failed_at.set(None);
             tracing::info!("已重新连接 PostgreSQL {}", self.settings.describe);
             *self.client.borrow_mut() = Some(c);
         }
@@ -371,12 +544,44 @@ impl PgConn {
         }))
     }
 
+    /// 在新连接上重新取得咨询锁。锁仍被本服务上一条连接的服务器会话持有（服务器还没
+    /// 发现断线）时，结束那个会话再取。锁被别的进程持有时退出服务：新连接上除查锁和
+    /// 结束旧会话外没有执行过任何语句。
+    fn relock(&self, c: &Client, old: Option<i32>) -> Result<()> {
+        let s = &self.settings;
+        if self.wait_db(try_lock(c, s))? {
+            return Ok(());
+        }
+        let holder = self.wait_db(lock_holder(c, s))?;
+        if let Some(pid) = old.filter(|p| holder == Some(*p)) {
+            tracing::warn!(
+                "PostgreSQL {} 的咨询锁仍由本服务断开的旧会话（进程 {pid}）持有，结束它后重新加锁",
+                s.describe
+            );
+            if self.wait_db(terminate(c, pid))? {
+                let until = Instant::now() + TAKEOVER_WAIT;
+                while Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(200));
+                    if self.wait_db(try_lock(c, s))? {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        tracing::error!(
+            "PostgreSQL {} 的 schema {} 已被另一个 agent-os 使用，本服务退出",
+            s.describe,
+            s.schema
+        );
+        std::process::exit(1);
+    }
+
     fn statement(&self, client: &Client, sql: &str) -> Result<Statement> {
         if let Some(s) = self.stmts.borrow().get(sql) {
             return Ok(s.clone());
         }
         let text = translate::to_postgres(sql).map_err(|e| DbError::Other(e.to_string()))?;
-        let st = block_on(client.prepare(&text))?;
+        let st = self.wait_db(client.prepare(&text))?;
         let mut m = self.stmts.borrow_mut();
         if m.len() >= STMT_CACHE {
             m.clear();
@@ -398,7 +603,7 @@ impl PgConn {
             let st = self.statement(&client, sql)?;
             let params: Vec<&(dyn ToSql + Sync)> =
                 p.iter().map(|v| v as &(dyn ToSql + Sync)).collect();
-            Ok(block_on(client.execute(&st, &params))? as usize)
+            Ok(self.wait_db(client.execute(&st, &params))? as usize)
         })();
         self.track(r)
     }
@@ -409,7 +614,7 @@ impl PgConn {
             let st = self.statement(&client, sql)?;
             let params: Vec<&(dyn ToSql + Sync)> =
                 p.iter().map(|v| v as &(dyn ToSql + Sync)).collect();
-            let rows = block_on(client.query(&st, &params))?;
+            let rows = self.wait_db(client.query(&st, &params))?;
             let mut out = Vec::with_capacity(rows.len());
             for row in rows {
                 let mut v = Vec::with_capacity(row.len());
@@ -426,7 +631,7 @@ impl PgConn {
     pub fn batch(&self, sql: &str) -> Result<()> {
         let r = (|| {
             let client = self.client()?;
-            Ok(block_on(client.batch_execute(sql))?)
+            self.wait_db(client.batch_execute(sql))
         })();
         self.track(r)
     }
@@ -445,15 +650,10 @@ impl PgConn {
         } else {
             "ROLLBACK"
         };
-        // 连接已断开时不重连：服务器已经回滚了这个事务。
-        let alive = self
-            .client
-            .borrow()
-            .as_ref()
-            .is_some_and(|c| !c.is_closed());
-        let res = if alive {
+        // 连接已断开或已丢弃时不重连：服务器已经回滚了这个事务（或会在发现断线时回滚）。
+        let res = if self.alive() {
             let client = self.client.borrow();
-            block_on(client.as_ref().expect("connected").batch_execute(sql)).map_err(DbError::from)
+            self.wait_db(client.as_ref().expect("connected").batch_execute(sql))
         } else {
             Err(DbError::Other("与 PostgreSQL 的连接在事务中断开".into()))
         };
@@ -480,17 +680,21 @@ impl PgConn {
         }
     }
 
+    /// 迁移可能锁表、改写整表：事务内关掉服务器端语句超时，也不设客户端等待期限。
+    /// 链路断开仍由 TCP 层发现。
     pub fn apply_migration(&self, sql: &str, version: i64) -> anyhow::Result<()> {
-        self.begin()?;
-        let res = self
-            .batch(sql)
-            .and_then(|_| {
-                self.execute(
-                    "UPDATE agent_os_schema SET version = ?1",
-                    &[Value::Int(version)],
-                )
-            })
-            .and_then(|_| self.end(true));
+        self.no_deadline.set(true);
+        let res = (|| {
+            self.begin()?;
+            self.batch("SET LOCAL statement_timeout = 0")?;
+            self.batch(sql)?;
+            self.execute(
+                "UPDATE agent_os_schema SET version = ?1",
+                &[Value::Int(version)],
+            )?;
+            self.end(true)
+        })();
+        self.no_deadline.set(false);
         if let Err(e) = res {
             if self.in_tx.get() {
                 let _ = self.end(false);
@@ -625,6 +829,40 @@ async fn try_lock(client: &Client, s: &PgSettings) -> Result<bool> {
         )
         .await?;
     Ok(row.try_get(0)?)
+}
+
+/// 这条连接在服务器上的进程号。
+async fn backend_pid(client: &Client) -> std::result::Result<i32, tokio_postgres::Error> {
+    client
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await?
+        .try_get(0)
+}
+
+/// 本 schema 咨询锁的持有者进程号。
+async fn lock_holder(
+    client: &Client,
+    s: &PgSettings,
+) -> std::result::Result<Option<i32>, tokio_postgres::Error> {
+    let row = client
+        .query_opt(
+            "SELECT pid FROM pg_locks
+             WHERE locktype = 'advisory' AND granted AND objsubid = 2
+               AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+               AND classid = $1::int4::oid AND objid = hashtext($2::text)::oid
+             LIMIT 1",
+            &[&LOCK_CLASS, &s.schema],
+        )
+        .await?;
+    row.map(|r| r.try_get(0)).transpose()
+}
+
+/// 结束服务器上的一个会话（只用于本服务自己断开的旧会话）。
+async fn terminate(client: &Client, pid: i32) -> std::result::Result<bool, tokio_postgres::Error> {
+    client
+        .query_one("SELECT pg_terminate_backend($1::int4)", &[&pid])
+        .await?
+        .try_get(0)
 }
 
 type Release = tokio::sync::mpsc::UnboundedSender<std::sync::mpsc::Sender<()>>;

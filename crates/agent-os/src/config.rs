@@ -236,6 +236,9 @@ pub struct DatabaseConfig {
     pub ca_file: Option<PathBuf>,
     #[serde(default = "default_connect_timeout")]
     pub connect_timeout_secs: u64,
+    /// 服务器端语句超时；客户端最多再多等 5 秒。见 storage 的“超时与断线探测”。
+    #[serde(default = "default_statement_timeout")]
+    pub statement_timeout_secs: u64,
     /// 只为给出明确的错误：密码不能写在配置文件里。
     #[serde(default, skip_serializing)]
     password: Option<toml::Value>,
@@ -250,6 +253,7 @@ impl Default for DatabaseConfig {
             password_file: None,
             ca_file: None,
             connect_timeout_secs: default_connect_timeout(),
+            statement_timeout_secs: default_statement_timeout(),
             password: None,
         }
     }
@@ -260,6 +264,9 @@ fn default_schema() -> String {
 }
 fn default_connect_timeout() -> u64 {
     10
+}
+fn default_statement_timeout() -> u64 {
+    crate::db::DEFAULT_STATEMENT_TIMEOUT.as_secs()
 }
 
 enum DbUrl<'a> {
@@ -300,10 +307,11 @@ impl DatabaseConfig {
             || self.password_env.is_some()
             || self.password_file.is_some()
             || self.ca_file.is_some()
-            || self.connect_timeout_secs != default_connect_timeout();
+            || self.connect_timeout_secs != default_connect_timeout()
+            || self.statement_timeout_secs != default_statement_timeout();
         if !pg && pg_only {
             bail!(
-                "[database] 的 schema、password_env、password_file、ca_file、connect_timeout_secs 只用于 PostgreSQL"
+                "[database] 的 schema、password_env、password_file、ca_file、connect_timeout_secs、statement_timeout_secs 只用于 PostgreSQL"
             );
         }
         if self.password_env.is_some() && self.password_file.is_some() {
@@ -323,6 +331,9 @@ impl DatabaseConfig {
         }
         if !(1..=300).contains(&self.connect_timeout_secs) {
             bail!("[database] connect_timeout_secs 必须在 1 到 300 之间");
+        }
+        if !(1..=3600).contains(&self.statement_timeout_secs) {
+            bail!("[database] statement_timeout_secs 必须在 1 到 3600 之间");
         }
         Ok(())
     }
@@ -359,7 +370,8 @@ impl DatabaseConfig {
             password,
             self.ca_file.as_deref(),
             std::time::Duration::from_secs(self.connect_timeout_secs),
-        )?;
+        )?
+        .with_statement_timeout(std::time::Duration::from_secs(self.statement_timeout_secs));
         Ok(Target::Postgres(Box::new(s)))
     }
 }
@@ -1141,6 +1153,12 @@ mod tests {
         );
         assert!(Config::parse("[database]\nschema = \"other\"\n").is_err());
         assert!(Config::parse(&format!("{base}connect_timeout_secs = 0\n")).is_err());
+        assert!(Config::parse(&format!("{base}statement_timeout_secs = 5\n")).is_ok());
+        for bad in [0, 3601] {
+            assert!(Config::parse(&format!("{base}statement_timeout_secs = {bad}\n")).is_err());
+        }
+        // 只用于 PostgreSQL。
+        assert!(Config::parse("[database]\nstatement_timeout_secs = 5\n").is_err());
     }
 
     #[test]
