@@ -6,6 +6,8 @@ status_reviewed: 2026-12-18
 
 # 06 · 最低系统要求与基础系统归档
 
+> 本篇描述现行的 gVisor 做法。[25](25-instance-isolation.md) 提议改用 KVM 虚拟机或容器，实现并验收后再更新本篇。
+
 ## 安装在现有 Linux 上
 
 下表按单机部署列出。[多节点部署](18-execution-nodes.md)时，运行环境、资源和实例网络要求适用于每个执行节点。只做管理的 Main 无需 runsc 或 CNI。数据库和模型连接只在 Main 配置。

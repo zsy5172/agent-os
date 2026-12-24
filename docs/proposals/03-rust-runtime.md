@@ -6,6 +6,8 @@ status_reviewed: 2026-12-24
 
 # 03 · 一个 Rust 服务管理多个独立实例
 
+> 本篇描述现行的 gVisor 做法。[25](25-instance-isolation.md) 提议改用 KVM 虚拟机或容器，实现并验收后再更新本篇。
+
 ## 一个服务，两种入口
 
 Main 运行唯一的 Runtime（`agent-os serve`），内嵌管理页、数据库访问、模型适配和实例调度。数据库默认是数据目录里的一份本地 SQLite，也可以在配置里改用远端 PostgreSQL，见 [04](04-state-and-replay.md)。每个启用的实例对应一个 Tokio 任务，独立处理来信、决策和作业。等待模型时不持有数据库事务或全局锁。
