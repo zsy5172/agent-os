@@ -292,11 +292,23 @@ async fn a62_service_stop_does_not_pause() {
     account(&h, &c, "a1", "one@example.com").await;
     let a = codex_instance(&c, "甲", "a1").await;
     let b = codex_instance(&c, "乙", "a1").await;
-    let m = codex_instance(&c, "管理", "a1").await;
+    // 开机前确定管理权限，避免首轮指令切换的 handoff 混入停服观察窗口。
+    let manager = c
+        .create(
+            "管理",
+            json!({"start": false, "backend": "codex", "codex_account": "a1"}),
+        )
+        .await;
+    let m = manager["id"].as_str().unwrap().to_owned();
     assert_eq!(
         c.set_manager(&m, true).await.status,
         reqwest::StatusCode::OK
     );
+    let op = c
+        .operate(&m, "start-manager", json!({"kind":"start"}))
+        .await;
+    let done = c.wait_op(op.body["id"].as_str().unwrap()).await;
+    assert_eq!(done["phase"], "succeeded", "{done}");
     for id in [&a, &b, &m] {
         settled(&h, id, 1).await;
     }
