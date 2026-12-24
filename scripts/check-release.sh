@@ -34,8 +34,14 @@ esac
 )
 for name in bridge static; do
     if ! test -x "/usr/lib/cni/$name"; then
-        plugin=$(dpkg -L containernetworking-plugins | grep "/$name$")
-        sudo install -Dm755 "$plugin" "/usr/lib/cni/$name"
+        # Ubuntu 同时列出真实文件和 /opt 下的链接，只选一个可执行文件。
+        for plugin in "/usr/bin/containernetworking-plugins/$name" "/opt/cni/bin/$name"; do
+            if test -x "$plugin"; then
+                sudo install -Dm755 "$plugin" "/usr/lib/cni/$name"
+                break
+            fi
+        done
+        test -x "/usr/lib/cni/$name"
     fi
 done
 mkdir -p "$dir/images"
