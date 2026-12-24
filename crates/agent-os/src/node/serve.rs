@@ -519,16 +519,18 @@ impl Executor {
         let mut out = Vec::new();
         for (inst, b) in self.bindings() {
             // 现场代次（14）：系统目录标识和实例目录里现存的 bundle。
-            let on_disk = crate::supervisor::rootfs::on_disk_epoch(
-                &self.data_dir.join("instances").join(&inst),
+            let dir = self.data_dir.join("instances").join(&inst);
+            let on_disk = crate::supervisor::rootfs::on_disk_epoch(&dir);
+            let mut epochs = std::collections::BTreeSet::from([b.max_epoch, on_disk]);
+            epochs.extend(
+                crate::supervisor::rootfs::bundles(&dir)
+                    .iter()
+                    .map(|(e, _)| *e),
             );
             let mut running = Vec::new();
-            for e in [b.max_epoch, on_disk] {
+            for e in epochs.into_iter().filter(|e| *e > 0) {
                 let rid = format!("aos-{inst}-e{e}");
-                if e > 0
-                    && !running.contains(&rid)
-                    && self.launcher.state(&rid).await == SandboxState::Running
-                {
+                if self.launcher.state(&rid).await == SandboxState::Running {
                     running.push(rid);
                 }
             }

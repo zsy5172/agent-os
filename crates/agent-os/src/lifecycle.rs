@@ -206,12 +206,14 @@ impl Lifecycle {
             if state == "resetting" {
                 self.store.set_state(&inst.id, state, None)?;
             }
+            self.end_newer(inst).await?;
             self.store.settle_jobs(&inst.id)?;
             return Ok(());
         }
         self.store.set_state(&inst.id, state, None)?;
         match self.sup.stop(&inst.id, force, self.stop_timeout).await {
             Ok(()) => {
+                self.end_newer(inst).await?;
                 self.store.settle_jobs(&inst.id)?;
                 Ok(())
             }
@@ -222,6 +224,43 @@ impl Lifecycle {
                 Err(OpError::Failed(e.to_string()))
             }
         }
+    }
+
+    /// 现场留下的这个实例的沙箱，按代次排序（18）：本机看实例目录里的 bundle，远端看节点
+    /// 最后一次上报。其中有的可能已经停止，清理时按 ID 再核对。
+    fn on_site(&self, inst: &Instance) -> Vec<(i64, String)> {
+        if inst.node_id == crate::supervisor::nodes::LOCAL {
+            crate::supervisor::rootfs::bundles(
+                &self.store.data_dir().join("instances").join(&inst.id),
+            )
+        } else {
+            self.store.reported_sandboxes(&inst.node_id, &inst.id)
+        }
+    }
+
+    /// 停止并清理现场的一个沙箱。停不掉时实例进入 `error`，操作失败。
+    async fn reap_site(&self, inst: &Instance, runsc_id: &str) -> Result<(), OpError> {
+        if let Err(e) = self.sup.reap(&inst.id, runsc_id).await {
+            let msg = format!("现场的沙箱 {runsc_id} 无法停止：{e}");
+            self.store.set_state(&inst.id, "error", Some(&msg))?;
+            return Err(OpError::Failed(msg));
+        }
+        Ok(())
+    }
+
+    /// 管理员停止或重建时，停掉比记录新的沙箱（数据库从备份恢复后，18）。先把记录改为
+    /// 其中最新的一代：中途退出或节点离线时，之后的核对按停用的实例继续清理；它用过的
+    /// 代次也不会再分配。
+    async fn end_newer(&self, inst: &Instance) -> Result<(), OpError> {
+        let mut newer = self.on_site(inst);
+        newer.retain(|(e, _)| *e > inst.epoch);
+        if let Some((epoch, runsc_id)) = newer.last() {
+            self.store.record_newer(&inst.id, *epoch, runsc_id)?;
+        }
+        for (_, runsc_id) in &newer {
+            self.reap_site(inst, runsc_id).await?;
+        }
+        Ok(())
     }
 
     /// 启动新一代：递增代次，驱动就绪后写入 `system.booted`。
@@ -277,16 +316,11 @@ impl Lifecycle {
             }
             _ => None,
         };
-        // 管理员确认“现场比记录新”的实例后启动：记录之外的沙箱先停止并清理，不让两代
-        // 同时写同一个工作区（18）。
-        if inst.node_id == crate::supervisor::nodes::LOCAL && reuse.is_none() {
-            let dir = self.store.data_dir().join("instances").join(&inst.id);
-            for (e, rid) in crate::supervisor::rootfs::bundles(&dir) {
-                if e > inst.epoch {
-                    self.sup.reap(&inst.id, &rid).await.map_err(|e| {
-                        OpError::Failed(format!("记录之外的沙箱 {rid} 无法清理：{e}"))
-                    })?;
-                }
+        // 现场还在的其他代先停止并清理，不让两代同时写同一个工作区（18）。节点离线时在这里
+        // 失败，不占用新代次，节点回来后仍能接回原来的沙箱。
+        for (e, runsc_id) in self.on_site(inst) {
+            if Some(e) != reuse {
+                self.reap_site(inst, &runsc_id).await?;
             }
         }
         let (epoch, runsc_id) = match reuse {
@@ -323,13 +357,14 @@ impl Lifecycle {
         }
     }
 
+    /// 最近一次就绪的那一代里中断的作业。
     fn interrupted_jobs(&self, id: &str) -> Result<Vec<String>, StoreError> {
-        let inst = self.store.get_instance(id)?;
+        let last = self.store.booted_epoch(id)?;
         Ok(self
             .store
             .list_jobs(id)?
             .into_iter()
-            .filter(|j| j.epoch == inst.epoch && j.state == "interrupted")
+            .filter(|j| Some(j.epoch) == last && j.state == "interrupted")
             .map(|j| j.job_id)
             .collect())
     }
@@ -383,7 +418,16 @@ impl Lifecycle {
 
     /// 继续服务重启时中断的重建（14 的“重建中断后如何判断进度”）：目标在运行就接回；
     /// 否则清理残留沙箱，已分配目标代次就沿用它再启动，由系统目录标识决定是否解包。
+    /// 现场比目标代次还新（备份取自重建途中）时不继续，暂停等管理员。
     async fn continue_reset(&self, op: &Operation) {
+        let newer = self
+            .store
+            .get_instance(&op.instance_id)
+            .and_then(|i| self.pause_newer(&i, "本机现场", self.local_epoch(&i)));
+        if let Ok(Some(why)) = newer {
+            let _ = self.store.finish_operation(op, false, None, Some(&why));
+            return;
+        }
         let res = async {
             let inst = self.store.get_instance(&op.instance_id)?;
             if inst.archived {
@@ -440,19 +484,34 @@ impl Lifecycle {
         };
     }
 
-    /// 本机实例的启动核对：现场的代次高于记录（数据库从备份恢复）时暂停，不接回、
-    /// 不解包、不清理、不启动（14、18）；否则照常核对。
+    /// 现场的代次高于记录（数据库从备份恢复）时暂停实例并返回原因：不接回、不解包、
+    /// 不清理、不启动（14、18）。
+    fn pause_newer(
+        &self,
+        inst: &Instance,
+        site: &str,
+        epoch: i64,
+    ) -> Result<Option<String>, StoreError> {
+        if epoch <= inst.epoch {
+            return Ok(None);
+        }
+        let why = format!(
+            "{site}的代次 {epoch} 高于记录的代次 {}，现场不明，请确认后启动或重建",
+            inst.epoch
+        );
+        tracing::warn!(instance = %inst.id, "{why}");
+        if inst.state != "paused" {
+            self.store.set_state(&inst.id, "paused", Some(&why))?;
+        }
+        Ok(Some(why))
+    }
+
+    /// 本机实例的启动核对：现场比记录新时暂停，否则照常核对。
     async fn reconcile_local(self: &Arc<Self>, inst: &Instance) -> anyhow::Result<()> {
-        let e = self.local_epoch(inst);
-        if e > inst.epoch {
-            let why = format!(
-                "本机现场的代次 {e} 高于记录的代次 {}，现场不明，请确认后启动或重建",
-                inst.epoch
-            );
-            tracing::warn!(instance = %inst.id, "{why}");
-            if inst.state != "paused" {
-                self.store.set_state(&inst.id, "paused", Some(&why))?;
-            }
+        if self
+            .pause_newer(inst, "本机现场", self.local_epoch(inst))?
+            .is_some()
+        {
             return Ok(());
         }
         self.reconcile_one(inst).await
@@ -524,16 +583,8 @@ impl Lifecycle {
                 continue;
             }
             if let Some(e) = self.store.reported_epoch(node, &inst.id)
-                && e > inst.epoch
+                && self.pause_newer(&inst, "节点上", e)?.is_some()
             {
-                let why = format!(
-                    "节点上的代次 {e} 高于记录的代次 {}，现场不明，请确认后启动或重建",
-                    inst.epoch
-                );
-                tracing::warn!(instance = %inst.id, "{why}");
-                if inst.state != "paused" {
-                    self.store.set_state(&inst.id, "paused", Some(&why))?;
-                }
                 continue;
             }
             self.reconcile_one(&inst).await?;
@@ -644,6 +695,8 @@ mod tests {
         frames: Mutex<Option<std::path::PathBuf>>,
         /// Hold state inspection of one sandbox until the test releases it.
         state_gate: Mutex<Option<(String, Arc<tokio::sync::Semaphore>)>>,
+        /// 设置时清理沙箱会删掉这个数据目录里的 bundle，与 runsc 启动器一样。
+        data_dir: Mutex<Option<std::path::PathBuf>>,
     }
 
     #[async_trait]
@@ -685,12 +738,61 @@ mod tests {
             }
             Ok(())
         }
-        async fn destroy(&self, _instance: &str, runsc_id: &str) {
+        async fn destroy(&self, instance: &str, runsc_id: &str) {
             self.sandboxes.lock().unwrap().remove(runsc_id);
+            if let Some(d) = self.data_dir.lock().unwrap().as_ref() {
+                let _ = std::fs::remove_dir_all(bundle(d, instance, runsc_id));
+            }
         }
         async fn stats(&self, _runsc_id: &str) -> Option<Stats> {
             None
         }
+    }
+
+    fn bundle(data_dir: &std::path::Path, instance: &str, runsc_id: &str) -> std::path::PathBuf {
+        data_dir
+            .join("instances")
+            .join(instance)
+            .join("bundles")
+            .join(runsc_id)
+    }
+
+    /// 数据库回退后的本机现场：第 `epoch` 代的沙箱仍在运行，数据库里没有它。
+    fn left_running(
+        fx: &crate::testutil::Fixture,
+        epoch: i64,
+    ) -> (Arc<FakeLauncher>, Arc<Lifecycle>, String) {
+        let launcher = Arc::new(FakeLauncher::default());
+        *launcher.data_dir.lock().unwrap() = Some(fx.dir.path().to_path_buf());
+        let rid = format!("aos-{}-e{epoch}", fx.id);
+        std::fs::create_dir_all(bundle(fx.dir.path(), &fx.id, &rid)).unwrap();
+        launcher
+            .sandboxes
+            .lock()
+            .unwrap()
+            .insert(rid.clone(), SandboxState::Running);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let sup = SandboxSupervisor::new(
+            fx.store.clone(),
+            launcher.clone(),
+            Arc::new(NoApi),
+            tx,
+            Duration::from_secs(4),
+        );
+        let lc = Lifecycle::new(fx.store.clone(), sup, Duration::from_secs(5));
+        (launcher, lc, rid)
+    }
+
+    async fn finished(lc: &Arc<Lifecycle>, id: &str, kind: &str, key: &str) -> Operation {
+        let (op, _) = lc.submit(id, kind, "admin", key, json!({})).unwrap();
+        for _ in 0..400 {
+            let op = lc.store.get_operation(&op.id).unwrap();
+            if op.phase == "succeeded" || op.phase == "failed" {
+                return op;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("操作 {kind} 没有结束");
     }
 
     struct NoApi;
@@ -747,6 +849,75 @@ mod tests {
             fx.count("SELECT COUNT(*) FROM jobs WHERE instance_id=?1 AND state='running'"),
             0
         );
+    }
+
+    /// 数据库回退后（18）：核对只暂停，不动比记录新的沙箱；管理员停止时真正停掉它，
+    /// 它用过的代次之后不再使用。
+    #[tokio::test]
+    async fn stop_ends_a_sandbox_newer_than_the_record() {
+        let fx = fixture();
+        fx.store
+            .job_started(&fx.id, "j1", "job", "sleep 999")
+            .unwrap();
+        let (launcher, lc, newer) = left_running(&fx, fx.epoch + 1);
+        lc.reconcile().await.unwrap();
+        assert_eq!(fx.store.get_instance(&fx.id).unwrap().state, "paused");
+        assert_eq!(launcher.state(&newer).await, SandboxState::Running);
+
+        let op = finished(&lc, &fx.id, "stop", "stop-1").await;
+        assert_eq!(op.phase, "succeeded", "{:?}", op.error);
+        assert_eq!(launcher.state(&newer).await, SandboxState::Missing);
+        assert_eq!(fx.store.get_instance(&fx.id).unwrap().state, "stopped");
+        // 已经确认过，再次核对不重新暂停。
+        lc.reconcile().await.unwrap();
+        assert_eq!(fx.store.get_instance(&fx.id).unwrap().state, "stopped");
+
+        // 启动通知要列出的旧作业不因为记录改了代次而漏掉。
+        assert_eq!(lc.interrupted_jobs(&fx.id).unwrap(), ["j1"]);
+        // 假启动器不能启动，只看分配的代次。
+        finished(&lc, &fx.id, "start", "start-1").await;
+        assert_eq!(fx.store.get_instance(&fx.id).unwrap().epoch, fx.epoch + 2);
+    }
+
+    /// 比记录新的沙箱暂时停不掉（节点离线）时停止失败，不报告已停止；停机意图已经保存，
+    /// 现场恢复后的核对把它停掉。
+    #[tokio::test]
+    async fn failed_stop_of_a_newer_sandbox_is_finished_by_reconcile() {
+        let fx = fixture();
+        let (launcher, lc, newer) = left_running(&fx, fx.epoch + 1);
+        lc.reconcile().await.unwrap();
+        let set = |s| {
+            launcher.sandboxes.lock().unwrap().insert(newer.clone(), s);
+        };
+        set(SandboxState::Unknown);
+        let op = finished(&lc, &fx.id, "stop", "stop-1").await;
+        assert_eq!(op.phase, "failed");
+        assert!(op.error.unwrap().contains(&newer));
+        assert_eq!(fx.store.get_instance(&fx.id).unwrap().state, "error");
+
+        set(SandboxState::Running);
+        lc.reconcile().await.unwrap();
+        assert_eq!(launcher.state(&newer).await, SandboxState::Missing);
+        assert_eq!(fx.store.get_instance(&fx.id).unwrap().state, "stopped");
+    }
+
+    /// 备份取自重建途中（14）：恢复后现场比这次重建的目标新，不继续重建，暂停等管理员。
+    #[tokio::test]
+    async fn interrupted_reset_older_than_the_site_pauses() {
+        let fx = fixture();
+        let (op, _) = fx
+            .store
+            .create_operation("admin", &fx.id, "reset", "r1", &json!({}))
+            .unwrap();
+        fx.store.set_operation_phase(&op, "starting").unwrap();
+        fx.store.set_state(&fx.id, "starting", None).unwrap();
+        let (launcher, lc, newer) = left_running(&fx, fx.epoch + 2);
+        lc.reconcile().await.unwrap();
+        let inst = fx.store.get_instance(&fx.id).unwrap();
+        assert_eq!(inst.state, "paused", "{:?}", inst.last_error);
+        assert_eq!(inst.epoch, fx.epoch);
+        assert_eq!(launcher.state(&newer).await, SandboxState::Running);
+        assert_eq!(fx.store.get_operation(&op.id).unwrap().phase, "failed");
     }
 
     #[tokio::test]

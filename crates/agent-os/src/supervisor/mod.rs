@@ -167,8 +167,8 @@ pub trait Supervisor: Send + Sync {
         let _ = (instance, epoch, runsc_id);
         Ok(false)
     }
-    /// 服务启动核对时清理停用实例可能残留的沙箱（停机途中服务退出）：仍在运行就
-    /// 强制停止，已停止就删除，不存在时什么也不做。
+    /// 清理不该运行的沙箱：停用实例残留的（停机途中服务退出），以及停止或启动时现场上
+    /// 的其他代（18）。仍在运行就强制停止，已停止就删除，不存在时什么也不做。
     async fn reap(&self, instance: &str, runsc_id: &str) -> Result<(), DriverError> {
         let _ = (instance, runsc_id);
         Ok(())

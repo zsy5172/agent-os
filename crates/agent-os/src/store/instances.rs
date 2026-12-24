@@ -356,6 +356,25 @@ impl Store {
         Ok(out)
     }
 
+    /// 现场有比记录新的沙箱而管理员要停掉它时，把记录改为那一代（18）。代次只增不减。
+    pub fn record_newer(&self, id: &str, epoch: i64, runsc_id: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE instances SET epoch=?2, runsc_id=?3, updated_at=?4 WHERE id=?1 AND epoch<?2",
+            params![id, epoch, runsc_id, now()],
+        )?;
+        Ok(())
+    }
+
+    /// 最近一次就绪的代次。从未就绪时为空。
+    pub fn booted_epoch(&self, id: &str) -> Result<Option<i64>> {
+        Ok(self.conn().query_row(
+            "SELECT MAX(CAST(external_id AS BIGINT)) FROM events
+             WHERE instance_id=?1 AND source='system.booted'",
+            [id],
+            |r| r.get(0),
+        )?)
+    }
+
     /// 沿用已分配的目标代次再启动（重建中断后继续，14）。代次已经变了时返回冲突。
     pub fn begin_boot_at(&self, id: &str, epoch: i64) -> Result<(i64, String)> {
         let runsc_id = format!("aos-{id}-e{epoch}");

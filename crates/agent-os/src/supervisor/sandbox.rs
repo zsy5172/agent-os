@@ -326,7 +326,7 @@ impl Supervisor for SandboxSupervisor {
         match self.launcher.state(runsc_id).await {
             SandboxState::Missing => return Ok(()),
             SandboxState::Running => {
-                tracing::warn!(instance, runsc_id, "停用的实例仍有运行中的沙箱，强制停止");
+                tracing::warn!(instance, runsc_id, "现场仍有不该运行的沙箱，强制停止");
                 self.launcher.kill(runsc_id, true).await?;
                 if !self.wait_stopped(runsc_id, Duration::from_secs(10)).await {
                     return Err(DriverError::Failed("强制停止后沙箱仍在运行".into()));

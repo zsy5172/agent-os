@@ -507,6 +507,117 @@ async fn a78_newer_generation_on_node_pauses_and_forged_requests_rejected() {
     serve.abort();
 }
 
+/// 节点上正在运行的代次。
+async fn running(l: &Arc<dyn agent_os::supervisor::launcher::Launcher>, id: &str) -> Vec<i64> {
+    let mut v = Vec::new();
+    for e in 1..10 {
+        if l.state(&format!("aos-{id}-e{e}")).await
+            == agent_os::supervisor::launcher::SandboxState::Running
+        {
+            v.push(e);
+        }
+    }
+    v
+}
+
+async fn finish(c: &Client, id: &str, key: &str, kind: &str) -> Value {
+    let r = c.operate(id, key, json!({ "kind": kind })).await;
+    let op = r.body["id"].as_str().unwrap().to_string();
+    c.wait_op(&op).await
+}
+
+/// 重启 Main 并让节点改连新地址。
+async fn restart_main(h: Harness, env: &NodeEnv) -> (Harness, Client) {
+    let h = h.restart().await;
+    let c = h.admin().await;
+    node::set_endpoint(env, &h.addr.to_string()).unwrap();
+    (h, c)
+}
+
+/// 数据库恢复到第 1 代的备份，而节点上更新的一代仍在运行：核对只暂停；管理员停止时真正
+/// 停掉它，启动时先停掉它，任何时候只有一个沙箱使用工作区。
+#[tokio::test(flavor = "multi_thread")]
+async fn a78_newer_running_sandbox_is_ended_by_stop_and_start() {
+    let (_fake, base) = fake_model().await;
+    let mut h = harness(&base).await;
+    let mut c = h.admin().await;
+    let nd = tempfile::tempdir().unwrap();
+    let l = launcher(nd.path());
+    let env = node_env(nd.path(), l.clone());
+    let nid = join(&h, &c, &env).await;
+    let serve = spawn_serve(nd.path(), l.clone());
+    eventually(|| async { node_view(&c, &nid).await["available"] == true }).await;
+    let id = create_on(&c, &nid).await;
+    assert_eq!(
+        finish(&c, &id, "restart", "restart").await["phase"],
+        "succeeded"
+    );
+
+    for (round, newest) in [("stop", 2), ("start", 3)] {
+        assert_eq!(running(&l, &id).await, [newest]);
+        h.state
+            .store
+            .conn()
+            .execute(
+                "UPDATE instances SET epoch=1, runsc_id='aos-' || id || '-e1' WHERE id=?1",
+                [&id],
+            )
+            .unwrap();
+        (h, c) = restart_main(h, &env).await;
+        eventually_for(Duration::from_secs(30), || async {
+            c.get(&format!("/api/instances/{id}")).await.body["state"] == "paused"
+        })
+        .await;
+        assert_eq!(running(&l, &id).await, [newest], "{round}");
+
+        let done = finish(&c, &id, round, round).await;
+        assert_eq!(done["phase"], "succeeded", "{done}");
+        if round == "stop" {
+            assert!(running(&l, &id).await.is_empty(), "stopped but running");
+            let done = finish(&c, &id, "start-after-stop", "start").await;
+            assert_eq!(done["phase"], "succeeded", "{done}");
+        }
+        assert_eq!(running(&l, &id).await, [newest + 1], "{round}");
+        assert_eq!(h.epoch(&id), newest + 1);
+    }
+    serve.abort();
+}
+
+/// Main 重启后节点还没回来时点启动：操作失败，不占用新代次；节点回来后接回原来的沙箱，
+/// 不另起一代。
+#[tokio::test(flavor = "multi_thread")]
+async fn a78_start_while_node_offline_keeps_the_running_sandbox() {
+    let (_fake, base) = fake_model().await;
+    let h = harness(&base).await;
+    let c = h.admin().await;
+    let nd = tempfile::tempdir().unwrap();
+    let l = launcher(nd.path());
+    let env = node_env(nd.path(), l.clone());
+    let nid = join(&h, &c, &env).await;
+    let serve = spawn_serve(nd.path(), l.clone());
+    eventually(|| async { node_view(&c, &nid).await["available"] == true }).await;
+    let id = create_on(&c, &nid).await;
+    // 最后一次上报里有这个运行中的沙箱。
+    serve.abort();
+    eventually(|| async { node_view(&c, &nid).await["online"] == false }).await;
+    let serve = spawn_serve(nd.path(), l.clone());
+    eventually(|| async { node_view(&c, &nid).await["available"] == true }).await;
+    serve.abort();
+
+    let (h, c) = restart_main(h, &env).await;
+    let done = finish(&c, &id, "start", "start").await;
+    assert_eq!(done["phase"], "failed", "{done}");
+    assert!(done.to_string().contains("node_offline"), "{done}");
+    let serve = spawn_serve(nd.path(), l.clone());
+    eventually_for(Duration::from_secs(30), || async {
+        h.state.ctl.life.sup.is_connected(&id)
+    })
+    .await;
+    assert_eq!(running(&l, &id).await, [1]);
+    assert_eq!(h.epoch(&id), 1);
+    serve.abort();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a79_codex_account_shared_by_local_and_remote() {
     use agent_os::backend::codex::env_id;
