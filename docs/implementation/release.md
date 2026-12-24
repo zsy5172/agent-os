@@ -59,6 +59,7 @@ agent-os-<版本>-<架构>/
 | 选项 | 默认 | 说明 |
 | --- | --- | --- |
 | `--root DIR` | `/` | 安装到这个根目录下 |
+| `--codex-exec-server FILE` | 升级沿用现有独立执行端 | 从可执行文件安装到 `/opt/agent-os/bin/codex-exec-server`，与宿主 app-server 同版本 |
 | `--rootfs FILE` | 无 | 同时安装一份基础系统归档 |
 | `--rootfs-name NAME` | `debian-13-<版本>` | 归档安装为 `<images_dir>/<NAME>.tar.zst`。没写这个选项、而 `images_dir` 里已有内容相同的归档时沿用它，不另存 |
 | `--data-dir DIR` | `/var/lib/agent-os` | 服务的数据目录，用来检查仍直接挂载旧工具目录的沙箱 |
@@ -72,6 +73,8 @@ agent-os-<版本>-<架构>/
 4. **systemd unit**。写到 `/usr/lib/systemd/system/agent-os.service` 和 `agent-os-node.service`（节点用，见 [节点](nodes.md#node-端命令)）。目标根目录是 `/` 且有 `systemctl` 时执行 `systemctl daemon-reload`。脚本不启用、不启动、不重启服务。
 5. **基础系统**（给了 `--rootfs` 时）。没写 `--rootfs-name` 时，先在 `images_dir` 里找内容相同的 `*.tar.zst`（先比大小再逐字节比较）：找到就沿用那个名字，不另存，并提示配置里继续用它（默认名带版本号，内容相同的归档每次升级本来会另存一份，自定）。否则目标文件已存在且内容不同就拒绝，不覆盖已绑定实例可能还在用的归档（09）；内容相同时跳过；安装后提示把名字加入 `base_systems`。写了 `--rootfs-name` 时只按这个名字处理。
 6. 打印版本、安装的路径和下一步要执行的命令。
+
+旧配置若指定 `exec_server = "/opt/agent-os/bin/codex"`，请先安装独立执行端，删除该配置项以使用新默认值，重启服务并停启相关实例。仍使用旧 CLI 时需要自行维护工具目录里的 CLI 和依赖。
 
 安装脚本不检查远端版本，不下载任何东西（09）。
 
@@ -164,7 +167,7 @@ RestartSec=5
 
 ## 限制
 
-- 发布工作流没有实际跑过，第一次推送版本标签时需要看一遍结果，特别是 ARM64 runner 上的 musl 构建和 `build-rootfs.sh`（本环境无法访问 Debian 镜像源）。
+- 版本的实际发布状态以 [Releases](https://github.com/zsy5172/agent-os/releases) 和 [工作流](https://github.com/zsy5172/agent-os/actions/workflows/release.yml) 为准。候选包升级与缓存测试见 [ARM64 记录](arm64-validation.md)。
 - A17 只在一台 x86_64 宿主上、用 SQLite 手工验证过（[A17 验证记录](#a17-验证记录)）。没有验证：启用 unit 后的宿主重启、PostgreSQL、aarch64，以及跨协议版本的升级（两个版本都只有协议 v3）。
 - 发行包不含 Codex 二进制。
 - 安装脚本只处理 systemd；没有 deb、rpm 包。

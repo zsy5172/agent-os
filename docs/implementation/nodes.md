@@ -350,7 +350,8 @@ Node 机器使用同一个程序和同一种配置文件，只读取 `[runtime]`
 - `instance` 须为 `inst-` 加 12 位小写字母数字，`workspace_id` 须为 `ws-` 加 12 位，`runsc_id` 须为 `aos-<instance>-e<epoch>` 且与请求里的 `instance` 一致（自定，与 Main 的生成规则相同）。
 - 实例绑定：节点在 `<data_dir>/node/instances.json`（0600，原子写）保存每个实例的工作区 ID 和已用过的最大代次。第一次 `launch` 或 `workspace create` 记下工作区 ID，之后工作区 ID 不同的请求被拒绝。`launch` 的代次不能小于已记录的最大代次。
 - `runtime` 只取基础系统名称、CPU、内存、进程数和网络模式。基础系统须是节点已安装的归档；CPU、内存、进程数须在 [06](../proposals/06-system-images.md) 的范围内；网络只能是 `lan` 或 `offline`。工作区路径由节点从工作区 ID 拼出，Main 不传路径、挂载、OCI、可执行文件或运行时参数。
-- `exec` 只接受三种用途，命令行由节点组装：`codex_version`（`<exec_server> --version`）、`codex_exec`（`env AGENT_OS_RELAY=<tag> <exec_server> exec-server --listen stdio`）和 `codex_reap`（结束带标记的执行服务）。`exec_server` 须为实例内的绝对路径，只含字母、数字和 `/._-`；`tag` 只含字母、数字、`-` 和 `_`。命令都在沙箱里通过 `runsc exec` 运行，不在宿主运行。
+- Main 与 Node 均需升级后再切换独立执行端。显式使用旧版 CLI 路径时，节点仍会加入 `exec-server` 子命令。
+- `exec` 只接受三种用途，命令行由节点组装：`codex_version`（`<exec_server> --version`）、`codex_exec`（`env AGENT_OS_RELAY=<tag> <exec_server> --listen stdio`）和 `codex_reap`（结束带标记的执行服务）。`exec_server` 须为实例内的绝对路径，只含字母、数字和 `/._-`；`tag` 只含字母、数字、`-` 和 `_`。命令都在沙箱里通过 `runsc exec` 运行，不在宿主运行。
 - `bridge` 和 `exec` 只作用于正在运行的、与绑定一致的沙箱。
 
 ### 工作区

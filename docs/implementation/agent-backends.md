@@ -16,7 +16,7 @@ status_reviewed: 2026-12-18
 | --- | --- |
 | L1 普通程序 | 不需要新代码，原生 Shell 照常运行任何程序 |
 | 账号与宿主权限 | 每账号一个 app-server 进程，独立系统用户、独立 `CODEX_HOME` 和临时目录，生成的配置关闭记忆、插件、技能、hooks、MCP 等，启动后核对生效配置。设备码登录、官方密钥引用、退出、失效与换身份 |
-| 执行环境与中继 | 每个实例代次一个回环 WebSocket 监听和随机令牌，经 `runsc exec` 启动实例内的 `codex exec-server --listen stdio`，逐条消息转一行 JSON-RPC |
+| 执行环境与中继 | 每个实例代次一个回环 WebSocket 监听和随机令牌，经 `runsc exec` 启动实例内的 `codex-exec-server --listen stdio`，逐条消息转一行 JSON-RPC |
 | 线程绑定与恢复 | 注册、选定、核对、派发四步，L2 与 L3 共用。旧代与已交接线程的迟到事件只归档 |
 | L3 主后端 | 收件、分批、派发、追加、取消、结算、自动回复与抑制，Runtime 与 app-server 重启后的对账 |
 | L2 受管子会话 | `agent backend list/start/status/send/events/interrupt/resume/close`，终态只通知父会话一次 |
@@ -155,7 +155,7 @@ include_local = false
 1. 在 `127.0.0.1:0` 监听，生成 32 字节随机令牌（十六进制）。
 2. `environment/add {environmentId, execServerUrl: "ws://127.0.0.1:<端口>/", authBearerToken}`，随后 `environment/info` 检查可达。
 3. 中继只接受回环来源。握手时用常数时间比较 `Authorization: Bearer <令牌>`，再核对实例仍在该代次运行。不符返回 401 或 410。
-4. 每条接受的连接经 `Supervisor::exec` 在实例内启动一个 `env AGENT_OS_RELAY=<连接标记> <exec_server> exec-server --listen stdio`（连接标记是每条连接新生成的随机串，用来在实例内找到这个进程，自定）。WebSocket 的一条文本或二进制消息写为一行，消息内含换行时断开连接（一行 JSON-RPC 不能含换行），实例输出的一行发为一条文本消息。入站单条消息上限 16 MiB，出站逻辑上限 64 MiB，出站较大消息使用最多 1 MiB 的 WebSocket 连续帧。每方向最多组装或写入一条消息，无多消息队列。Main 共享 16 条连接槽；单条出站超过 256 KiB 时，先占用最多两个共享响应槽之一（两条合计最多 128 MiB），满额停读 stdout。等待共享槽、组装长行和发送长行合计限时 30 秒，短消息写入也限时 30 秒。stderr 分块记调试日志，每条连接最多 64 KiB。连接断开时结束该进程，残帧丢弃。
+4. 每条接受的连接经 `Supervisor::exec` 在实例内启动一个 `env AGENT_OS_RELAY=<连接标记> <exec_server> --listen stdio`（连接标记是每条连接新生成的随机串，用来在实例内找到这个进程，自定）。WebSocket 的一条文本或二进制消息写为一行，消息内含换行时断开连接（一行 JSON-RPC 不能含换行），实例输出的一行发为一条文本消息。入站单条消息上限 16 MiB，出站逻辑上限 64 MiB，出站较大消息使用最多 1 MiB 的 WebSocket 连续帧。每方向最多组装或写入一条消息，无多消息队列。Main 共享 16 条连接槽；单条出站超过 256 KiB 时，先占用最多两个共享响应槽之一（两条合计最多 128 MiB），满额停读 stdout。等待共享槽、组装长行和发送长行合计限时 30 秒，短消息写入也限时 30 秒。stderr 分块记调试日志，每条连接最多 64 KiB。连接断开时结束该进程，残帧丢弃。
 5. 停止、重建、归档或换代时撤销绑定：关闭监听，断开已有连接并结束进程。旧端口和令牌从此无效。
 
 结束执行服务时先关闭它的 stdin（stdio 服务读到 EOF 就退出），5 秒后仍未退出再结束宿主上的 `runsc exec` 进程（自定）。结束宿主上的 `runsc exec` 不一定结束实例内的进程：标准流由沙箱直接持有（见[真实 Codex 验证记录](#真实-codex-验证记录)）。所以每条连接结束后，不论 `runsc exec` 是否已退出，再经 `Supervisor::exec` 在实例内运行一段 `sh` 脚本：找出环境变量带本连接标记、而父进程不带的进程（即执行服务本身，不含它启动的命令），发 `SIGKILL`。执行服务已经退出时脚本什么也不做。脚本最多等 10 秒，失败只记日志（自定）。停机时的关机流程和沙箱删除会结束剩余进程。
@@ -299,7 +299,7 @@ L2 和 L3 共用。
 ```toml
 [codex]
 app_server = ["/usr/local/bin/codex", "app-server"]
-exec_server = "/opt/agent-os/bin/codex"   # 实例内路径，来自只读工具目录
+exec_server = "/opt/agent-os/bin/codex-exec-server"   # 实例内路径，来自只读工具目录
 version = "0.178.0"
 accounts_dir = "/var/lib/agent-os-codex"
 uid_base = 64000
@@ -410,9 +410,9 @@ L2 子会话（第五批，`runtime/backend_cli.rs`）：
 
 ### 本地验证真实 Codex
 
-云端开发环境连不上 OpenAI，下面几项需要在能联网的宿主上手动做：
+真实账号测试需要能联网的宿主。
 
-1. 宿主安装与 `[codex] version` 相同版本的 `codex`（默认 `/usr/local/bin/codex`），同一版本的 Linux 静态二进制放进工具目录的 `bin/codex`（实例内为 `/opt/agent-os/bin/codex`）。`codex --version` 两边一致。0.178.0 还需要同一发行版的 `codex-code-mode-host`，放在宿主 `codex`（解开符号链接后）的同一目录，官方的 `codex-package-<架构>` 归档里有，单独的 `codex-<架构>` 二进制没有。`app_server` 是包装脚本时在 `[codex] code_mode_host` 写明它的路径（见[配置](#配置)）。实例内不需要它。
+1. 宿主安装与 `[codex] version` 相同版本的 `codex`（默认 `/usr/local/bin/codex`），从同版本 Linux musl 包取出 `bin/codex-exec-server`，用 [安装脚本](release.md#安装脚本) 安装到执行主机。检查宿主 `codex --version` 与实例内 `codex-exec-server --version` 的版本号一致。0.178.0 还需要同一发行版的 `codex-code-mode-host`，放在宿主 `codex`（解开符号链接后）的同一目录，官方的 `codex-package-<架构>` 归档里有，单独的 `codex-<架构>` 二进制没有。`app_server` 是包装脚本时在 `[codex] code_mode_host` 写明它的路径（见[配置](#配置)）。实例内不需要它。
 2. 配置里加 `[codex]`，按需设置 `pass_env`（代理、证书），重启服务。`GET /api/meta` 的 `codex.problem` 应为空；缺 `codex-code-mode-host` 时这里会写明期望的路径。
 3. `POST /api/codex/accounts` 新建 `chatgpt` 账号，`POST .../login` 拿到地址和设备码，在浏览器完成登录；账号状态变为 `ready`。另建一个 `api_key` 账号验证密钥引用。
 4. 建两个主后端为 `codex`、同一账号的实例，在各自 `/workspace` 放不同的文件和 `AGENTS.md`，分别从控制台问“工作目录里有什么、`AGENTS.md` 要求什么”。各自只答自己的内容（A60）。
@@ -445,9 +445,9 @@ L2 子会话（第五批，`runtime/backend_cli.rs`）：
 
 ## 限制
 
-- 没有在 x86_64 以外的架构上测试，没有对照 `stdio-mux` 和 `environments.toml` 的 `program` 方式（A67 的后半部分）。
-- 真实 Codex 只在一台 x86_64 宿主上用 ChatGPT 账号验证过（[验证记录](#真实-codex-验证记录)）。没有验证：官方地址的 `api_key` 账号、真实限流、A25 的逐项能力、重建、归档恢复与宿主重启。
+- 没有对照 `stdio-mux` 和 `environments.toml` 的 `program` 方式（A67 的后半部分）。
+- 已用 ChatGPT 账号验证 [x86_64](#真实-codex-验证记录) 和 [ARM64](arm64-validation.md)。没有验证：官方地址的 `api_key` 账号、真实限流、A25 的逐项能力、重建、归档恢复与宿主重启。
 - 缺少 `codex-code-mode-host` 时（0.178.0）只在 `/api/meta` 和账号详情里报告，不拒绝启动，账号状态仍按登录情况显示 `ready`（见[配置](#配置)）。`app_server` 是包装脚本又没写 `code_mode_host` 时，检查的是脚本所在目录，可能误报。
 - 执行环境断开后中断回合，靠的是 0.178.0 接受 `turn/interrupt`。中断回执到达前模型已经发出的命令仍可能重跑一次；之后由开发者说明要求先查询。
-- 发行包里还没有放 `codex` 二进制，管理员需要自己把同一版本放到宿主路径和工具目录。
+- 发行包不含 Codex。执行文件名为 `codex-exec-server` 时直接运行，其他名称按旧 CLI 或包装脚本处理，添加 `exec-server` 子命令。
 - 管理页前端后来另做，Codex 账号页见[管理端前端](admin-frontend.md)。

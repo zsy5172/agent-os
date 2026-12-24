@@ -136,13 +136,16 @@ Agent OS 以文档驱动开发：设计写成提案，已实现的行为另行�
 - [提案索引](docs/proposals/README.md)：完整设计，从 Bash 协议到沙箱、记忆、管理端和第三方 Agent 后端
 - 实现记录：[管理端后端](docs/implementation/admin-backend.md) · [Runtime](docs/implementation/runtime.md) · [存储](docs/implementation/storage.md) · [管理 Agent 与实例间消息](docs/implementation/main-agent.md) · [Codex 后端](docs/implementation/agent-backends.md) · [发行包与安装](docs/implementation/release.md) · [备份与恢复](docs/implementation/backup.md) · [确定性回放](docs/implementation/replay.md) · [管理端前端](docs/implementation/admin-frontend.md) · [gVisor 验证记录](docs/implementation/gvisor-systrap.md)
 
+## 发布与验证
+
+[GitHub Releases](https://github.com/zsy5172/agent-os/releases) 提供两种架构的 Linux 发行包、Debian 13 基础系统及 SHA256SUMS。使用 Codex 时，CLI 和 code-mode 辅助程序留在宿主。每台执行主机安装时传入 `--codex-exec-server /path/to/codex-exec-server`，各组件版本须一致。
+
+在 1 GiB ARM64 香橙派上，Main 与两个 Arch Linux ARM 本地沙箱同时运行。Codex 0.178.0 执行对账脚本，gpt-6.1-terra 独立复核。共享工具快照从 371 MiB 降至 81.5 MiB，全部停机并重启服务后仍可复用。详见[测试条件与限制](docs/implementation/arm64-validation.md)。
+
 ## 路线图
 
-按文档记录，以下尚未实现：
-
-- 用真实 Codex 和 OpenAI 账号测试 Codex 后端（现有测试用模拟的 app-server）；Claude Code 等其他后端仍在调研
-- 发布第一个版本（[09 号提案](docs/proposals/09-build-and-release.md)）；打包脚本和发布工作流已有
-- 将 x86_64 和 ARM64 的 `runsc` 测试纳入常规 CI，用真实接口测试 `anthropic` 适配器
+- 验证 Codex 官方 API 密钥登录和真实限流，继续调研 Claude Code 等后端。
+- 用真实接口测试 Anthropic 适配器，扩展双架构沙箱的常规测试范围。
 
 ## 参与贡献
 

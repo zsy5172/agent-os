@@ -136,13 +136,16 @@ Agent OS is developed docs-first: designs are written as proposals, and what has
 - [Proposals](docs/proposals/README.md): the full design, from the Bash protocol to sandboxes, memory, the admin console and third-party agent backends
 - Implementation records: [admin backend](docs/implementation/admin-backend.md) · [runtime](docs/implementation/runtime.md) · [storage](docs/implementation/storage.md) · [admin agent and messaging](docs/implementation/main-agent.md) · [Codex backend](docs/implementation/agent-backends.md) · [release and install](docs/implementation/release.md) · [backup and restore](docs/implementation/backup.md) · [deterministic replay](docs/implementation/replay.md) · [admin frontend](docs/implementation/admin-frontend.md) · [gVisor validation](docs/implementation/gvisor-systrap.md)
 
+## Releases and verification
+
+[GitHub Releases](https://github.com/zsy5172/agent-os/releases) hosts native Linux packages, Debian 13 root filesystems and SHA256SUMS. For Codex, keep the CLI and code-mode helper on the host. Pass `--codex-exec-server /path/to/codex-exec-server` to the installer on each execution host. Use the same Codex version throughout.
+
+On a 1 GiB ARM64 Orange Pi running Main and two local Arch Linux ARM sandboxes, Codex 0.178.0 ran a reconciliation script and gpt-6.1-terra checked its output. The shared tool snapshot shrank from 371 to 81.5 MiB and survived a full stop and service restart. See the [test setup and limitations](docs/implementation/arm64-validation.md).
+
 ## Roadmap
 
-Not built yet, according to the docs:
-
-- Testing the Codex backend against a real Codex and OpenAI account (the implementation is tested with a simulated app-server); Claude Code and other backends are still being researched
-- Publishing the first release ([proposal 09](docs/proposals/09-build-and-release.md)); the packaging and release workflow exist
-- Run the x86_64 and ARM64 `runsc` tests in regular CI and test the Anthropic adapter against a real endpoint
+- Exercise the official API-key flow and real rate limits for Codex. Evaluate Claude Code and other backends.
+- Test the Anthropic adapter against a live endpoint and expand routine dual-architecture sandbox coverage.
 
 ## Contributing
 

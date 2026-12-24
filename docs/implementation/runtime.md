@@ -166,6 +166,7 @@ CLI 连接 `/run/agent-os/cli.sock`，发送一帧请求，读取一帧结果，
   workspaces/<workspace_id>/      工作区，挂到 /workspace
   instances/<id>/system/          实例系统目录，挂为根目录
   instances/<id>/bundles/<runsc_id>/config.json
+  tools.current                     最近一次固定的版本号
   tools/<工具版本>/                 启动时固定的工具目录副本，只读挂到 /opt/agent-os
   instances/<id>/logs/            runsc 的诊断输出，实例服务日志见 journalctl
   instances/<id>/ops.lock         启动准备、备份与恢复互斥的锁
@@ -196,7 +197,7 @@ CLI 连接 `/run/agent-os/cli.sock`，发送一帧请求，读取一帧结果，
 - **固定**。`<data_dir>/tools/<版本号>/` 已存在就直接使用；不存在时先复制到同级的临时目录 `.tmp-<版本号>-<随机>`，再改名。只复制普通文件、目录和符号链接，遇到其他类型时启动失败。目录权限 0755，文件保留权限位。
 - **同一版本**。bundle 的 `config.json` 把 `/opt/agent-os` 只读绑定到版本目录。bridge 由 `runsc exec` 运行挂载中的 `/opt/agent-os/bin/agent`，所以同一代的 bridge 与 daemon 必然来自同一版本。
 - **引用**。现存 bundle 的 `config.json` 里 `/opt/agent-os` 的来源就是引用。沙箱删除时 bundle 一起删除；服务重启后接回的沙箱 bundle 仍在，引用不断。
-- **清理**。驱动初始化时和每次删除沙箱后，删除 `<data_dir>/tools/` 下没有被引用的版本目录和残留的临时目录。固定与清理共用一把锁，清理不会删掉刚复制、还没写进 `config.json` 的目录。当前工具也可能被删掉，下次启动时重新复制。
+- **清理**。固定新版本时在锁内原子替换 `<data_dir>/tools.current`。切换版本、驱动初始化和删除沙箱时均保留标记指向的版本及所有 bundle 引用的版本，清理其余版本和临时目录。最后一个实例停止后仍占用一份快照。下次启动仍计算摘要，内容相同则复用原文件。见 [ARM64 实测](arm64-validation.md)。
 - **旧沙箱**。本功能之前启动的沙箱直接挂载 `tools_dir`，清理不会动它。安装脚本在这样的沙箱还存在时拒绝更新工具目录，避免删除它们仍在使用的 `/opt/agent-os.prev`（[发行与升级](release.md)）。
 - 实例详情的 `stats` 带本代的工具版本 `tools` 和协商出的协议版本 `protocol`，管理页概览显示。
 
