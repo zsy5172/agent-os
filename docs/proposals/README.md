@@ -1,7 +1,7 @@
 ---
 doc_status: canonical
 doc_owner: agent-os
-status_reviewed: 2026-12-20
+status_reviewed: 2026-12-24
 ---
 
 # Agent OS 提案索引
@@ -30,6 +30,7 @@ Agent OS 是安装在现有 Linux 上的 Rust 应用。管理员在同一服务�
 - [18 · 一个 Main，多台执行节点](18-execution-nodes.md)
 - [19 · 节点邀请与反向连接](19-node-connection.md)
 - [20 · 跨节点的实例网络](20-instance-network.md)
+- [24 · 给实例接硬件：串口、GPIO、I²C、摄像头与 U 盘](24-hardware-devices.md)
 
 ## 开发、验证与扩展
 

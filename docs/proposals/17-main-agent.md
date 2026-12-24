@@ -1,7 +1,7 @@
 ---
 doc_status: proposal
 doc_owner: agent-os
-status_reviewed: 2026-12-20
+status_reviewed: 2026-12-24
 ---
 
 # 17 · 管理 Agent 与实例间消息
@@ -48,6 +48,7 @@ status_reviewed: 2026-12-20
 | 修改自己的配置和系统提示词 | 只能读取。由管理员在网页上修改 |
 | 停止、重启、重建、归档自己 | 不能。需要时用 `agent reset` |
 | 授予或收回管理权 | 不能 |
+| 启用硬件，授权或收回实例使用的硬件 | 不能。可以查看，见 [24](24-hardware-devices.md) |
 | 以 `console` 或其他消息入口的身份发消息 | 不能 |
 | 进入其他实例的 Shell、写入作业 stdin、读写记忆以外的工作区文件 | 不能，网页管理员也不能 |
 | 登录与会话、`[admin]` 配置、TLS | 不能 |
