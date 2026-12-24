@@ -168,6 +168,33 @@ async fn automatic_pause_queues_once_per_real_transition() {
 }
 
 #[tokio::test]
+async fn every_entry_into_error_or_paused_queues_attention_once() {
+    let h = Harness::start().await;
+    subscribe(&h);
+    let c = h.admin().await;
+    let id = c.running("出错的实例").await;
+    let store = &h.state.store;
+    store
+        .set_state(&id, "error", Some("不应出现在推送中的错误详情"))
+        .unwrap();
+    store.set_state(&id, "error", Some("仍在出错")).unwrap();
+    assert_eq!(queued(&h, "attention").len(), 1, "已经出错时再写不推");
+    store.set_state(&id, "paused", Some("现场不明")).unwrap();
+    assert_eq!(queued(&h, "attention").len(), 2, "从出错换成暂停也要处理");
+    store.set_state(&id, "waiting", None).unwrap();
+    assert_eq!(queued(&h, "attention").len(), 2, "恢复不推");
+    store.set_state(&id, "error", Some("再次出错")).unwrap();
+    let events = queued(&h, "attention");
+    assert_eq!(events.len(), 3);
+    assert!(
+        events
+            .iter()
+            .all(|(key, instance)| key.starts_with("attention:")
+                && instance.as_deref() == Some(id.as_str()))
+    );
+}
+
+#[tokio::test]
 async fn push_api_defaults_to_available_without_subscribing_devices() {
     let h = Harness::start().await;
     let c = h.admin().await;

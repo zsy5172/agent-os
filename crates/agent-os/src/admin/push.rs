@@ -646,7 +646,20 @@ fn claim_queue(
             at:r.get(4)?, expiry:r.get(5)?, attempts:r.get(6)?, sealed:r.get(7)?, subject:r.get(8)?,count:r.get(9)? }),
     ).optional()?;
     if let Some(r) = next.as_mut() {
-        if r.instance.as_deref().is_some_and(watched) {
+        // “实例需要处理”在发送前再看一次：实例已离开 error 和 paused 时不发。
+        let resolved = r.kind == "attention"
+            && match r.instance.as_deref() {
+                Some(id) => !matches!(
+                    tx.query_row("SELECT state FROM instances WHERE id=?1", [id], |x| {
+                        x.get::<String>(0)
+                    })
+                    .optional()?
+                    .as_deref(),
+                    Some("error" | "paused")
+                ),
+                None => false,
+            };
+        if resolved || r.instance.as_deref().is_some_and(watched) {
             tx.execute("UPDATE admin_push_queue SET state='suppressed' WHERE device_id=?1 AND event_key=?2",params![r.dev,r.item])?;
             tx.commit()?;
             return Ok(None);
@@ -1007,5 +1020,37 @@ mod tests {
         let r = claim_queue(&mut db, None, |_| false).unwrap().unwrap();
         settle_send(&mut db, &r, Outcome::Retry(60)).unwrap();
         assert!(claim_queue(&mut db, None, |_| false).unwrap().is_none());
+    }
+
+    #[test]
+    fn attention_is_dropped_once_the_instance_recovered() {
+        let mut db = crate::db::open_in_memory().unwrap();
+        db.execute(
+            "INSERT INTO admin_push_devices(id,username,password_fp,device_name,endpoint_host,secret,subject,created_at,events)
+             VALUES ('local','admin','fp','phone','test.invalid','sealed','mailto:test@example.invalid',?1,'attention')",
+            [ts(0)],
+        ).unwrap();
+        for (id, state) in [("inst-a", "waiting"), ("inst-b", "error")] {
+            db.execute(
+                "INSERT INTO instances(id,state,workspace_id,prompt,config_rev,name,backend,model_connection,
+                   model,auto_memory,runtime_applied,runtime_pending,created_at,updated_at)
+                 VALUES (?1,?2,?1,'',1,?1,'native','c','m',0,'{}','{}',?3,?3)",
+                params![id, state, ts(0)],
+            )
+            .unwrap();
+        }
+        queue_event(&db, "attention:a", Some("inst-a"), "attention").unwrap();
+        assert!(claim_queue(&mut db, None, |_| false).unwrap().is_none());
+        let state: String = db
+            .query_row(
+                "SELECT state FROM admin_push_queue WHERE event_key='attention:a'",
+                (),
+                |x| x.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "suppressed", "已恢复的实例不再推送");
+        queue_event(&db, "attention:b", Some("inst-b"), "attention").unwrap();
+        let r = claim_queue(&mut db, None, |_| false).unwrap().unwrap();
+        assert_eq!(r.item, "attention:b");
     }
 }

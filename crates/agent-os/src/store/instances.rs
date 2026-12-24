@@ -219,19 +219,28 @@ impl Store {
 
     pub fn set_state(&self, id: &str, state: &str, last_error: Option<&str>) -> Result<()> {
         let before: Option<(String, String)> = {
-            let conn = self.conn();
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
             let before = if matches!(state, "error" | "paused") {
-                conn.query_row("SELECT state, name FROM instances WHERE id=?1", [id], |r| {
+                tx.query_row("SELECT state, name FROM instances WHERE id=?1", [id], |r| {
                     Ok((r.get(0)?, r.get(1)?))
                 })
                 .optional()?
             } else {
                 None
             };
-            conn.execute(
+            tx.execute(
                 "UPDATE instances SET state=?2, last_error=COALESCE(?3, last_error), updated_at=?4 WHERE id=?1",
                 params![id, state, last_error, now()],
             )?;
+            // 进入 error 或 paused 时推送“实例需要处理”，与改状态同一事务（admin-pwa.md）。
+            if let Some((prev, _)) = &before
+                && prev != state
+            {
+                let key = format!("attention:{id}:{}", crate::util::random_token(12));
+                crate::admin::push::queue_event(&tx, &key, Some(id), "attention")?;
+            }
+            tx.commit()?;
             before
         };
         self.notify(Notice::State {
