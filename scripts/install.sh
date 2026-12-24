@@ -2,11 +2,12 @@
 # 安装或更新 agent-os（09）。在解开的发行包目录里以 root 运行，可重复执行。
 # 不启用、不启动、不重启服务，不覆盖已有配置。见 docs/implementation/release.md。
 #
-# 用法：./install.sh [--root DIR] [--rootfs FILE [--rootfs-name NAME]] [--images-dir DIR] [--data-dir DIR]
+# 用法：./install.sh [--codex-exec-server FILE] [--root DIR] [--rootfs FILE [--rootfs-name NAME]] [--images-dir DIR] [--data-dir DIR]
 set -euo pipefail
 src="$(cd "$(dirname "$0")" && pwd)"
 version="$(cat "$src/VERSION")"
 root=/
+codex_exec=
 rootfs=
 rootfs_name="debian-13-$version"
 rootfs_name_given=no
@@ -15,6 +16,7 @@ data_dir=/var/lib/agent-os
 
 while [ $# -gt 0 ]; do
     case "$1" in
+        --codex-exec-server) codex_exec="$2"; shift 2 ;;
         --root) root="$2"; shift 2 ;;
         --rootfs) rootfs="$2"; shift 2 ;;
         --rootfs-name) rootfs_name="$2"; rootfs_name_given=yes; shift 2 ;;
@@ -74,6 +76,16 @@ if [ -d "$tools.prev" ]; then
     fi
 fi
 
+# 可选执行端来自管理员指定的宿主文件。升级默认沿用现有的独立执行端。
+if [ -n "$codex_exec" ]; then
+    if [ ! -f "$codex_exec" ] || [ ! -x "$codex_exec" ]; then
+        echo "找不到可执行的 codex-exec-server：$codex_exec" >&2
+        exit 2
+    fi
+elif [ -f "$tools/bin/codex-exec-server" ] && [ -x "$tools/bin/codex-exec-server" ]; then
+    codex_exec="$tools/bin/codex-exec-server"
+fi
+
 # 1. 宿主服务：先写新文件再改名，运行中的服务继续用旧文件。
 install -d -m 0755 "$bin"
 install -m 0755 "$src/bin/agent-os" "$bin/agent-os.new"
@@ -84,6 +96,9 @@ mv -f "$bin/agent-os.new" "$bin/agent-os"
 rm -rf -- "$tools.new"
 install -d -m 0755 "$tools.new/bin"
 install -m 0755 "$src/tools/bin/agent" "$src/tools/bin/bash" "$tools.new/bin/"
+if [ -n "$codex_exec" ]; then
+    install -m 0755 "$codex_exec" "$tools.new/bin/codex-exec-server"
+fi
 if [ -d "$tools" ]; then
     rm -rf -- "$tools.prev"
     mv "$tools" "$tools.prev"

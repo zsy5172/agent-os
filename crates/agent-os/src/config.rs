@@ -46,7 +46,7 @@ pub struct CodexConfig {
     /// 宿主上启动 app-server 的命令。
     #[serde(default = "default_codex_app_server")]
     pub app_server: Vec<String>,
-    /// 实例内的 codex 可执行文件，来自只读工具目录。
+    /// 只读工具目录中的独立 codex-exec-server，或显式指定的旧版 CLI。
     #[serde(default = "default_codex_exec_server")]
     pub exec_server: String,
     /// 固定版本，app-server 与实例内的版本都必须等于它。
@@ -115,7 +115,7 @@ fn default_codex_app_server() -> Vec<String> {
 }
 
 fn default_codex_exec_server() -> String {
-    "/opt/agent-os/bin/codex".into()
+    "/opt/agent-os/bin/codex-exec-server".into()
 }
 
 fn default_codex_version() -> String {

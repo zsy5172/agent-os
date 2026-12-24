@@ -231,7 +231,10 @@ pub fn purpose_of(argv: &[String]) -> Option<Purpose> {
         [exe, "--version"] => Some(Purpose::CodexVersion {
             exec_server: exe.to_string(),
         }),
-        ["env", t, exe, "exec-server", "--listen", "stdio"] => {
+        ["env", t, exe, "--listen", "stdio"]
+        | ["env", t, exe, "exec-server", "--listen", "stdio"]
+            if argv[2..] == crate::backend::codex::relay::exec_argv(exe) =>
+        {
             let tag = t.strip_prefix(var)?.strip_prefix('=')?;
             Some(Purpose::CodexExec {
                 exec_server: exe.to_string(),
@@ -279,15 +282,7 @@ impl Purpose {
                 Ok(vec![exec_server.clone(), "--version".into()])
             }
             Purpose::CodexExec { exec_server, tag } if valid_exe(exec_server) && valid_tag(tag) => {
-                Ok(relay::tagged(
-                    tag,
-                    &[
-                        exec_server.clone(),
-                        "exec-server".into(),
-                        "--listen".into(),
-                        "stdio".into(),
-                    ],
-                ))
+                Ok(relay::tagged(tag, &relay::exec_argv(exec_server)))
             }
             Purpose::CodexReap { tag } if valid_tag(tag) => {
                 Ok(vec!["sh".into(), "-c".into(), relay::reap_script(tag)])
@@ -305,7 +300,29 @@ mod tests {
     fn purposes_round_trip() {
         use crate::backend::codex::relay;
         let exe = "/opt/agent-os/bin/codex".to_string();
+        let direct = "/opt/agent-os/bin/codex-exec-server".to_string();
+        assert!(
+            purpose_of(&relay::tagged(
+                "tag",
+                &[exe.clone(), "--listen".into(), "stdio".into()]
+            ))
+            .is_none()
+        );
+        assert!(
+            purpose_of(&relay::tagged(
+                "tag",
+                &[
+                    direct.clone(),
+                    "exec-server".into(),
+                    "--listen".into(),
+                    "stdio".into()
+                ]
+            ))
+            .is_none()
+        );
         for argv in [
+            vec![direct.clone(), "--version".into()],
+            relay::tagged("tag", &[direct, "--listen".into(), "stdio".into()]),
             vec![exe.clone(), "--version".into()],
             relay::tagged(
                 "t-1_x",

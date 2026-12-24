@@ -573,12 +573,7 @@ impl Hub {
     ) -> Result<EnvBinding, String> {
         let sup = self.sup.clone();
         let inst = instance.to_string();
-        let argv = vec![
-            self.cfg.exec_server.clone(),
-            "exec-server".to_string(),
-            "--listen".to_string(),
-            "stdio".to_string(),
-        ];
+        let argv = relay::exec_argv(&self.cfg.exec_server);
         let opener: Opener = Arc::new(move |tag| {
             let sup = sup.clone();
             let inst = inst.clone();
@@ -818,7 +813,7 @@ mod tests {
         assert_eq!(token, b.relay().token());
         assert_eq!(
             t.sup.execs.lock().unwrap()[0],
-            ["/opt/agent-os/bin/codex", "--version"]
+            ["/opt/agent-os/bin/codex-exec-server", "--version"]
         );
         // 同一代次复用，不再注册。
         let (b2, _) = t.hub.env(&t.fx.id, t.fx.epoch, "a1").await.unwrap();

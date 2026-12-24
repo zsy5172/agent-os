@@ -1,5 +1,5 @@
 //! 执行中继（13）：宿主回环地址上的 WebSocket 监听，每条连接在实例内启动一个
-//! `codex exec-server --listen stdio`，一条 WebSocket 消息对应一行 JSON-RPC。
+//! `codex-exec-server --listen stdio`，一条 WebSocket 消息对应一行 JSON-RPC。
 //!
 //! 只接受回环来源和当前绑定的令牌；撤销后关闭监听和全部连接，旧地址与令牌失效。
 //! 中继不解释、不改写、不重放消息内容。
@@ -87,6 +87,16 @@ fn host_budget() -> Arc<Budget> {
     BUDGET
         .get_or_init(|| Arc::new(Budget::new(CONNECTIONS, LARGE_RESPONSES)))
         .clone()
+}
+
+/// 本机启动和远端 RPC 共用同一套参数。旧的 CLI 和包装脚本仍使用子命令。
+pub(crate) fn exec_argv(exe: &str) -> Vec<String> {
+    let mut args = vec![exe.to_owned()];
+    if !std::path::Path::new(exe).ends_with("codex-exec-server") {
+        args.push("exec-server".into());
+    }
+    args.extend(["--listen".into(), "stdio".into()]);
+    args
 }
 
 /// 为一条新连接在实例内启动执行服务。参数是这条连接的标记（见 [`tagged`]）。

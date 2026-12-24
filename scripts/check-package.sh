@@ -69,8 +69,18 @@ stop
 [ -s "$r/var/lib/agent-os/agent-os.db" ] || fail "没有生成数据库"
 before="$(sha256sum < "$r/var/lib/agent-os/agent-os.db")"
 
+# 可选独立执行端只安装到只读工具目录，重复安装保留它。
+[ ! -e "$r/opt/agent-os/bin/codex" ] || fail "不应包含完整 Codex CLI"
+if "$pkg/install.sh" --root "$r" --codex-exec-server "$work/missing" >/dev/null 2>&1; then
+    fail "指定的执行端不存在时应拒绝安装"
+fi
+printf '#!/bin/sh\nexit 0\n' > "$work/exec"
+chmod +x "$work/exec"
+"$pkg/install.sh" --root "$r" --codex-exec-server "$work/exec" >/dev/null
 # 更新：同一个包再装一次。
 "$pkg/install.sh" --root "$r" >/dev/null
+cmp -s "$work/exec" "$r/opt/agent-os/bin/codex-exec-server" || fail "升级丢失独立执行端"
+[ -x "$r/opt/agent-os/bin/codex-exec-server" ] || fail "执行端不可执行"
 cmp -s "$work/config.copy" "$r/etc/agent-os/agent-os.toml" || fail "更新改动了已有配置"
 [ -x "$r/opt/agent-os.prev/bin/agent" ] || fail "没有保留上一份工具目录"
 [ -e "$r/opt/agent-os.new" ] && fail "残留 agent-os.new"
