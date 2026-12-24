@@ -68,7 +68,7 @@ jobs:
         run: scripts/check-release.sh "dist/agent-os-$RELEASE_TAG-${{ matrix.arch }}.tar.gz"
       - name: Stage tested base system
         run: |
-          mv "$RUNNER_TEMP/images/debian-13.tar.zst" "dist/rootfs-debian-13-${{ matrix.arch }}.tar.zst"
+          install -m644 "$RUNNER_TEMP/images/debian-13.tar.zst" "dist/rootfs-debian-13-${{ matrix.arch }}.tar.zst"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-${{ matrix.arch }}
