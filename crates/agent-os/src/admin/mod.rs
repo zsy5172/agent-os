@@ -120,6 +120,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(timeline::cancel_job),
         )
         .route("/instances/{id}/memory", get(memory_api::listing))
+        .route(
+            "/instances/{id}/workspace/usage",
+            get(memory_api::workspace_usage),
+        )
         .route("/instances/{id}/memory/snapshot", get(memory_api::snapshot))
         .route("/instances/{id}/memory/tidy", post(memory_api::tidy))
         .route(

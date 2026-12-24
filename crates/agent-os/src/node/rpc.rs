@@ -126,6 +126,8 @@ pub enum WsAction {
         data: String,
         last: bool,
     },
+    /// 工作区用量（16）。只读，不占用记忆写入锁和备份锁。
+    Usage,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

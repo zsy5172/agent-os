@@ -520,6 +520,17 @@ export interface BackendSession {
   updated_at: string
 }
 
+/** 工作区用量，见 docs/implementation/admin-backend.md 的“工作区用量”。 */
+export interface WorkspaceUsage {
+  bytes: number
+  files: number
+  dirs: number
+  measured_at: string
+  /** 到达统计上限，数值只是已统计的部分。 */
+  partial: boolean
+  skipped_mounts: number
+}
+
 export interface BackendView {
   backend: string
   codex_account: string | null

@@ -170,6 +170,8 @@ pub trait WsOps: Send {
         data: &[u8],
         last: bool,
     ) -> Result<Option<String>, MemoryError>;
+    /// 工作区占用的空间和文件数，60 秒内返回缓存（16）。
+    fn usage(&self) -> Result<crate::workspace_usage::Usage, MemoryError>;
 }
 
 impl WsOps for Workspace {
@@ -202,6 +204,9 @@ impl WsOps for Workspace {
         last: bool,
     ) -> Result<Option<String>, MemoryError> {
         Workspace::inbox_put(self, message_id, name, offset, data, last)
+    }
+    fn usage(&self) -> Result<crate::workspace_usage::Usage, MemoryError> {
+        crate::workspace_usage::cached(self.root.as_fd()).map_err(MemoryError::Io)
     }
 }
 

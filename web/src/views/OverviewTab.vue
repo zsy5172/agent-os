@@ -2,11 +2,12 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api } from '@/api'
 import { errorText } from '@/api/client'
-import type { BackendView } from '@/api/types'
+import type { BackendView, WorkspaceUsage } from '@/api/types'
 import StateBadge from '@/components/StateBadge.vue'
 import { bytes, dateTime, duration } from '@/lib/format'
 import { useInstanceContext } from '@/lib/instanceContext'
 import { BOOT_REASONS, OPERATION_LABELS, isRunning } from '@/lib/states'
+import { usageNote, usageValue } from '@/lib/workspaceUsage'
 
 const ctx = useInstanceContext()
 const d = computed(() => ctx.detail.value)
@@ -15,6 +16,20 @@ const backendError = ref<string | null>(null)
 const interrupting = ref(false)
 const now = ref(Date.now())
 let timer: ReturnType<typeof setInterval> | null = null
+const usage = ref<WorkspaceUsage | null>(null)
+const usageError = ref<string | null>(null)
+let usageTimer: ReturnType<typeof setInterval> | null = null
+
+// 工作区用量单独请求，60 秒一次，不随详情每 5 秒刷新。
+async function loadUsage() {
+  try {
+    usage.value = await api.workspaceUsage(ctx.id.value)
+    usageError.value = null
+  } catch (e) {
+    usage.value = null
+    usageError.value = errorText(e)
+  }
+}
 
 async function loadBackend() {
   if (d.value?.backend !== 'codex') {
@@ -36,8 +51,14 @@ onMounted(() => {
     void ctx.reload()
     void loadBackend()
   }, 5000)
+  void loadUsage()
+  usageTimer = setInterval(() => void loadUsage(), 60000)
 })
-onBeforeUnmount(() => timer && clearInterval(timer))
+onBeforeUnmount(() => {
+  if (timer) clearInterval(timer)
+  if (usageTimer) clearInterval(usageTimer)
+})
+watch(() => ctx.id.value, () => void loadUsage())
 watch(() => d.value?.backend, () => void loadBackend(), { immediate: true })
 
 async function interrupt() {
@@ -112,6 +133,11 @@ const FIELD: Record<string, string> = {
         <span class="label">进程数</span>
         <span>{{ d.stats?.pids ?? '—' }}</span>
         <span class="muted small">上限 {{ d.runtime.pids }}</span>
+      </div>
+      <div class="card stat" :title="usageError ?? undefined">
+        <span class="label">工作区用量</span>
+        <span>{{ usageValue(usage) }}</span>
+        <span class="muted small">{{ usageNote(usage) }}</span>
       </div>
       <div class="card stat">
         <span class="label">工具版本</span>

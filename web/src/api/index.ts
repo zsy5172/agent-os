@@ -17,6 +17,7 @@ import type {
   Job,
   JobOutput,
   MemoryFile,
+  WorkspaceUsage,
   MemoryFileName,
   MemoryListing,
   MemorySnapshot,
@@ -90,6 +91,7 @@ export const api = {
     request<unknown>(`${inst(id)}/jobs/${enc(job)}/cancel`, { method: 'POST' }),
 
   memory: (id: string) => request<MemoryListing>(`${inst(id)}/memory`),
+  workspaceUsage: (id: string) => request<WorkspaceUsage>(`${inst(id)}/workspace/usage`),
   memorySnapshot: (id: string) => request<MemorySnapshot>(`${inst(id)}/memory/snapshot`),
   memoryVersions: (id: string, file?: string) =>
     request<{ items: MemoryVersion[] }>(`${inst(id)}/memory/versions`, { query: { file } }),

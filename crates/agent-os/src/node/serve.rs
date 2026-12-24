@@ -447,6 +447,18 @@ impl Executor {
                 error: MemoryError::Unavailable("节点上的工作区不存在".into()).into(),
             });
         }
+        if matches!(action, WsAction::Usage) {
+            // 只读统计，不等记忆写入锁和备份锁。
+            let res = tokio::task::spawn_blocking(move || {
+                Workspace::open(&path).and_then(|w| WsOps::usage(&w))
+            })
+            .await;
+            return match res {
+                Ok(Ok(u)) => ok(serde_json::to_value(u).unwrap_or_default()),
+                Ok(Err(e)) => Reply::Error(ErrorBody::Memory { error: e.into() }),
+                Err(e) => Reply::driver(DriverError::Failed(e.to_string())),
+            };
+        }
         let dir = self.data_dir.join("instances").join(&instance);
         let lock = self.locks.get(&instance);
         let res = tokio::task::spawn_blocking(move || -> Result<Value, MemoryError> {
@@ -504,6 +516,7 @@ impl Executor {
                     )?)
                     .unwrap_or_default()
                 }
+                WsAction::Usage => serde_json::to_value(WsOps::usage(&w)?).unwrap_or_default(),
             })
         })
         .await;

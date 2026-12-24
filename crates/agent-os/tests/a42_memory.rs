@@ -300,3 +300,27 @@ async fn tidy_sends_a_console_message() {
     let tl = c.get(&format!("/api/instances/{id}/timeline")).await.body;
     assert!(terminal(&tl).contains("请整理记忆"));
 }
+
+#[tokio::test]
+async fn workspace_usage_counts_files_and_skips_links() {
+    let (h, c, id, ws) = setup().await;
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(ws.join("src/data.bin"), vec![3u8; 128 * 1024]).unwrap();
+    let outside = h.dir.path().join("outside.bin");
+    std::fs::write(&outside, vec![1u8; 2 * 1024 * 1024]).unwrap();
+    symlink(&outside, ws.join("link")).unwrap();
+
+    let r = c.get(&format!("/api/instances/{id}/workspace/usage")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let b = &r.body;
+    assert!(b["files"].as_u64().unwrap() >= 2, "{b}");
+    assert!(b["dirs"].as_u64().unwrap() >= 1, "{b}");
+    let bytes = b["bytes"].as_u64().unwrap();
+    assert!(bytes >= 128 * 1024, "{b}");
+    assert!(bytes < 2 * 1024 * 1024, "不跟随指向工作区外的链接：{b}");
+    assert_eq!(b["partial"], false);
+    assert!(b["measured_at"].is_string());
+
+    let r = c.get("/api/instances/nope/workspace/usage").await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text);
+}

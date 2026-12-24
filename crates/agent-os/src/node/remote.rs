@@ -321,4 +321,7 @@ impl WsOps for RemoteWs {
             last,
         })?)
     }
+    fn usage(&self) -> Result<crate::workspace_usage::Usage, MemoryError> {
+        Self::parse(self.run(WsAction::Usage)?)
+    }
 }

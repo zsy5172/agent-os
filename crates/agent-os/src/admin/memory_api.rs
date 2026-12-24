@@ -22,6 +22,14 @@ pub async fn listing(
     Ok(Json(state.ctl.memory_list(&a.actor(), &id).await?))
 }
 
+pub async fn workspace_usage(
+    State(state): State<Arc<AppState>>,
+    a: Authed,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(state.ctl.workspace_usage(&a.actor(), &id).await?))
+}
+
 pub async fn snapshot(
     State(state): State<Arc<AppState>>,
     _a: Authed,

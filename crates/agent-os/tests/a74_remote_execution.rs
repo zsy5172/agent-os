@@ -249,6 +249,11 @@ async fn a74_remote_lifecycle_messages_and_memory() {
     )
     .unwrap();
     assert!(on_node.contains("只用示例数据"));
+    // 工作区用量在节点上统计。
+    let r = c.get(&format!("/api/instances/{id}/workspace/usage")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.body["files"].as_u64().unwrap() >= 1, "{}", r.text);
+    assert!(r.body["bytes"].as_u64().unwrap() > 0, "{}", r.text);
     let r = c.get(&format!("{mem}/entries/demo")).await;
     assert_eq!(r.body["sha256"], sha, "{}", r.text);
     let r = c

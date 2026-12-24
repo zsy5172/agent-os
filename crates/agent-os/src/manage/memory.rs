@@ -379,6 +379,22 @@ impl Control {
         .map_err(ApiError::internal)?
     }
 
+    /// 工作区用量（16）。只读，不占用记忆写入的串行锁。
+    pub async fn workspace_usage(&self, actor: &Actor, id: &str) -> ApiResult<Value> {
+        self.authorize(actor)?;
+        let inst = self.store.get_instance(id)?;
+        let store = self.store.clone();
+        let u = tokio::task::spawn_blocking(move || {
+            store
+                .open_workspace(&inst)
+                .and_then(|ws| ws.usage())
+                .map_err(mem_err)
+        })
+        .await
+        .map_err(ApiError::internal)??;
+        serde_json::to_value(u).map_err(ApiError::internal)
+    }
+
     pub async fn memory_list(&self, actor: &Actor, id: &str) -> ApiResult<Value> {
         self.authorize(actor)?;
         let inst = self.store.get_instance(id)?;

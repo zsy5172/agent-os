@@ -180,6 +180,8 @@ x86_64 Linux 容器，Rust 1.97.0（`rust-toolchain.toml` 固定），`driver = 
 
 另有 11 个单元测试覆盖配置解析、终端渲染和记忆文件辅助函数。全部测试通过。
 
+工作区用量（2026-12-24，Ubuntu 24.04 x86_64，Rust 1.97.0，SQLite）：`workspace_usage.rs` 的 3 个单元测试覆盖按块计、硬链接只计一次、不跟随文件和目录链接、条目数与深度上限、60 秒缓存。`a42_memory.rs` 经接口统计本机工作区且不跟随指向工作区外的链接，未知实例返回 404。`a74_remote_execution.rs` 经节点会话在远端节点上统计。前端 `workspaceUsage.test.ts` 覆盖卡片文字。`cargo test -p agent-os` 共 371 项通过，`cargo clippy --all-targets` 无警告。没有测试 PostgreSQL、挂载点跳过和 20 秒时间上限。
+
 ### 限制
 
 - **runsc 驱动与模型循环**。本篇完成时两者尚未实现，后已在 [Runtime 实现](runtime.md) 中完成：runsc 驱动、init、bridge、作业输出写入、生成记录与记忆窗口快照都有了调用方。`driver = "sim"` 仍保留给开发和前端联调。
