@@ -397,18 +397,14 @@ async fn runsc_upgrade_keeps_pinned_tools_until_restart() {
     let op = c.operate(&id, "stop-u", json!({"kind": "stop"})).await;
     let done = c.wait_op(op.body["id"].as_str().unwrap()).await;
     assert_eq!(done["phase"], "succeeded", "{done}");
-    assert!(
-        tool_versions(&data).is_empty(),
-        "{:?}",
-        tool_versions(&data)
-    );
+    assert_eq!(tool_versions(&data), vec![v1.clone()]);
     let op = c.operate(&id, "start-u", json!({"kind": "start"})).await;
     let done = c.wait_op(op.body["id"].as_str().unwrap()).await;
     assert_eq!(done["phase"], "succeeded", "{done}");
     let st = c.get(&format!("/api/instances/{id}")).await.body["stats"].clone();
     let v2 = st["tools"].as_str().expect("工具版本").to_string();
     assert_ne!(v1, v2);
-    assert_eq!(tool_versions(&data), vec![v2]);
+    assert_eq!(tool_versions(&data), vec![v2.clone()]);
     assert_eq!(sandbox_exec(&e, &data, "cat /opt/agent-os/release"), "v2\n");
     assert_eq!(sandbox_exec(&e, &data, "mytool"), "installed\n");
     assert!(ws.join("seen").exists());
@@ -422,5 +418,5 @@ async fn runsc_upgrade_keeps_pinned_tools_until_restart() {
         .await;
     let done = c.wait_op(op.body["id"].as_str().unwrap()).await;
     assert_eq!(done["phase"], "succeeded", "{done}");
-    assert!(tool_versions(&data).is_empty());
+    assert_eq!(tool_versions(&data), vec![v2]);
 }

@@ -1,6 +1,6 @@
 //! 工具版本（03、runtime.md 的“工具版本”）。每次启动沙箱时把 `tools_dir` 按内容
 //! 固定为 `<data_dir>/tools/<版本号>/`，挂进实例的是这个副本；被 bundle 引用的
-//! 版本目录不删除。
+//! 版本目录和最近固定的版本不删除。
 
 use std::collections::HashSet;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -16,6 +16,7 @@ pub struct ToolStore {
     src: PathBuf,
     root: PathBuf,
     instances: PathBuf,
+    current: PathBuf,
     /// 固定与清理互斥：清理不能删掉刚复制、还没写进 `config.json` 的目录。
     lock: Mutex<()>,
 }
@@ -131,6 +132,7 @@ impl ToolStore {
         Self {
             src: src.to_path_buf(),
             root: data_dir.join("tools"),
+            current: data_dir.join("tools.current"),
             instances: data_dir.join("instances"),
             lock: Mutex::new(()),
         }
@@ -164,6 +166,15 @@ impl ToolStore {
                 return Err(e.context(format!("无法固定工具版本 {id}")));
             }
         }
+        // 在同一把锁内原子切换标记。重启后无需重新读取整个工具树来决定保留哪个版本。
+        if std::fs::read_to_string(&self.current).ok().as_ref() != Some(&id) {
+            let tmp = self
+                .root
+                .join(format!(".tmp-current-{}", crate::util::random_token(6)));
+            std::fs::write(&tmp, &id)?;
+            std::fs::rename(tmp, &self.current)?;
+            self.gc_locked();
+        }
         Ok(Pinned {
             id,
             dir,
@@ -190,9 +201,14 @@ impl ToolStore {
         out
     }
 
-    /// 删除没有被引用的版本目录和残留的临时目录，返回删除的个数。
+    /// 保留最近固定的版本，删除其它没有被引用的版本目录和残留的临时目录，返回删除的个数。
     pub fn gc(&self) -> usize {
         let _guard = self.guard();
+        self.gc_locked()
+    }
+
+    fn gc_locked(&self) -> usize {
+        let current = std::fs::read_to_string(&self.current).ok();
         let keep = self.referenced();
         let Ok(dir) = std::fs::read_dir(&self.root) else {
             return 0;
@@ -200,7 +216,7 @@ impl ToolStore {
         let mut removed = 0;
         for e in dir.flatten() {
             let p = e.path();
-            if keep.contains(&p) {
+            if keep.contains(&p) || current.as_deref().is_some_and(|id| e.file_name() == id) {
                 continue;
             }
             match crate::safefs::remove_tree(&p) {
@@ -285,6 +301,7 @@ mod tests {
         };
         assert_ne!(id1, id2);
         assert_eq!(std::fs::read(dir1.join("bin/agent")).unwrap(), b"agent v1");
+        bundle(&data, "inst-b", "b-e1", &dir2);
         // 权限位也算内容。
         std::fs::set_permissions(
             src.join("bin/agent"),
@@ -295,17 +312,38 @@ mod tests {
         assert_ne!(id3, id2);
 
         std::fs::create_dir_all(data.join("tools/.tmp-dead-0000")).unwrap();
-        bundle(&data, "inst-b", "b-e1", &dir2);
         // 直接挂载 tools_dir 的旧沙箱：不是本库目录，清理不碰。
         bundle(&data, "inst-c", "c-e1", &src);
         assert_eq!(store.id_of(&src), None);
-        assert_eq!(store.gc(), 2, "id3 与临时目录");
+        assert_eq!(store.gc(), 1, "只删除临时目录");
         assert!(dir1.is_dir() && dir2.is_dir() && src.is_dir());
 
         // 沙箱删除后 bundle 消失，版本随之清理。
         std::fs::remove_dir_all(data.join("instances/inst-a/bundles/a-e1")).unwrap();
         assert_eq!(store.gc(), 1);
         assert!(!dir1.exists() && dir2.is_dir());
+    }
+
+    #[test]
+    fn idle_version_survives_restart_until_replaced() {
+        use std::os::unix::fs::MetadataExt;
+        let t = tempfile::tempdir().unwrap();
+        let src = tools(t.path());
+        let data = t.path().join("data");
+        let store = ToolStore::new(&src, &data);
+        let old = store.pin().unwrap().dir.clone();
+        let file = std::fs::File::open(old.join("bin/agent")).unwrap();
+        assert_eq!(store.gc(), 0);
+        let restarted = ToolStore::new(&src, &data);
+        assert_eq!(restarted.gc(), 0);
+        let reused = restarted.pin().unwrap().dir.clone();
+        assert_eq!(
+            file.metadata().unwrap().ino(),
+            std::fs::metadata(reused.join("bin/agent")).unwrap().ino()
+        );
+        std::fs::write(src.join("bin/agent"), b"agent v2").unwrap();
+        assert_ne!(restarted.pin().unwrap().dir, old);
+        assert!(!old.exists());
     }
 
     #[test]
