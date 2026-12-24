@@ -177,7 +177,7 @@ scripts/build-web.sh    pnpm install --frozen-lockfile 与 pnpm build，输出 w
 
 - 16 写的是 `cargo xtask build-web`。仓库的构建辅助都在 `scripts/` 下，这里改为 `scripts/build-web.sh`，作用相同。16 已同步。
 - 侧栏状态用轮询更新，原因见上文。
-- 概览页的“工作区用量”暂不显示，后端尚未提供该值。
+- 概览页的“工作区用量”单独请求[工作区用量接口](admin-backend.md#工作区用量)，打开概览页时取一次，之后每 60 秒一次，不随详情每 5 秒刷新。卡片显示占用空间，小字显示文件数和统计时间。统计没有完成时数值后加“以上”，有跳过的挂载点时注明。节点离线或请求失败时显示“—”，鼠标悬停显示原因。16 的接口表里没有这个接口，已同步。
 - 概览页另有一张“工具版本”卡片，显示本代挂载的工具版本和协商出的协议版本（[Runtime](runtime.md#工具版本)、A23），16 的卡片列表里没有它（自定）。
 - Codex 账号接口按[第三方后端](agent-backends.md)的实现走 `/api/codex/accounts*`，退出登录是 `POST .../logout`，不是 16 接口表里的 `/api/accounts` 和 `DELETE .../login`。
 - 计划中把界面文字集中到 `lib/strings.ts`，实际只把共用文字放在各模块的表里，见“安全与外观”。

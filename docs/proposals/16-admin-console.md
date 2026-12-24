@@ -208,6 +208,7 @@ L3 主后端按 [13](13-agent-backends.md) 运行时，会话视图显示来信�
 | `POST /api/instances/{id}/messages` | 以 `console` 身份发消息 |
 | `GET /api/instances/{id}/jobs`、`GET .../jobs/{job}/output?after=N` | 作业列表与输出 |
 | `POST /api/instances/{id}/jobs/{job}/cancel` | 取消作业 |
+| `GET /api/instances/{id}/workspace/usage` | 工作区占用空间和文件数，见[管理端后端实现](../implementation/admin-backend.md#工作区用量) |
 | `GET /api/instances/{id}/memory` | 文件清单、快照信息、自动记忆开关 |
 | `GET`、`PUT`、`DELETE /api/instances/{id}/memory/{file}` | `file` 为 `agents`、`index` 或 `entries/<name>`。写入用 `If-Match: <sha256>` |
 | `POST /api/instances/{id}/memory/tidy` | 发送整理请求 |
