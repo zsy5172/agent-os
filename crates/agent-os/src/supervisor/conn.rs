@@ -24,7 +24,8 @@ const BACKOFF_MAX: Duration = Duration::from_secs(30);
 const CTRL_QUEUE: usize = 1024;
 /// 调用结果队列的长度。结果可能带大段输出，满了调用任务就等，不再无限堆积（自定）。
 const DATA_QUEUE: usize = 32;
-/// 待持久化的作业事件：每帧最多 MAX_FRAME；满后断开并由 daemon 重放，不阻塞读端。
+/// 待持久化的作业事件：每帧最多 MAX_FRAME。满了读端就暂停，积压留在 daemon 的暂存区；
+/// 断开重连会让 daemon 重发全部未确认的事件，只会更慢。
 const EVENT_QUEUE: usize = 16;
 
 /// 与 daemon 帧同序的写入工作；CLI 调用需等待之前的事件已提交，
@@ -403,7 +404,8 @@ async fn session(
         }
     });
 
-    // 只有一个 FIFO 写入者，确认按作业累计。读端仍能消费心跳和请求回应。
+    // 只有一个 FIFO 写入者，确认按作业累计。队列没满时读端仍能消费心跳和请求回应；
+    // 满了就等它腾出位置。写入者不等读端，失败后关闭队列，读端的发送随即返回错误。
     let (event_tx, event_rx) = mpsc::channel(EVENT_QUEUE);
     tokio::spawn(redispatch(link.clone(), store.clone()));
     let mut event_worker = tokio::spawn(persist_events(
@@ -460,9 +462,7 @@ async fn session(
                 };
                 // CLI 的读写（如 history、作业查询）不能越过之前收到的事件。
                 let (ready, wait) = oneshot::channel();
-                if event_tx.try_send(EventWork::Barrier(ready)).is_err() {
-                    tracing::warn!(instance = %link.instance, "作业事件队列已满或写入失败，断开连接以重放");
-                    store_failed = true;
+                if event_tx.send(EventWork::Barrier(ready)).await.is_err() {
                     break;
                 }
                 let api = api.clone();
@@ -506,12 +506,8 @@ async fn session(
                 tracing::warn!(instance = %link.instance, "daemon 报告：{message}");
             }
             msg => {
-                if event_tx
-                    .try_send(EventWork::Event(Frame::with(msg, f.payload)))
-                    .is_err()
-                {
-                    tracing::warn!(instance = %link.instance, "作业事件队列已满或写入失败，断开连接以重放");
-                    store_failed = true;
+                let work = EventWork::Event(Frame::with(msg, f.payload));
+                if event_tx.send(work).await.is_err() {
                     break;
                 }
             }
@@ -520,6 +516,8 @@ async fn session(
     drop(event_tx);
     drop(tx);
     writer.abort();
+    // 先放弃没读走的输出：远端 bridge 的退出码排在它们后面，不放弃就等不到。
+    drop(r);
     let _ = child.kill().await;
     // 不允许本连接的写入和重连后的重放交错。未确认的已提交事件可幂等重放。
     if !worker_done {
@@ -801,6 +799,210 @@ mod tests {
                 ));
             }
         }
+    }
+
+    /// CLI 调用执行时已经入库的输出块数。
+    struct CountRows(Arc<Store>);
+
+    #[async_trait::async_trait]
+    impl HostApi for CountRows {
+        async fn call(
+            &self,
+            instance: &str,
+            _epoch: i64,
+            _job: Option<String>,
+            _args: Vec<String>,
+            _stdin: Vec<u8>,
+        ) -> CallReply {
+            let n: i64 = self
+                .0
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM job_output WHERE instance_id=?1",
+                    [instance],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            CallReply::ok(n.to_string())
+        }
+    }
+
+    fn sleeper() -> Box<dyn crate::supervisor::launcher::Proc> {
+        let mut cmd = tokio::process::Command::new("sleep");
+        Box::new(cmd.arg("60").kill_on_drop(true).spawn().unwrap())
+    }
+
+    /// 假 daemon：握手，发一块输出并等到确认，执行 `ready`，再一口气发完 `frames`。
+    /// 返回收到的确认序号和调用结果，宿主断开或收到调用结果后结束。
+    async fn fake_daemon(
+        rd: tokio::io::DuplexStream,
+        mut wr: tokio::io::DuplexStream,
+        epoch: i64,
+        ready: impl FnOnce(),
+        frames: Vec<Frame>,
+    ) -> (Vec<u64>, Option<String>) {
+        let mut rd = BufReader::new(rd);
+        let hello = read_frame(&mut rd).await.unwrap().unwrap();
+        assert!(matches!(hello.msg, Msg::Hello { .. }));
+        let ok = Msg::HelloOk {
+            version: VERSION_MAX,
+            epoch,
+        };
+        write_frame(&mut wr, &Frame::new(ok)).await.unwrap();
+        write_frame(&mut wr, &Frame::with(output(1, 0), b"first".to_vec()))
+            .await
+            .unwrap();
+        let mut rest = Some((ready, frames, wr));
+        let mut sending = None;
+        let mut acks = Vec::new();
+        let mut result = None;
+        while let Ok(Some(f)) = read_frame(&mut rd).await {
+            match f.msg {
+                Msg::Ack { n, .. } => acks.push(n),
+                Msg::CallResult { .. } => {
+                    result = Some(String::from_utf8(f.payload).unwrap());
+                    break;
+                }
+                _ => continue,
+            }
+            if let Some((ready, frames, mut wr)) = rest.take() {
+                ready();
+                sending = Some(tokio::spawn(async move {
+                    for f in frames {
+                        if write_frame(&mut wr, &f).await.is_err() {
+                            break;
+                        }
+                    }
+                    // 发完后保持打开，由宿主或测试结束连接。
+                    std::future::pending::<()>().await;
+                }));
+            }
+        }
+        if let Some(s) = sending {
+            s.abort();
+            let _ = s.await;
+        }
+        (acks, result)
+    }
+
+    fn test_link(fx: &crate::testutil::Fixture) -> Arc<Link> {
+        Link::new(
+            &fx.id,
+            fx.epoch,
+            &fx.runsc_id,
+            Default::default(),
+            fx.store.clone(),
+        )
+    }
+
+    /// 数据库变慢、待写入的事件超过队列长度时，读端暂停等待，不断开；之后全部按序
+    /// 确认，排在输出后面的 CLI 调用看得到前面的全部输出。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn full_event_queue_pauses_reading_without_disconnect() {
+        const N: u64 = EVENT_QUEUE as u64 * 6;
+        let fx = fixture();
+        fx.store
+            .job_started(&fx.id, "j1", "script", "echo")
+            .unwrap();
+        let mut frames: Vec<_> = (2..=N)
+            .map(|n| Frame::with(output(n, n - 1), vec![b'x'; 1024]))
+            .collect();
+        frames.push(Frame::new(Msg::Call {
+            req: 1,
+            job: None,
+            args: vec!["count".into()],
+        }));
+        // 占住唯一的数据库连接，直到后面的输出早已填满队列。
+        let store = fx.store.clone();
+        let stall = move || {
+            let (held, wait) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _conn = store.conn();
+                held.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(300));
+            });
+            wait.recv().unwrap();
+        };
+        let (stdin, rd) = tokio::io::duplex(1 << 20);
+        let (wr, stdout) = tokio::io::duplex(1 << 20);
+        let daemon = tokio::spawn(fake_daemon(rd, wr, fx.epoch, stall, frames));
+        let io = crate::supervisor::launcher::BridgeIo {
+            child: sleeper(),
+            stdin: Box::new(stdin),
+            stdout: Box::new(stdout),
+        };
+        let api: Arc<dyn HostApi> = Arc::new(CountRows(fx.store.clone()));
+        let link = test_link(&fx);
+        let ok = tokio::time::timeout(
+            Duration::from_secs(20),
+            session(&link, io, 1, &fx.store, &api),
+        )
+        .await
+        .expect("session stuck");
+        let (acks, result) = daemon.await.unwrap();
+        assert_eq!(acks, (1..=N).collect::<Vec<_>>());
+        assert_eq!(result, Some(N.to_string()));
+        assert!(ok, "a slow database is not a connection failure");
+    }
+
+    /// 读端暂停时写库失败：会话结束并报告失败，不再确认。实例在远端节点上时，
+    /// 没有读走的输出不能挡住结束 bridge。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failed_write_ends_a_paused_remote_session() {
+        use crate::node::procstream;
+        let fx = fixture();
+        fx.store
+            .job_started(&fx.id, "j1", "script", "echo")
+            .unwrap();
+        let frames = (2..=EVENT_QUEUE as u64 * 6)
+            .map(|n| Frame::with(output(n, n - 1), vec![b'x'; crate::protocol::CHUNK]))
+            .collect();
+        let (host, node) = tokio::io::duplex(256 * 1024);
+        // 两个方向各一条管道：节点结束进程时放掉输入端，假 daemon 随即退出。
+        let (stdin, rd) = tokio::io::duplex(64 * 1024);
+        let (wr, stdout) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(procstream::serve(
+            node,
+            sleeper(),
+            Box::new(stdin),
+            Box::new(stdout),
+            None,
+        ));
+        let store = fx.store.clone();
+        let id = fx.id.clone();
+        let epoch = fx.epoch;
+        let fx = Arc::new(fx);
+        let fx2 = fx.clone();
+        let daemon = tokio::spawn(fake_daemon(
+            rd,
+            wr,
+            epoch,
+            move || fx2.fail_inserts("job_output"),
+            frames,
+        ));
+        let r = procstream::split(host);
+        let io = crate::supervisor::launcher::BridgeIo {
+            child: r.child,
+            stdin: r.stdin,
+            stdout: r.stdout,
+        };
+        let api: Arc<dyn HostApi> = Arc::new(CountRows(store.clone()));
+        let link = test_link(&fx);
+        let ok = tokio::time::timeout(Duration::from_secs(20), session(&link, io, 1, &store, &api))
+            .await
+            .expect("session stuck behind unread output");
+        assert!(!ok, "failed write must back off");
+        let (acks, _) = daemon.await.unwrap();
+        assert_eq!(acks, vec![1]);
+        let rows: i64 = store
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM job_output WHERE instance_id=?1",
+                [&id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 1);
     }
 
     /// 审查 P1：输出写入回滚时不能确认，否则 daemon 会释放没有持久化的块。
