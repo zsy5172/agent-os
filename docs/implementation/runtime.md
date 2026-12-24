@@ -570,7 +570,7 @@ cni_bin_dir = "/usr/lib/cni"
 - 单元测试：Responses 没有阶段字段、带阶段字段两种回答（01 要求两者都测），聚合字段 `output_text` 不读；多个 `final_answer`、没有阶段时多个 `message`、未完成的三种原因、`refusal` 片段、未注册的工具调用；三种接口的工具模式下恰好一次调用、调用旁的文本、没有调用、两次调用、工具名不对、参数不是 JSON、参数多出字段或类型不对；三种接口按开关重放工具调用和阶段；脚本记录到请求消息的转换；`bash_tool_models` 必须列在 `models` 里。
 - `a44_model_loop` 新增三条：`responses` 带阶段回答两条来信，脚本记录有 `message_phase`，生成记录有 `commentary`，第二次请求按阶段重放、不重放 commentary 和推理；`openai` 与 `responses` 的工具模式各两条来信，脚本记录有调用 ID，第二次请求把第一条脚本重放为工具调用和调用结果。
 
-未覆盖：`anthropic` 的工具模式只有单元测试；都没有对真实接口测试，阶段字段的实际出现比例和模型对工具的适应程度要按 [12](../proposals/12-implementation-plan.md) 用真实模型试验。
+未覆盖：`anthropic` 的工具模式只有单元测试；此阶段使用模拟接口，后续 [ARM64 验证](arm64-validation.md) 覆盖了真实 responses 端点。阶段字段的实际出现比例和模型对工具的适应程度要按 [12](../proposals/12-implementation-plan.md) 用真实模型试验。
 
 ## Debian 13 验证与地址转换修正
 
@@ -621,12 +621,12 @@ cni_bin_dir = "/usr/lib/cni"
 ## 限制
 
 - 13 号已取消本机模型代理，配置里的开关已删除，见[存储](storage.md)的迁移版本 3。
-- `responses` 适配器和单一 `bash` 工具只用假的接口测过，消息阶段的实际出现比例需要开发者的真实模型试验（[12](../proposals/12-implementation-plan.md)）。
-- 主分支常规 CI 跳过 `a45_runsc`，独立验证任务使用 root、runsc 和 CNI 插件。
+- `responses` 适配器已通过 New API 连接 gpt-6.1-terra 运行[双实例对账](arm64-validation.md)，消息阶段的实际出现比例需要开发者的真实模型试验（[12](../proposals/12-implementation-plan.md)）。
+- 主分支常规 CI 跳过 `a45_runsc`，发布工作流使用 root、runsc 和 CNI 插件在双架构实测。
 - 宿主 `FORWARD` 的默认策略为 `DROP` 时（例如装了 Docker），实例到外部的转发被丢弃。`AOS-FORWARD` 只丢弃、不放行，[05](../proposals/05-root-and-gateway.md) 要求保留的网关转发目前靠宿主原有规则放行。
 - 首次建立网络或接回已有网络时安装宿主规则，之后每 10 秒用一次 `iptables-save` 核对跳转、宿主链和中继链条数。发现链被清空或跳转丢失时重装，截获端口恢复可用时重新监听。复查存在时间窗口，条数相同的规则替换也可能漏检。
 - `AOS-*` 链按固定名称在每个服务里清空重建。同一宿主上的多个服务（或并行的 `a45_runsc` 用例）会互相覆盖，只保留最后建立的网段的访问边界和地址转换。
-- 只用假的 OpenAI 接口测过；`anthropic` 适配器没有对真实接口测试。
+- OpenAI 官方直连未单独验证。`anthropic` 适配器没有对真实接口测试。
 - 宿主进程启动器（`ProcessLauncher`）只供测试，脚本直接在宿主上以当前用户运行，没有隔离，不能用于部署；配置无法选到它。
 - 沙箱意外退出时若已有操作在途，由该操作结束后的核对处理。
 
