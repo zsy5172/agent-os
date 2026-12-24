@@ -120,15 +120,15 @@ RestartSec=5
 
 ## 发布工作流
 
-`release.yml` 在推送 `v*` 标签时运行：
+`release.yml` 支持推送版本标签，也可用 `gh workflow run release.yml --ref main -f tag=v0.1.0` 指定新版本。手动发布在测试与构建通过后才为本次提交创建标签，不覆盖已有标签。
 
 | 任务 | 权限 | 内容 |
 | --- | --- | --- |
-| `test` | 只读 | 格式、静态检查、SQLite 与 PostgreSQL 两套测试 |
-| `build`（x86_64、aarch64 两个原生 runner） | 只读 | `package.sh`、`check-package.sh`、`build-rootfs.sh`，上传为工作流产物 |
+| `test` | 只读 | 复用 ci.yml 的格式、静态检查、SQLite、PostgreSQL、前端和 Chromium 测试 |
+| `build`（x86_64、aarch64 两个原生 runner） | 只读 | `package.sh`、`check-package.sh`、`build-rootfs.sh`，再用 `check-release.sh` 检验独立执行端和真实 runsc，上传已测产物 |
 | `publish` | `contents: write` | 下载产物，生成 `SHA256SUMS`，用 `gh release create --verify-tag` 发布 |
 
-- 只有 `publish` 取得写权限，且不检出代码、不运行构建产物。
+- 测试与构建并行，两者均通过后才发布。只有 `publish` 取得写权限，且不检出代码、不运行构建产物。
 - Action 都固定到提交号。没有使用第三方发布 Action，发布用 runner 自带的 `gh`。
 - 打包前用 `actions/setup-node` 装 Node 22，运行 `scripts/build-web.sh`（pnpm 冻结锁文件安装、类型检查、构建、单元测试），失败则不打包。
 
