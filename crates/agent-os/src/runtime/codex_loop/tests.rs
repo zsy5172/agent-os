@@ -547,6 +547,71 @@ async fn verification_failure_pauses_until_it_succeeds() {
     );
 }
 
+/// 服务重启后 app-server 迟迟没有就绪（慢设备）：这不是核对失败，只等待，不暂停、
+/// 不唤醒管理 Agent、不阻塞会话；就绪后照常处理积压的来信。
+#[tokio::test]
+async fn slow_app_server_start_waits_without_pausing() {
+    let mut t = setup().await;
+    let mgr = t.fx.manager();
+    t.fx.message("e1", "第一句");
+    until("回复", || outbox(&t).len() == 1).await;
+    let thread = main_thread(&t);
+    let session = || t.fx.store.main_backend_session(&t.fx.id).unwrap().unwrap();
+    let before = session().status;
+
+    t.task.take().unwrap().abort();
+    t.hub.shutdown().await;
+    t.fake.crash();
+    t.fake.hold_spawn(true);
+    t.hub = Hub::new(
+        t.fx.store.clone(),
+        t.sup.clone(),
+        CodexConfig::default(),
+        t.fake.spawner(),
+        Backoff::default(),
+    );
+    t.hub.start_all();
+    start(&mut t);
+    t.fx.message("e2", "重启后");
+    // 库里的账号状态还是上次的 `ready`。
+    assert_eq!(t.fx.store.codex_account("a1").unwrap().status, "ready");
+    let deadline = tokio::time::Instant::now() + CONN_WAIT + Duration::from_secs(1);
+    while tokio::time::Instant::now() < deadline {
+        let i = t.fx.store.get_instance(&t.fx.id).unwrap();
+        assert!(i.is_running(), "{}：{:?}", i.state, i.last_error);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let s = t.fx.store.main_backend_session(&t.fx.id).unwrap().unwrap();
+    assert_eq!(s.status, before);
+
+    t.fake.hold_spawn(false);
+    until("就绪后回复", || outbox(&t).len() == 2).await;
+    assert_eq!(main_thread(&t), thread);
+    assert_eq!(t.fx.notices(&mgr), vec![]);
+}
+
+/// 核对途中 app-server 退出：等它重启，同样不算核对失败。
+#[tokio::test]
+async fn app_server_exit_while_binding_does_not_pause() {
+    let mut t = setup().await;
+    let mgr = t.fx.manager();
+    t.fx.message("e1", "第一句");
+    until("回复", || outbox(&t).len() == 1).await;
+    t.task.take().unwrap().abort();
+    t.fake.hold_spawn(true);
+    t.fake.crash_on("thread/settings/update");
+    start(&mut t);
+    until("app-server 退出", || {
+        t.fx.store.codex_account("a1").unwrap().status == "error"
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    t.fake.hold_spawn(false);
+    t.fx.message("e2", "还在吗");
+    until("重启后回复", || outbox(&t).len() == 2).await;
+    assert_eq!(t.fx.notices(&mgr), vec![]);
+}
+
 #[tokio::test]
 async fn steer_wait_records_notes_and_merges_before_early_terminal() {
     let t = setup().await;

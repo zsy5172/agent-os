@@ -303,6 +303,50 @@ async fn app_server_crash_during_turn_is_unknown() {
     );
 }
 
+/// 服务重启后 app-server 迟迟没有就绪：带着未结请求的子会话等它，不标为 `blocked`，
+/// 就绪后自行对账，不用 `resume`。启动失败时账号变为 `error`，会话才是 `blocked`。
+#[tokio::test]
+async fn slow_app_server_start_keeps_sub_session() {
+    for fails in [false, true] {
+        let mut t = setup(true).await;
+        t.fake.push_reply(Reply::Hold);
+        let (_, out, _) = run(&t, &["start", "codex"], "长任务").await;
+        let sid: i64 = out.trim()[1..].parse().unwrap();
+        until("回合进行中", || phase(&t, sid) == ["running"]).await;
+
+        t.subs.hub.shutdown().await;
+        t.fake.crash();
+        until("驱动退出", || {
+            lock(&t.subs.tasks).values().all(|h| h.is_finished())
+        })
+        .await;
+        t.fake.hold_spawn(true);
+        let hub = Hub::new(
+            t.fx.store.clone(),
+            Arc::new(FakeSup::default()),
+            CodexConfig::default(),
+            t.fake.spawner(),
+            Backoff::default(),
+        );
+        hub.start_all();
+        t.subs = Subs::new(t.fx.store.clone(), hub, 100);
+        t.subs.start_all();
+        tokio::time::sleep(CONN_WAIT + Duration::from_millis(500)).await;
+        assert_eq!(status(&t, sid), "running");
+        assert_eq!(phase(&t, sid), ["running"]);
+
+        if fails {
+            t.fake.fail_spawn(Some("找不到程序"));
+            t.fake.hold_spawn(false);
+            until("阻塞", || status(&t, sid) == "blocked").await;
+        } else {
+            t.fake.hold_spawn(false);
+            until("对账结算", || phase(&t, sid) == ["unknown"]).await;
+            assert_ne!(status(&t, sid), "blocked");
+        }
+    }
+}
+
 #[tokio::test]
 async fn epoch_change_detaches_until_resume() {
     let t = setup(true).await;

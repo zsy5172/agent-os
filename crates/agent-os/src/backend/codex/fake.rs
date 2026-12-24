@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
@@ -91,6 +92,8 @@ struct State {
     pending_login: Option<String>,
     bad_config: bool,
     fail_spawn: Option<String>,
+    hold_spawn: bool,
+    crash_on: Option<String>,
     envs: HashMap<String, (String, String, String)>,
     threads: HashMap<String, Thread>,
     next: u64,
@@ -122,6 +125,8 @@ impl FakeCodex {
                 pending_login: None,
                 bad_config: false,
                 fail_spawn: None,
+                hold_spawn: false,
+                crash_on: None,
                 envs: HashMap::new(),
                 threads: HashMap::new(),
                 next: 0,
@@ -185,6 +190,16 @@ impl FakeCodex {
 
     pub fn fail_spawn(&self, why: Option<&str>) {
         self.st().fail_spawn = why.map(str::to_string);
+    }
+
+    /// 之后启动的 app-server 停在启动途中，直到放开（慢设备上启动要好几秒）。
+    pub fn hold_spawn(&self, on: bool) {
+        self.st().hold_spawn = on;
+    }
+
+    /// 下一次收到这个方法时崩溃，不回应。
+    pub fn crash_on(&self, method: &str) {
+        self.st().crash_on = Some(method.to_string());
     }
 
     pub fn mute_interrupt(&self, on: bool) {
@@ -634,6 +649,9 @@ impl Spawner for FakeSpawner {
     fn spawn(&self, _account: &CodexAccount) -> BoxFuture<'static, Result<AppServerIo, String>> {
         let fake = self.0.clone();
         Box::pin(async move {
+            while fake.st().hold_spawn {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             if let Some(why) = fake.st().fail_spawn.clone() {
                 return Err(why);
             }
@@ -675,6 +693,10 @@ impl Spawner for FakeSpawner {
                     let Some(id) = v.get("id") else {
                         continue; // 通知（initialized）
                     };
+                    if fake.st().crash_on.take_if(|m| m == method).is_some() {
+                        fake.crash();
+                        break;
+                    }
                     let (r, notes) = fake.handle(method, &v["params"]);
                     let resp = match r {
                         Ok(res) => json!({"id": id, "result": res}),

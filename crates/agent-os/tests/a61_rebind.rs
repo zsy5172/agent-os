@@ -362,7 +362,7 @@ async fn a62_service_stop_does_not_pause() {
     }
 }
 
-/// 对照：不是停服务时，账号进程起不来照常在时间线上记暂停原因。
+/// 对照：不是停服务时，账号进程起不来照常在时间线上记等待的原因。
 #[tokio::test(flavor = "multi_thread")]
 async fn a62_real_app_server_failure_still_noted() {
     let h = harness().await;
@@ -374,10 +374,53 @@ async fn a62_real_app_server_failure_still_noted() {
     let fake = h.fake("a1");
     fake.fail_spawn(Some("找不到程序"));
     fake.crash();
-    wait("暂停原因", || async {
+    wait("等待原因", || async {
         system_rows(&h, &id)
             .into_iter()
-            .any(|(s, p)| s > n && p.contains("Codex 主后端暂停"))
+            .any(|(s, p)| s > n && p.contains("Codex 主后端等待"))
     })
     .await;
+}
+
+/// 服务重启后账号进程启动慢（小内存设备上要好几秒）：实例只等待，不暂停，不唤醒
+/// 管理 Agent；进程就绪后自行回复积压的来信，不用停启实例。
+#[tokio::test(flavor = "multi_thread")]
+async fn a62_slow_app_server_after_restart_does_not_pause() {
+    let h = harness().await;
+    let c = h.admin().await;
+    account(&h, &c, "a1", "one@example.com").await;
+    let id = codex_instance(&c, "甲", "a1").await;
+    settled(&h, &id, 1).await;
+    let mgr = c.create("管理", json!({"start": false})).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        c.set_manager(&mgr, true).await.status,
+        reqwest::StatusCode::OK
+    );
+    h.fake("a1").hold_spawn(true);
+    let h = h.restart().await;
+    let c = h.admin().await;
+    let m = console(&c, &id, "c1", "重启后的问题").await;
+    wait("等待原因", || async {
+        system_rows(&h, &id)
+            .iter()
+            .any(|(_, p)| p.contains("app-server 未就绪"))
+    })
+    .await;
+    let i = h.state.store.get_instance(&id).unwrap();
+    assert_ne!(i.state, "paused", "{:?}", i.last_error);
+
+    h.fake("a1").hold_spawn(false);
+    wait("就绪后回复", || async {
+        h.auto_replies(&id).iter().any(|(r, _)| *r == Some(seq(&m)))
+    })
+    .await;
+    let paused = h.count(
+        "SELECT COUNT(*) FROM events WHERE instance_id=?1 AND source='system.notice'
+         AND body LIKE '%paused%'",
+        &mgr,
+    );
+    assert_eq!(paused, 0);
 }

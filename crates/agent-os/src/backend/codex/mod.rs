@@ -220,6 +220,14 @@ impl Hub {
             .ok_or_else(|| format!("账号 {account} 的 app-server 未就绪"))
     }
 
+    /// 账号的 app-server 正在启动或重启，还没有可用的连接。服务刚启动时库里的账号
+    /// 状态仍是上次的，不能用来判断；启动失败时状态会改为 `error`。
+    pub fn starting(&self, account: &str) -> bool {
+        lock(&self.slots)
+            .get(account)
+            .is_some_and(|s| s.conn.borrow().as_ref().is_none_or(|c| c.rpc.is_closed()))
+    }
+
     /// 关注账号连接的变化。
     pub fn watch_conn(&self, account: &str) -> Option<watch::Receiver<Option<Arc<Conn>>>> {
         lock(&self.slots).get(account).map(|s| s.conn.subscribe())

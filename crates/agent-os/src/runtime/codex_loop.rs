@@ -166,10 +166,11 @@ impl CodexLoop {
                         let _ = self.store.resume_paused(&self.id, Some(self.epoch));
                     }
                     if noted.as_deref() != Some(why.as_str()) {
-                        tracing::warn!(instance = %self.id, "Codex 主后端暂停：{why}");
+                        let what = if pause { "暂停" } else { "等待" };
+                        tracing::warn!(instance = %self.id, "Codex 主后端{what}：{why}");
                         let _ = self.store.record_system(
                             &self.id,
-                            json!({"kind": "backend", "text": format!("Codex 主后端暂停：{why}")}),
+                            json!({"kind": "backend", "text": format!("Codex 主后端{what}：{why}")}),
                             false,
                             false,
                         );
@@ -392,18 +393,28 @@ impl CodexLoop {
         {
             return Ok(());
         }
-        // 绑定：注册本代环境，新建或恢复线程，核对。账号进程正在重启时稍等。
+        // 绑定：注册本代环境，新建或恢复线程，核对。账号进程正在启动时稍等，仍没有
+        // 就绪（慢设备上要好几秒）就下一轮再来。
         let _ = self.hub.wait_conn(&account, CONN_WAIT).await;
+        let starting = || Hold::Wait(format!("账号 {account} 的 app-server 未就绪"));
+        if self.hub.starting(&account) {
+            return Err(starting());
+        }
+        // 途中账号进程退出也只是等它重启；连着却失败才是核对失败。
+        let failed = |e: String| {
+            if self.hub.starting(&account) {
+                return starting();
+            }
+            if !self.hub.closing() {
+                let _ = self.store.set_backend_session_status(session.id, "blocked");
+            }
+            Hold::Pause(format!("{PAUSE_PREFIX}{e}"))
+        };
         let (envb, conn) = self
             .hub
             .env(&self.id, self.epoch, &account)
             .await
-            .map_err(|e| {
-                if !self.hub.closing() {
-                    let _ = self.store.set_backend_session_status(session.id, "blocked");
-                }
-                Hold::Pause(format!("{PAUSE_PREFIX}{e}"))
-            })?;
+            .map_err(failed)?;
         let notes = conn.rpc.subscribe();
         let (thread, verified) = match binding::bind_thread(
             &conn,
@@ -420,12 +431,7 @@ impl CodexLoop {
                 Some(t) => (t, false),
                 None => return Err(Hold::Wait("线程还有进行中的回合".into())),
             },
-            Err(BindError::Failed(e)) => {
-                if !self.hub.closing() {
-                    let _ = self.store.set_backend_session_status(session.id, "blocked");
-                }
-                return Err(Hold::Pause(format!("{PAUSE_PREFIX}{e}")));
-            }
+            Err(BindError::Failed(e)) => return Err(failed(e)),
         };
         self.store.bind_backend_session(
             session.id,

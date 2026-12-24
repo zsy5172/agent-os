@@ -532,6 +532,17 @@ impl Subs {
                     if self.hub.closing() {
                         return Step::Done;
                     }
+                    // 服务刚启动，账号进程还没就绪：`bind` 已等过一会儿，接着等。
+                    // 进程起不来或退出时账号状态会改为 `error`，那时才阻塞。
+                    if let Some(a) = &s.account
+                        && self.hub.starting(a)
+                        && self
+                            .store
+                            .codex_account(a)
+                            .is_ok_and(|a| a.status == "ready")
+                    {
+                        return Step::Again;
+                    }
                     tracing::warn!(session = sid, "子会话绑定失败：{e}");
                     let _ = self.store.set_backend_session_status(sid, "blocked");
                     return Step::Done;
