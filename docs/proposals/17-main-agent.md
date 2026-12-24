@@ -82,6 +82,7 @@ status_reviewed: 2026-12-24
 | `agent admin jobs ID`、`agent admin job read ID JOB [--after N]`、`agent admin job cancel ID JOB` | 作业 |
 | `agent admin memory list ID`、`agent admin memory read ID FILE`、`agent admin memory write ID FILE (--etag SHA \| --create) < FILE`、`agent admin memory delete ID FILE --etag SHA`、`agent admin memory tidy ID` | 记忆。`FILE` 为 `agents`、`index` 或 `entries/<name>`，与 16 的接口相同。`--create` 只在文件不存在时写入 |
 | `agent admin audit [--before N]` | 审计记录 |
+| `agent admin hardware`、`agent admin hardware grant HW ID`、`agent admin hardware revoke HW ID` | 查看已启用的硬件和授权，授权和收回，见 [24](24-hardware-devices.md#安全)。启用和停用硬件只在管理页 |
 | `agent admin peers resume ID ID` | 恢复两个实例之间被暂停的消息，见[防止往来不停](#防止往来不停) |
 
 - **输出**。默认输出便于阅读的表格和文本。所有命令都支持 `--json`，只返回操作者有权查看的字段，例如新建后返回的实例 ID。管理 Agent 可以自己写脚本做批量管理和巡检。
