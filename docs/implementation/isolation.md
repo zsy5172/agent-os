@@ -81,7 +81,7 @@ status_reviewed: 2026-12-25
 
 - **命名空间由节点建立**。节点用子进程换成实例编号段的起点（保留能力）后 `unshare(CLONE_NEWUSER)`，所以命名空间归实例的编号所有。`config.json` 里只给它的路径（节点进程的描述符，`runc create` 完成前一直开着），不给编号映射，runc 不接受两者同时出现。归属有实际影响：inotify 等限额除了记在实例自己的编号上，还逐级记在命名空间的所有者上，由 runc 自己建立时归宿主 root，所有实例会和宿主的 root 进程共用一份 `max_user_instances`。
 - **编号段**。每个实例独占一段 65536 个编号，宿主上的起点为 `1073741824 + 槽位 × 65536`。槽位由节点分配，记在 `instances/<id>/idmap`：在锁内扫描本机全部实例目录，取最小的空闲槽位。实例目录删除时槽位释放。不同实例的编号段因此不重叠（A122）。
-- **映射挂载**。系统目录、工作区和工具版本目录都用映射挂载，宿主上的文件属主不变：实例里的 root 写出的文件在宿主上仍属于 root。三处都由节点建立：用 `open_tree` 克隆源目录，`mount_setattr` 加上实例的映射，再 `move_mount` 到 `/run/agent-os/mnt/<runtime_id>/` 下的 `rootfs`、`workspace`、`tools`。工作区加 `nosuid,nodev`，工具目录再加只读。挂载点放在 `/run/agent-os` 而不放在数据目录里，是因为映射后的 root 要能逐级进入挂载点的每一层上级目录，而数据目录是 `0700`；`/run/agent-os`、`mnt` 和每个 `<runtime_id>` 目录为 `0711`，只能进入，列不出其他实例。`config.json` 里的根目录、工作区和工具目录都指向这三个挂载点。建立映射挂载失败时启动失败，不退回到没有映射的容器。停止或启动失败时卸载三处并删除目录。
+- **映射挂载**。系统目录、工作区和工具版本目录都用映射挂载，宿主上的文件属主不变：实例里的 root 写出的文件在宿主上仍属于 root。三处都由节点建立：用 `open_tree` 克隆源目录，`mount_setattr` 加上实例的映射，再 `move_mount` 到 `/run/agent-os/mnt/<runtime_id>/` 下的 `rootfs`、`workspace`、`tools`。三处都加 `nodev`，里面的设备节点打不开；工作区另加 `nosuid`，工具目录加 `nosuid` 和只读。挂载点放在 `/run/agent-os` 而不放在数据目录里，是因为映射后的 root 要能逐级进入挂载点的每一层上级目录，而数据目录是 `0700`；`/run/agent-os`、`mnt` 和每个 `<runtime_id>` 目录为 `0711`，只能进入，列不出其他实例。`config.json` 里的根目录、工作区和工具目录都指向这三个挂载点。建立映射挂载失败时启动失败，不退回到没有映射的容器。停止或启动失败时卸载三处并删除目录。
 - **工具版本**。挂载点不再带工具版本号，节点把本代钉住的工具版本目录写进 `config.json` 的注解 `io.agent-os.tools`，接回时从注解读出版本。
 - **cgroup**。容器的 cgroup 为 `/agent-os/<runtime_id>`，资源上限与 runsc 相同。`runc create` 之后、`runc start` 之前，节点把这个目录和其中的 `cgroup.procs`、`cgroup.subtree_control`、`cgroup.threads` 交给映射后的 root，systemd 才能建立自己的子 cgroup（25）。宿主是 cgroup v1 与 v2 的混合挂载时，交出 `systemd/agent-os/<runtime_id>` 和 `unified/agent-os/<runtime_id>` 两层，v1 层另交出 `tasks`。
 - **文件数上限**。用户命名空间里不能把上限提到节点服务自身的硬上限以上，`RLIMIT_NOFILE` 设为节点服务的硬上限，最多 65536。
@@ -91,7 +91,7 @@ status_reviewed: 2026-12-25
 
 - 能力集与 runsc 相同，Docker 默认能力去掉 `CAP_NET_RAW`，共 13 项，都只在实例自己的用户命名空间里有效。
 - seccomp 使用随程序发布的规则，内容取自 Docker 的默认规则（moby/profiles 提交 8c7b0d2 的 `seccomp/default.json`，Apache-2.0，来源写在 `oci.rs` 的注释里），按上面 13 项能力和本机架构筛选后写进 `config.json`，默认拒绝，返回 `EPERM`。加载内核模块、`kexec`、`bpf`、`mount`、`unshare` 等因此被拒绝。实例的 systemd 在挂载被拒时照常启动，不需要 `CAP_SYS_ADMIN`。
-- 设备规则先拒绝全部，再由 runc 放行它默认的 `/dev/null`、`/dev/zero`、`/dev/full`、`/dev/random`、`/dev/urandom`、`/dev/tty`、`/dev/ptmx` 和 `/dev/pts`。授权硬件的设备文件由 24 号的实现加入。
+- 设备规则先拒绝全部，再由 runc 放行它默认的 `/dev/null`、`/dev/zero`、`/dev/full`、`/dev/random`、`/dev/urandom`、`/dev/tty`、`/dev/ptmx` 和 `/dev/pts`。另放行全部字符设备的读写，供授权的硬件使用：容器里建不了设备节点，能打开的只有节点放进 `/dev` 的（见[硬件](hardware.md#两端的内核接口)）。
 - `/sys` 只读：离线实例挂实例自己的 sysfs；联网实例加入宿主建立的网络命名空间，内核不许在里面新挂 sysfs，改为递归只读绑定宿主的 `/sys`（与 runc 无特权模式相同），实例看到的内容与宿主上的普通用户相同，写不进去。`/proc` 下的 `sys`、`sysrq-trigger`、`irq`、`bus` 只读，`kcore`、`keys`、`timer_list` 等用空文件遮住，与 runc 的默认做法相同。
 
 ### 启动前检查
