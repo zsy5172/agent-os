@@ -610,6 +610,10 @@ export interface HardwareEnabled {
   enabled_at: string
   enabled_by: string
   grant: HardwareGrant | null
+  /** 硬件流已接通（24 第 2 批起）。 */
+  connected?: boolean
+  /** U 盘已弹出，这一代不再接通（第 4 批）。 */
+  ejected?: boolean
   warning?: string
 }
 

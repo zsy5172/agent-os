@@ -103,6 +103,14 @@ pub enum Req {
     },
     /// 断开本机的硬件流：离线时收回的授权在节点重连后生效；GPIO 输出立即置为安全值（24）。
     HwStop { key: String },
+    /// 弹出挂进容器的 U 盘（24 第 4 批）。
+    HwEject {
+        instance: String,
+        epoch: i64,
+        #[serde(rename = "runsc_id")]
+        runtime_id: String,
+        name: String,
+    },
     /// 硬件的连接状态和 GPIO 最近的写操作（24 第 3 批）。
     HwActivity { key: String },
     /// 启用硬件前在节点上重新识别并检查（24）。添加 GPIO 引脚和 I²C 地址时 `key` 为空，
@@ -147,6 +155,7 @@ impl Req {
             Req::HwLocal { .. } => "hw_local",
             Req::HwStop { .. } => "hw_stop",
             Req::HwActivity { .. } => "hw_activity",
+            Req::HwEject { .. } => "hw_eject",
         }
     }
 }

@@ -33,6 +33,16 @@ pub fn valid_dev_name(n: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+/// `/dev/aos/` 下的相对路径：一个文件名，或声卡的“目录/文件名”（第 4 批）。
+pub fn valid_dev_path(p: &str) -> bool {
+    let parts: Vec<&str> = p.split('/').collect();
+    parts.len() <= 2 && parts.iter().all(|s| valid_dev_name(s))
+}
+
+fn is_sound(node: &str) -> bool {
+    dev_path(node).is_some_and(|p| p.starts_with("/dev/snd"))
+}
+
 /// 宿主上的设备文件路径。声卡的设备文件在 `/dev/snd/`，`cardN` 本身不是设备文件。
 pub fn dev_path(node: &str) -> Option<PathBuf> {
     if node.starts_with("card") {
@@ -47,19 +57,26 @@ pub fn dev_path(node: &str) -> Option<PathBuf> {
     Some(Path::new("/dev").join(node))
 }
 
-/// 设备文件在 `/dev/aos/` 下的名字：只有一个时为硬件名称，多个时加上设备文件名。
+/// 设备文件在 `/dev/aos/` 下的名字：只有一个时为硬件名称，多个时加上设备文件名；声卡的
+/// 设备文件放在以硬件名称命名的目录里（第 4 批）。
 pub fn dev_names(name: &str, nodes: &[String]) -> Vec<(String, PathBuf)> {
     let files: Vec<(String, PathBuf)> = nodes
         .iter()
         .filter_map(|n| dev_path(n).map(|p| (n.clone(), p)))
         .collect();
-    if files.len() == 1 {
+    if files.len() == 1 && !is_sound(&files[0].0) {
         return vec![(name.to_string(), files[0].1.clone())];
     }
     files
         .into_iter()
-        .map(|(n, p)| (format!("{name}-{n}"), p))
-        .filter(|(n, _)| valid_dev_name(n))
+        .map(|(n, p)| {
+            if is_sound(&n) {
+                (format!("{name}/{n}"), p)
+            } else {
+                (format!("{name}-{n}"), p)
+            }
+        })
+        .filter(|(n, _)| valid_dev_path(n))
         .collect()
 }
 
@@ -136,10 +153,43 @@ pub struct AttachGuard {
     names: Vec<String>,
     /// 模拟驱动：拆除时只记下事件。
     sim: bool,
+    /// 挂进容器的 U 盘：名称和宿主上的目录（模拟驱动为空目录）（第 4 批）。
+    media: Option<(String, Option<PathBuf>)>,
 }
 
 impl Drop for AttachGuard {
     fn drop(&mut self) {
+        // U 盘：先卸载（弹出过的已不在表里），再断开设备。
+        let media = self.media.take().and_then(|(name, host)| {
+            super::storage::forget(&self.runtime_id, &name).map(|_| (name, host))
+        });
+        if let Some((name, host)) = media {
+            if self.sim {
+                super::host::fake()
+                    .events
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(format!("umount {} {name}", self.runtime_id));
+            } else if let Ok(h) = tokio::runtime::Handle::try_current() {
+                let (l, i, r) = (
+                    self.launcher.clone(),
+                    self.instance.clone(),
+                    self.runtime_id.clone(),
+                );
+                let (host_ref, port) = (self.host.clone(), self.port.take());
+                h.spawn(async move {
+                    if let Some(l) = l {
+                        let _ = l.remove_media(&i, &r, &name, true).await;
+                    }
+                    if let Some(dir) = host {
+                        let _ = super::storage::unmount(&dir, true);
+                    }
+                    if let Some(p) = port {
+                        let _ = tokio::task::spawn_blocking(move || host_ref.detach(p)).await;
+                    }
+                });
+            }
+        }
         if self.sim && !self.names.is_empty() {
             super::host::fake()
                 .events
@@ -277,6 +327,7 @@ impl Endpoint {
                         runtime_id: runtime_id.into(),
                         names: vec![],
                         sim: false,
+                        media: None,
                     },
                 })
             }
@@ -294,9 +345,14 @@ impl Endpoint {
                     runtime_id: runtime_id.into(),
                     names: vec![],
                     sim: false,
+                    media: None,
                 };
                 let devs = dev_names(name, &att.nodes);
                 self.inject(instance, runtime_id, &devs, &mut guard).await?;
+                if let Some(disk) = super::storage::disks(&att.nodes).first() {
+                    self.attach_media(instance, runtime_id, name, disk, &mut guard)
+                        .await?;
+                }
                 Ok(Attachment {
                     stream: Some(tokio_stream(kernel).map_err(|e| e.to_string())?),
                     _guard: guard,
@@ -334,6 +390,114 @@ impl Endpoint {
             .map_err(|e| e.to_string())?;
         guard.launcher = Some(l);
         guard.names = devs.iter().map(|(n, _)| n.clone()).collect();
+        Ok(())
+    }
+
+    /// U 盘进容器：提高单次传输，挂到宿主，再放进 `/media/<名称>`（第 4 批）。
+    async fn attach_media(
+        &self,
+        instance: &str,
+        runtime_id: &str,
+        name: &str,
+        disk: &str,
+        guard: &mut AttachGuard,
+    ) -> Result<(), String> {
+        let m = super::storage::Media {
+            instance: instance.to_string(),
+            host: None,
+        };
+        if self.sim {
+            super::host::fake()
+                .events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(format!("mount {runtime_id} {name}"));
+            super::storage::remember(runtime_id, name, m);
+            guard.media = Some((name.to_string(), None));
+            return Ok(());
+        }
+        let d = disk.to_string();
+        let vol = tokio::task::spawn_blocking(move || {
+            super::storage::raise_max_sectors(&d);
+            // 分区可能比整盘晚出现。
+            let t = std::time::Instant::now();
+            loop {
+                if let Some(v) = super::storage::volume(&d) {
+                    return Some(v);
+                }
+                if t.elapsed() > std::time::Duration::from_secs(5) {
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        let Some((dev, fs)) = vol else {
+            tracing::warn!(hardware = name, "U 盘上没有能识别的文件系统，不挂载");
+            return Ok(());
+        };
+        let l = self.launcher()?;
+        let slot =
+            crate::supervisor::idmap::slot(&self.data_dir, instance).map_err(|e| e.to_string())?;
+        let base = crate::supervisor::idmap::host_base(slot);
+        let dir = super::storage::host_dir(runtime_id, name);
+        let (dv, fsc, dirc) = (dev.clone(), fs.clone(), dir.clone());
+        tokio::task::spawn_blocking(move || super::storage::mount(&dv, &fsc, &dirc, base))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        if let Err(e) = l
+            .add_media(
+                instance,
+                runtime_id,
+                name,
+                &dir,
+                !super::storage::owner_by_option(&fs),
+            )
+            .await
+        {
+            let _ = super::storage::unmount(&dir, true);
+            return Err(e.to_string());
+        }
+        super::storage::remember(
+            runtime_id,
+            name,
+            super::storage::Media {
+                host: Some(dir.clone()),
+                ..m
+            },
+        );
+        guard.launcher = Some(l);
+        guard.media = Some((name.to_string(), Some(dir)));
+        Ok(())
+    }
+
+    /// 弹出 U 盘：先在容器里卸载（仍被占用时失败），再卸载宿主上的挂载（第 4 批）。
+    /// 失败的原因以 `hardware_busy` 或 `hardware_not_storage` 开头。
+    pub async fn eject(&self, instance: &str, runtime_id: &str, name: &str) -> Result<(), String> {
+        let m = super::storage::find(runtime_id, name)
+            .filter(|m| m.instance == instance)
+            .ok_or_else(|| "hardware_not_storage：不是挂进容器的 U 盘".to_string())?;
+        if self.sim {
+            super::host::fake()
+                .events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(format!("eject {runtime_id} {name}"));
+            super::storage::forget(runtime_id, name);
+            return Ok(());
+        }
+        self.launcher()?
+            .remove_media(instance, runtime_id, name, false)
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(dir) = &m.host
+            && super::storage::unmount(dir, false).is_err()
+        {
+            let _ = super::storage::unmount(dir, true);
+        }
+        super::storage::forget(runtime_id, name);
         Ok(())
     }
 
@@ -377,9 +541,14 @@ impl Endpoint {
                     runtime_id: runtime_id.into(),
                     names: vec![],
                     sim: false,
+                    media: None,
                 };
                 self.inject(instance, runtime_id, &dev_names(name, &nodes), &mut guard)
                     .await?;
+                if let Some(disk) = super::storage::disks(&nodes).first() {
+                    self.attach_media(instance, runtime_id, name, disk, &mut guard)
+                        .await?;
+                }
                 Ok(LocalLink::Container(guard))
             }
             Isolation::Kvm => {
@@ -484,6 +653,20 @@ mod tests {
         assert_eq!(snd.len(), 2);
         assert_eq!(snd[1].1, PathBuf::from("/dev/snd/pcmC1D0c"));
         assert!(valid_dev_name("modem-ttyUSB1"));
+        assert!(valid_dev_path("mic/pcmC1D0c"));
+        assert!(!valid_dev_path("a/b/c") && !valid_dev_path("../x") && !valid_dev_path("a//b"));
+        // 声卡放在目录里，单个设备文件也一样。
+        let n = dev_names(
+            "mic",
+            &["controlC1".into(), "pcmC1D0c".into(), "card1".into()],
+        );
+        assert_eq!(
+            n.iter().map(|(a, _)| a.as_str()).collect::<Vec<_>>(),
+            vec!["mic/controlC1", "mic/pcmC1D0c"]
+        );
+        assert_eq!(n[1].1, PathBuf::from("/dev/snd/pcmC1D0c"));
+        let n = dev_names("cam", &["video0".into()]);
+        assert_eq!(n[0].0, "cam");
         for bad in ["", ".", "..", "a/b", "x y", &"a".repeat(65)] {
             assert!(!valid_dev_name(bad), "{bad}");
         }

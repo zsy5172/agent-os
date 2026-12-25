@@ -42,7 +42,7 @@ async fn a108_discover_and_enable() {
         json!(["usb", "serial", "i2c", "gpio"]),
         "{list}"
     );
-    assert_eq!(list["devices"].as_array().unwrap().len(), 6);
+    assert_eq!(list["devices"].as_array().unwrap().len(), 7);
     assert!(!list["gpio"].as_array().unwrap().is_empty());
     let meter = device(&list, |d| d["detail"].as_str().unwrap().contains("1-1"));
     assert_eq!(meter["label"], "USB 串口");
@@ -129,8 +129,11 @@ async fn a109_grants_are_exclusive_and_visible_to_the_agent() {
         .filter(|d| d["state"] == "free" && d["supported"] == true)
         .map(|d| d["id"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(keys.len(), 4);
-    for (k, n) in keys.iter().zip(["meter", "probe", "spare", "board"]) {
+    assert_eq!(keys.len(), 5);
+    for (k, n) in keys
+        .iter()
+        .zip(["meter", "probe", "spare", "disk", "board"])
+    {
         assert_eq!(enable(&c, k, n, json!({})).await.status, StatusCode::OK);
     }
     let a = c.create("日报", json!({})).await["id"]
@@ -425,4 +428,99 @@ async fn a112_add_gpio_pin_and_i2c_address() {
     assert!(a["ops"].as_array().unwrap().is_empty(), "{a}");
     let a = c.get("/api/hardware/thermo/activity").await.body;
     assert_eq!(a["connected"], false);
+    // 虚拟机实例不由节点弹出。
+    let r = c.post("/api/hardware/pump/eject", json!({})).await;
+    assert_eq!(r.code(), "hardware_eject_vm", "{}", r.text);
+}
+
+/// A113：U 盘挂进容器、弹出、换代或重新授权后再接通（24 第 4 批）。
+#[tokio::test(flavor = "multi_thread")]
+async fn a113_usb_disk_mount_and_eject() {
+    use agent_os::hardware::host::fake;
+    // 弹出只对容器：实例用容器方式。
+    let h = Harness::with(Opts {
+        runtime_extra: "isolation = [\"container\"]".into(),
+        ..Default::default()
+    })
+    .await;
+    let c = h.admin().await;
+    let list = c.get("/api/nodes/local/hardware").await.body;
+    let disk = device(&list, |d| d["label"] == "USB 存储")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let meter = device(&list, |d| d["serial_tail"] == "4F2A")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        enable(&c, &disk, "stick", json!({})).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        enable(&c, &meter, "gauge", json!({})).await.status,
+        StatusCode::OK
+    );
+
+    // 没有授权时不能弹出。
+    let r = c.post("/api/hardware/stick/eject", json!({})).await;
+    assert_eq!(r.code(), "hardware_not_connected", "{}", r.text);
+
+    let v = c.create("采集", json!({"start": true})).await;
+    let id = v["id"].as_str().unwrap().to_string();
+    if let Some(op) = v["operation"]["id"].as_str() {
+        c.wait_op(op).await;
+    }
+    assert_eq!(grant(&c, "stick", &id).await.status, StatusCode::OK);
+    assert_eq!(grant(&c, "gauge", &id).await.status, StatusCode::OK);
+    let count = |prefix: &'static str| {
+        fake()
+            .events()
+            .iter()
+            .filter(|e| e.starts_with(prefix) && e.ends_with(" stick"))
+            .count()
+    };
+    common::eventually(|| async { count("mount ") == 1 }).await;
+    common::eventually(|| async {
+        c.get("/api/hardware/gauge/activity").await.body["connected"] == true
+    })
+    .await;
+
+    // 串口不是 U 盘。
+    let r = c.post("/api/hardware/gauge/eject", json!({})).await;
+    assert_eq!(r.code(), "hardware_not_storage", "{}", r.text);
+
+    // 弹出：卸载，断开，这一代不再接通。
+    let r = c.post("/api/hardware/stick/eject", json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["ejected"], true, "{}", r.text);
+    assert_eq!(count("eject "), 1);
+    common::eventually(|| async {
+        c.get("/api/hardware/stick/activity").await.body["connected"] == false
+    })
+    .await;
+    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    assert_eq!(count("mount "), 1, "{:?}", fake().events());
+    // 弹出过的不再卸载第二次。
+    assert_eq!(count("umount "), 0, "{:?}", fake().events());
+    let r = c.post("/api/hardware/stick/eject", json!({})).await;
+    assert_eq!(r.code(), "hardware_not_connected");
+
+    // 收回后重新授权：再次接通。
+    assert_eq!(
+        c.delete(&format!("/api/hardware/stick/grants/{id}"), None)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(grant(&c, "stick", &id).await.status, StatusCode::OK);
+    common::eventually(|| async { count("mount ") == 2 }).await;
+    // 收回：卸载后断开。
+    assert_eq!(
+        c.delete(&format!("/api/hardware/stick/grants/{id}"), None)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    common::eventually(|| async { count("umount ") == 1 }).await;
 }

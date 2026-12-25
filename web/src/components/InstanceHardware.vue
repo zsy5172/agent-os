@@ -35,6 +35,24 @@ function mine(h: HardwareEnabled): boolean {
   return h.grant?.instance === props.instance
 }
 
+// U 盘挂在 /media/<名称>（第 4 批）
+function isDisk(h: HardwareEnabled): boolean {
+  return h.kind === 'usb' && h.label === 'USB 存储'
+}
+
+async function eject(h: HardwareEnabled) {
+  busy.value = h.id
+  error.value = null
+  try {
+    await api.ejectHardware(h.id)
+    await load()
+  } catch (e) {
+    error.value = errorText(e)
+  } finally {
+    busy.value = null
+  }
+}
+
 async function toggle(h: HardwareEnabled) {
   busy.value = h.id
   error.value = null
@@ -69,7 +87,18 @@ async function toggle(h: HardwareEnabled) {
             />
             <code>{{ h.name }}</code> · {{ h.label }}
             <span v-if="h.grant && !mine(h)" class="small muted">（已授权给 {{ h.grant.name }}）</span>
-            <span v-if="mine(h)" class="small muted">/dev/aos/{{ h.name }}</span>
+            <span v-if="mine(h)" class="small muted">
+              <template v-if="isDisk(h)">/media/{{ h.name }}</template>
+              <template v-else>/dev/aos/{{ h.name }}</template>
+              <template v-if="h.ejected">（已弹出，重新授权或实例重启后再接入）</template>
+            </span>
+            <button
+              v-if="mine(h) && isDisk(h) && h.connected && !h.ejected"
+              type="button"
+              class="btn small"
+              :disabled="!!busy"
+              @click.prevent="eject(h)"
+            >弹出</button>
           </label>
         </div>
       </template>

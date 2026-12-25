@@ -191,6 +191,31 @@ impl Launcher for MultiLauncher {
     ) -> Result<tokio::net::UnixStream, DriverError> {
         self.of(runtime_id)?.hw_channel(instance, runtime_id).await
     }
+
+    async fn add_media(
+        &self,
+        instance: &str,
+        runtime_id: &str,
+        name: &str,
+        host: &std::path::Path,
+        idmap: bool,
+    ) -> Result<(), DriverError> {
+        self.of(runtime_id)?
+            .add_media(instance, runtime_id, name, host, idmap)
+            .await
+    }
+
+    async fn remove_media(
+        &self,
+        instance: &str,
+        runtime_id: &str,
+        name: &str,
+        lazy: bool,
+    ) -> Result<(), DriverError> {
+        self.of(runtime_id)?
+            .remove_media(instance, runtime_id, name, lazy)
+            .await
+    }
 }
 
 #[cfg(test)]

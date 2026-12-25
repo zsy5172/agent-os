@@ -591,6 +591,20 @@ impl Executor {
                 ok(Value::Null)
             }
             Req::HwActivity { key } => ok(crate::hardware::emul::activity(&key)),
+            Req::HwEject {
+                instance,
+                epoch,
+                runtime_id,
+                name,
+            } => {
+                if let Err(e) = self.check_running(&instance, epoch, &runtime_id).await {
+                    return invalid(&e);
+                }
+                match self.hw.eject(&instance, &runtime_id, &name).await {
+                    Ok(()) => ok(Value::Null),
+                    Err(e) => invalid(&e),
+                }
+            }
             Req::Bridge { .. } | Req::Exec { .. } => invalid("流的用途不对"),
         }
     }

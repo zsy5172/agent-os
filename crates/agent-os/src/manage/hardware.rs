@@ -143,6 +143,8 @@ impl Control {
             "id": h.id, "node_id": h.node_id, "key": h.hw_key, "kind": h.kind, "name": h.name,
             "params": h.params, "label": h.label, "detail": h.detail,
             "enabled_at": h.enabled_at, "enabled_by": h.enabled_by, "grant": holder,
+            "connected": self.hw_links.get().is_some_and(|l| l.active().contains(&h.id)),
+            "ejected": self.hw_links.get().is_some_and(|l| l.is_ejected(&h.id)),
         })
     }
 
@@ -274,6 +276,64 @@ impl Control {
         }
         serde_json::from_value(v)
             .map_err(|e| unprocessable("node_offline", format!("节点答复无效：{e}")))
+    }
+
+    /// `POST /api/hardware/{hw}/eject`：弹出挂进容器的 U 盘（第 4 批）。
+    pub async fn eject_hardware(&self, actor: &Actor, hw: &str) -> ApiResult<Value> {
+        self.authorize(actor)?;
+        let h = self.store.get_hardware(hw)?;
+        let not_connected = || ApiError::conflict("hardware_not_connected", "这个硬件现在没有接通");
+        let g = h.grant.clone().ok_or_else(not_connected)?;
+        let inst = self.store.get_instance(&g.instance_id)?;
+        if inst.runtime_applied.isolation == crate::store::Isolation::Kvm {
+            return Err(unprocessable(
+                "hardware_eject_vm",
+                "虚拟机里由实例自己卸载，卸载后收回授权即可",
+            ));
+        }
+        let links = self.hw_links.get().ok_or_else(not_connected)?;
+        let rid = inst.runtime_id.clone().ok_or_else(not_connected)?;
+        if !links.active().contains(&h.id) {
+            return Err(not_connected());
+        }
+        let r = if inst.node_id == LOCAL {
+            match links.local_endpoint() {
+                Some(ep) => ep.eject(&inst.id, &rid, &h.name).await,
+                None => Err("本机执行已关闭".to_string()),
+            }
+        } else {
+            match self.node_hub().and_then(|n| n.launcher(&inst.node_id)) {
+                None => return Err(unprocessable("node_offline", "实例所在的节点未连接")),
+                Some(l) => l
+                    .hardware_call(crate::node::rpc::Req::HwEject {
+                        instance: inst.id.clone(),
+                        epoch: inst.epoch,
+                        runtime_id: rid.clone(),
+                        name: h.name.clone(),
+                    })
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+            }
+        };
+        if let Err(e) = r {
+            return Err(if e.contains("hardware_busy") {
+                ApiError::conflict("hardware_busy", "U 盘仍有程序在用，先关闭它们再弹出")
+            } else if e.contains("hardware_not_storage") {
+                unprocessable("hardware_not_storage", "这个硬件不是挂进容器的 U 盘")
+            } else {
+                unprocessable("hardware_refused", e)
+            });
+        }
+        links.mark_ejected(&h.id, format!("{}:{rid}", inst.id));
+        self.audit(
+            actor,
+            "hardware.eject",
+            Some(&inst.id),
+            "success",
+            json!({"hardware": h.name, "node": inst.node_id}),
+        );
+        Ok(self.hardware_view(&self.store.get_hardware(&h.id)?))
     }
 
     /// `GET /api/hardware/{hw}/activity`：是否接通和 GPIO 最近的写操作（第 3 批）。
@@ -501,6 +561,9 @@ impl Control {
                     json!({"hardware": h.name, "node": h.node_id}),
                 );
                 self.hardware_event(instance, "granted", &h.name);
+                if let Some(l) = self.hw_links.get() {
+                    l.clear_ejected(&h.id);
+                }
                 self.hw_kick();
             }
             Ok(false) => {}
@@ -545,6 +608,9 @@ impl Control {
                 json!({"hardware": h.name, "node": h.node_id}),
             );
             self.hardware_event(instance, "revoked", &h.name);
+            if let Some(l) = self.hw_links.get() {
+                l.clear_ejected(&h.id);
+            }
             self.hw_kick();
         } else {
             return Err(ApiError::not_found());

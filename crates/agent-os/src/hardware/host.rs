@@ -349,6 +349,22 @@ impl FakeHost {
     }
 }
 
+/// 模拟目录里的设备：厂商号、产品号和设备文件。不在目录里的用 FTDI 串口。
+fn sim_device(key: &str) -> (String, String, Vec<String>) {
+    super::simulated()
+        .0
+        .into_iter()
+        .find(|d| d.id == key)
+        .map(|d| {
+            (
+                d.vendor.unwrap_or_else(|| "0403".into()),
+                d.product.unwrap_or_else(|| "6001".into()),
+                d.interfaces.into_iter().flat_map(|i| i.nodes).collect(),
+            )
+        })
+        .unwrap_or_else(|| ("0403".into(), "6001".into(), vec!["ttyUSB0".into()]))
+}
+
 impl UsbHost for FakeHost {
     fn export(&self, key: &str) -> io::Result<(DeviceInfo, UnixStream)> {
         let (dev, ours) = UnixStream::pair()?;
@@ -363,13 +379,14 @@ impl UsbHost for FakeHost {
                 }
             }
         });
+        let (vendor, product, _) = sim_device(key);
         Ok((
             DeviceInfo {
                 busnum: 1,
                 devnum: 2,
                 speed: 2,
-                vendor: "0403".into(),
-                product: "6001".into(),
+                vendor,
+                product,
             },
             ours,
         ))
@@ -393,13 +410,13 @@ impl UsbHost for FakeHost {
                 me.log(format!("bytes {}", String::from_utf8_lossy(&buf[..n])));
             }
         });
-        Ok((
-            Attached {
-                port: 0,
-                nodes: vec!["ttyUSB0".into()],
-            },
-            ours,
-        ))
+        // 模拟的 U 盘出现块设备。
+        let nodes = if info.product == "5583" {
+            vec!["sda".into()]
+        } else {
+            vec!["ttyUSB0".into()]
+        };
+        Ok((Attached { port: 0, nodes }, ours))
     }
 
     fn detach(&self, port: u32) {
@@ -408,7 +425,7 @@ impl UsbHost for FakeHost {
 
     fn local_nodes(&self, key: &str) -> io::Result<Vec<String>> {
         self.log(format!("local {key}"));
-        Ok(vec!["ttyUSB0".into()])
+        Ok(sim_device(key).2)
     }
 }
 

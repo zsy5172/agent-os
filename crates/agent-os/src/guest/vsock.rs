@@ -233,6 +233,9 @@ where
     let _ = std::fs::create_dir_all("/dev/aos");
     for (n, target) in &links {
         let p = Path::new("/dev/aos").join(n);
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
         let _ = std::fs::remove_file(&p);
         let _ = std::os::unix::fs::symlink(target, &p);
     }
@@ -241,7 +244,13 @@ where
     let mut s = rd;
     let _ = tokio::io::copy_bidirectional(&mut s, &mut k).await;
     for (n, _) in &links {
-        let _ = std::fs::remove_file(Path::new("/dev/aos").join(n));
+        let p = Path::new("/dev/aos").join(n);
+        let _ = std::fs::remove_file(&p);
+        if n.contains('/')
+            && let Some(parent) = p.parent()
+        {
+            let _ = std::fs::remove_dir(parent);
+        }
     }
     host.detach(att.port);
     Ok(())

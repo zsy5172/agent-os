@@ -10,6 +10,7 @@ pub mod emul;
 pub mod gpio;
 pub mod host;
 pub mod link;
+pub mod storage;
 pub mod usbip;
 
 use serde::{Deserialize, Serialize};
@@ -891,6 +892,28 @@ pub fn simulated() -> (Vec<Device>, Vec<Controller>, Vec<Controller>) {
                     net: true,
                 }],
                 Some("承载宿主的默认路由"),
+            )
+        },
+        Device {
+            vendor: Some("0781".into()),
+            product: Some("5583".into()),
+            speed: Some("high".into()),
+            ..usb(
+                "usb:0781:5583:serial:SIMDISK01",
+                "USB 存储",
+                "插口 1-5 · SanDisk Ultra Fit",
+                Some("SK01"),
+                false,
+                vec![Interface {
+                    number: 0,
+                    class: "08".into(),
+                    subclass: "06".into(),
+                    protocol: "50".into(),
+                    driver: Some("usb-storage".into()),
+                    nodes: vec!["sda".into()],
+                    net: false,
+                }],
+                None,
             )
         },
         Device {

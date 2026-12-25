@@ -169,3 +169,11 @@ pub async fn hardware_activity(
 ) -> ApiResult<Json<Value>> {
     Ok(Json(state.ctl.hardware_activity(&a.actor(), &hw).await?))
 }
+
+pub async fn eject_hardware(
+    State(state): State<Arc<AppState>>,
+    a: Authed,
+    Path(hw): Path<String>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(state.ctl.eject_hardware(&a.actor(), &hw).await?))
+}

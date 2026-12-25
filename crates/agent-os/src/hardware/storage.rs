@@ -1,0 +1,189 @@
+//! U 盘（24 第 4 批，hardware.md 的“U 盘”）：挂入的一侧找分区、提高单次传输、挂到宿主，
+//! 再放进容器的 `/media/<名称>`；弹出时先在容器里卸载。
+
+use std::collections::HashMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+/// 单次传输：2048 个扇区（1 MB）。
+pub const MAX_SECTORS: &str = "2048";
+
+/// 宿主上挂载 U 盘的目录。
+pub fn host_dir(runtime_id: &str, name: &str) -> PathBuf {
+    Path::new("/run/agent-os/media").join(runtime_id).join(name)
+}
+
+/// 设备文件里的整盘（`sdX`）。
+pub fn disks(nodes: &[String]) -> Vec<String> {
+    nodes
+        .iter()
+        .filter(|n| {
+            n.len() >= 3 && n.starts_with("sd") && n[2..].bytes().all(|b| b.is_ascii_lowercase())
+        })
+        .cloned()
+        .collect()
+}
+
+/// 整盘的分区（`sdX1`、`sdX2`…），按编号排序。
+pub fn partitions(sys: &Path, disk: &str) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(sys.join("class/block").join(disk))
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| {
+            n.starts_with(disk)
+                && n[disk.len()..].bytes().all(|b| b.is_ascii_digit())
+                && n.len() > disk.len()
+        })
+        .collect();
+    v.sort_by_key(|n| n[disk.len()..].parse::<u32>().unwrap_or(u32::MAX));
+    v
+}
+
+/// 文件系统类型（`blkid -p`），没有时为 `None`。
+pub fn fs_type(dev: &Path) -> Option<String> {
+    let out = std::process::Command::new("blkid")
+        .args(["-p", "-o", "value", "-s", "TYPE"])
+        .arg(dev)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let t = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .then_some(t)
+}
+
+/// 第一个有文件系统的分区，没有分区时用整盘。
+pub fn volume(disk: &str) -> Option<(PathBuf, String)> {
+    let parts = partitions(Path::new("/sys"), disk);
+    let candidates: Vec<String> = if parts.is_empty() {
+        vec![disk.to_string()]
+    } else {
+        parts
+    };
+    candidates.into_iter().find_map(|p| {
+        let dev = Path::new("/dev").join(&p);
+        fs_type(&dev).map(|t| (dev, t))
+    })
+}
+
+/// 用 `uid=`/`gid=` 选项给出属主的文件系统。
+pub fn owner_by_option(fs: &str) -> bool {
+    matches!(fs, "vfat" | "exfat" | "ntfs3" | "ntfs" | "msdos")
+}
+
+/// 挂载选项。
+pub fn options(fs: &str, host_base: u64) -> String {
+    let mut o = "nosuid,nodev,noexec".to_string();
+    if owner_by_option(fs) {
+        o.push_str(&format!(",uid={host_base},gid={host_base}"));
+    }
+    o
+}
+
+/// 提高单次传输的上限，失败时保持默认。
+pub fn raise_max_sectors(disk: &str) {
+    let p = Path::new("/sys/block")
+        .join(disk)
+        .join("device/max_sectors");
+    let _ = std::fs::write(p, MAX_SECTORS);
+}
+
+/// 挂到宿主上的目录。
+pub fn mount(dev: &Path, fs: &str, dir: &Path, host_base: u64) -> io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let st = std::process::Command::new("mount")
+        .args(["-t", fs, "-o", &options(fs, host_base)])
+        .arg(dev)
+        .arg(dir)
+        .stdin(std::process::Stdio::null())
+        .status()?;
+    if !st.success() {
+        let _ = std::fs::remove_dir(dir);
+        return Err(io::Error::other(format!(
+            "无法挂载 {}（{fs}）",
+            dev.display()
+        )));
+    }
+    Ok(())
+}
+
+/// 卸载宿主上的目录。`lazy` 用于设备已经不在的情况。
+pub fn unmount(dir: &Path, lazy: bool) -> io::Result<()> {
+    let flags = if lazy {
+        rustix::mount::UnmountFlags::DETACH
+    } else {
+        rustix::mount::UnmountFlags::empty()
+    };
+    rustix::mount::unmount(dir, flags).map_err(io::Error::from)?;
+    let _ = std::fs::remove_dir(dir);
+    Ok(())
+}
+
+/// 节点上挂着的 U 盘，按沙箱和名称记，供弹出使用。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Media {
+    pub instance: String,
+    /// 宿主上的挂载目录；模拟驱动为空。
+    pub host: Option<PathBuf>,
+}
+
+fn table() -> &'static Mutex<HashMap<(String, String), Media>> {
+    static T: OnceLock<Mutex<HashMap<(String, String), Media>>> = OnceLock::new();
+    T.get_or_init(Default::default)
+}
+
+pub fn remember(runtime_id: &str, name: &str, m: Media) {
+    table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((runtime_id.into(), name.into()), m);
+}
+
+pub fn find(runtime_id: &str, name: &str) -> Option<Media> {
+    table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(runtime_id.to_string(), name.to_string()))
+        .cloned()
+}
+
+pub fn forget(runtime_id: &str, name: &str) -> Option<Media> {
+    table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(runtime_id.to_string(), name.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disks_partitions_and_options() {
+        let nodes = vec!["ttyUSB0".into(), "sda".into(), "sdb1".into(), "sdab".into()];
+        assert_eq!(disks(&nodes), vec!["sda", "sdab"]);
+        let t = tempfile::tempdir().unwrap();
+        for n in ["sda10", "sda2", "sda1", "queue", "sdab1"] {
+            std::fs::create_dir_all(t.path().join("class/block/sda").join(n)).unwrap();
+        }
+        assert_eq!(partitions(t.path(), "sda"), vec!["sda1", "sda2", "sda10"]);
+        assert_eq!(options("ext4", 5), "nosuid,nodev,noexec");
+        assert_eq!(
+            options("vfat", 1_073_807_360),
+            "nosuid,nodev,noexec,uid=1073807360,gid=1073807360"
+        );
+        remember(
+            "r1",
+            "disk",
+            Media {
+                instance: "inst-1".into(),
+                host: None,
+            },
+        );
+        assert_eq!(find("r1", "disk").unwrap().instance, "inst-1");
+        assert!(forget("r1", "disk").is_some());
+        assert!(find("r1", "disk").is_none());
+    }
+}

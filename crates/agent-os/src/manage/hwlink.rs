@@ -38,6 +38,8 @@ pub struct HwLinks {
     local_enabled: bool,
     links: Mutex<HashMap<String, Link>>,
     ended: Arc<Mutex<HashMap<String, Instant>>>,
+    /// 已弹出的 U 盘：硬件 ID 对应实例和沙箱，换代后失效（第 4 批）。
+    ejected: Mutex<HashMap<String, String>>,
     kick: tokio::sync::Notify,
 }
 
@@ -85,6 +87,7 @@ impl HwLinks {
             local_enabled,
             links: Mutex::new(HashMap::new()),
             ended: Arc::new(Mutex::new(HashMap::new())),
+            ejected: Mutex::new(HashMap::new()),
             kick: tokio::sync::Notify::new(),
         })
     }
@@ -126,6 +129,35 @@ impl HwLinks {
             .collect();
         v.sort();
         v
+    }
+
+    /// 本机节点的一端（Main 进程里直接调用）。
+    pub fn local_endpoint(&self) -> Option<&Endpoint> {
+        self.local.as_ref()
+    }
+
+    /// 记下弹出：这一代不再接通。
+    pub fn mark_ejected(&self, hw: &str, sig: String) {
+        self.ejected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(hw.to_string(), sig);
+        self.kick();
+    }
+
+    /// 授权或收回后清掉弹出的记录。
+    pub fn clear_ejected(&self, hw: &str) {
+        self.ejected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(hw);
+    }
+
+    pub fn is_ejected(&self, hw: &str) -> bool {
+        self.ejected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(hw)
     }
 
     fn online(&self, node: &str) -> bool {
@@ -173,6 +205,18 @@ impl HwLinks {
                 || cat.devices.iter().any(|d| d.id == h.hw_key);
             if !listed || (h.node_id != inst.node_id && !cat.allow_remote) {
                 continue;
+            }
+            // 弹出过的 U 盘：同一代不再接通，换代后清掉记录。
+            let sig = format!("{}:{rid}", inst.id);
+            {
+                let mut ej = self.ejected.lock().unwrap_or_else(|e| e.into_inner());
+                match ej.get(&h.id) {
+                    Some(s) if *s == sig => continue,
+                    Some(_) => {
+                        ej.remove(&h.id);
+                    }
+                    None => {}
+                }
             }
             out.insert(h.id.clone(), (h, inst, rid));
         }

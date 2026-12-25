@@ -560,7 +560,7 @@ impl Launcher for RuncLauncher {
         let gid = Some(rustix::fs::Gid::from_raw(base as u32));
         let mut trees = Vec::new();
         for (name, path) in devices {
-            if !super::super::hardware::link::valid_dev_name(name) {
+            if !super::super::hardware::link::valid_dev_path(name) {
                 return Err(fail(format!("设备文件名无效：{name}")));
             }
             // 宿主上的设备文件归实例的 root，容器里才能打开。
@@ -575,6 +575,13 @@ impl Launcher for RuncLauncher {
                     .create("/dev/aos")?;
                 for (name, tree) in &trees {
                     let dst = Path::new("/dev/aos").join(name);
+                    // 声卡的设备文件在以硬件名称命名的目录里。
+                    if let Some(parent) = dst.parent() {
+                        std::fs::DirBuilder::new()
+                            .recursive(true)
+                            .mode(0o755)
+                            .create(parent)?;
+                    }
                     let _ = idmap::unmount(&dst);
                     let _ = std::fs::remove_file(&dst);
                     std::fs::OpenOptions::new()
@@ -592,6 +599,93 @@ impl Launcher for RuncLauncher {
         .map_err(|e| fail(format!("无法把设备文件放进容器：{e}")))
     }
 
+    async fn add_media(
+        &self,
+        instance: &str,
+        runtime_id: &str,
+        name: &str,
+        host: &Path,
+        idmap_on: bool,
+    ) -> Result<(), DriverError> {
+        if !super::super::hardware::link::valid_dev_name(name) {
+            return Err(fail(format!("名称无效：{name}")));
+        }
+        let v = self
+            .state_json(runtime_id)
+            .await
+            .ok_or_else(|| fail("容器不在运行"))?;
+        let pid = v["pid"]
+            .as_u64()
+            .ok_or_else(|| fail("读不到容器的进程号"))? as u32;
+        let tree = if idmap_on {
+            let base = idmap::host_base(idmap::slot(&self.data_dir, instance).map_err(fail)?);
+            let ns = idmap::userns(base).map_err(fail)?;
+            idmap::idmapped_tree(host, ns.as_fd()).map_err(fail)?
+        } else {
+            idmap::clone_tree(host).map_err(fail)?
+        };
+        let name = name.to_string();
+        tokio::task::spawn_blocking(move || {
+            idmap::in_mount_ns(pid, move || {
+                let dst = Path::new("/media").join(&name);
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o755)
+                    .create(&dst)?;
+                idmap::move_tree(tree.as_fd(), &dst)
+            })
+        })
+        .await
+        .map_err(fail)?
+        .map_err(|e| fail(format!("无法把 U 盘放进容器：{e}")))
+    }
+
+    async fn remove_media(
+        &self,
+        _instance: &str,
+        runtime_id: &str,
+        name: &str,
+        lazy: bool,
+    ) -> Result<(), DriverError> {
+        if !super::super::hardware::link::valid_dev_name(name) {
+            return Err(fail(format!("名称无效：{name}")));
+        }
+        let Some(pid) = self
+            .state_json(runtime_id)
+            .await
+            .and_then(|v| v["pid"].as_u64())
+        else {
+            return Ok(());
+        };
+        let name = name.to_string();
+        let r = tokio::task::spawn_blocking(move || {
+            idmap::in_mount_ns(pid as u32, move || {
+                let dst = Path::new("/media").join(&name);
+                let flags = if lazy {
+                    rustix::mount::UnmountFlags::DETACH
+                } else {
+                    rustix::mount::UnmountFlags::empty()
+                };
+                match rustix::mount::unmount(&dst, flags) {
+                    Ok(()) | Err(rustix::io::Errno::INVAL) | Err(rustix::io::Errno::NOENT) => {
+                        let _ = std::fs::remove_dir(&dst);
+                        Ok(())
+                    }
+                    Err(e) => Err(std::io::Error::from(e)),
+                }
+            })
+        })
+        .await
+        .map_err(fail)?;
+        match r {
+            Ok(()) => Ok(()),
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
+                Err(fail("hardware_busy：U 盘仍有程序在用"))
+            }
+            Err(e) => Err(fail(format!("无法卸载 U 盘：{e}"))),
+        }
+    }
+
     async fn remove_devices(&self, _instance: &str, runtime_id: &str, names: &[String]) {
         let Some(pid) = self
             .state_json(runtime_id)
@@ -602,7 +696,7 @@ impl Launcher for RuncLauncher {
         };
         let names: Vec<String> = names
             .iter()
-            .filter(|n| super::super::hardware::link::valid_dev_name(n))
+            .filter(|n| super::super::hardware::link::valid_dev_path(n))
             .cloned()
             .collect();
         let _ = tokio::task::spawn_blocking(move || {
@@ -611,6 +705,11 @@ impl Launcher for RuncLauncher {
                     let dst = Path::new("/dev/aos").join(n);
                     let _ = idmap::unmount(&dst);
                     let _ = std::fs::remove_file(&dst);
+                    if n.contains('/')
+                        && let Some(parent) = dst.parent()
+                    {
+                        let _ = std::fs::remove_dir(parent);
+                    }
                 }
                 Ok(())
             })

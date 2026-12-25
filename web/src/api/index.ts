@@ -129,6 +129,7 @@ export const api = {
   instanceHardware: (id: string) => request<InstanceHardware>(`/api/instances/${enc(id)}/hardware`),
   addHardware: (node: string, body: Record<string, unknown>) =>
     request<HardwareEnabled>(`/api/nodes/${enc(node)}/hardware`, { method: 'POST', body }),
+  ejectHardware: (hw: string) => request<HardwareEnabled>(`/api/hardware/${enc(hw)}/eject`, { method: 'POST', body: {} }),
   hardwareActivity: (hw: string) => request<HardwareActivity>(`/api/hardware/${enc(hw)}/activity`),
   revokeNode: (id: string) => request<NodeSummary>(`/api/nodes/${enc(id)}/revoke`, { method: 'POST' }),
   nodeInvites: () => request<{ items: NodeInvite[] }>('/api/node-invites'),

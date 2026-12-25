@@ -176,6 +176,33 @@ pub trait Launcher: Send + Sync {
     async fn remove_devices(&self, instance: &str, runtime_id: &str, names: &[String]) {
         let _ = (instance, runtime_id, names);
     }
+    /// 把宿主上挂好的 U 盘放进容器的 `/media/<名称>`（24 第 4 批）。`idmap` 为真时克隆成
+    /// 映射到实例用户命名空间的挂载。
+    async fn add_media(
+        &self,
+        instance: &str,
+        runtime_id: &str,
+        name: &str,
+        host: &std::path::Path,
+        idmap: bool,
+    ) -> Result<(), DriverError> {
+        let _ = (instance, runtime_id, name, host, idmap);
+        Err(DriverError::Unavailable(
+            "这种运行方式不能直接放入 U 盘".into(),
+        ))
+    }
+    /// 在容器里卸载 `/media/<名称>`。`lazy` 为假时仍被占用就返回以 `hardware_busy` 开头的
+    /// `DriverError::Failed`。
+    async fn remove_media(
+        &self,
+        instance: &str,
+        runtime_id: &str,
+        name: &str,
+        lazy: bool,
+    ) -> Result<(), DriverError> {
+        let _ = (instance, runtime_id, name, lazy);
+        Ok(())
+    }
     /// 到实例内 daemon 的硬件通道（24：虚拟机，vsock 端口 1026）。
     async fn hw_channel(
         &self,

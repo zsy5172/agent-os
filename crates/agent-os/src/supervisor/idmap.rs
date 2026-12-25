@@ -176,6 +176,33 @@ pub fn bind(
     Ok(())
 }
 
+/// 把 `src` 克隆成映射到 `userns` 的游离挂载，带 `nosuid,nodev,noexec`（24 第 4 批：U 盘）。
+pub fn idmapped_tree(src: &Path, userns: BorrowedFd<'_>) -> io::Result<OwnedFd> {
+    let tree = clone_tree(src)?;
+    let attr = MountAttr {
+        attr_set: MOUNT_ATTR_IDMAP | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | 0x0000_0008,
+        attr_clr: 0,
+        propagation: 0,
+        userns_fd: userns.as_raw_fd() as u64,
+    };
+    let empty = c"";
+    // SAFETY: 按手册传参，返回值检查。
+    if unsafe {
+        libc::syscall(
+            libc::SYS_mount_setattr,
+            tree.as_raw_fd(),
+            empty.as_ptr(),
+            libc::AT_EMPTY_PATH as libc::c_uint,
+            &attr as *const MountAttr,
+            std::mem::size_of::<MountAttr>(),
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(tree)
+}
+
 /// 把 `src`（文件或目录）克隆成游离的挂载（24：设备文件进容器）。
 pub fn clone_tree(src: &Path) -> io::Result<OwnedFd> {
     let s = cstr(src)?;
