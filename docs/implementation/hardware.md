@@ -195,4 +195,4 @@ Main 只读取上报的结果。本机节点读 Main 自己的配置。`allow_re
 
 | 批次 | 提交 | 结果 |
 | --- | --- | --- |
-| 1 | （本批提交） | 识别（`hardware.rs`：sysfs 读 USB、板载串口、GPIO 控制器和 I²C 总线，硬件 ID，宿主在用的原因，模拟目录）、插拔监听和上报、`[hardware]` 配置、迁移 14、启用与授权的接口和节点上的检查（`hardware_check`）、系统事件和提示词、`agent admin hardware`、节点页的硬件对话框和实例设置的“硬件”、`node join` 的提示。`cargo test -p agent-os` 在 SQLite 和 PostgreSQL 16 上各 412 项通过（新增 A108/A109 四项和远端节点一项），clippy 无警告；前端类型检查、64 个单元测试和构建通过。真机的 sysfs 识别只在单元测试里用模拟的目录树验证过，没有在开发板上跑过 |
+| 1 | 75ae8a3 | 识别（`hardware.rs`：sysfs 读 USB、板载串口、GPIO 控制器和 I²C 总线，硬件 ID，宿主在用的原因，模拟目录）、插拔监听和上报、`[hardware]` 配置、迁移 14、启用与授权的接口和节点上的检查（`hardware_check`）、系统事件和提示词、`agent admin hardware`、节点页的硬件对话框和实例设置的“硬件”、`node join` 的提示。`cargo test -p agent-os` 在 SQLite 和 PostgreSQL 16 上各 412 项通过（新增 A108/A109 四项和远端节点一项），clippy 无警告；前端类型检查、64 个单元测试和构建通过。真机的 sysfs 识别只在单元测试里用模拟的目录树验证过，没有在开发板上跑过 |
