@@ -1,0 +1,467 @@
+//! 两端节点对本机内核的操作（24，hardware.md 的“两端的内核接口”）：A 用 `usbip-host`
+//! 导出，B 用 `vhci-hcd` 挂入。模拟驱动用 [`FakeHost`]，供测试记录调用和搬运字节。
+
+use std::collections::HashSet;
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+/// A 交给 B 的设备信息。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeviceInfo {
+    pub busnum: u32,
+    pub devnum: u32,
+    /// USB/IP 的速度编号：1 低速、2 全速、3 高速、5 超速、6 超速+。
+    pub speed: u32,
+    pub vendor: String,
+    pub product: String,
+}
+
+impl DeviceInfo {
+    pub fn devid(&self) -> u32 {
+        (self.busnum << 16) | (self.devnum & 0xffff)
+    }
+}
+
+/// 速度文字（sysfs 的 Mbps）对应的 USB/IP 编号。
+pub fn speed_code(mbps: &str) -> u32 {
+    match mbps {
+        "1.5" => 1,
+        "12" => 2,
+        "480" => 3,
+        "5000" => 5,
+        "10000" | "20000" => 6,
+        _ => 2,
+    }
+}
+
+/// B 一侧允许授权的接口：不放行 HID、网卡类接口和无线控制器类。
+pub fn interface_allowed(class: &str, subclass: &str, protocol: &str) -> bool {
+    class != "03" && class != "e0" && !super::is_net_class(class, subclass, protocol)
+}
+
+/// 已挂入的设备：端口和它的设备文件名。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Attached {
+    pub port: u32,
+    pub nodes: Vec<String>,
+}
+
+pub trait UsbHost: Send + Sync {
+    /// A：导出硬件，返回设备信息和接到内核的套接字。
+    fn export(&self, key: &str) -> io::Result<(DeviceInfo, UnixStream)>;
+    /// A：收回导出，原驱动接回。
+    fn release(&self, key: &str);
+    /// B：挂入设备，核对厂商号和产品号，授权允许的接口，等设备文件出现。
+    /// 返回挂入的结果和接到内核的套接字。
+    fn attach(&self, info: &DeviceInfo) -> io::Result<(Attached, UnixStream)>;
+    /// B：断开挂入的设备。
+    fn detach(&self, port: u32);
+    /// 同一节点：不经过 USB/IP，直接给出硬件的设备文件名。
+    fn local_nodes(&self, key: &str) -> io::Result<Vec<String>>;
+}
+
+fn write_sys(p: &Path, v: &str) -> io::Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(p)
+        .and_then(|mut f| f.write_all(v.as_bytes()))
+        .map_err(|e| io::Error::new(e.kind(), format!("写 {} 失败：{e}", p.display())))
+}
+
+fn read_sys(p: &Path) -> Option<String> {
+    let mut s = String::new();
+    std::fs::File::open(p).ok()?.read_to_string(&mut s).ok()?;
+    Some(s.trim().to_string())
+}
+
+fn modprobe(m: &str) -> io::Result<()> {
+    let st = std::process::Command::new("modprobe")
+        .arg(m)
+        .stdin(std::process::Stdio::null())
+        .status()?;
+    if !st.success() {
+        return Err(io::Error::other(format!("无法加载内核模块 {m}")));
+    }
+    Ok(())
+}
+
+/// 真实内核。
+pub struct SysHost {
+    pub cfg: super::HardwareConfig,
+    /// 宿主上挂入时只授权允许的接口（容器）；虚拟机里的 daemon 授权全部接口。
+    pub restrict: bool,
+}
+
+const USB: &str = "/sys/bus/usb";
+const VHCI: &str = "/sys/devices/platform/vhci_hcd.0";
+
+impl SysHost {
+    fn device(&self, key: &str) -> io::Result<super::Device> {
+        super::catalog(&self.cfg, false)
+            .devices
+            .into_iter()
+            .find(|d| d.id == key)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "硬件已不在"))
+    }
+
+    /// vhci 的根集线器（`usbN`）。
+    fn vhci_roots() -> Vec<PathBuf> {
+        let base = Path::new("/sys/devices/platform");
+        std::fs::read_dir(base)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("vhci_hcd"))
+            .flat_map(|e| {
+                std::fs::read_dir(e.path())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|x| x.ok())
+                    .filter(|x| x.file_name().to_string_lossy().starts_with("usb"))
+                    .map(|x| x.path())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// vhci 下的设备目录（不含根集线器和接口）。
+    fn vhci_devices() -> HashSet<PathBuf> {
+        let mut out = HashSet::new();
+        for root in Self::vhci_roots() {
+            for e in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+                let n = e.file_name().to_string_lossy().to_string();
+                if n.contains('-') && !n.contains(':') && e.path().join("idVendor").exists() {
+                    out.insert(e.path());
+                }
+            }
+        }
+        out
+    }
+
+    /// 空闲端口：高速及以下用 `hs`，超速用 `ss`。
+    fn free_port(speed: u32) -> io::Result<u32> {
+        let want = if speed >= 5 { "ss" } else { "hs" };
+        let base = Path::new("/sys/devices/platform");
+        for e in std::fs::read_dir(base)?.flatten() {
+            if !e.file_name().to_string_lossy().starts_with("vhci_hcd") {
+                continue;
+            }
+            for f in std::fs::read_dir(e.path())?.flatten() {
+                if !f.file_name().to_string_lossy().starts_with("status") {
+                    continue;
+                }
+                let text = read_sys(&f.path()).unwrap_or_default();
+                if let Some(p) = parse_free_port(&text, want) {
+                    return Ok(p);
+                }
+            }
+        }
+        Err(io::Error::other("虚拟 USB 控制器没有空闲端口"))
+    }
+}
+
+/// 从 vhci 的 `status` 找空闲端口（状态 004）。
+pub fn parse_free_port(status: &str, hub: &str) -> Option<u32> {
+    status.lines().skip(1).find_map(|l| {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        (f.len() >= 3 && f[0] == hub && f[2] == "004")
+            .then(|| f[1].parse().ok())
+            .flatten()
+    })
+}
+
+impl UsbHost for SysHost {
+    fn export(&self, key: &str) -> io::Result<(DeviceInfo, UnixStream)> {
+        let d = self.device(key)?;
+        let busid = d
+            .busid
+            .clone()
+            .ok_or_else(|| io::Error::other("硬件不是 USB 设备"))?;
+        let nodes: Vec<String> = d.interfaces.iter().flat_map(|i| i.nodes.clone()).collect();
+        if let Some(p) = super::opened_by(Path::new("/"), &nodes) {
+            return Err(io::Error::other(format!("已被 {p} 打开")));
+        }
+        modprobe("usbip-host")?;
+        let dev = Path::new(USB).join("devices").join(&busid);
+        if dev.join("driver").exists() {
+            write_sys(&dev.join("driver/unbind"), &busid)?;
+        }
+        let drv = Path::new(USB).join("drivers/usbip-host");
+        write_sys(&drv.join("match_busid"), &format!("add {busid}"))?;
+        write_sys(&drv.join("bind"), &busid)?;
+        let info = DeviceInfo {
+            busnum: read_sys(&dev.join("busnum"))
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0),
+            devnum: read_sys(&dev.join("devnum"))
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0),
+            speed: speed_code(&read_sys(&dev.join("speed")).unwrap_or_default()),
+            vendor: d.vendor.clone().unwrap_or_default(),
+            product: d.product.clone().unwrap_or_default(),
+        };
+        let (kernel, ours) = UnixStream::pair()?;
+        write_sys(&dev.join("usbip_sockfd"), &kernel.as_raw_fd().to_string())?;
+        drop(kernel);
+        Ok((info, ours))
+    }
+
+    fn release(&self, key: &str) {
+        let Ok(d) = self.device(key) else {
+            return;
+        };
+        let Some(busid) = d.busid else {
+            return;
+        };
+        let dev = Path::new(USB).join("devices").join(&busid);
+        let drv = Path::new(USB).join("drivers/usbip-host");
+        let _ = write_sys(&dev.join("usbip_sockfd"), "-1");
+        let _ = write_sys(&drv.join("unbind"), &busid);
+        let _ = write_sys(&drv.join("match_busid"), &format!("del {busid}"));
+        let _ = write_sys(&Path::new(USB).join("drivers_probe"), &busid);
+    }
+
+    fn attach(&self, info: &DeviceInfo) -> io::Result<(Attached, UnixStream)> {
+        modprobe("vhci-hcd")?;
+        for root in Self::vhci_roots() {
+            let _ = write_sys(&root.join("authorized_default"), "0");
+            let _ = write_sys(&root.join("interface_authorized_default"), "0");
+        }
+        let before = Self::vhci_devices();
+        let port = Self::free_port(info.speed)?;
+        let (kernel, ours) = UnixStream::pair()?;
+        write_sys(
+            &Path::new(VHCI).join("attach"),
+            &format!(
+                "{port} {} {} {}",
+                kernel.as_raw_fd(),
+                info.devid(),
+                info.speed
+            ),
+        )?;
+        drop(kernel);
+        // 等新设备出现，核对厂商号和产品号。
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let dev = loop {
+            if let Some(p) = Self::vhci_devices().difference(&before).next() {
+                break p.clone();
+            }
+            if Instant::now() >= deadline {
+                self.detach(port);
+                return Err(io::Error::other("挂入后没有出现设备"));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        let vid = read_sys(&dev.join("idVendor")).unwrap_or_default();
+        let pid = read_sys(&dev.join("idProduct")).unwrap_or_default();
+        if vid != info.vendor || pid != info.product {
+            self.detach(port);
+            return Err(io::Error::other(format!(
+                "对端送来的设备 {vid}:{pid} 与启用时的 {}:{} 不符",
+                info.vendor, info.product
+            )));
+        }
+        write_sys(&dev.join("authorized"), "1")?;
+        let name = dev
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let mut allowed = Vec::new();
+        for e in std::fs::read_dir(&dev)?.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if !n.starts_with(&format!("{name}:")) {
+                continue;
+            }
+            let ip = e.path();
+            let c = read_sys(&ip.join("bInterfaceClass")).unwrap_or_default();
+            let s = read_sys(&ip.join("bInterfaceSubClass")).unwrap_or_default();
+            let p = read_sys(&ip.join("bInterfaceProtocol")).unwrap_or_default();
+            if !self.restrict || interface_allowed(&c, &s, &p) {
+                write_sys(&ip.join("authorized"), "1")?;
+                allowed.push(ip);
+            }
+        }
+        // 等允许的接口下出现设备文件。
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let nodes = loop {
+            let mut found = Vec::new();
+            for ip in &allowed {
+                super::find_nodes(ip, 0, &mut found);
+            }
+            let nodes: Vec<String> = found
+                .into_iter()
+                .filter(|(s, _)| s != "net")
+                .map(|(_, n)| n)
+                .collect();
+            if !nodes.is_empty() || Instant::now() >= deadline {
+                break nodes;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        Ok((Attached { port, nodes }, ours))
+    }
+
+    fn detach(&self, port: u32) {
+        let _ = write_sys(&Path::new(VHCI).join("detach"), &port.to_string());
+    }
+
+    fn local_nodes(&self, key: &str) -> io::Result<Vec<String>> {
+        let d = self.device(key)?;
+        Ok(d.interfaces
+            .iter()
+            .filter(|i| interface_allowed(&i.class, &i.subclass, &i.protocol))
+            .flat_map(|i| i.nodes.clone())
+            .collect())
+    }
+}
+
+/// 模拟的内核：导出时写一段问候并回显，挂入时记下收到的字节。
+#[derive(Default)]
+pub struct FakeHost {
+    pub events: Mutex<Vec<String>>,
+}
+
+/// 模拟导出的设备一侧发出的第一段字节。
+pub const FAKE_GREETING: &[u8] = b"fake-usbip-device";
+
+impl FakeHost {
+    fn log(&self, e: String) {
+        self.events
+            .lock()
+            .unwrap_or_else(|x| x.into_inner())
+            .push(e);
+    }
+    pub fn events(&self) -> Vec<String> {
+        self.events
+            .lock()
+            .unwrap_or_else(|x| x.into_inner())
+            .clone()
+    }
+}
+
+impl UsbHost for FakeHost {
+    fn export(&self, key: &str) -> io::Result<(DeviceInfo, UnixStream)> {
+        let (dev, ours) = UnixStream::pair()?;
+        self.log(format!("export {key}"));
+        std::thread::spawn(move || {
+            let mut dev = dev;
+            let _ = dev.write_all(FAKE_GREETING);
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = dev.read(&mut buf) {
+                if n == 0 || dev.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok((
+            DeviceInfo {
+                busnum: 1,
+                devnum: 2,
+                speed: 2,
+                vendor: "0403".into(),
+                product: "6001".into(),
+            },
+            ours,
+        ))
+    }
+
+    fn release(&self, key: &str) {
+        self.log(format!("release {key}"));
+    }
+
+    fn attach(&self, info: &DeviceInfo) -> io::Result<(Attached, UnixStream)> {
+        let (kernel, ours) = UnixStream::pair()?;
+        self.log(format!("attach {}:{}", info.vendor, info.product));
+        let me: &'static FakeHost = fake();
+        std::thread::spawn(move || {
+            let mut k = kernel;
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = k.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                me.log(format!("bytes {}", String::from_utf8_lossy(&buf[..n])));
+            }
+        });
+        Ok((
+            Attached {
+                port: 0,
+                nodes: vec!["ttyUSB0".into()],
+            },
+            ours,
+        ))
+    }
+
+    fn detach(&self, port: u32) {
+        self.log(format!("detach {port}"));
+    }
+
+    fn local_nodes(&self, key: &str) -> io::Result<Vec<String>> {
+        self.log(format!("local {key}"));
+        Ok(vec!["ttyUSB0".into()])
+    }
+}
+
+/// 进程内唯一的模拟内核（模拟驱动的 Main 和测试里的节点共用，事件按硬件 ID 区分）。
+pub fn fake() -> &'static FakeHost {
+    static F: std::sync::OnceLock<FakeHost> = std::sync::OnceLock::new();
+    F.get_or_init(FakeHost::default)
+}
+
+/// 指向进程内模拟内核的句柄。
+pub struct Shared;
+
+impl UsbHost for Shared {
+    fn export(&self, key: &str) -> io::Result<(DeviceInfo, UnixStream)> {
+        fake().export(key)
+    }
+    fn release(&self, key: &str) {
+        fake().release(key)
+    }
+    fn attach(&self, info: &DeviceInfo) -> io::Result<(Attached, UnixStream)> {
+        fake().attach(info)
+    }
+    fn detach(&self, port: u32) {
+        fake().detach(port)
+    }
+    fn local_nodes(&self, key: &str) -> io::Result<Vec<String>> {
+        fake().local_nodes(key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vhci_status_and_rules() {
+        let st = "hub port sta spd dev      sockfd local_busid\n\
+                  hs  0000 006 002 00010002 000005 1-1\n\
+                  hs  0001 004 000 00000000 000000 0-0\n\
+                  ss  0008 004 000 00000000 000000 0-0\n";
+        assert_eq!(parse_free_port(st, "hs"), Some(1));
+        assert_eq!(parse_free_port(st, "ss"), Some(8));
+        assert_eq!(parse_free_port("hub port sta\n", "hs"), None);
+        assert_eq!(speed_code("480"), 3);
+        assert_eq!(speed_code("5000"), 5);
+        let d = DeviceInfo {
+            busnum: 3,
+            devnum: 7,
+            speed: 3,
+            vendor: String::new(),
+            product: String::new(),
+        };
+        assert_eq!(d.devid(), 0x0003_0007);
+        assert!(interface_allowed("ff", "00", "00"));
+        assert!(interface_allowed("02", "02", "01"), "ACM 串口放行");
+        assert!(!interface_allowed("03", "01", "01"), "键盘不放行");
+        assert!(!interface_allowed("02", "06", "00"), "ECM 网卡不放行");
+        assert!(!interface_allowed("e0", "01", "01"), "无线控制器不放行");
+    }
+}

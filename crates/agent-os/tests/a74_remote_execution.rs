@@ -733,3 +733,165 @@ async fn a108_remote_node_reports_and_checks_hardware() {
     assert_eq!(r.code(), "hardware_remote_closed", "{}", r.text);
     serve.abort();
 }
+
+/// A110：跨节点的硬件流。硬件在一个节点，实例在另一个节点，两边都用模拟的内核：
+/// 导出、挂入、放入设备文件，设备一侧的字节经 Main 送到挂入一侧；收回后两端拆除。
+#[tokio::test(flavor = "multi_thread")]
+async fn a110_cross_node_usb_link() {
+    use agent_os::hardware::host::fake;
+    let (_fake, base) = fake_model().await;
+    let h = harness(&base).await;
+    let c = h.admin().await;
+    // 节点 A：硬件所在节点，允许其他节点上的实例使用。
+    let da = tempfile::tempdir().unwrap();
+    let mut ea = node_env(da.path(), launcher(da.path()));
+    let na = join(&h, &c, &ea).await;
+    ea.rt.driver = agent_os::config::Driver::Sim;
+    ea.rt.hardware.allow_remote = true;
+    let sa = tokio::spawn(async move { node::serve(&ea).await });
+    // 节点 B：实例所在节点。
+    let db = tempfile::tempdir().unwrap();
+    let mut eb = node_env(db.path(), launcher(db.path()));
+    let nb = join(&h, &c, &eb).await;
+    eb.rt.driver = agent_os::config::Driver::Sim;
+    let sb = tokio::spawn(async move { node::serve(&eb).await });
+
+    let path = format!("/api/nodes/{na}/hardware");
+    eventually(|| async { c.get(&path).await.body["reported"] == true }).await;
+    let path_b = format!("/api/nodes/{nb}/hardware");
+    eventually(|| async { c.get(&path_b).await.body["reported"] == true }).await;
+    let list = c.get(&path).await.body;
+    let key = list["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["serial_tail"] == "4F2A")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = c
+        .post(&path, json!({"key": key, "name": "xmeter", "params": {}}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let inst = create_on(&c, &nb).await;
+    let rid = c.get(&format!("/api/instances/{inst}")).await.body["runtime_id"]
+        .as_str()
+        .map(str::to_string);
+    let r = c
+        .put(
+            &format!("/api/hardware/xmeter/grants/{inst}"),
+            json!({}),
+            ("x-unused", "1"),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+
+    let export = format!("export {key}");
+    eventually_for(Duration::from_secs(30), || async {
+        let ev = fake().events();
+        ev.contains(&export)
+            && ev.iter().any(|e| e == "attach 0403:6001")
+            && ev
+                .iter()
+                .any(|e| e.starts_with("inject ") && e.ends_with(" xmeter"))
+            && ev.iter().any(|e| e.contains("fake-usbip-device"))
+    })
+    .await;
+    if let Some(rid) = rid {
+        assert!(
+            fake().events().contains(&format!("inject {rid} xmeter")),
+            "{:?}",
+            fake().events()
+        );
+    }
+
+    // 收回：Main 断开两条流，A 收回导出，B 拆除设备文件并断开。
+    let r = c
+        .delete(&format!("/api/hardware/xmeter/grants/{inst}"), None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let release = format!("release {key}");
+    eventually_for(Duration::from_secs(20), || async {
+        let ev = fake().events();
+        ev.contains(&release)
+            && ev
+                .iter()
+                .any(|e| e.starts_with("remove ") && e.ends_with(" xmeter"))
+            && ev.iter().any(|e| e == "detach 0")
+    })
+    .await;
+    sa.abort();
+    sb.abort();
+}
+
+/// A110：硬件和实例在同一个离线节点上时收回授权，节点重连后先断开再删除授权行。
+#[tokio::test(flavor = "multi_thread")]
+async fn a110_revoke_while_node_offline() {
+    use agent_os::hardware::host::fake;
+    let (_fake, base) = fake_model().await;
+    let h = harness(&base).await;
+    let c = h.admin().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut env = node_env(dir.path(), launcher(dir.path()));
+    let nid = join(&h, &c, &env).await;
+    env.rt.driver = agent_os::config::Driver::Sim;
+    let serve = tokio::spawn(async move { node::serve(&env).await });
+    let path = format!("/api/nodes/{nid}/hardware");
+    eventually(|| async { c.get(&path).await.body["reported"] == true }).await;
+    let list = c.get(&path).await.body;
+    let key = list["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["serial_tail"] == "4F2A")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = c
+        .post(&path, json!({"key": key, "name": "offm", "params": {}}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let inst = create_on(&c, &nid).await;
+    let r = c
+        .put(
+            &format!("/api/hardware/offm/grants/{inst}"),
+            json!({}),
+            ("x-unused", "1"),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let has = |prefix: &'static str| {
+        fake()
+            .events()
+            .iter()
+            .any(|e| e.starts_with(prefix) && e.ends_with(" offm"))
+    };
+    eventually_for(Duration::from_secs(30), || async { has("inject ") }).await;
+
+    serve.abort();
+    eventually_for(Duration::from_secs(30), || async {
+        node_view(&c, &nid).await["online"] == false
+    })
+    .await;
+    let r = c
+        .delete(&format!("/api/hardware/offm/grants/{inst}"), None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["grant"]["revoke_pending"], true, "{}", r.text);
+
+    let mut env = node_env(dir.path(), launcher(dir.path()));
+    env.rt.driver = agent_os::config::Driver::Sim;
+    let serve = tokio::spawn(async move { node::serve(&env).await });
+    eventually_for(Duration::from_secs(30), || async {
+        let v = c.get(&format!("/api/instances/{inst}/hardware")).await.body;
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["name"] == "offm" && i["grant"].is_null())
+    })
+    .await;
+    serve.abort();
+}

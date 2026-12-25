@@ -1086,6 +1086,19 @@ impl Launcher for VmLauncher {
         })
     }
 
+    async fn hw_channel(
+        &self,
+        _instance: &str,
+        runtime_id: &str,
+    ) -> Result<UnixStream, DriverError> {
+        vsock_connect(
+            &self.sock_dir(runtime_id).join("vsock.sock"),
+            vsock::PORT_HARDWARE,
+        )
+        .await
+        .map_err(|e| fail(format!("无法连接实例的硬件通道：{e}")))
+    }
+
     async fn adopt(&self, instance: &str, runtime_id: &str) -> Option<Launched> {
         if self.state(runtime_id).await != SandboxState::Running {
             return None;

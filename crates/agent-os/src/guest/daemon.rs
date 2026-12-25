@@ -149,6 +149,7 @@ pub async fn run(args: DaemonArgs) -> std::io::Result<()> {
         Some((
             super::vsock::VsockListener::bind(super::vsock::PORT_BRIDGE)?,
             super::vsock::VsockListener::bind(super::vsock::PORT_EXEC)?,
+            super::vsock::VsockListener::bind(super::vsock::PORT_HARDWARE)?,
         ))
     } else {
         None
@@ -195,7 +196,22 @@ pub async fn run(args: DaemonArgs) -> std::io::Result<()> {
             }
         }
     });
-    if let Some((vb, ve)) = vsock {
+    if let Some((vb, ve, vh)) = vsock {
+        // 硬件通道（24）。
+        tokio::spawn(async move {
+            loop {
+                if let Ok((s, cid)) = vh.accept().await {
+                    if !super::vsock::peer_allowed(cid) {
+                        continue;
+                    }
+                    tokio::spawn(async move {
+                        if let Err(e) = super::vsock::serve_hardware(s).await {
+                            eprintln!("agent daemon: 硬件通道：{e}");
+                        }
+                    });
+                }
+            }
+        });
         let run_dir = daemon.args.run_dir.clone();
         tokio::spawn(async move {
             loop {

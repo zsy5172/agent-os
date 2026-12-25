@@ -6,6 +6,10 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+pub mod host;
+pub mod link;
+pub mod usbip;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -106,6 +110,9 @@ pub struct Device {
     pub by_port: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed: Option<String>,
+    /// USB 设备当前的插口位置（`1-1.2`），导出时使用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busid: Option<String>,
     #[serde(default)]
     pub interfaces: Vec<Interface>,
     /// `free` 或 `host`（宿主在用）。
@@ -199,7 +206,7 @@ fn names(dir: &Path) -> Vec<String> {
 
 /// 在接口目录下找设备文件名：`tty`、`net`、`video4linux`、`sound`、`block` 子目录里的条目。
 /// 不跟随符号链接，最多向下 5 层。
-fn find_nodes(dir: &Path, depth: u32, out: &mut Vec<(String, String)>) {
+pub(crate) fn find_nodes(dir: &Path, depth: u32, out: &mut Vec<(String, String)>) {
     if depth > 5 {
         return;
     }
@@ -479,6 +486,7 @@ pub fn discover(root: &Path) -> (Vec<Device>, Vec<Controller>, Vec<Controller>) 
             }),
             by_port: !unique,
             speed: r.speed,
+            busid: Some(r.busid.clone()),
             interfaces: r.ifaces,
             state: if reason.is_some() { "host" } else { "free" }.into(),
             reason,
@@ -514,6 +522,7 @@ pub fn discover(root: &Path) -> (Vec<Device>, Vec<Controller>, Vec<Controller>) 
             serial_tail: None,
             by_port: false,
             speed: None,
+            busid: None,
             interfaces: vec![],
             state: if reason.is_some() { "host" } else { "free" }.into(),
             reason,
@@ -665,6 +674,7 @@ pub fn simulated() -> (Vec<Device>, Vec<Controller>, Vec<Controller>) {
         serial_tail: serial.map(str::to_string),
         by_port,
         speed: Some("full".into()),
+        busid: None,
         interfaces: ifaces,
         state: if reason.is_some() { "host" } else { "free" }.into(),
         reason: reason.map(str::to_string),
@@ -731,6 +741,7 @@ pub fn simulated() -> (Vec<Device>, Vec<Controller>, Vec<Controller>) {
             serial_tail: None,
             by_port: false,
             speed: None,
+            busid: None,
             interfaces: vec![],
             state: "host".into(),
             reason: Some("系统控制台".into()),

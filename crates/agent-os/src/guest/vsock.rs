@@ -20,6 +20,8 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 
 pub const PORT_BRIDGE: u32 = 1024;
 pub const PORT_EXEC: u32 = 1025;
+/// 硬件（24）：宿主送来的 USB/IP 设备。
+pub const PORT_HARDWARE: u32 = 1026;
 /// 宿主的 CID。
 pub const HOST_CID: u32 = 2;
 
@@ -196,6 +198,52 @@ where
         _ = tokio::io::copy(&mut a_rd, &mut b_wr) => {}
         _ = tokio::io::copy(&mut b_rd, &mut a_wr) => {}
     }
+    Ok(())
+}
+
+/// 硬件通道（24）：宿主送来一台 USB/IP 设备。第一行为 JSON（名称和设备信息），之后
+/// 是数据阶段的字节。在虚拟机里挂入，建 `/dev/aos/` 下的符号链接，连接断开时拆除。
+pub async fn serve_hardware<S>(stream: S) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    use crate::hardware::host::{SysHost, UsbHost};
+    use crate::hardware::link::{GuestAttach, dev_names};
+    let mut rd = tokio::io::BufReader::new(stream);
+    let mut line = Vec::new();
+    (&mut rd)
+        .take(MAX_REQUEST as u64)
+        .read_until(b'\n', &mut line)
+        .await?;
+    let req: GuestAttach = serde_json::from_slice(&line)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    if !crate::manage::hardware::valid_name(&req.name) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "硬件名称无效"));
+    }
+    let host = std::sync::Arc::new(SysHost {
+        cfg: Default::default(),
+        restrict: false,
+    });
+    let h = host.clone();
+    let dev = req.device.clone();
+    let (att, kernel) = tokio::task::spawn_blocking(move || h.attach(&dev))
+        .await
+        .map_err(io::Error::other)??;
+    let links = dev_names(&req.name, &att.nodes);
+    let _ = std::fs::create_dir_all("/dev/aos");
+    for (n, target) in &links {
+        let p = Path::new("/dev/aos").join(n);
+        let _ = std::fs::remove_file(&p);
+        let _ = std::os::unix::fs::symlink(target, &p);
+    }
+    kernel.set_nonblocking(true)?;
+    let mut k = tokio::net::UnixStream::from_std(kernel)?;
+    let mut s = rd;
+    let _ = tokio::io::copy_bidirectional(&mut s, &mut k).await;
+    for (n, _) in &links {
+        let _ = std::fs::remove_file(Path::new("/dev/aos").join(n));
+    }
+    host.detach(att.port);
     Ok(())
 }
 

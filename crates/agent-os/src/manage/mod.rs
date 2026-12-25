@@ -17,6 +17,7 @@ use crate::util::now;
 pub mod codex;
 pub mod events;
 pub mod hardware;
+pub mod hwlink;
 pub mod im;
 pub mod instances;
 pub mod memory;
@@ -44,6 +45,8 @@ pub struct Control {
     pub im: Arc<crate::im::Shared>,
     /// 本机节点运行方式检查的缓存（25），60 秒内复用。
     local_isolation: std::sync::Mutex<Option<(std::time::Instant, Vec<serde_json::Value>)>>,
+    /// 硬件的接通器（24）。
+    hw_links: std::sync::OnceLock<Arc<hwlink::HwLinks>>,
     /// 本机硬件识别结果的缓存（24）。
     local_hardware: std::sync::Mutex<Option<(std::time::Instant, crate::hardware::Catalog)>>,
 }
@@ -61,6 +64,7 @@ impl Control {
             im: Arc::default(),
             local_isolation: Default::default(),
             local_hardware: Default::default(),
+            hw_links: Default::default(),
         })
     }
 

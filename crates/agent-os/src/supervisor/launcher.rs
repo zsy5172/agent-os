@@ -159,6 +159,32 @@ pub trait Launcher: Send + Sync {
         let _ = instance;
         (self.state(runtime_id).await == SandboxState::Running).then(Launched::default)
     }
+    /// 把宿主上的设备文件放进实例的 `/dev/aos/`（24：容器）。`devices` 为
+    /// （`/dev/aos/` 下的文件名，宿主上的设备文件）。
+    async fn add_devices(
+        &self,
+        instance: &str,
+        runtime_id: &str,
+        devices: &[(String, PathBuf)],
+    ) -> Result<(), DriverError> {
+        let _ = (instance, runtime_id, devices);
+        Err(DriverError::Unavailable(
+            "这种运行方式不能直接放入设备文件".into(),
+        ))
+    }
+    /// 从实例的 `/dev/aos/` 删去这些文件。
+    async fn remove_devices(&self, instance: &str, runtime_id: &str, names: &[String]) {
+        let _ = (instance, runtime_id, names);
+    }
+    /// 到实例内 daemon 的硬件通道（24：虚拟机，vsock 端口 1026）。
+    async fn hw_channel(
+        &self,
+        instance: &str,
+        runtime_id: &str,
+    ) -> Result<tokio::net::UnixStream, DriverError> {
+        let _ = (instance, runtime_id);
+        Err(DriverError::Unavailable("这种运行方式没有硬件通道".into()))
+    }
 }
 
 /// 只供测试：在宿主上直接运行 `agent daemon`。工作区与运行目录在数据目录里，

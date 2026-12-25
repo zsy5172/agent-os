@@ -131,6 +131,8 @@ fn open_runtime_inner(
     let api = Api::new(store.clone());
     let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut router = None;
+    // 硬件流的本机一端用的启动器（24）。
+    let mut hw_launcher: Option<Arc<dyn Launcher>> = None;
     let (sup, sim): (Arc<dyn Supervisor>, _) = match sandbox {
         Sandbox::Real(l) => {
             // 本机执行关闭时不用本机启动器，本机实例报告 node_offline（18）。
@@ -146,6 +148,7 @@ fn open_runtime_inner(
                     None
                 }
             };
+            hw_launcher = local.clone();
             let r = NodeRouter::new(store.clone(), local);
             router = Some(r.clone());
             let s = SandboxSupervisor::new(
@@ -193,6 +196,24 @@ fn open_runtime_inner(
         store: Arc::downgrade(&store),
         hub: Arc::downgrade(&node_hub),
     }));
+    {
+        let sim = cfg.runtime.driver == Driver::Sim || sim.is_some();
+        let mut rt = cfg.runtime.clone();
+        if sim {
+            rt.driver = Driver::Sim;
+        }
+        let local = (cfg.nodes.local && (sim || hw_launcher.is_some()))
+            .then(|| crate::hardware::link::endpoint(&rt, hw_launcher.clone()));
+        let links = crate::manage::hwlink::HwLinks::new(
+            store.clone(),
+            Arc::downgrade(&node_hub),
+            local,
+            cfg.nodes.local,
+        );
+        let weak = Arc::downgrade(&ctl);
+        links.spawn(move |node| weak.upgrade().and_then(|c| c.hardware_catalog(node)));
+        ctl.set_hw_links(links);
+    }
     ctl.set_node_hub(node_hub);
     api.set_control(&ctl);
     life.listen(events_rx);

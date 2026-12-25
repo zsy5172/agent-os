@@ -43,6 +43,10 @@ pub struct Executor {
     pub launcher: Arc<dyn Launcher>,
     /// `[hardware]` 和是否用模拟的硬件目录（24）。
     hardware: (crate::hardware::HardwareConfig, bool),
+    /// 硬件流的本机一端（24）。
+    hw: crate::hardware::link::Endpoint,
+    /// 本机硬件流的停止信号，按硬件键记（`hw_stop`）。
+    hw_stops: Mutex<BTreeMap<String, Arc<tokio::sync::Notify>>>,
     bound: Mutex<BTreeMap<String, Bound>>,
     locks: crate::memory::Locks,
 }
@@ -64,8 +68,10 @@ impl Executor {
             data_dir: rt.data_dir.clone(),
             base_systems: rt.base_systems.clone(),
             images_dir: rt.images_dir.clone(),
-            launcher,
             hardware: (rt.hardware.clone(), rt.driver == crate::config::Driver::Sim),
+            hw: crate::hardware::link::endpoint(rt, Some(launcher.clone())),
+            hw_stops: Mutex::new(BTreeMap::new()),
+            launcher,
             bound: Mutex::new(load_bindings(&rt.data_dir)?),
             locks: Default::default(),
         };
@@ -190,6 +196,27 @@ impl Executor {
     }
 
     /// 实例和沙箱 ID 一致且与绑定相符，返回代次。
+    /// 硬件流的实例一端：沙箱属于实例、是本机记下的最新一代、正在运行（24）。
+    async fn check_running(
+        &self,
+        instance: &str,
+        expect: i64,
+        runtime_id: &str,
+    ) -> Result<(), String> {
+        let epoch = self.check_sandbox(instance, runtime_id)?;
+        if epoch != expect {
+            return Err("代次不符".into());
+        }
+        let b = self.check_bound(instance)?;
+        if b.max_epoch != epoch {
+            return Err("不是本机记下的最新一代".into());
+        }
+        if self.launcher.state(runtime_id).await != SandboxState::Running {
+            return Err("沙箱没有运行".into());
+        }
+        Ok(())
+    }
+
     fn check_sandbox(&self, instance: &str, runtime_id: &str) -> Result<i64, String> {
         if !rpc::valid_id("inst-", instance) {
             return Err("实例 ID 无效".into());
@@ -274,6 +301,87 @@ impl Executor {
                     }
                 }
             }
+            Req::HwExport {
+                key,
+                target,
+                allow_net,
+                remote,
+                ..
+            } => match self.hw.export(&key, remote).await {
+                Ok(ex) => {
+                    let device = serde_json::to_value(&ex.info).unwrap_or(Value::Null);
+                    if rpc::write_json(&mut s, &ok(json!({"device": device})))
+                        .await
+                        .is_ok()
+                    {
+                        ex.run(s, target, allow_net).await;
+                    }
+                }
+                Err(e) => {
+                    let _ = rpc::write_json(&mut s, &invalid(&e)).await;
+                }
+            },
+            Req::HwAttach {
+                instance,
+                epoch,
+                runtime_id,
+                name,
+                device,
+            } => {
+                if let Err(e) = self.check_running(&instance, epoch, &runtime_id).await {
+                    let _ = rpc::write_json(&mut s, &invalid(&e)).await;
+                    return;
+                }
+                match self.hw.attach(&instance, &runtime_id, &name, &device).await {
+                    Ok(a) => {
+                        if rpc::write_json(&mut s, &ok(Value::Null)).await.is_ok() {
+                            a.run(s).await;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = rpc::write_json(&mut s, &invalid(&e)).await;
+                    }
+                }
+            }
+            Req::HwLocal {
+                instance,
+                epoch,
+                runtime_id,
+                name,
+                key,
+                allow_net,
+            } => {
+                if let Err(e) = self.check_running(&instance, epoch, &runtime_id).await {
+                    let _ = rpc::write_json(&mut s, &invalid(&e)).await;
+                    return;
+                }
+                match self
+                    .hw
+                    .local(&instance, &runtime_id, &name, &key, allow_net)
+                    .await
+                {
+                    Ok(l) => {
+                        if rpc::write_json(&mut s, &ok(Value::Null)).await.is_ok() {
+                            let stop = Arc::new(tokio::sync::Notify::new());
+                            self.hw_stops
+                                .lock()
+                                .unwrap()
+                                .insert(key.clone(), stop.clone());
+                            tokio::select! {
+                                _ = l.run(s) => {}
+                                _ = stop.notified() => {}
+                            }
+                            let mut g = self.hw_stops.lock().unwrap();
+                            if g.get(&key).is_some_and(|n| Arc::ptr_eq(n, &stop)) {
+                                g.remove(&key);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = rpc::write_json(&mut s, &invalid(&e)).await;
+                    }
+                }
+            }
             Req::Connect {
                 instance,
                 epoch,
@@ -312,7 +420,11 @@ impl Executor {
 
     async fn call(&self, req: Req) -> Reply {
         match req {
-            Req::Dial { .. } | Req::Connect { .. } => invalid("这个请求不能在这里处理"),
+            Req::Dial { .. }
+            | Req::Connect { .. }
+            | Req::HwExport { .. }
+            | Req::HwAttach { .. }
+            | Req::HwLocal { .. } => invalid("这个请求不能在这里处理"),
             Req::Launch {
                 instance,
                 epoch,
@@ -455,6 +567,12 @@ impl Executor {
                         message: e.to_string(),
                     }),
                 }
+            }
+            Req::HwStop { key } => {
+                if let Some(n) = self.hw_stops.lock().unwrap().remove(&key) {
+                    n.notify_waiters();
+                }
+                ok(Value::Null)
             }
             Req::Bridge { .. } | Req::Exec { .. } => invalid("流的用途不对"),
         }

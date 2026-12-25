@@ -207,6 +207,10 @@ pub fn seccomp(caps: &[&str]) -> Value {
     })
 }
 
+/// 授权硬件可能用到的字符设备主设备号：USB 串口、ACM、video4linux、声卡、USB 原始设备、
+/// USB 杂项（24）。
+pub const USB_MAJORS: [u32; 6] = [188, 166, 81, 116, 189, 180];
+
 /// runc 容器的模板（25）：在 runsc 模板上加用户命名空间、编号映射、seccomp、设备规则，
 /// 以及与 runc 默认相同的遮蔽和只读路径。`p` 里的系统目录、工作区和工具目录是已经建好
 /// 的映射挂载点。
@@ -220,7 +224,12 @@ pub fn container(p: &OciParams<'_>, host_base: u64, size: u64, tools_version_dir
     l["uidMappings"] = map.clone();
     l["gidMappings"] = map;
     l["seccomp"] = seccomp(CAPABILITIES);
-    l["resources"]["devices"] = json!([{"allow": false, "access": "rwm"}]);
+    let mut devices = vec![json!({"allow": false, "access": "rwm"})];
+    // 授权的 USB 设备由节点挂进 /dev/aos（24）：放行这几类字符设备的主设备号。
+    for major in USB_MAJORS {
+        devices.push(json!({"allow": true, "type": "c", "major": major, "access": "rwm"}));
+    }
+    l["resources"]["devices"] = Value::Array(devices);
     l["maskedPaths"] = json!([
         "/proc/acpi",
         "/proc/asound",
@@ -359,9 +368,14 @@ mod tests {
         assert_eq!(l["uidMappings"][0]["hostID"], 1_073_807_360u64);
         assert_eq!(l["gidMappings"][0]["size"], 65_536);
         assert_eq!(
-            l["resources"]["devices"],
-            json!([{"allow": false, "access": "rwm"}])
+            l["resources"]["devices"][0],
+            json!({"allow": false, "access": "rwm"})
         );
+        assert_eq!(
+            l["resources"]["devices"][1],
+            json!({"allow": true, "type": "c", "major": 188, "access": "rwm"})
+        );
+        assert_eq!(l["resources"]["devices"].as_array().unwrap().len(), 7);
         assert!(
             l["maskedPaths"]
                 .as_array()

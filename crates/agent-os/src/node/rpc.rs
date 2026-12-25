@@ -69,6 +69,38 @@ pub enum Req {
         address: std::net::Ipv4Addr,
         port: u16,
     },
+    /// 硬件流（24）：A 导出，答复设备信息后转为 USB/IP 数据流。
+    HwExport {
+        hardware: String,
+        key: String,
+        instance: String,
+        epoch: i64,
+        target: crate::hardware::link::Target,
+        allow_net: bool,
+        /// 实例在其他节点上。
+        remote: bool,
+    },
+    /// 硬件流：B 挂入，答复后转为 USB/IP 数据流。
+    HwAttach {
+        instance: String,
+        epoch: i64,
+        #[serde(rename = "runsc_id")]
+        runtime_id: String,
+        name: String,
+        device: crate::hardware::host::DeviceInfo,
+    },
+    /// 硬件流：硬件和实例在同一节点，流关闭即断开。
+    HwLocal {
+        instance: String,
+        epoch: i64,
+        #[serde(rename = "runsc_id")]
+        runtime_id: String,
+        name: String,
+        key: String,
+        allow_net: bool,
+    },
+    /// 断开本机的硬件流：离线时收回的授权在节点重连后生效（24）。
+    HwStop { key: String },
     /// 启用硬件前在节点上重新识别并检查（24）。
     HardwareCheck {
         key: String,
@@ -98,6 +130,10 @@ impl Req {
             Req::Dial { .. } => "dial",
             Req::Connect { .. } => "connect",
             Req::HardwareCheck { .. } => "hardware_check",
+            Req::HwExport { .. } => "hw_export",
+            Req::HwAttach { .. } => "hw_attach",
+            Req::HwLocal { .. } => "hw_local",
+            Req::HwStop { .. } => "hw_stop",
         }
     }
 }

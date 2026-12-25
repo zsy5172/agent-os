@@ -176,6 +176,69 @@ pub fn bind(
     Ok(())
 }
 
+/// 把 `src`（文件或目录）克隆成游离的挂载（24：设备文件进容器）。
+pub fn clone_tree(src: &Path) -> io::Result<OwnedFd> {
+    let s = cstr(src)?;
+    // SAFETY: 按手册传参，返回值检查。
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_open_tree,
+            libc::AT_FDCWD,
+            s.as_ptr(),
+            (libc::OPEN_TREE_CLONE | libc::OPEN_TREE_CLOEXEC) as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: 刚由内核返回的描述符。
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+}
+
+/// 把游离的挂载放到 `dst`（须已存在）。
+pub fn move_tree(tree: BorrowedFd<'_>, dst: &Path) -> io::Result<()> {
+    let d = cstr(dst)?;
+    let empty = c"";
+    // SAFETY: 按手册传参，返回值检查。
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_move_mount,
+            tree.as_raw_fd(),
+            empty.as_ptr(),
+            libc::AT_FDCWD,
+            d.as_ptr(),
+            0x0000_0004 as libc::c_uint, // MOVE_MOUNT_F_EMPTY_PATH
+        )
+    };
+    if r != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// 在进程 `pid` 的挂载命名空间里运行 `f`：新开一个线程，先解除与其他线程共享的文件
+/// 系统属性，再进入命名空间，根目录和当前目录随之变为命名空间的根。
+pub fn in_mount_ns<T: Send + 'static>(
+    pid: u32,
+    f: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    let ns = std::fs::File::open(format!("/proc/{pid}/ns/mnt"))?;
+    std::thread::spawn(move || {
+        // SAFETY: 只影响这个线程。
+        unsafe {
+            if libc::unshare(libc::CLONE_FS) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::setns(ns.as_raw_fd(), libc::CLONE_NEWNS) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        f()
+    })
+    .join()
+    .map_err(|_| io::Error::other("进入挂载命名空间的线程异常结束"))?
+}
+
 /// 卸载 `dst` 上的挂载（分离方式，正在使用也会立即从目录树移除）。没有挂载时不报错。
 pub fn unmount(dst: &Path) -> io::Result<()> {
     let d = cstr(dst)?;

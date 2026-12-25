@@ -182,9 +182,12 @@ USB/IP 的导入阶段（`OP_REQ_IMPORT`）不经过网络：A 和 B 各自直�
 
 | 方向 | `op` | 字段 | 答复 |
 | --- | --- | --- | --- |
-| M→A | `hw_export` | `hardware`（Main 的硬件 ID）、`key`、`params`、`instance`、`epoch`、`target`（`vm`、`container`） | `device`：`busnum`、`devnum`、`speed`、`vendor`、`product` |
-| M→B | `hw_attach` | `instance`、`epoch`、`runtime_id`、`name`、`device`、`allow_net` | 空 |
-| M→节点 | `hw_local` | 同一节点：`key`、`params`、`instance`、`epoch`、`runtime_id`、`name` | 空，流保持打开，关闭即断开 |
+| M→A | `hw_export` | `hardware`（Main 的硬件 ID）、`key`、`instance`、`epoch`、`target`（`vm`、`container`）、`allow_net`、`remote`（实例在其他节点） | `device`：`busnum`、`devnum`、`speed`、`vendor`、`product` |
+| M→B | `hw_attach` | `instance`、`epoch`、`runsc_id`（沙箱 ID，沿用旧字段名）、`name`、`device` | 空 |
+| M→节点 | `hw_local` | 同一节点：`key`、`instance`、`epoch`、`runsc_id`、`name`、`allow_net` | 空，流保持打开，关闭即断开 |
+| M→节点 | `hw_stop` | `key` | 空，断开本机这个硬件的 `hw_local` |
+
+网卡过滤只在 A 做，`hw_attach` 不需要 `allow_net`。
 
 - 两边都答复成功后 Main 用 `copy_bidirectional` 搬运两条流；任一端出错或关闭时关闭另一端，两端节点各自断开并清理。
 - 节点在答复前核对：`hw_export` 的硬件在本次识别里、开放了这一类、跨节点时 `allow_remote` 为真；`hw_attach` 和 `hw_local` 的实例已绑定、代次和沙箱与本机记录一致、沙箱在运行、运行方式不是 gVisor。不符时答复 `invalid_request`。
@@ -192,7 +195,7 @@ USB/IP 的导入阶段（`OP_REQ_IMPORT`）不经过网络：A 和 B 各自直�
 
 ### 接通与断开
 
-Main 的接通器每 5 秒核对一次，授权、收回、实例换代、节点会话建立和上报到达时立即核对：
+Main 的接通器（`manage/hwlink.rs`）每 5 秒核对一次，授权和收回时立即核对；实例换代、节点会话建立和上报到达等到下一次核对（最多 5 秒）：
 
 - 应该接通的：有授权、没有 `revoke_pending`；硬件在所在节点本次的识别结果里；两个节点都在线（同一节点只要求该节点在线）；实例在运行且有当前沙箱。
 - 已接通但不再满足条件的，关闭它的流。流断开后 10 秒内不重试同一硬件，避免设备反复失败时打满日志。
@@ -215,3 +218,4 @@ Main 的接通器每 5 秒核对一次，授权、收回、实例换代、节点
 | 批次 | 提交 | 结果 |
 | --- | --- | --- |
 | 1 | 75ae8a3 | 识别（`hardware.rs`：sysfs 读 USB、板载串口、GPIO 控制器和 I²C 总线，硬件 ID，宿主在用的原因，模拟目录）、插拔监听和上报、`[hardware]` 配置、迁移 14、启用与授权的接口和节点上的检查（`hardware_check`）、系统事件和提示词、`agent admin hardware`、节点页的硬件对话框和实例设置的“硬件”、`node join` 的提示。`cargo test -p agent-os` 在 SQLite 和 PostgreSQL 16 上各 412 项通过（新增 A108/A109 四项和远端节点一项），clippy 无警告；前端类型检查、64 个单元测试和构建通过。真机的 sysfs 识别只在单元测试里用模拟的目录树验证过，没有在开发板上跑过 |
+| 2 | （本次提交） | USB 整台传递：`hardware/usbip.rs`（USB/IP 报文、配置描述符改写、网卡接口过滤代理）、`hardware/host.rs`（sysfs 的导出和 vhci 挂入、接口授权、模拟的内核）、`hardware/link.rs`（导出、挂入、同一节点直连和清理守卫）、节点的 `hw_export`/`hw_attach`/`hw_local`/`hw_stop`、runc 容器放入和拆除设备文件、容器设备规则放行的主设备号、虚拟机的 vsock 1026 硬件通道和实例内的挂入、Main 的接通器 `manage/hwlink.rs`（含离线收回）。`cargo test -p agent-os` 在 SQLite 和 PostgreSQL 16 上各 421 项通过（新增同节点、跨节点、离线收回三项，全部用模拟的内核），clippy 无警告；前端没有改动。真实的 USB/IP 导出和挂入、容器里打开设备、虚拟机里的挂入都没有在真机上跑过 |

@@ -66,6 +66,20 @@ pub fn normalize_params(kind: Kind, p: &Value) -> ApiResult<Value> {
 }
 
 impl Control {
+    pub fn set_hw_links(&self, l: std::sync::Arc<super::hwlink::HwLinks>) {
+        let _ = self.hw_links.set(l);
+    }
+
+    pub fn hw_links(&self) -> Option<&std::sync::Arc<super::hwlink::HwLinks>> {
+        self.hw_links.get()
+    }
+
+    fn hw_kick(&self) {
+        if let Some(l) = self.hw_links.get() {
+            l.kick();
+        }
+    }
+
     /// 节点的硬件目录：本机直接识别（缓存 5 秒），远端取最后一次上报。
     pub fn hardware_catalog(&self, node: &str) -> Option<Catalog> {
         if node == LOCAL {
@@ -345,6 +359,7 @@ impl Control {
                     json!({"hardware": h.name, "node": h.node_id}),
                 );
                 self.hardware_event(instance, "granted", &h.name);
+                self.hw_kick();
             }
             Ok(false) => {}
             Err(StoreError::Conflict(holder)) => {
@@ -367,7 +382,19 @@ impl Control {
     pub fn revoke_hardware(&self, actor: &Actor, hw: &str, instance: &str) -> ApiResult<Value> {
         self.authorize(actor)?;
         let h = self.store.get_hardware(hw)?;
-        if self.store.revoke_hardware(&h.id, instance)? {
+        // 硬件和实例在同一个离线节点上：数据不经过 Main，等节点重连后断开（24）。
+        let pending = h.node_id != crate::supervisor::nodes::LOCAL
+            && !self.online(&h.node_id)
+            && self
+                .store
+                .get_instance(instance)
+                .is_ok_and(|i| i.node_id == h.node_id);
+        let done = if pending {
+            self.store.mark_revoke_pending(&h.id, instance)?
+        } else {
+            self.store.revoke_hardware(&h.id, instance)?
+        };
+        if done {
             self.audit(
                 actor,
                 "hardware.revoke",
@@ -376,6 +403,7 @@ impl Control {
                 json!({"hardware": h.name, "node": h.node_id}),
             );
             self.hardware_event(instance, "revoked", &h.name);
+            self.hw_kick();
         } else {
             return Err(ApiError::not_found());
         }

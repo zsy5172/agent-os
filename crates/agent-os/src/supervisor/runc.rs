@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::os::fd::AsFd;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
@@ -540,6 +540,82 @@ impl Launcher for RuncLauncher {
             pids: d["pids"]["current"].as_u64(),
             ..Default::default()
         })
+    }
+
+    async fn add_devices(
+        &self,
+        instance: &str,
+        runtime_id: &str,
+        devices: &[(String, PathBuf)],
+    ) -> Result<(), DriverError> {
+        let v = self
+            .state_json(runtime_id)
+            .await
+            .ok_or_else(|| fail("容器不在运行"))?;
+        let pid = v["pid"]
+            .as_u64()
+            .ok_or_else(|| fail("读不到容器的进程号"))? as u32;
+        let base = idmap::host_base(idmap::slot(&self.data_dir, instance).map_err(fail)?);
+        let id = Some(rustix::fs::Uid::from_raw(base as u32));
+        let gid = Some(rustix::fs::Gid::from_raw(base as u32));
+        let mut trees = Vec::new();
+        for (name, path) in devices {
+            if !super::super::hardware::link::valid_dev_name(name) {
+                return Err(fail(format!("设备文件名无效：{name}")));
+            }
+            // 宿主上的设备文件归实例的 root，容器里才能打开。
+            rustix::fs::chown(path, id, gid).map_err(fail)?;
+            trees.push((name.clone(), idmap::clone_tree(path).map_err(fail)?));
+        }
+        tokio::task::spawn_blocking(move || {
+            idmap::in_mount_ns(pid, move || {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o755)
+                    .create("/dev/aos")?;
+                for (name, tree) in &trees {
+                    let dst = Path::new("/dev/aos").join(name);
+                    let _ = idmap::unmount(&dst);
+                    let _ = std::fs::remove_file(&dst);
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(&dst)?;
+                    idmap::move_tree(tree.as_fd(), &dst)?;
+                }
+                Ok(())
+            })
+        })
+        .await
+        .map_err(fail)?
+        .map_err(|e| fail(format!("无法把设备文件放进容器：{e}")))
+    }
+
+    async fn remove_devices(&self, _instance: &str, runtime_id: &str, names: &[String]) {
+        let Some(pid) = self
+            .state_json(runtime_id)
+            .await
+            .and_then(|v| v["pid"].as_u64())
+        else {
+            return;
+        };
+        let names: Vec<String> = names
+            .iter()
+            .filter(|n| super::super::hardware::link::valid_dev_name(n))
+            .cloned()
+            .collect();
+        let _ = tokio::task::spawn_blocking(move || {
+            idmap::in_mount_ns(pid as u32, move || {
+                for n in &names {
+                    let dst = Path::new("/dev/aos").join(n);
+                    let _ = idmap::unmount(&dst);
+                    let _ = std::fs::remove_file(&dst);
+                }
+                Ok(())
+            })
+        })
+        .await;
     }
 
     async fn adopt(&self, instance: &str, runtime_id: &str) -> Option<Launched> {

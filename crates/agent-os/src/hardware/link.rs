@@ -1,0 +1,461 @@
+//! 节点一侧的硬件流（24，hardware.md 的“硬件流”）：A 导出、B 挂入、同一节点直连。
+//! 远端节点由 `node::serve` 调用，本机节点由 Main 的接通器调用。每一步先准备（失败时
+//! 答复错误），再 `run` 到流关闭；准备好的资源由守卫在结束或中途放弃时清理。
+
+use std::os::unix::net::UnixStream as StdStream;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::UnixStream;
+
+use super::host::{DeviceInfo, UsbHost};
+use super::{HardwareConfig, Kind, usbip};
+use crate::store::Isolation;
+use crate::supervisor::launcher::Launcher;
+
+/// 实例要的是虚拟机还是容器（决定 A 是否过滤网卡接口）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Target {
+    Vm,
+    Container,
+}
+
+/// `/dev/aos/` 下的文件名：字母、数字、连字符、下划线和点，不含路径。
+pub fn valid_dev_name(n: &str) -> bool {
+    !n.is_empty()
+        && n.len() <= 64
+        && n != "."
+        && n != ".."
+        && n.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// 宿主上的设备文件路径。声卡的设备文件在 `/dev/snd/`，`cardN` 本身不是设备文件。
+pub fn dev_path(node: &str) -> Option<PathBuf> {
+    if node.starts_with("card") {
+        return None;
+    }
+    if ["pcm", "control", "hw", "midi", "timer"]
+        .iter()
+        .any(|p| node.starts_with(p))
+    {
+        return Some(Path::new("/dev/snd").join(node));
+    }
+    Some(Path::new("/dev").join(node))
+}
+
+/// 设备文件在 `/dev/aos/` 下的名字：只有一个时为硬件名称，多个时加上设备文件名。
+pub fn dev_names(name: &str, nodes: &[String]) -> Vec<(String, PathBuf)> {
+    let files: Vec<(String, PathBuf)> = nodes
+        .iter()
+        .filter_map(|n| dev_path(n).map(|p| (n.clone(), p)))
+        .collect();
+    if files.len() == 1 {
+        return vec![(name.to_string(), files[0].1.clone())];
+    }
+    files
+        .into_iter()
+        .map(|(n, p)| (format!("{name}-{n}"), p))
+        .filter(|(n, _)| valid_dev_name(n))
+        .collect()
+}
+
+fn tokio_stream(s: StdStream) -> std::io::Result<UnixStream> {
+    s.set_nonblocking(true)?;
+    UnixStream::from_std(s)
+}
+
+/// 按配置建立本机的一端：模拟驱动用模拟的内核。
+pub fn endpoint(
+    rt: &crate::config::RuntimeConfig,
+    launcher: Option<Arc<dyn Launcher>>,
+) -> Endpoint {
+    let sim = rt.driver == crate::config::Driver::Sim;
+    let host: Arc<dyn UsbHost> = if sim {
+        Arc::new(super::host::Shared)
+    } else {
+        Arc::new(super::host::SysHost {
+            cfg: rt.hardware.clone(),
+            restrict: true,
+        })
+    };
+    Endpoint {
+        data_dir: rt.data_dir.clone(),
+        host,
+        launcher,
+        cfg: rt.hardware.clone(),
+        sim,
+    }
+}
+
+pub struct Endpoint {
+    pub data_dir: PathBuf,
+    pub host: Arc<dyn UsbHost>,
+    pub launcher: Option<Arc<dyn Launcher>>,
+    pub cfg: HardwareConfig,
+    /// 模拟驱动：不核对运行方式，也不真的放入设备文件，只记下事件。
+    pub sim: bool,
+}
+
+/// 导出的一端。结束时收回导出。
+pub struct Exported {
+    pub info: DeviceInfo,
+    kernel: Option<UnixStream>,
+    guard: ReleaseGuard,
+}
+
+struct ReleaseGuard {
+    host: Arc<dyn UsbHost>,
+    key: String,
+}
+
+impl Drop for ReleaseGuard {
+    fn drop(&mut self) {
+        self.host.release(&self.key);
+    }
+}
+
+/// 挂入的一端。结束时断开并删去设备文件。
+pub struct Attachment {
+    stream: Option<UnixStream>,
+    _guard: AttachGuard,
+}
+
+pub struct AttachGuard {
+    host: Arc<dyn UsbHost>,
+    port: Option<u32>,
+    launcher: Option<Arc<dyn Launcher>>,
+    instance: String,
+    runtime_id: String,
+    names: Vec<String>,
+    /// 模拟驱动：拆除时只记下事件。
+    sim: bool,
+}
+
+impl Drop for AttachGuard {
+    fn drop(&mut self) {
+        if self.sim && !self.names.is_empty() {
+            super::host::fake()
+                .events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(format!(
+                    "remove {} {}",
+                    self.runtime_id,
+                    self.names.join(",")
+                ));
+        }
+        if let (Some(l), false) = (self.launcher.clone(), self.names.is_empty()) {
+            let (i, r, n) = (
+                self.instance.clone(),
+                self.runtime_id.clone(),
+                std::mem::take(&mut self.names),
+            );
+            if let Ok(h) = tokio::runtime::Handle::try_current() {
+                h.spawn(async move { l.remove_devices(&i, &r, &n).await });
+            }
+        }
+        if let Some(p) = self.port {
+            self.host.detach(p);
+        }
+    }
+}
+
+/// 虚拟机的硬件通道上第一行的内容。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GuestAttach {
+    pub name: String,
+    #[serde(flatten)]
+    pub device: DeviceInfo,
+}
+
+impl Endpoint {
+    /// 实例这一代的运行方式（启动时写在 bundle 里）。
+    pub fn isolation_of(&self, instance: &str, runtime_id: &str) -> Isolation {
+        std::fs::read_to_string(
+            self.data_dir
+                .join("instances")
+                .join(instance)
+                .join("bundles")
+                .join(runtime_id)
+                .join("isolation"),
+        )
+        .ok()
+        .and_then(|s| Isolation::parse(s.trim()))
+        .unwrap_or_default()
+    }
+
+    fn launcher(&self) -> Result<Arc<dyn Launcher>, String> {
+        self.launcher
+            .clone()
+            .ok_or_else(|| "本机没有启动器".to_string())
+    }
+
+    /// A：导出。`remote` 为真时要求节点允许其他节点上的实例使用。
+    pub async fn export(&self, key: &str, remote: bool) -> Result<Exported, String> {
+        if !self.cfg.allows(Kind::Usb) {
+            return Err("节点未开放".into());
+        }
+        if remote && !self.cfg.allow_remote {
+            return Err("节点不允许其他节点上的实例使用本机硬件".into());
+        }
+        let (host, k) = (self.host.clone(), key.to_string());
+        let (info, kernel) = tokio::task::spawn_blocking(move || host.export(&k))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        let guard = ReleaseGuard {
+            host: self.host.clone(),
+            key: key.to_string(),
+        };
+        Ok(Exported {
+            info,
+            kernel: Some(tokio_stream(kernel).map_err(|e| e.to_string())?),
+            guard,
+        })
+    }
+
+    /// B：挂入。容器在宿主上挂入后放入设备文件；虚拟机交给实例内的 daemon。
+    pub async fn attach(
+        &self,
+        instance: &str,
+        runtime_id: &str,
+        name: &str,
+        info: &DeviceInfo,
+    ) -> Result<Attachment, String> {
+        let iso = if self.sim {
+            Isolation::Container
+        } else {
+            self.isolation_of(instance, runtime_id)
+        };
+        match iso {
+            Isolation::Gvisor => Err("gVisor 实例不能使用硬件".into()),
+            Isolation::Kvm => {
+                let mut ch = self
+                    .launcher()?
+                    .hw_channel(instance, runtime_id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let line = serde_json::to_string(&GuestAttach {
+                    name: name.to_string(),
+                    device: info.clone(),
+                })
+                .map_err(|e| e.to_string())?;
+                ch.write_all(format!("{line}\n").as_bytes())
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(Attachment {
+                    stream: Some(ch),
+                    _guard: AttachGuard {
+                        host: self.host.clone(),
+                        port: None,
+                        launcher: None,
+                        instance: instance.into(),
+                        runtime_id: runtime_id.into(),
+                        names: vec![],
+                        sim: false,
+                    },
+                })
+            }
+            Isolation::Container => {
+                let (host, i) = (self.host.clone(), info.clone());
+                let (att, kernel) = tokio::task::spawn_blocking(move || host.attach(&i))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
+                let mut guard = AttachGuard {
+                    host: self.host.clone(),
+                    port: Some(att.port),
+                    launcher: None,
+                    instance: instance.into(),
+                    runtime_id: runtime_id.into(),
+                    names: vec![],
+                    sim: false,
+                };
+                let devs = dev_names(name, &att.nodes);
+                self.inject(instance, runtime_id, &devs, &mut guard).await?;
+                Ok(Attachment {
+                    stream: Some(tokio_stream(kernel).map_err(|e| e.to_string())?),
+                    _guard: guard,
+                })
+            }
+        }
+    }
+
+    async fn inject(
+        &self,
+        instance: &str,
+        runtime_id: &str,
+        devs: &[(String, PathBuf)],
+        guard: &mut AttachGuard,
+    ) -> Result<(), String> {
+        if self.sim {
+            super::host::fake()
+                .events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(format!(
+                    "inject {runtime_id} {}",
+                    devs.iter()
+                        .map(|(n, _)| n.as_str())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ));
+            guard.names = devs.iter().map(|(n, _)| n.clone()).collect();
+            guard.sim = true;
+            return Ok(());
+        }
+        let l = self.launcher()?;
+        l.add_devices(instance, runtime_id, devs)
+            .await
+            .map_err(|e| e.to_string())?;
+        guard.launcher = Some(l);
+        guard.names = devs.iter().map(|(n, _)| n.clone()).collect();
+        Ok(())
+    }
+
+    /// 同一节点：容器直接放入原来的设备文件；虚拟机在本机把导出接到硬件通道。
+    pub async fn local(
+        &self,
+        instance: &str,
+        runtime_id: &str,
+        name: &str,
+        key: &str,
+        allow_net: bool,
+    ) -> Result<LocalLink, String> {
+        let iso = if self.sim {
+            Isolation::Container
+        } else {
+            self.isolation_of(instance, runtime_id)
+        };
+        match iso {
+            Isolation::Gvisor => Err("gVisor 实例不能使用硬件".into()),
+            Isolation::Container => {
+                let (host, k) = (self.host.clone(), key.to_string());
+                let nodes = tokio::task::spawn_blocking(move || host.local_nodes(&k))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
+                let mut guard = AttachGuard {
+                    host: self.host.clone(),
+                    port: None,
+                    launcher: None,
+                    instance: instance.into(),
+                    runtime_id: runtime_id.into(),
+                    names: vec![],
+                    sim: false,
+                };
+                self.inject(instance, runtime_id, &dev_names(name, &nodes), &mut guard)
+                    .await?;
+                Ok(LocalLink::Container(guard))
+            }
+            Isolation::Kvm => {
+                let ex = self.export(key, false).await?;
+                let att = self.attach(instance, runtime_id, name, &ex.info).await?;
+                Ok(LocalLink::Vm(ex, att, allow_net))
+            }
+        }
+    }
+}
+
+impl Exported {
+    /// 把导出接到对端，直到任一端关闭。虚拟机且不允许网卡时经过过滤代理。
+    pub async fn run<S>(mut self, peer: S, target: Target, allow_net: bool)
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let Some(kernel) = self.kernel.take() else {
+            return;
+        };
+        if target == Target::Vm && !allow_net {
+            let _ = usbip::proxy(kernel, peer, usbip::Filter::new(false)).await;
+        } else {
+            let (mut k, mut p) = (kernel, peer);
+            let _ = tokio::io::copy_bidirectional(&mut k, &mut p).await;
+        }
+        drop(self.guard);
+    }
+}
+
+impl Attachment {
+    pub async fn run<S>(mut self, peer: S)
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        if let Some(mut s) = self.stream.take() {
+            let mut p = peer;
+            let _ = tokio::io::copy_bidirectional(&mut s, &mut p).await;
+        }
+    }
+}
+
+pub enum LocalLink {
+    Container(AttachGuard),
+    Vm(Exported, Attachment, bool),
+}
+
+impl LocalLink {
+    /// 保持接通，直到控制流关闭（读到结尾或出错）。
+    pub async fn run<S>(self, mut ctl: S)
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        match self {
+            LocalLink::Container(guard) => {
+                let mut buf = [0u8; 64];
+                while let Ok(n) = ctl.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                }
+                drop(guard);
+            }
+            LocalLink::Vm(ex, att, allow_net) => {
+                let (a, b) = tokio::io::duplex(256 * 1024);
+                let exp = ex.run(a, Target::Vm, allow_net);
+                let att = att.run(b);
+                let mut buf = [0u8; 64];
+                let watch = async {
+                    while let Ok(n) = ctl.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                };
+                tokio::select! {
+                    _ = exp => {}
+                    _ = att => {}
+                    _ = watch => {}
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_and_paths() {
+        assert_eq!(
+            dev_names("meter", &["ttyUSB0".into()]),
+            vec![("meter".to_string(), PathBuf::from("/dev/ttyUSB0"))]
+        );
+        let m = dev_names("modem", &["ttyUSB1".into(), "ttyUSB2".into()]);
+        assert_eq!(m[0].0, "modem-ttyUSB1");
+        let snd = dev_names(
+            "mic",
+            &["card1".into(), "controlC1".into(), "pcmC1D0c".into()],
+        );
+        assert_eq!(snd.len(), 2);
+        assert_eq!(snd[1].1, PathBuf::from("/dev/snd/pcmC1D0c"));
+        assert!(valid_dev_name("modem-ttyUSB1"));
+        for bad in ["", ".", "..", "a/b", "x y", &"a".repeat(65)] {
+            assert!(!valid_dev_name(bad), "{bad}");
+        }
+    }
+}

@@ -166,6 +166,31 @@ impl Launcher for MultiLauncher {
     async fn adopt(&self, instance: &str, runtime_id: &str) -> Option<Launched> {
         self.of(runtime_id).ok()?.adopt(instance, runtime_id).await
     }
+
+    async fn add_devices(
+        &self,
+        instance: &str,
+        runtime_id: &str,
+        devices: &[(String, std::path::PathBuf)],
+    ) -> Result<(), DriverError> {
+        self.of(runtime_id)?
+            .add_devices(instance, runtime_id, devices)
+            .await
+    }
+
+    async fn remove_devices(&self, instance: &str, runtime_id: &str, names: &[String]) {
+        if let Ok(l) = self.of(runtime_id) {
+            l.remove_devices(instance, runtime_id, names).await;
+        }
+    }
+
+    async fn hw_channel(
+        &self,
+        instance: &str,
+        runtime_id: &str,
+    ) -> Result<tokio::net::UnixStream, DriverError> {
+        self.of(runtime_id)?.hw_channel(instance, runtime_id).await
+    }
 }
 
 #[cfg(test)]

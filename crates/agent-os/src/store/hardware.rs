@@ -223,6 +223,25 @@ impl Store {
         Ok(n > 0)
     }
 
+    /// 节点离线时收回：记下待节点重连后生效（24）。
+    pub fn mark_revoke_pending(&self, hw: &str, instance: &str) -> Result<bool> {
+        let n = self.conn().execute(
+            "UPDATE hardware_grants SET revoke_pending = 1
+             WHERE hardware_id = ?1 AND instance_id = ?2",
+            params![hw, instance],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// 节点确认断开后删除待收回的授权行。
+    pub fn finish_revoke(&self, hw: &str) -> Result<()> {
+        self.conn().execute(
+            "DELETE FROM hardware_grants WHERE hardware_id = ?1 AND revoke_pending = 1",
+            [hw],
+        )?;
+        Ok(())
+    }
+
     /// 实例的全部授权。
     pub fn instance_hardware(&self, instance: &str) -> Result<Vec<HardwareRow>> {
         let conn = self.conn();

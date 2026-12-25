@@ -293,3 +293,39 @@ async fn a108_owner_limits_and_gvisor() {
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(r.code(), "hardware_gvisor");
 }
+
+/// A110：同一节点的硬件流。实例运行时接通（放入设备文件），收回后拆除。
+#[tokio::test(flavor = "multi_thread")]
+async fn a110_same_node_link_follows_grant() {
+    use agent_os::hardware::host::fake;
+    let h = Harness::start().await;
+    let c = h.admin().await;
+    let list = c.get("/api/nodes/local/hardware").await.body;
+    let key = device(&list, |d| d["serial_tail"] == "4F2A")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        enable(&c, &key, "linkm", json!({})).await.status,
+        StatusCode::OK
+    );
+    let v = c.create("接线", json!({"start": true})).await;
+    let id = v["id"].as_str().unwrap().to_string();
+    if let Some(op) = v["operation"]["id"].as_str() {
+        c.wait_op(op).await;
+    }
+    assert_eq!(grant(&c, "linkm", &id).await.status, StatusCode::OK);
+    let has = |suffix: &'static str, start: &'static str| {
+        fake()
+            .events()
+            .iter()
+            .any(|e| e.starts_with(start) && e.ends_with(suffix))
+    };
+    common::eventually(|| async { has(" linkm", "inject ") }).await;
+    let r = c
+        .delete(&format!("/api/hardware/linkm/grants/{id}"), None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.body["grant"].is_null(), "{}", r.text);
+    common::eventually(|| async { has(" linkm", "remove ") }).await;
+}
