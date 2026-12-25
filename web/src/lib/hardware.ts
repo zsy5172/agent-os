@@ -43,3 +43,28 @@ export function grantText(h: HardwareEnabled): string {
   if (!h.grant) return '—'
   return h.grant.revoke_pending ? `${h.grant.name}（收回待节点确认）` : h.grant.name
 }
+
+/** GPIO 启用参数的一行说明。 */
+export function gpioParams(p: Record<string, unknown>): string {
+  const parts = [p.direction === 'out' ? '输出' : '输入']
+  if (p.active_low) parts.push('反转')
+  const bias: Record<string, string> = { 'pull-up': '上拉', 'pull-down': '下拉', disabled: '不上下拉' }
+  if (typeof p.bias === 'string' && bias[p.bias]) parts.push(bias[p.bias])
+  if (p.direction === 'out') parts.push(`安全值 ${p.safe ?? 0}`, `断开 ${p.grace_secs ?? 10} 秒后置安全值`)
+  return parts.join(' · ')
+}
+
+/** 最近操作的一行说明。 */
+export function opText(op: { op: string; value: number }): string {
+  if (op.op === 'safe') return `置安全值 ${op.value}`
+  if (op.op === 'direction') return op.value === 1 ? '设为输出' : '设为输入'
+  return `写 ${op.value}`
+}
+
+/** I²C 地址：十六进制（0x44）或十进制，范围 0x08–0x77。 */
+export function parseAddress(s: string): number | null {
+  const t = s.trim().toLowerCase()
+  const n = t.startsWith('0x') ? Number.parseInt(t.slice(2), 16) : Number.parseInt(t, 10)
+  if (!/^(0x[0-9a-f]{1,2}|[0-9]{1,3})$/.test(t) || Number.isNaN(n)) return null
+  return n >= 0x08 && n <= 0x77 ? n : null
+}

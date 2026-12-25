@@ -3,6 +3,7 @@
 import { request, newKey } from './client'
 import type {
   AuditEntry,
+  HardwareActivity,
   HardwareEnabled,
   InstanceHardware,
   NodeHardware,
@@ -126,6 +127,9 @@ export const api = {
   revokeHardware: (hw: string, instance: string) =>
     request<HardwareEnabled>(`/api/hardware/${enc(hw)}/grants/${enc(instance)}`, { method: 'DELETE' }),
   instanceHardware: (id: string) => request<InstanceHardware>(`/api/instances/${enc(id)}/hardware`),
+  addHardware: (node: string, body: Record<string, unknown>) =>
+    request<HardwareEnabled>(`/api/nodes/${enc(node)}/hardware`, { method: 'POST', body }),
+  hardwareActivity: (hw: string) => request<HardwareActivity>(`/api/hardware/${enc(hw)}/activity`),
   revokeNode: (id: string) => request<NodeSummary>(`/api/nodes/${enc(id)}/revoke`, { method: 'POST' }),
   nodeInvites: () => request<{ items: NodeInvite[] }>('/api/node-invites'),
   createNodeInvite: () => request<NodeInviteText>('/api/node-invites', { method: 'POST' }),

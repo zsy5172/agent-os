@@ -656,8 +656,21 @@ export interface NodeHardware {
   allow_usbip: boolean | null
   devices: HardwareDevice[]
   missing: HardwareEnabled[]
+  added: HardwareEnabled[]
   gpio: HardwareController[]
   i2c: HardwareController[]
+}
+
+export interface HardwareOp {
+  at: number
+  op: 'set' | 'direction' | 'safe'
+  value: number
+}
+
+export interface HardwareActivity {
+  connected: boolean
+  ops: HardwareOp[]
+  error?: string
 }
 
 export interface InstanceHardware {

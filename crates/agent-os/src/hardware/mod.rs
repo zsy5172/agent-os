@@ -6,6 +6,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+pub mod emul;
+pub mod gpio;
 pub mod host;
 pub mod link;
 pub mod usbip;
@@ -39,9 +41,15 @@ impl Kind {
         Self::ALL.into_iter().find(|k| k.as_str() == s)
     }
 
-    /// 本版本能启用的种类（第 1 批只有 USB 设备）。
+    /// 本版本能启用的种类（第 3 批起全部）。
     pub fn supported(self) -> bool {
-        matches!(self, Kind::Usb)
+        true
+    }
+
+    /// 硬件 ID 的前缀对应的种类（`usb-…`、`serial-…`、`i2c-…`、`gpio-…`）。
+    pub fn of_key(key: &str) -> Option<Self> {
+        let (p, _) = key.split_once('-')?;
+        Self::parse(p)
     }
 }
 
@@ -130,6 +138,12 @@ pub struct Controller {
     /// I²C 总线上内核已登记的地址。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub registered: Vec<u8>,
+    /// sysfs 中的位置（算引脚和地址的 ID 用），不上报。
+    #[serde(skip)]
+    pub path: String,
+    /// 设备文件名（`gpiochip0`、`i2c-2`），不上报。
+    #[serde(skip)]
+    pub dev: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -218,9 +232,14 @@ pub(crate) fn find_nodes(dir: &Path, depth: u32, out: &mut Vec<(String, String)>
         if !m.is_dir() {
             continue;
         }
+        // 模拟的 GPIO 适配器：设备目录下直接是 `gpiochipN`（24 第 3 批）。
+        if name.starts_with("gpiochip") && name[8..].bytes().all(|b| b.is_ascii_digit()) {
+            out.push(("gpio".into(), name.clone()));
+            continue;
+        }
         if matches!(
             name.as_str(),
-            "tty" | "net" | "video4linux" | "sound" | "block"
+            "tty" | "net" | "video4linux" | "sound" | "block" | "i2c-dev"
         ) {
             for n in names(&p) {
                 if std::fs::symlink_metadata(p.join(&n)).is_ok_and(|m| m.is_dir()) {
@@ -544,6 +563,8 @@ pub fn discover(root: &Path) -> (Vec<Device>, Vec<Controller>, Vec<Controller>) 
                 label: read(&d.join("label")).unwrap_or(n.clone()),
                 lines: read(&d.join("ngpio")).and_then(|s| s.parse().ok()),
                 registered: vec![],
+                path: rel.display().to_string(),
+                dev: n.clone(),
             }
         })
         .collect();
@@ -570,6 +591,8 @@ pub fn discover(root: &Path) -> (Vec<Device>, Vec<Controller>, Vec<Controller>) 
                     .filter_map(|x| x.strip_prefix(&prefix))
                     .filter_map(|a| u8::from_str_radix(a, 16).ok())
                     .collect(),
+                path: rel.display().to_string(),
+                dev: n.clone(),
             }
         })
         .collect();
@@ -603,6 +626,9 @@ pub fn opened_by(root: &Path, nodes: &[String]) -> Option<String> {
 /// 启用前在硬件所在节点上的检查结果。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Checked {
+    /// 添加 GPIO 引脚和 I²C 地址时由节点算出的硬件 ID。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
     pub kind: Kind,
     pub label: String,
     pub detail: String,
@@ -638,6 +664,7 @@ pub fn check(cfg: &HardwareConfig, sim: bool, key: &str, kind: Kind) -> Result<C
         }
     }
     Ok(Checked {
+        key: None,
         kind,
         label: d.label.clone(),
         detail: d.detail.clone(),
@@ -645,6 +672,144 @@ pub fn check(cfg: &HardwareConfig, sim: bool, key: &str, kind: Kind) -> Result<C
             "这台设备没有序列号，授权跟着插口走，同型号的设备互换插口时分辨不出".to_string()
         }),
     })
+}
+
+/// GPIO 引脚的硬件 ID。
+pub fn pin_key(ctrl: &Controller, line: u32) -> String {
+    hw_id("gpio", &format!("gpio:{}:{line}", ctrl.path))
+}
+
+/// I²C 地址的硬件 ID。
+pub fn addr_key(bus: &Controller, addr: u16) -> String {
+    hw_id("i2c", &format!("i2c:{}:0x{addr:02x}", bus.path))
+}
+
+/// 添加 GPIO 引脚或 I²C 地址前的检查（24 第 3 批）：算出硬件 ID，核对引脚号、地址和
+/// 内核的占用。
+pub fn check_added(
+    cfg: &HardwareConfig,
+    sim: bool,
+    kind: Kind,
+    controller: &str,
+    number: u32,
+) -> Result<Checked, String> {
+    if !cfg.allows(kind) {
+        return Err("节点未开放".into());
+    }
+    let cat = catalog(cfg, sim);
+    match kind {
+        Kind::Gpio => {
+            let c = cat
+                .gpio
+                .iter()
+                .find(|c| c.id == controller)
+                .ok_or_else(|| "控制器已不在".to_string())?;
+            if c.lines.is_some_and(|n| number >= n) {
+                return Err(format!("引脚号超出范围（共 {} 个）", c.lines.unwrap_or(0)));
+            }
+            if !sim && gpio::line_used(&format!("/dev/{}", c.dev), number).unwrap_or(false) {
+                return Err("内核在用".into());
+            }
+            Ok(Checked {
+                key: Some(pin_key(c, number)),
+                kind,
+                label: "GPIO".into(),
+                detail: format!("{} 第 {number} 脚", c.label),
+                warning: None,
+            })
+        }
+        Kind::I2c => {
+            let b = cat
+                .i2c
+                .iter()
+                .find(|c| c.id == controller)
+                .ok_or_else(|| "总线已不在".to_string())?;
+            if !(0x08..=0x77).contains(&number) {
+                return Err("地址须在 0x08–0x77".into());
+            }
+            if b.registered.contains(&(number as u8)) {
+                return Err("内核已登记，可能是电源管理芯片".into());
+            }
+            Ok(Checked {
+                key: Some(addr_key(b, number as u16)),
+                kind,
+                label: "I²C".into(),
+                detail: format!("{} 地址 0x{number:02x}", b.label),
+                warning: None,
+            })
+        }
+        _ => Err("只能这样添加 GPIO 引脚和 I²C 地址".into()),
+    }
+}
+
+/// 由硬件 ID 找回的模拟设备的来源（A 导出时用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Emulated {
+    /// 板载串口的设备文件。
+    Serial {
+        dev: String,
+    },
+    I2c {
+        dev: String,
+        addr: u16,
+    },
+    Gpio {
+        dev: String,
+        line: u32,
+    },
+}
+
+/// 重新识别，按 ID 规则找回板载串口、I²C 地址或 GPIO 引脚。
+pub fn resolve(cfg: &HardwareConfig, sim: bool, key: &str) -> Result<Emulated, String> {
+    let kind = Kind::of_key(key).ok_or_else(|| "硬件 ID 无效".to_string())?;
+    if !cfg.allows(kind) {
+        return Err("节点未开放".into());
+    }
+    let cat = catalog(cfg, sim);
+    let gone = || "硬件已不在".to_string();
+    match kind {
+        Kind::Serial => {
+            let d = cat
+                .devices
+                .iter()
+                .find(|d| d.id == key && d.kind == Kind::Serial)
+                .ok_or_else(gone)?;
+            if let Some(r) = &d.reason {
+                return Err(r.clone());
+            }
+            if !sim && let Some(p) = opened_by(Path::new("/"), std::slice::from_ref(&d.detail)) {
+                return Err(format!("已被 {p} 打开"));
+            }
+            Ok(Emulated::Serial {
+                dev: format!("/dev/{}", d.detail),
+            })
+        }
+        Kind::Gpio => cat
+            .gpio
+            .iter()
+            .find_map(|c| {
+                (0..c.lines.unwrap_or(0))
+                    .find(|l| pin_key(c, *l) == key)
+                    .map(|line| Emulated::Gpio {
+                        dev: format!("/dev/{}", c.dev),
+                        line,
+                    })
+            })
+            .ok_or_else(gone),
+        Kind::I2c => cat
+            .i2c
+            .iter()
+            .find_map(|b| {
+                (0x08u16..=0x77)
+                    .find(|a| addr_key(b, *a) == key)
+                    .map(|addr| Emulated::I2c {
+                        dev: format!("/dev/{}", b.dev),
+                        addr,
+                    })
+            })
+            .ok_or_else(gone),
+        Kind::Usb => Err("USB 设备整台传递".into()),
+    }
 }
 
 /// 模拟目录：模拟驱动和测试用，内容固定。
@@ -746,6 +911,24 @@ pub fn simulated() -> (Vec<Device>, Vec<Controller>, Vec<Controller>) {
             state: "host".into(),
             reason: Some("系统控制台".into()),
         },
+        Device {
+            id: hw_id(
+                "serial",
+                "serial:devices/platform/serial8250/tty/ttyS1:ttyS1",
+            ),
+            kind: Kind::Serial,
+            label: "板载串口".into(),
+            detail: "ttyS1".into(),
+            vendor: None,
+            product: None,
+            serial_tail: None,
+            by_port: false,
+            speed: None,
+            busid: None,
+            interfaces: vec![],
+            state: "free".into(),
+            reason: None,
+        },
     ];
     let gpio = vec![Controller {
         id: hw_id(
@@ -755,12 +938,16 @@ pub fn simulated() -> (Vec<Device>, Vec<Controller>, Vec<Controller>) {
         label: "300b000.pinctrl".into(),
         lines: Some(288),
         registered: vec![],
+        path: "devices/platform/soc/300b000.pinctrl/gpiochip0".into(),
+        dev: "gpiochip0".into(),
     }];
     let i2c = vec![Controller {
         id: hw_id("i2cbus", "i2c:devices/platform/soc/5002400.i2c/i2c-2"),
         label: "mv64xxx_i2c adapter".into(),
         lines: None,
         registered: vec![0x34],
+        path: "devices/platform/soc/5002400.i2c/i2c-2".into(),
+        dev: "i2c-2".into(),
     }];
     (devices, gpio, i2c)
 }
@@ -956,10 +1143,14 @@ mod tests {
             check(&all, true, &net.id, Kind::Usb).unwrap_err(),
             "承载宿主的默认路由"
         );
-        let tty = c.devices.iter().find(|d| d.kind == Kind::Serial).unwrap();
+        let tty = c
+            .devices
+            .iter()
+            .find(|d| d.kind == Kind::Serial && d.reason.is_some())
+            .unwrap();
         assert_eq!(
             check(&all, true, &tty.id, Kind::Serial).unwrap_err(),
-            "本版本尚未支持"
+            "系统控制台"
         );
         let none = HardwareConfig {
             allow: Some(vec![]),

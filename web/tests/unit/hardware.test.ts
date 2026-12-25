@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { HardwareDevice } from '@/api/types'
-import { deviceState, grantText, hasNet, interfaceLine, validName } from '@/lib/hardware'
+import { deviceState, gpioParams, grantText, hasNet, interfaceLine, opText, parseAddress, validName } from '@/lib/hardware'
 
 const dev = (over: Partial<HardwareDevice> = {}): HardwareDevice => ({
   id: 'usb-1',
@@ -37,5 +37,21 @@ describe('硬件', () => {
     }
     expect(grantText(h)).toContain('待节点确认')
     expect(grantText({ ...h, grant: null })).toBe('—')
+  })
+  it('GPIO 参数和最近操作', () => {
+    expect(gpioParams({ direction: 'out', active_low: true, bias: 'pull-down', safe: 1, grace_secs: 10 })).toBe(
+      '输出 · 反转 · 下拉 · 安全值 1 · 断开 10 秒后置安全值',
+    )
+    expect(gpioParams({ direction: 'in', bias: 'as-is' })).toBe('输入')
+    expect(opText({ op: 'safe', value: 0 })).toBe('置安全值 0')
+    expect(opText({ op: 'direction', value: 1 })).toBe('设为输出')
+    expect(opText({ op: 'set', value: 1 })).toBe('写 1')
+  })
+  it('I²C 地址', () => {
+    expect(parseAddress('0x44')).toBe(0x44)
+    expect(parseAddress('68')).toBe(68)
+    expect(parseAddress('0x03')).toBeNull()
+    expect(parseAddress('0x78')).toBeNull()
+    expect(parseAddress('abc')).toBeNull()
   })
 })

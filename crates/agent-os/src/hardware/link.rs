@@ -104,7 +104,10 @@ pub struct Endpoint {
 pub struct Exported {
     pub info: DeviceInfo,
     kernel: Option<UnixStream>,
-    guard: ReleaseGuard,
+    /// 整台传递时收回导出；模拟的设备没有要收回的。
+    guard: Option<ReleaseGuard>,
+    /// 节点模拟的设备：没有网卡接口，不经过过滤。
+    emulated: bool,
 }
 
 struct ReleaseGuard {
@@ -194,27 +197,44 @@ impl Endpoint {
             .ok_or_else(|| "本机没有启动器".to_string())
     }
 
-    /// A：导出。`remote` 为真时要求节点允许其他节点上的实例使用。
-    pub async fn export(&self, key: &str, remote: bool) -> Result<Exported, String> {
-        if !self.cfg.allows(Kind::Usb) {
+    /// A：导出。`remote` 为真时要求节点允许其他节点上的实例使用。USB 设备整台交出，
+    /// 板载串口、I²C 地址和 GPIO 引脚由节点模拟（第 3 批）。
+    pub async fn export(
+        &self,
+        key: &str,
+        remote: bool,
+        name: &str,
+        params: &serde_json::Value,
+    ) -> Result<Exported, String> {
+        let kind = Kind::of_key(key).ok_or_else(|| "硬件 ID 无效".to_string())?;
+        if !self.cfg.allows(kind) {
             return Err("节点未开放".into());
         }
         if remote && !self.cfg.allow_remote {
             return Err("节点不允许其他节点上的实例使用本机硬件".into());
         }
+        let emulated = kind != Kind::Usb;
         let (host, k) = (self.host.clone(), key.to_string());
-        let (info, kernel) = tokio::task::spawn_blocking(move || host.export(&k))
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
-        let guard = ReleaseGuard {
+        let (cfg, sim, n, p) = (self.cfg.clone(), self.sim, name.to_string(), params.clone());
+        let (info, kernel) = tokio::task::spawn_blocking(move || {
+            if emulated && !sim {
+                super::emul::open(&cfg, &k, &n, &p)
+            } else {
+                host.export(&k)
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        let guard = (!emulated || self.sim).then(|| ReleaseGuard {
             host: self.host.clone(),
             key: key.to_string(),
-        };
+        });
         Ok(Exported {
             info,
             kernel: Some(tokio_stream(kernel).map_err(|e| e.to_string())?),
             guard,
+            emulated,
         })
     }
 
@@ -318,19 +338,29 @@ impl Endpoint {
     }
 
     /// 同一节点：容器直接放入原来的设备文件；虚拟机在本机把导出接到硬件通道。
+    /// 模拟的设备一律在本机导出再挂入。
     pub async fn local(
         &self,
         instance: &str,
         runtime_id: &str,
         name: &str,
         key: &str,
-        allow_net: bool,
+        params: &serde_json::Value,
     ) -> Result<LocalLink, String> {
+        let allow_net = params["allow_net"].as_bool().unwrap_or(false);
         let iso = if self.sim {
             Isolation::Container
         } else {
             self.isolation_of(instance, runtime_id)
         };
+        if Kind::of_key(key).is_some_and(|k| k != Kind::Usb) {
+            if iso == Isolation::Gvisor {
+                return Err("gVisor 实例不能使用硬件".into());
+            }
+            let ex = self.export(key, false, name, params).await?;
+            let att = self.attach(instance, runtime_id, name, &ex.info).await?;
+            return Ok(LocalLink::Vm(ex, att, true));
+        }
         match iso {
             Isolation::Gvisor => Err("gVisor 实例不能使用硬件".into()),
             Isolation::Container => {
@@ -353,7 +383,7 @@ impl Endpoint {
                 Ok(LocalLink::Container(guard))
             }
             Isolation::Kvm => {
-                let ex = self.export(key, false).await?;
+                let ex = self.export(key, false, name, params).await?;
                 let att = self.attach(instance, runtime_id, name, &ex.info).await?;
                 Ok(LocalLink::Vm(ex, att, allow_net))
             }
@@ -370,7 +400,7 @@ impl Exported {
         let Some(kernel) = self.kernel.take() else {
             return;
         };
-        if target == Target::Vm && !allow_net {
+        if target == Target::Vm && !allow_net && !self.emulated {
             let _ = usbip::proxy(kernel, peer, usbip::Filter::new(false)).await;
         } else {
             let (mut k, mut p) = (kernel, peer);

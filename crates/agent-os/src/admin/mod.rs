@@ -197,6 +197,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             put(nodes::grant_hardware).delete(nodes::revoke_hardware),
         )
         .route("/instances/{id}/hardware", get(nodes::instance_hardware))
+        .route("/hardware/{hw}/activity", get(nodes::hardware_activity))
         .route(
             "/node-invites",
             get(nodes::invites).post(nodes::create_invite),

@@ -76,10 +76,18 @@ impl RemoteLauncher {
             Req::HardwareCheck {
                 key: key.to_string(),
                 kind,
+                controller: None,
+                line: None,
+                address: None,
             },
             CALL_TIMEOUT,
         )
         .await
+    }
+
+    /// 其他一问一答的硬件请求（添加引脚和地址的检查、最近操作）。
+    pub async fn hardware_call(&self, req: Req) -> Result<Value, DriverError> {
+        self.call(req, CALL_TIMEOUT).await
     }
 }
 

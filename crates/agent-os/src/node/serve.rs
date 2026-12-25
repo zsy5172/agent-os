@@ -304,16 +304,18 @@ impl Executor {
             Req::HwExport {
                 key,
                 target,
-                allow_net,
+                name,
+                params,
                 remote,
                 ..
-            } => match self.hw.export(&key, remote).await {
+            } => match self.hw.export(&key, remote, &name, &params).await {
                 Ok(ex) => {
                     let device = serde_json::to_value(&ex.info).unwrap_or(Value::Null);
                     if rpc::write_json(&mut s, &ok(json!({"device": device})))
                         .await
                         .is_ok()
                     {
+                        let allow_net = params["allow_net"].as_bool().unwrap_or(false);
                         ex.run(s, target, allow_net).await;
                     }
                 }
@@ -349,7 +351,7 @@ impl Executor {
                 runtime_id,
                 name,
                 key,
-                allow_net,
+                params,
             } => {
                 if let Err(e) = self.check_running(&instance, epoch, &runtime_id).await {
                     let _ = rpc::write_json(&mut s, &invalid(&e)).await;
@@ -357,7 +359,7 @@ impl Executor {
                 }
                 match self
                     .hw
-                    .local(&instance, &runtime_id, &name, &key, allow_net)
+                    .local(&instance, &runtime_id, &name, &key, &params)
                     .await
                 {
                     Ok(l) => {
@@ -554,10 +556,23 @@ impl Executor {
                 workspace_id,
                 action,
             } => self.workspace(instance, workspace_id, action).await,
-            Req::HardwareCheck { key, kind } => {
+            Req::HardwareCheck {
+                key,
+                kind,
+                controller,
+                line,
+                address,
+            } => {
                 let (cfg, sim) = self.hardware.clone();
-                match tokio::task::spawn_blocking(move || {
-                    crate::hardware::check(&cfg, sim, &key, kind)
+                match tokio::task::spawn_blocking(move || match controller {
+                    Some(c) => crate::hardware::check_added(
+                        &cfg,
+                        sim,
+                        kind,
+                        &c,
+                        line.or(address).unwrap_or(u32::MAX),
+                    ),
+                    None => crate::hardware::check(&cfg, sim, &key, kind),
                 })
                 .await
                 {
@@ -572,8 +587,10 @@ impl Executor {
                 if let Some(n) = self.hw_stops.lock().unwrap().remove(&key) {
                     n.notify_waiters();
                 }
+                crate::hardware::emul::stop(&key);
                 ok(Value::Null)
             }
+            Req::HwActivity { key } => ok(crate::hardware::emul::activity(&key)),
             Req::Bridge { .. } | Req::Exec { .. } => invalid("流的用途不对"),
         }
     }

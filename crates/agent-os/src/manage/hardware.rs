@@ -58,10 +58,37 @@ pub fn normalize_params(kind: Kind, p: &Value) -> ApiResult<Value> {
             };
             Ok(json!({"allow_net": allow_net}))
         }
-        _ => Err(unprocessable(
-            "hardware_unsupported",
-            "本版本尚未支持这类硬件",
-        )),
+        Kind::Serial | Kind::I2c => {
+            if let Some(k) = obj.keys().next() {
+                return Err(invalid(format!("这类硬件不接受参数 {k}")));
+            }
+            Ok(json!({}))
+        }
+        Kind::Gpio => {
+            if let Some(k) = obj.keys().find(|k| {
+                !matches!(
+                    k.as_str(),
+                    "direction" | "active_low" | "bias" | "safe" | "grace_secs"
+                )
+            }) {
+                return Err(invalid(format!("GPIO 不接受参数 {k}")));
+            }
+            let p: crate::hardware::gpio::Params = serde_json::from_value(Value::Object(obj.clone()))
+                .map_err(|_| {
+                    invalid("GPIO 参数无效：direction 为 in 或 out，bias 为 as-is、pull-up、pull-down 或 disabled")
+                })?;
+            if p.safe > 1 {
+                return Err(invalid("safe 只能是 0 或 1"));
+            }
+            if p.grace_secs > 3600 {
+                return Err(invalid("grace_secs 须在 0–3600"));
+            }
+            let mut p = p;
+            if p.direction == crate::hardware::gpio::Direction::In {
+                p.safe = 0;
+            }
+            Ok(serde_json::to_value(p).unwrap_or(Value::Null))
+        }
     }
 }
 
@@ -141,9 +168,17 @@ impl Control {
                 devices.push(v);
             }
         }
+        // 管理员添加的 GPIO 引脚和 I²C 地址（第 3 批）。
+        let added_kind = |h: &HardwareRow| matches!(h.kind.as_str(), "gpio" | "i2c");
+        let added: Vec<Value> = enabled
+            .iter()
+            .filter(|h| added_kind(h))
+            .map(|h| self.hardware_view(h))
+            .collect();
         // 已启用但这次没有识别到的（拔出或节点离线）。
         let missing: Vec<Value> = enabled
             .iter()
+            .filter(|h| !added_kind(h))
             .filter(|h| {
                 catalog
                     .as_ref()
@@ -160,6 +195,7 @@ impl Control {
             "allow_usbip": catalog.as_ref().map(|c| c.allow_usbip),
             "devices": devices,
             "missing": missing,
+            "added": added,
             "gpio": catalog.as_ref().map_or(json!([]), |c| json!(c.gpio)),
             "i2c": catalog.as_ref().map_or(json!([]), |c| json!(c.i2c)),
         }))
@@ -199,6 +235,82 @@ impl Control {
             .map_err(|e| unprocessable("node_offline", format!("节点答复无效：{e}")))
     }
 
+    async fn check_added_on_node(
+        &self,
+        node: &str,
+        kind: Kind,
+        controller: &str,
+        field: &str,
+        number: u32,
+    ) -> ApiResult<crate::hardware::Checked> {
+        let refused = |r: String| unprocessable("hardware_refused", r);
+        if node == LOCAL {
+            let cfg = self.config();
+            let sim = cfg.runtime.driver == crate::config::Driver::Sim;
+            let (hw, c) = (cfg.runtime.hardware.clone(), controller.to_string());
+            return tokio::task::spawn_blocking(move || {
+                crate::hardware::check_added(&hw, sim, kind, &c, number)
+            })
+            .await
+            .map_err(ApiError::internal)?
+            .map_err(refused);
+        }
+        let launcher = self
+            .node_hub()
+            .and_then(|h| h.launcher(node))
+            .ok_or_else(|| unprocessable("node_offline", format!("节点 {node} 未连接")))?;
+        let v = launcher
+            .hardware_call(crate::node::rpc::Req::HardwareCheck {
+                key: String::new(),
+                kind,
+                controller: Some(controller.to_string()),
+                line: (field == "line").then_some(number),
+                address: (field == "address").then_some(number),
+            })
+            .await
+            .map_err(|e| unprocessable("node_offline", e.to_string()))?;
+        if let Some(r) = v.get("refused").and_then(Value::as_str) {
+            return Err(refused(r.to_string()));
+        }
+        serde_json::from_value(v)
+            .map_err(|e| unprocessable("node_offline", format!("节点答复无效：{e}")))
+    }
+
+    /// `GET /api/hardware/{hw}/activity`：是否接通和 GPIO 最近的写操作（第 3 批）。
+    pub async fn hardware_activity(&self, actor: &Actor, hw: &str) -> ApiResult<Value> {
+        self.authorize(actor)?;
+        let h = self.store.get_hardware(hw)?;
+        let connected = self
+            .hw_links
+            .get()
+            .is_some_and(|l| l.active().contains(&h.id));
+        let ops = if h.kind != "gpio" {
+            json!([])
+        } else if h.node_id == LOCAL {
+            crate::hardware::emul::activity(&h.hw_key)["ops"].clone()
+        } else {
+            match self.node_hub().and_then(|n| n.launcher(&h.node_id)) {
+                None => {
+                    return Ok(json!({"connected": connected, "ops": [], "error": "node_offline"}));
+                }
+                Some(l) => match l
+                    .hardware_call(crate::node::rpc::Req::HwActivity {
+                        key: h.hw_key.clone(),
+                    })
+                    .await
+                {
+                    Ok(v) => v["ops"].clone(),
+                    Err(_) => {
+                        return Ok(
+                            json!({"connected": connected, "ops": [], "error": "node_offline"}),
+                        );
+                    }
+                },
+            }
+        };
+        Ok(json!({"connected": connected, "ops": ops}))
+    }
+
     /// `POST /api/nodes/{id}/hardware`：启用。
     pub async fn enable_hardware(
         &self,
@@ -211,19 +323,49 @@ impl Control {
         if n.status != "active" {
             return Err(unprocessable("node_offline", "节点已撤销或退出"));
         }
-        let key = body["key"].as_str().ok_or_else(|| invalid("缺少 key"))?;
         let name = body["name"].as_str().unwrap_or_default();
         if !valid_name(name) {
             return Err(invalid("名称只能含小写字母、数字和连字符，1–32 个字符")
                 .with(json!({"field": "name"})));
         }
-        // 种类按节点的识别结果确定，再由节点核对。
-        let kind = self
-            .hardware_catalog(node)
-            .and_then(|c| c.devices.iter().find(|d| d.id == key).map(|d| d.kind))
-            .ok_or_else(|| unprocessable("hardware_refused", "硬件已不在"))?;
+        let added = match body["kind"].as_str() {
+            Some("gpio") => Some((Kind::Gpio, "line")),
+            Some("i2c") => Some((Kind::I2c, "address")),
+            Some(_) => return Err(invalid("kind 只能是 gpio 或 i2c")),
+            None => None,
+        };
+        let (kind, checked) = if let Some((kind, field)) = added {
+            // 添加 GPIO 引脚或 I²C 地址：节点算出硬件 ID（第 3 批）。
+            let controller = body["controller"]
+                .as_str()
+                .ok_or_else(|| invalid("缺少 controller"))?;
+            let number = body[field]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| invalid(format!("缺少 {field}")))?;
+            normalize_params(kind, &body["params"])?;
+            let c = self
+                .check_added_on_node(node, kind, controller, field, number)
+                .await?;
+            (kind, c)
+        } else {
+            let key = body["key"].as_str().ok_or_else(|| invalid("缺少 key"))?;
+            // 种类按节点的识别结果确定，再由节点核对。
+            let kind = self
+                .hardware_catalog(node)
+                .and_then(|c| c.devices.iter().find(|d| d.id == key).map(|d| d.kind))
+                .ok_or_else(|| unprocessable("hardware_refused", "硬件已不在"))?;
+            normalize_params(kind, &body["params"])?;
+            let mut c = self.check_on_node(node, key, kind).await?;
+            c.key = Some(key.to_string());
+            (kind, c)
+        };
+        let key = checked
+            .key
+            .clone()
+            .ok_or_else(|| unprocessable("node_offline", "节点没有给出硬件 ID"))?;
+        let key = key.as_str();
         let params = normalize_params(kind, &body["params"])?;
-        let checked = self.check_on_node(node, key, kind).await?;
         let row = self
             .store
             .insert_hardware(&NewHardware {
@@ -461,7 +603,27 @@ mod tests {
         assert!(normalize_params(Kind::Usb, &json!({"allow_net": "yes"})).is_err());
         assert_eq!(
             normalize_params(Kind::Gpio, &json!({})).unwrap_err().code,
-            "hardware_unsupported"
+            "invalid_request"
         );
+        assert_eq!(
+            normalize_params(Kind::Gpio, &json!({"direction": "in", "safe": 1})).unwrap(),
+            json!({"direction": "in", "active_low": false, "bias": "as-is", "safe": 0, "grace_secs": 10})
+        );
+        assert!(normalize_params(Kind::Gpio, &json!({"direction": "out", "safe": 2})).is_err());
+        assert!(
+            normalize_params(Kind::Gpio, &json!({"direction": "out", "grace_secs": 4000})).is_err()
+        );
+        assert!(
+            normalize_params(
+                Kind::Gpio,
+                &json!({"direction": "out", "chip": "/dev/gpiochip0"})
+            )
+            .is_err()
+        );
+        assert_eq!(
+            normalize_params(Kind::I2c, &Value::Null).unwrap(),
+            json!({})
+        );
+        assert!(normalize_params(Kind::Serial, &json!({"baud": 1})).is_err());
     }
 }

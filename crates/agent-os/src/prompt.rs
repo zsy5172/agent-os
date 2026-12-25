@@ -36,6 +36,7 @@ pub const MANAGER_NOTE: &str = "你拥有这台 Agent OS 的管理权。用 agen
 pub const HARDWARE_NOTE: &str =
     "这台电脑接有外部硬件，都在 /dev/aos/ 下，文件名就是硬件名称。设备文件不在表示已拔出或断开。
 操作会立即作用于真实设备。结果未知时先查询状态，不要直接重发。
+GPIO 引脚是一个只有 0 号引脚的控制器，按设备文件和引脚号操作，例如 gpioset -c /dev/aos/pump 0=1；不能按名称查找。
 ";
 
 pub fn default_prompt() -> String {

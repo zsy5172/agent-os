@@ -42,7 +42,7 @@ async fn a108_discover_and_enable() {
         json!(["usb", "serial", "i2c", "gpio"]),
         "{list}"
     );
-    assert_eq!(list["devices"].as_array().unwrap().len(), 5);
+    assert_eq!(list["devices"].as_array().unwrap().len(), 6);
     assert!(!list["gpio"].as_array().unwrap().is_empty());
     let meter = device(&list, |d| d["detail"].as_str().unwrap().contains("1-1"));
     assert_eq!(meter["label"], "USB 串口");
@@ -73,10 +73,12 @@ async fn a108_discover_and_enable() {
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(r.code(), "hardware_refused");
     assert!(r.text.contains("默认路由"), "{}", r.text);
-    let tty = device(&list, |d| d["kind"] == "serial");
-    assert_eq!(tty["supported"], false);
+    // 系统控制台串口：宿主在用。
+    let tty = device(&list, |d| d["kind"] == "serial" && d["state"] == "host");
+    assert_eq!(tty["supported"], true);
     let r = enable(&c, tty["id"].as_str().unwrap(), "console", json!({})).await;
-    assert_eq!(r.code(), "hardware_unsupported", "{}", r.text);
+    assert_eq!(r.code(), "hardware_refused", "{}", r.text);
+    assert!(r.text.contains("系统控制台"), "{}", r.text);
 
     // 没有序列号：提示授权跟着插口走；重名冲突。
     let port = device(&list, |d| d["by_port"] == true);
@@ -127,8 +129,8 @@ async fn a109_grants_are_exclusive_and_visible_to_the_agent() {
         .filter(|d| d["state"] == "free" && d["supported"] == true)
         .map(|d| d["id"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(keys.len(), 3);
-    for (k, n) in keys.iter().zip(["meter", "probe", "spare"]) {
+    assert_eq!(keys.len(), 4);
+    for (k, n) in keys.iter().zip(["meter", "probe", "spare", "board"]) {
         assert_eq!(enable(&c, k, n, json!({})).await.status, StatusCode::OK);
     }
     let a = c.create("日报", json!({})).await["id"]
@@ -328,4 +330,99 @@ async fn a110_same_node_link_follows_grant() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert!(r.body["grant"].is_null(), "{}", r.text);
     common::eventually(|| async { has(" linkm", "remove ") }).await;
+}
+
+/// A112：板载串口、GPIO 引脚和 I²C 地址的启用（24 第 3 批）。
+#[tokio::test(flavor = "multi_thread")]
+async fn a112_add_gpio_pin_and_i2c_address() {
+    use agent_os::hardware::host::fake;
+    let h = Harness::start().await;
+    let c = h.admin().await;
+    let list = c.get("/api/nodes/local/hardware").await.body;
+    let chip = list["gpio"][0]["id"].as_str().unwrap().to_string();
+    let bus = list["i2c"][0]["id"].as_str().unwrap().to_string();
+    let board = device(&list, |d| d["detail"] == "ttyS1")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 板载串口不接受参数。
+    let r = enable(&c, &board, "board", json!({"baud": 9600})).await;
+    assert_eq!(r.code(), "invalid_request", "{}", r.text);
+    let r = enable(&c, &board, "board", json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["kind"], "serial");
+
+    let add = |body: Value| {
+        let c = &c;
+        async move { c.post("/api/nodes/local/hardware", body).await }
+    };
+    // GPIO：方向必填，引脚号在范围内，参数规范化。
+    let r =
+        add(json!({"kind": "gpio", "controller": chip, "line": 73, "name": "pump", "params": {}}))
+            .await;
+    assert_eq!(r.code(), "invalid_request", "{}", r.text);
+    let r = add(
+        json!({"kind": "gpio", "controller": chip, "line": 999, "name": "pump",
+                       "params": {"direction": "out"}}),
+    )
+    .await;
+    assert_eq!(r.code(), "hardware_refused", "{}", r.text);
+    let r = add(
+        json!({"kind": "gpio", "controller": chip, "line": 73, "name": "pump",
+                       "params": {"direction": "out", "safe": 1, "bias": "pull-down"}}),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["kind"], "gpio");
+    assert!(
+        r.body["detail"].as_str().unwrap().contains("第 73 脚"),
+        "{}",
+        r.text
+    );
+    assert_eq!(
+        r.body["params"],
+        json!({"direction": "out", "active_low": false, "bias": "pull-down", "safe": 1, "grace_secs": 10})
+    );
+    assert!(r.body["key"].as_str().unwrap().starts_with("gpio-"));
+    // 同一个引脚不能再添加。
+    let r = add(
+        json!({"kind": "gpio", "controller": chip, "line": 73, "name": "pump2",
+                       "params": {"direction": "in"}}),
+    )
+    .await;
+    assert_eq!(r.code(), "hardware_enabled", "{}", r.text);
+
+    // I²C：内核已登记的地址和范围外的地址被拒。
+    let r = add(json!({"kind": "i2c", "controller": bus, "address": 0x34, "name": "pmic"})).await;
+    assert_eq!(r.code(), "hardware_refused");
+    assert!(r.text.contains("电源管理芯片"), "{}", r.text);
+    let r = add(json!({"kind": "i2c", "controller": bus, "address": 0x03, "name": "low"})).await;
+    assert_eq!(r.code(), "hardware_refused");
+    let r = add(json!({"kind": "i2c", "controller": bus, "address": 0x44, "name": "thermo"})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.body["detail"].as_str().unwrap().contains("0x44"));
+
+    // 授权给运行中的实例后接通；最近操作可以查看。
+    let v = c.create("车间", json!({"start": true})).await;
+    let id = v["id"].as_str().unwrap().to_string();
+    if let Some(op) = v["operation"]["id"].as_str() {
+        c.wait_op(op).await;
+    }
+    assert_eq!(grant(&c, "pump", &id).await.status, StatusCode::OK);
+    common::eventually(|| async {
+        fake()
+            .events()
+            .iter()
+            .any(|e| e.starts_with("inject ") && e.ends_with(" pump"))
+    })
+    .await;
+    common::eventually(|| async {
+        c.get("/api/hardware/pump/activity").await.body["connected"] == true
+    })
+    .await;
+    let a = c.get("/api/hardware/pump/activity").await.body;
+    assert!(a["ops"].as_array().unwrap().is_empty(), "{a}");
+    let a = c.get("/api/hardware/thermo/activity").await.body;
+    assert_eq!(a["connected"], false);
 }

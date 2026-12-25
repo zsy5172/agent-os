@@ -211,6 +211,23 @@ pub fn seccomp(caps: &[&str]) -> Value {
 /// USB 杂项（24）。
 pub const USB_MAJORS: [u32; 6] = [188, 166, 81, 116, 189, 180];
 
+/// `/dev/i2c-*` 的主设备号（24 第 3 批）。
+pub const I2C_MAJOR: u32 = 89;
+
+/// `/proc/devices` 里字符设备的主设备号（`gpiochip` 是动态分配的）。
+pub fn char_major(name: &str) -> Option<u32> {
+    let s = std::fs::read_to_string("/proc/devices").ok()?;
+    s.lines()
+        .skip_while(|l| !l.starts_with("Character devices"))
+        .skip(1)
+        .take_while(|l| !l.trim().is_empty())
+        .find_map(|l| {
+            let mut it = l.split_whitespace();
+            let major = it.next()?.parse().ok()?;
+            (it.next()? == name).then_some(major)
+        })
+}
+
 /// runc 容器的模板（25）：在 runsc 模板上加用户命名空间、编号映射、seccomp、设备规则，
 /// 以及与 runc 默认相同的遮蔽和只读路径。`p` 里的系统目录、工作区和工具目录是已经建好
 /// 的映射挂载点。
@@ -226,7 +243,11 @@ pub fn container(p: &OciParams<'_>, host_base: u64, size: u64, tools_version_dir
     l["seccomp"] = seccomp(CAPABILITIES);
     let mut devices = vec![json!({"allow": false, "access": "rwm"})];
     // 授权的 USB 设备由节点挂进 /dev/aos（24）：放行这几类字符设备的主设备号。
-    for major in USB_MAJORS {
+    for major in USB_MAJORS
+        .into_iter()
+        .chain([I2C_MAJOR])
+        .chain(char_major("gpiochip"))
+    {
         devices.push(json!({"allow": true, "type": "c", "major": major, "access": "rwm"}));
     }
     l["resources"]["devices"] = Value::Array(devices);
@@ -375,7 +396,14 @@ mod tests {
             l["resources"]["devices"][1],
             json!({"allow": true, "type": "c", "major": 188, "access": "rwm"})
         );
-        assert_eq!(l["resources"]["devices"].as_array().unwrap().len(), 7);
+        let n = l["resources"]["devices"].as_array().unwrap().len();
+        assert_eq!(n, 8 + usize::from(char_major("gpiochip").is_some()));
+        assert!(
+            l["resources"]["devices"]
+                .as_array()
+                .unwrap()
+                .contains(&json!({"allow": true, "type": "c", "major": 89, "access": "rwm"}))
+        );
         assert!(
             l["maskedPaths"]
                 .as_array()

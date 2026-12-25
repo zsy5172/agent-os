@@ -229,6 +229,10 @@ impl UsbHost for SysHost {
 
     fn attach(&self, info: &DeviceInfo) -> io::Result<(Attached, UnixStream)> {
         modprobe("vhci-hcd")?;
+        // 模拟的 I²C 适配器：实例要用 /dev/i2c-*（24 第 3 批）。
+        if info.vendor == "0403" && info.product == "c631" {
+            let _ = modprobe("i2c-dev");
+        }
         for root in Self::vhci_roots() {
             let _ = write_sys(&root.join("authorized_default"), "0");
             let _ = write_sys(&root.join("interface_authorized_default"), "0");

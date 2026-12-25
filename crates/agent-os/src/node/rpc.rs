@@ -76,7 +76,9 @@ pub enum Req {
         instance: String,
         epoch: i64,
         target: crate::hardware::link::Target,
-        allow_net: bool,
+        /// 硬件名称（模拟设备的产品名）和启用参数（`allow_net`、GPIO 的方向等）。
+        name: String,
+        params: Value,
         /// 实例在其他节点上。
         remote: bool,
     },
@@ -97,14 +99,24 @@ pub enum Req {
         runtime_id: String,
         name: String,
         key: String,
-        allow_net: bool,
+        params: Value,
     },
-    /// 断开本机的硬件流：离线时收回的授权在节点重连后生效（24）。
+    /// 断开本机的硬件流：离线时收回的授权在节点重连后生效；GPIO 输出立即置为安全值（24）。
     HwStop { key: String },
-    /// 启用硬件前在节点上重新识别并检查（24）。
+    /// 硬件的连接状态和 GPIO 最近的写操作（24 第 3 批）。
+    HwActivity { key: String },
+    /// 启用硬件前在节点上重新识别并检查（24）。添加 GPIO 引脚和 I²C 地址时 `key` 为空，
+    /// 带 `controller` 和 `line` 或 `address`。
     HardwareCheck {
+        #[serde(default)]
         key: String,
         kind: crate::hardware::Kind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        controller: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        line: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        address: Option<u32>,
     },
     /// Main 打开的流：连接本机实例的端口（第 5 批）。
     Connect {
@@ -134,6 +146,7 @@ impl Req {
             Req::HwAttach { .. } => "hw_attach",
             Req::HwLocal { .. } => "hw_local",
             Req::HwStop { .. } => "hw_stop",
+            Req::HwActivity { .. } => "hw_activity",
         }
     }
 }

@@ -65,7 +65,7 @@ GPIO 引脚和 I²C 地址的 ID 由节点在管理员添加时按同样规则�
 
 - 节点在会话的 `report` 里增加可选的 `hardware` 字段，见下表。旧版本节点没有这个字段，Main 显示“节点版本较旧，不支持硬件”。
 - 节点监听内核的插拔通知（`NETLINK_KOBJECT_UEVENT`，子系统 `usb`、`tty`、`gpio`、`i2c`），500 毫秒内的变化合并成一次重新识别，内容变了就立即发一次 `report`，另随 60 秒的周期上报。
-- 本机节点由 Main 调用同一个函数，结果缓存 5 秒。模拟驱动（`driver = "sim"`）用固定的模拟目录，供测试使用：一个 USB 串口、一个没有序列号的同型号 USB 串口两台、一个 USB 网卡（承载默认路由）、一个系统控制台串口、一个 GPIO 控制器和一条 I²C 总线。
+- 本机节点由 Main 调用同一个函数，结果缓存 5 秒。模拟驱动（`driver = "sim"`）用固定的模拟目录，供测试使用：一个 USB 串口、一个没有序列号的同型号 USB 串口两台、一个 USB 网卡（承载默认路由）、一个系统控制台串口、一个空闲的板载串口、一个 GPIO 控制器和一条 I²C 总线。
 
 ```json
 {
@@ -182,10 +182,11 @@ USB/IP 的导入阶段（`OP_REQ_IMPORT`）不经过网络：A 和 B 各自直�
 
 | 方向 | `op` | 字段 | 答复 |
 | --- | --- | --- | --- |
-| M→A | `hw_export` | `hardware`（Main 的硬件 ID）、`key`、`instance`、`epoch`、`target`（`vm`、`container`）、`allow_net`、`remote`（实例在其他节点） | `device`：`busnum`、`devnum`、`speed`、`vendor`、`product` |
+| M→A | `hw_export` | `hardware`（Main 的硬件 ID）、`key`、`instance`、`epoch`、`target`（`vm`、`container`）、`name`、`params`（启用参数，含 `allow_net`）、`remote`（实例在其他节点） | `device`：`busnum`、`devnum`、`speed`、`vendor`、`product` |
 | M→B | `hw_attach` | `instance`、`epoch`、`runsc_id`（沙箱 ID，沿用旧字段名）、`name`、`device` | 空 |
-| M→节点 | `hw_local` | 同一节点：`key`、`instance`、`epoch`、`runsc_id`、`name`、`allow_net` | 空，流保持打开，关闭即断开 |
-| M→节点 | `hw_stop` | `key` | 空，断开本机这个硬件的 `hw_local` |
+| M→节点 | `hw_local` | 同一节点：`key`、`instance`、`epoch`、`runsc_id`、`name`、`params` | 空，流保持打开，关闭即断开 |
+| M→节点 | `hw_stop` | `key` | 空，断开本机这个硬件的 `hw_local`；GPIO 输出立即置为安全值（第 3 批） |
+| M→节点 | `hw_activity` | `key` | `connected`、`ops`（第 3 批） |
 
 网卡过滤只在 A 做，`hw_attach` 不需要 `allow_net`。
 
@@ -253,7 +254,8 @@ Main 的接通器（`manage/hwlink.rs`）每 5 秒核对一次，授权和收回
   - 板载串口：没有参数（与 USB 串口相同，从识别结果里启用）。
 - 显示：GPIO 为“GPIO · <控制器标签> 第 N 脚”，I²C 为“I²C · <总线名称> 地址 0x44”。
 - `GET /api/hardware/{hw}/activity` 返回 `{"connected": 是否接通, "ops": [...]}`。`ops` 只对 GPIO 有内容，节点离线时为空并带 `node_offline`。
-- 管理页的节点硬件对话框增加“添加 GPIO 引脚”和“添加 I²C 地址”：先选控制器或总线，再填引脚号或地址和参数。GPIO 的行可以打开“最近操作”。
+- `GET /api/nodes/{id}/hardware` 另返回 `added`：已添加的 GPIO 引脚和 I²C 地址，不算作“已拔出”。
+- 管理页的节点硬件对话框增加“添加 GPIO 引脚”和“添加 I²C 地址”：先选控制器或总线，再填引脚号或地址和参数。GPIO 的行可以打开“最近操作”（显示最新 50 条）。
 - 接通器对这三类不核对识别结果里有没有，由 A 在导出时核对，失败后按 10 秒的间隔重试。
 
 ### 容器的设备规则
@@ -277,3 +279,4 @@ Main 的接通器（`manage/hwlink.rs`）每 5 秒核对一次，授权和收回
 | --- | --- | --- |
 | 1 | 75ae8a3 | 识别（`hardware.rs`：sysfs 读 USB、板载串口、GPIO 控制器和 I²C 总线，硬件 ID，宿主在用的原因，模拟目录）、插拔监听和上报、`[hardware]` 配置、迁移 14、启用与授权的接口和节点上的检查（`hardware_check`）、系统事件和提示词、`agent admin hardware`、节点页的硬件对话框和实例设置的“硬件”、`node join` 的提示。`cargo test -p agent-os` 在 SQLite 和 PostgreSQL 16 上各 412 项通过（新增 A108/A109 四项和远端节点一项），clippy 无警告；前端类型检查、64 个单元测试和构建通过。真机的 sysfs 识别只在单元测试里用模拟的目录树验证过，没有在开发板上跑过 |
 | 2 | 0ca04c9 | USB 整台传递：`hardware/usbip.rs`（USB/IP 报文、配置描述符改写、网卡接口过滤代理）、`hardware/host.rs`（sysfs 的导出和 vhci 挂入、接口授权、模拟的内核）、`hardware/link.rs`（导出、挂入、同一节点直连和清理守卫）、节点的 `hw_export`/`hw_attach`/`hw_local`/`hw_stop`、runc 容器放入和拆除设备文件、容器设备规则放行的主设备号、虚拟机的 vsock 1026 硬件通道和实例内的挂入、Main 的接通器 `manage/hwlink.rs`（含离线收回）。`cargo test -p agent-os` 在 SQLite 和 PostgreSQL 16 上各 421 项通过（新增同节点、跨节点、离线收回三项，全部用模拟的内核），clippy 无警告；前端没有改动。真实的 USB/IP 导出和挂入、容器里打开设备、虚拟机里的挂入都没有在真机上跑过 |
+| 3 | （本次提交） | 节点模拟的设备：`hardware/emul.rs`（USB/IP 设备一侧的框架，CDC ACM 串口、i2c-tiny-usb、DLN-2 三种型号，真实端口、`I2C_RDWR` 总线）、`hardware/gpio.rs`（GPIO v2 接口、占着的引脚、安全值和宽限时间、最近操作）、按硬件 ID 找回来源、添加 GPIO 引脚和 I²C 地址的接口和节点检查、`hw_stop` 置安全值、`hw_activity` 和 `GET /api/hardware/{hw}/activity`、容器放行 I²C 和 gpiochip 的主设备号、提示词说明 GPIO 用法、管理页的添加表单和最近操作。`cargo test -p agent-os` 在 SQLite 和 PostgreSQL 16 上各 429 项通过（新增三种型号的报文测试、GPIO 的安全值和记录、添加引脚和地址的接口测试），clippy 无警告；前端类型检查、66 个单元测试和构建通过。三种型号只按内核驱动的源码（v6.12）写了报文测试，没有让真实的 `cdc_acm`、`i2c-tiny-usb`、`dln2` 驱动识别过；真实端口、总线和引脚的系统调用没有在开发板上跑过 |
