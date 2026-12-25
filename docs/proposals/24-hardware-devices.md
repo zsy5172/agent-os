@@ -8,7 +8,7 @@ status_reviewed: 2026-12-24
 
 管理员把一块 USB 转串口的电表插到开发板上，打开管理页的节点详情，“硬件”一栏多出一行“USB 串口”。点“启用”，起名 `meter`，再到“日报”实例的设置里勾上它。“日报”运行在另一台机器的虚拟机里，没有重启，里面多了一个 `/dev/aos/meter`。它写了一段 Python，像在普通电脑上一样打开这个串口读数。
 
-开发板上还接着温度传感器和水泵继电器。同样启用、授权之后，“日报”用现成的 I²C 工具读温度，用 libgpiod 的 `gpioset pump=1` 开泵。
+开发板上还接着温度传感器和水泵继电器。同样启用、授权之后，“日报”用现成的 I²C 工具读温度，用 libgpiod 的 `gpioset -c /dev/aos/pump 0=1` 开泵。
 
 本篇定义管理员怎样在管理页开放硬件，以及硬件怎样送到任一节点上的实例。实例的运行方式见 [25](25-instance-isolation.md)。
 
@@ -31,7 +31,7 @@ gVisor 实例不能使用硬件，切换到虚拟机或容器后才能授权。
 | USB 设备：串口、摄像头、U 盘、声卡、调试器、打印机等 | 整台传递 | 标准设备，另有固定路径 `/dev/aos/<名称>`。U 盘在 `/media/<名称>` |
 | 板载串口 | 节点模拟成一个 USB 串口 | `/dev/aos/<名称>` |
 | I²C：传感器、扩展芯片 | 节点模拟成一个 USB I²C 适配器，上面只有启用的地址 | `/dev/aos/<名称>`，等同 `/dev/i2c-*` |
-| GPIO：按键、继电器、指示灯 | 节点模拟成一个 USB GPIO 适配器，每个启用的引脚一块，引脚以名称命名 | `/dev/aos/<名称>`，等同 `/dev/gpiochip*`，用 libgpiod 操作 |
+| GPIO：按键、继电器、指示灯 | 节点模拟成一个 USB GPIO 适配器，每个启用的引脚一块，适配器上只有 0 号引脚 | `/dev/aos/<名称>`，等同 `/dev/gpiochip*`，用 libgpiod 按设备文件和 0 号引脚操作 |
 
 每个 USB 设备、板载串口、I²C 地址和 GPIO 引脚同一时间只给一个实例。首版不支持 CSI 排线摄像头、SPI、PWM、单总线、CAN 和 GPU。
 
@@ -161,12 +161,12 @@ ls -l /dev/aos/
 picocom -b 115200 /dev/aos/meter
 python3 -c 'from smbus2 import SMBus; print(SMBus("/dev/aos/thermo").read_byte_data(0x44, 0))'
 ffmpeg -f v4l2 -i /dev/aos/door -frames:v 1 /workspace/door.jpg
-gpioget button
-gpioset pump=1
-gpiomon --edge falling --num-events 1 button
+gpioget -c /dev/aos/button 0
+gpioset -c /dev/aos/pump 0=1
+gpiomon -c /dev/aos/button --edges falling --num-events 1 0
 ```
 
-- **固定路径**。`/dev/aos/<名称>` 指向当前的设备文件，重新插拔后路径不变。一台设备有多个串口时，加上接口名，例如 `/dev/aos/modem-at`。没有单一设备文件的设备，例如声卡，`/dev/aos/<名称>/` 是一个目录，里面是它的全部设备文件。GPIO 引脚的线名就是硬件名称，libgpiod 按名称找到它。
+- **固定路径**。`/dev/aos/<名称>` 指向当前的设备文件，重新插拔后路径不变。一台设备有多个串口时，加上接口名，例如 `/dev/aos/modem-at`。没有单一设备文件的设备，例如声卡，`/dev/aos/<名称>/` 是一个目录，里面是它的全部设备文件。GPIO 引脚是一块只有 0 号引脚的适配器，按设备文件和引脚号操作；模拟用的 DLN-2 驱动不给引脚起名，不能按名称查找。
 - **I²C**。访问其他地址时，返回“没有这个设备”。
 - **U 盘**。跨节点时，实例所在的一侧把单次传输上限从 Linux 默认的 120 KB 提高到 1 MB，减少往返次数。[个别旧盘不支持更大的传输](https://github.com/torvalds/linux/blob/v6.12/drivers/usb/storage/scsiglue.c)，出错时退回默认值。虚拟机里由实例自己挂载，文件系统由虚拟机内核解析。容器里由节点挂载后放进 `/media/<名称>`，使用 `nosuid,nodev,noexec`，文件系统由宿主内核解析，只启用来源可信的盘。
 - **摄像头**。只给一个实例。其他实例要看画面时，由它提供网页视频流。
