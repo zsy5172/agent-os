@@ -190,7 +190,7 @@ local = true
 1. Main 按握手中的公钥查节点。查不到答复 `node_unknown`，已撤销答复 `node_revoked`，已退出答复 `node_left`。`hello` 里的 `node_id` 须与查到的一致，否则 `node_unknown`。
 2. 分配 `session_id`，原子替换该节点的当前会话：旧会话收到 `closing`（`replaced`）后关闭。旧会话之后到达的消息不再写库。
 3. 答复 `welcome`，带当前地址列表。Node 原子保存非空的列表。
-4. Node 随即发 `report`，之后每 60 秒一次；每 10 秒发 `heartbeat`。Main 每 10 秒也发 `heartbeat`。任一端 45 秒没有收到任何消息就关闭连接（自定）。一次心跳延迟不判定离线。
+4. Node 随即发 `report`，之后每 60 秒一次；每 10 秒发 `heartbeat`。Main 每 10 秒也发 `heartbeat`。任一端 45 秒没有收到任何消息就关闭连接（自定）。关闭时最多再等 2 秒发完剩余数据，之后放弃连接，上面的流全部结束：网络已经不通时数据发不出去，不设上限会让占着的硬件和隧道十几分钟不释放。一次心跳延迟不判定离线。
 5. `report` 和 `heartbeat` 更新 `last_seen_at`；`report` 还更新 `arch`、`version` 和 `report` 列。`report` 在会话循环里同步写库；`heartbeat` 只记进内存，由单独的线程合并写入，`last_seen_at` 只往后推，数据库卡住时不拖住会话循环和心跳（见 [storage](storage.md) 的“超时与断线探测”）。节点页的“在线”取 Main 内存里是否有当前会话。
 6. 地址列表修改后，Main 向所有会话推送 `endpoints`。Node 心跳带上已保存列表的摘要，节点页据此显示是否已同步。
 
