@@ -1,0 +1,197 @@
+---
+doc_status: implementation
+doc_owner: agent-os
+status_reviewed: 2026-12-25
+---
+
+# 硬件实现 · 识别、授权与跨节点传递
+
+本文实现 [24 号提案](../proposals/24-hardware-devices.md)：节点识别本机硬件并上报，管理员在管理页启用，管理员或管理 Agent 授权给实例，硬件经 USB/IP 送到任一节点上的虚拟机或容器。验收项为 [12](../proposals/12-implementation-plan.md) 的 A108–A118。实例的运行方式见 [isolation](isolation.md)，节点会话见 [nodes](nodes.md)。
+
+## 分批
+
+按提案的实现顺序拆成五批，每批单独发布。尚未实现的种类在管理页显示“本版本尚未支持”，接口返回 `hardware_unsupported`。
+
+| 批次 | 内容 | 能否在 CI 验证 |
+| --- | --- | --- |
+| 1 | 识别与上报、`[hardware]` 配置、数据表、启用与授权的接口、`agent admin hardware`、系统事件与提示词、管理页 | 能，用模拟的硬件目录 |
+| 2 | USB 设备整台传递：硬件流、USB/IP 导出与挂入、容器的接口过滤和设备文件、虚拟机里的挂入、断开与恢复 | 只能验证程序逻辑（协议和流的对接用模拟的内核接口）。云端没有 USB 和 USB/IP 模块，真实传递要在开发板和 KVM 机器上 |
+| 3 | 节点模拟的 USB 串口、I²C 适配器和 GPIO 适配器 | 同上，模拟设备的应答能用单元测试 |
+| 4 | U 盘的挂载与弹出，摄像头和声卡 | 同上 |
+| 5 | 没有节点程序的 USB/IP 来源 | 同上 |
+
+第 1 批只能启用 USB 设备；板载串口、GPIO 和 I²C 能识别和列出，启用返回 `hardware_unsupported`，到第 3 批开放。USB 设备在第 2 批之前只能启用和授权，不会出现在实例里，管理页注明“传递随下一批实现”。第 3 至 5 批的细节在动手前补进本文，下面只写已定的方向。
+
+## 识别（第 1 批）
+
+### 读什么
+
+节点只读 sysfs 和 `/proc`，不打开设备，不探测 I²C 地址。
+
+| 种类 | 来源 | 列出的内容 |
+| --- | --- | --- |
+| `usb` | `/sys/bus/usb/devices/<busid>`（形如 `1-1.2`，跳过根集线器 `usbN` 和接口目录） | 厂商号、产品号、厂商和产品名称、序列号、速度、插口位置；每个接口的类、子类、协议、驱动名和它下面的 `tty`、`net`、`video4linux`、`sound`、`block` 设备名 |
+| `serial` | `/sys/class/tty/` 中有 `device` 链接、不在 USB 下的端口 | 名称、所属控制器的 sysfs 位置。`type` 为 0（`unknown`）的不列出 |
+| `gpio` | `/sys/bus/gpio/devices/gpiochipN` | 控制器：标签、引脚数和 sysfs 位置。引脚由管理员添加，不逐个列出 |
+| `i2c` | `/sys/bus/i2c/devices/i2c-N` | 总线：名称和 sysfs 位置。总线上已登记的地址（`N-00XX`）记为不可启用 |
+
+USB 集线器（设备类 9）不列出。名称、序列号等字符串去掉控制字符，最长 64 字符。
+
+### 硬件 ID
+
+节点为每个硬件生成不透明的 ID：种类前缀加依据的 SHA-256 前 16 个十六进制字符。
+
+| 情况 | 依据 |
+| --- | --- |
+| USB，序列号在本机唯一 | `usb:<厂商号>:<产品号>:serial:<序列号>` |
+| USB，没有序列号或序列号重复 | `usb:<厂商号>:<产品号>:port:<busid>`，记 `by_port = true` |
+| 板载串口 | `serial:<控制器的 sysfs 位置>:<端口名>` |
+| GPIO 引脚 | `gpio:<控制器的 sysfs 位置>:<引脚号>` |
+| I²C 地址 | `i2c:<总线的 sysfs 位置>:<地址>` |
+
+GPIO 引脚和 I²C 地址的 ID 由节点在管理员添加时按同样规则算出，Main 不自己拼。序列号只把末 4 位交给 Main 显示。
+
+### 宿主在用
+
+以下硬件列出但状态为 `host`（宿主在用），附原因，不能启用：
+
+- USB 设备的某个接口有网卡，且这块网卡承载宿主的默认路由（读 `/proc/net/route` 和 `/proc/net/ipv6_route`）：`承载宿主的默认路由`。
+- USB 设备的某个块设备或其分区已挂载、用作交换分区：`已挂载`、`用作交换分区`（读 `/proc/self/mountinfo` 和 `/proc/swaps`，按主次设备号比对）。
+- 串口是系统控制台（`/sys/class/tty/console/active`）：`系统控制台`。
+- 设备文件已被宿主上的其他进程打开（扫描 `/proc/*/fd`，按设备号比对，只在启用和接通时做）：`已被 <进程名> 打开`。
+- I²C 地址已在内核登记：`内核已登记，可能是电源管理芯片`。GPIO 引脚被内核占用（`GPIO_V2_GET_LINEINFO_IOCTL` 的 `USED` 标记）：`内核在用`。这两项只在添加和启用时检查，随第 3 批实现。
+
+### 上报与监听
+
+- 节点在会话的 `report` 里增加可选的 `hardware` 字段，见下表。旧版本节点没有这个字段，Main 显示“节点版本较旧，不支持硬件”。
+- 节点监听内核的插拔通知（`NETLINK_KOBJECT_UEVENT`，子系统 `usb`、`tty`、`gpio`、`i2c`），500 毫秒内的变化合并成一次重新识别，内容变了就立即发一次 `report`，另随 60 秒的周期上报。
+- 本机节点由 Main 调用同一个函数，结果缓存 5 秒，插拔通知到达时作废。模拟驱动（`driver = "sim"`）用固定的模拟目录，供测试使用：一个 USB 串口、一个没有序列号的同型号 USB 串口两台、一个 USB 网卡（承载默认路由）、一个系统控制台串口、一个 GPIO 控制器和一条 I²C 总线。
+
+```json
+{
+  "allow": ["usb", "serial", "i2c", "gpio"],
+  "allow_remote": true,
+  "allow_usbip": true,
+  "devices": [
+    {"id": "usb-3f2a…", "kind": "usb", "label": "USB 串口", "detail": "插口 1-1 · FTDI FT232R",
+     "vendor": "0403", "product": "6001", "serial_tail": "4F2A", "by_port": false,
+     "speed": "full", "interfaces": [{"number": 0, "class": "ff", "driver": "ftdi_sio", "nodes": ["ttyUSB0"], "net": false}],
+     "state": "free", "reason": null}
+  ],
+  "gpio": [{"id": "gpiochip-…", "label": "300b000.pinctrl", "lines": 288}],
+  "i2c": [{"id": "i2c-…", "name": "mv64xxx_i2c adapter"}]
+}
+```
+
+`label` 按接口类给出：串口、摄像头、存储、声卡、网卡、HID、其他（取产品名）。节点所有者关闭的种类不识别也不上报，`allow` 里没有它。
+
+## 节点所有者的配置（第 1 批）
+
+```toml
+[hardware]
+# 不写时开放全部种类；空数组表示全部不开放
+allow = ["usb", "serial", "i2c", "gpio"]
+allow_remote = true
+allow_usbip = true
+```
+
+Main 只读取上报的结果。本机节点读 Main 自己的配置。`allow_remote = false` 时，Main 拒绝把这个节点的硬件授权给其他节点上的实例（`hardware_remote_closed`），已有的跨节点授权在第 2 批不再接通。`agent-os node join` 的输出和升级说明写明“加入即同意管理员使用这台机器上的硬件，可在 `[hardware]` 收紧”。
+
+## 数据（第 1 批）
+
+迁移 14：
+
+| 表 | 列 |
+| --- | --- |
+| `hardware` | `id`（`hw-` 加 12 位）、`node_id`、`hw_key`（节点生成的硬件 ID）、`kind`、`name`（唯一）、`params`（JSON）、`label`、`detail`、`enabled_at`、`enabled_by`。`(node_id, hw_key)` 唯一 |
+| `hardware_grants` | `hardware_id`（主键，每个硬件最多一行）、`instance_id`、`granted_by`、`granted_at`、`revoke_pending`（0/1） |
+| `usbip_sources` | `id`、`node_id`、`host`、`port`、`busid`、`vendor`、`product`、`added_at`（第 5 批使用） |
+
+独占由 `hardware_grants` 的主键保证，并发授权只有一个插入成功，另一个返回冲突。
+
+### 参数
+
+| 种类 | `params` |
+| --- | --- |
+| `usb` | `{"allow_net": false}` |
+| `serial` | `{}` |
+| `i2c` | `{"bus": "<总线 ID>", "address": 68}`，地址范围 `0x08`–`0x77` |
+| `gpio` | `{"chip": "<控制器 ID>", "line": 73, "direction": "in" | "out", "active_low": false, "bias": "none" | "pull-up" | "pull-down", "safe": 0, "grace_secs": 10}`，`safe` 只对输出有效 |
+
+参数里出现其他字段、路径或设备号时返回 422 `invalid_request`。
+
+## 接口（第 1 批）
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET /api/nodes/{id}/hardware` | 节点开放的种类、识别到的硬件（合并已启用的名称、授权、状态）、GPIO 控制器和 I²C 总线。节点离线时返回最后一次上报，标注离线 |
+| `POST /api/nodes/{id}/hardware` | 启用：`{"key": 硬件 ID, "name": 名称, "params": {...}}`。GPIO 和 I²C 提交 `{"kind": "gpio", "name", "params"}`，ID 由节点算出 |
+| `PATCH /api/hardware/{hw}` | 改名称和参数 |
+| `DELETE /api/hardware/{hw}` | 停用。有授权时返回 409 `hardware_granted`，列出实例 |
+| `PUT /api/hardware/{hw}/grants/{instance}` | 授权。已授权给别的实例返回 409 `hardware_in_use` 和占用者；gVisor 实例返回 422 `hardware_gvisor`；已归档 422 `instance_archived`；`allow_remote = false` 且跨节点时 422 `hardware_remote_closed` |
+| `DELETE /api/hardware/{hw}/grants/{instance}` | 收回 |
+| `GET /api/instances/{id}/hardware` | 实例的授权列表，供设置页使用 |
+
+- **启用前的检查**。Main 让硬件所在节点重新识别并检查：本机直接调用，远端经 Main 打开的流发 `hardware_check {key, kind, params}`，节点答复规范化后的说明或拒绝原因。拒绝原因见“宿主在用”，另有 `硬件已不在`、`节点未开放`、`本版本尚未支持`。节点离线时返回 `node_offline`。
+- **按插口识别**。启用 `by_port` 的硬件时答复里带 `warning`：“这台设备没有序列号，授权跟着插口走，同型号的设备互换插口时分辨不出”。
+- **序列号重复**。识别结果里两台设备序列号相同时，它们都按插口生成 ID；原来按序列号启用的那一行找不到对应的硬件，状态为“序列号重复，已停用”，由管理员重新启用。
+- **审计**。`hardware.enable`、`hardware.update`、`hardware.disable`、`hardware.grant`、`hardware.revoke` 写入 `admin_audit`，详情含硬件名称、节点和实例，不含序列号。
+- **名称**。小写字母、数字和连字符，1–32 个字符，不以连字符开头或结尾，同一 Main 内唯一（`hardware_name_taken`）。
+
+### 授权的副作用
+
+- **系统事件**。授权和收回各写一条系统事件 `{"kind": "hardware", "action": "granted" | "revoked", "name": 名称}`，不唤醒模型，渲染为 `[hardware meter granted: /dev/aos/meter]` 或 `[hardware meter revoked]`。
+- **提示词**。实例有授权时，系统提示词末尾附加 24 号的说明，位置在管理说明之前。Codex 后端的开发者说明同样附加。
+- **配置修订**。授权不进配置修订，恢复旧修订不改变授权。
+- **归档**。归档实例时收回它的全部授权，每个写一条审计（操作者同归档）。
+- **停用的实例**保持授权。
+
+### 管理 Agent
+
+`agent admin hardware [--json]` 列出已启用的硬件、节点、授权和状态。`agent admin hardware grant HW ID` 和 `agent admin hardware revoke HW ID` 与页面效果相同，`HW` 是硬件名称。启用、停用和修改参数不提供，以 77 退出。审计的操作者为 `agent:<实例 ID>`。
+
+## 管理页（第 1 批）
+
+- **节点页**。每个节点下增加“硬件”，点开后列出识别结果：名称、硬件说明、状态（未启用、已启用、使用中、已拔出、宿主在用、节点未开放、本版本尚未支持）、授权给哪个实例，以及“启用”“设置”“停用”。USB 设备点开列出接口。启用对话框填名称；带网卡接口的 USB 设备另有“允许网卡（只对虚拟机有效，实例会多出不受网络规则约束的出口）”。
+- **实例设置页**。增加“硬件”一节，按节点列出已启用的硬件，勾选即授权，取消即收回。已被其他实例占用的显示占用者，不能勾选。gVisor 实例显示“改为虚拟机或容器后才能使用硬件”。
+
+## USB 整台传递（第 2 批）
+
+### 硬件流
+
+沿用 [nodes](nodes.md) 的“Main 打开的流”：
+
+| 方向 | `op` | 字段 | 答复 |
+| --- | --- | --- | --- |
+| M→A | `hw_export` | `hardware`、`key`、`kind`、`params`、`grant`（实例、代次、实例所在节点） | `device`：USB/IP 的设备描述（总线号、设备号、速度、厂商号、产品号、配置和接口数） |
+| M→B | `hw_attach` | `instance`、`epoch`、`name`、`device`、`filter`（厂商号、产品号、`allow_net`） | 空 |
+
+两边都答复成功后，Main 用 `copy_bidirectional` 搬运两条流，只传 USB/IP 的数据阶段（`USBIP_CMD_SUBMIT`、`USBIP_RET_SUBMIT`、`UNLINK`）。导入阶段（`OP_REQ_IMPORT` / `OP_REP_IMPORT`）由两端节点各自在本机与内核之间完成，不经过网络。任一端出错或关闭时，Main 关闭另一端。
+
+- **A 导出**。从本次识别结果找到硬件，检查与启用时一致、没有被宿主打开。解绑原驱动，写 `usbip-host` 的 `match_busid` 和 `bind`，建一对 Unix 套接字，把一端的描述符写入 `/sys/bus/usb/devices/<busid>/usbip_sockfd`，另一端接到流上。结束时写 `-1` 收回，重新探测原驱动。
+- **B 是容器**。在宿主上：虚拟 USB 控制器（`vhci_hcd`）的根集线器 `authorized_default` 和 `interface_authorized_default` 预先设为 0；按速度选空闲端口，用一对套接字写 `attach`；新设备出现后核对厂商号和产品号，逐个授权允许的接口（不授权 HID、CDC 的 ECM/NCM/EEM/MBIM/RNDIS、无线控制器类和 `allow_net` 无效时的一切网卡），等待设备文件，绑定挂到容器的 `/dev/aos/<名称>`（一个设备有多个串口时为 `/dev/aos/<名称>-<接口名>`，声卡等为目录）。容器创建时设备规则预先放行 USB 串口、ACM、video4linux、声卡和 USB 原始设备的主设备号，但容器里的 root 不能自建设备节点（用户命名空间），只能用节点挂进去的设备文件。
+- **B 是虚拟机**。经 vsock 端口 1026 交给实例内的 daemon，daemon 在虚拟机里完成同样的导入，宿主内核不接触设备。网卡接口的过滤在 A 完成：改写配置描述符删去网卡接口，拒绝发往它们端点的请求。
+- **同一节点**。容器直接使用原来的设备文件，不经过 USB/IP；虚拟机由节点在本机把导出接到 vsock，不经过 Main。
+- **固定路径**。容器由节点建立 `/dev/aos/` 下的设备文件；虚拟机由 daemon 按 udev 事件建立符号链接。
+
+### 接通、断开与恢复
+
+- Main 在授权、实例进入运行、节点会话恢复、硬件重新插上时接通；收回、实例停止或换代、硬件拔出、任一节点断开时断开，设备文件随之消失。
+- 节点离线时收回授权：`revoke_pending = 1`，页面显示“节点恢复连接后生效”，节点重连后 Main 先下发收回再接通其他硬件。
+- 重新接通后程序需要重新打开设备，断开期间的数据不补发。
+
+## 第 3 至 5 批的方向
+
+- **模拟适配器**。A 的节点程序自己应答 USB/IP：串口模拟 CDC ACM，线路设置作用到真实串口；I²C 模拟内核已有驱动的 USB I²C 适配器（候选 `i2c-tiny-usb`），只放行启用的地址；GPIO 模拟 DLN-2，选定前实测。GPIO 输出断开满宽限时间后置为安全值，最近 1000 次操作留在节点内存。
+- **U 盘**。实例一侧把单次传输上限提到 1 MB，失败退回默认；容器由节点以 `nosuid,nodev,noexec` 挂到 `/media/<名称>`；弹出时先卸载，占用时返回冲突。
+- **USB/IP 来源**。节点代替来源充当 A，只转发数据，设备不进入节点内核；`allow_usbip = false` 时拒绝添加。
+
+## 测试计划
+
+- 批 1：模拟目录的识别结果和 ID 规则；宿主在用的原因；`allow` 收紧后只上报开放的种类；启用、重名、按插口的提示、带路径的参数被拒、离线时 `node_offline`；授权的冲突和并发只有一个成功、gVisor 和归档被拒、跨节点在 `allow_remote = false` 时被拒；系统事件不唤醒、提示词附加说明；恢复旧修订不改变授权、归档收回；`agent admin hardware` 的列表、授权、收回和启用被拒；审计的操作者。
+- 批 2 起：USB/IP 导入阶段的报文编解码、流的对接和关闭、接口过滤规则、描述符改写，用模拟的 sysfs 和套接字测试。真实传递按 A110、A111、A116、A117 在开发板和 KVM 机器上验证。
+
+## 实现记录
+
+| 批次 | 提交 | 结果 |
+| --- | --- | --- |
