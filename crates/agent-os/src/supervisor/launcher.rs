@@ -167,8 +167,8 @@ pub trait Launcher: Send + Sync {
         let _ = instance;
         (self.state(runtime_id).await == SandboxState::Running).then(Launched::default)
     }
-    /// 把宿主上的设备文件放进实例的 `/dev/aos/`（24：容器）。`devices` 为
-    /// （`/dev/aos/` 下的文件名，宿主上的设备文件）。
+    /// 把宿主上的设备文件放进实例的同一路径，在 `/dev/aos/` 下建链接（24：容器）。`devices` 为
+    /// （`/dev/aos/` 下的名字，宿主上的设备文件）。
     async fn add_devices(
         &self,
         instance: &str,
@@ -180,9 +180,14 @@ pub trait Launcher: Send + Sync {
             "这种运行方式不能直接放入设备文件".into(),
         ))
     }
-    /// 从实例的 `/dev/aos/` 删去这些文件。
-    async fn remove_devices(&self, instance: &str, runtime_id: &str, names: &[String]) {
-        let _ = (instance, runtime_id, names);
+    /// 从实例里删去这些设备文件和链接。
+    async fn remove_devices(
+        &self,
+        instance: &str,
+        runtime_id: &str,
+        devices: &[(String, PathBuf)],
+    ) {
+        let _ = (instance, runtime_id, devices);
     }
     /// 把宿主上挂好的 U 盘放进容器的 `/media/<名称>`（24 第 4 批）。`idmap` 为真时克隆成
     /// 映射到实例用户命名空间的挂载。

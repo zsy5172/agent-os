@@ -201,9 +201,14 @@ impl Launcher for MultiLauncher {
             .await
     }
 
-    async fn remove_devices(&self, instance: &str, runtime_id: &str, names: &[String]) {
+    async fn remove_devices(
+        &self,
+        instance: &str,
+        runtime_id: &str,
+        devices: &[(String, PathBuf)],
+    ) {
         if let Ok(l) = self.of(runtime_id) {
-            l.remove_devices(instance, runtime_id, names).await;
+            l.remove_devices(instance, runtime_id, devices).await;
         }
     }
 

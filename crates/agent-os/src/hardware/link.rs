@@ -39,62 +39,51 @@ pub fn valid_dev_path(p: &str) -> bool {
     parts.len() <= 2 && parts.iter().all(|s| valid_dev_name(s))
 }
 
-fn is_sound(node: &str) -> bool {
-    dev_path(node).is_some_and(|p| p.starts_with("/dev/snd"))
+/// 设备文件的路径在 `/dev/` 下，各级都是普通的名字。
+pub fn valid_node(p: &Path) -> bool {
+    p.strip_prefix("/dev")
+        .ok()
+        .and_then(|p| p.to_str())
+        .is_some_and(|p| p.split('/').all(valid_dev_name))
 }
 
-/// 宿主上的设备文件路径。声卡的设备文件在 `/dev/snd/`，`cardN` 本身不是设备文件。
-pub fn dev_path(node: &str) -> Option<PathBuf> {
-    if node.starts_with("card") {
-        return None;
+/// 几个设备文件里哪个最能代表这台设备：原始 USB 文件最低，其次是附带的（串口芯片自带的 GPIO
+/// 控制器、声卡按键的 `hidraw` 等）。
+fn rank(node: &str) -> u8 {
+    let any = |p: &[&str]| p.iter().any(|p| node.starts_with(p));
+    if any(&["bus/usb/", "usb/hiddev"]) {
+        0
+    } else if any(&["gpiochip", "hidraw", "i2c-"]) {
+        1
+    } else {
+        2
     }
-    if ["pcm", "control", "hw", "midi", "timer"]
-        .iter()
-        .any(|p| node.starts_with(p))
-    {
-        return Some(Path::new("/dev/snd").join(node));
-    }
-    Some(Path::new("/dev").join(node))
 }
 
-/// 附带的设备文件：USB 串口芯片自带的 GPIO 控制器、声卡按键的 `hidraw` 等。
-fn is_side(node: &str) -> bool {
-    ["gpiochip", "hidraw", "i2c-"]
-        .iter()
-        .any(|p| node.starts_with(p))
-}
-
-/// 设备文件在 `/dev/aos/` 下的名字：只有一个时为硬件名称，多个时加上设备文件名；除去附带的
-/// 只剩一个时，那一个仍用硬件名称。声卡的设备文件放在以硬件名称命名的目录里（第 4 批）。
+/// 设备文件（`/dev/` 下的路径）在 `/dev/aos/` 下的名字：最能代表设备的只有一个时，它就用硬件
+/// 名称，其他的加后缀。声卡的放在以硬件名称命名的目录里（第 4 批）。
 pub fn dev_names(name: &str, nodes: &[String]) -> Vec<(String, PathBuf)> {
-    let files: Vec<(String, PathBuf)> = nodes
-        .iter()
-        .filter_map(|n| dev_path(n).map(|p| (n.clone(), p)))
-        .collect();
-    if files.len() == 1 && !is_sound(&files[0].0) {
-        return vec![(name.to_string(), files[0].1.clone())];
-    }
-    let main: Vec<&String> = files
-        .iter()
-        .map(|(n, _)| n)
-        .filter(|n| !is_side(n))
-        .collect();
-    let main = match main[..] {
-        [n] if !is_sound(n) => Some(n.clone()),
+    let top = nodes.iter().map(|n| rank(n)).max();
+    let best: Vec<&String> = nodes.iter().filter(|n| Some(rank(n)) == top).collect();
+    let main = match best[..] {
+        [n] if !n.starts_with("snd/") => Some(n),
         _ => None,
     };
-    files
-        .into_iter()
-        .map(|(n, p)| {
-            if main.as_ref() == Some(&n) {
-                (name.to_string(), p)
-            } else if is_sound(&n) {
-                (format!("{name}/{n}"), p)
+    nodes
+        .iter()
+        .map(|n| {
+            let short = if main == Some(n) {
+                name.to_string()
+            } else if let Some(s) = n.strip_prefix("snd/") {
+                format!("{name}/{s}")
+            } else if n.starts_with("bus/usb/") {
+                format!("{name}-usb")
             } else {
-                (format!("{name}-{n}"), p)
-            }
+                format!("{name}-{}", n.replace('/', "-"))
+            };
+            (short, Path::new("/dev").join(n))
         })
-        .filter(|(n, _)| valid_dev_path(n))
+        .filter(|(n, p)| valid_dev_path(n) && valid_node(p))
         .collect()
 }
 
@@ -148,32 +137,30 @@ pub struct Exported {
     nets: Option<(u8, Vec<u8>)>,
 }
 
-/// 对本机一个硬件的占用，结束时归还给宿主。
-pub struct ReleaseGuard {
+struct ReleaseGuard {
     host: Arc<dyn UsbHost>,
     key: String,
     turn: u64,
 }
 
-/// 每个硬件最近一次占用的序号。同一硬件断开后马上重新导出时，旧流可能后结束，它只能收回
+/// 每个硬件最近一次导出的序号。同一硬件断开后马上重新导出时，旧流可能后结束，它只能收回
 /// 自己那一次。导出和收回都在锁内进行。
 static EXPORTS: std::sync::Mutex<std::collections::BTreeMap<String, u64>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 impl ReleaseGuard {
-    /// 占用（导出，或同一节点直接使用）并登记。会阻塞。
-    fn take<T>(
+    /// 导出并登记。会阻塞。
+    fn export(
         host: Arc<dyn UsbHost>,
         key: String,
-        f: impl FnOnce(&dyn UsbHost, &str) -> std::io::Result<T>,
-    ) -> std::io::Result<(T, ReleaseGuard)> {
+    ) -> std::io::Result<(DeviceInfo, StdStream, ReleaseGuard)> {
         let mut turns = EXPORTS.lock().unwrap_or_else(|e| e.into_inner());
         let turn = turns.get(&key).copied().unwrap_or(0) + 1;
         turns.insert(key.clone(), turn);
-        // 中途失败也要收回，让原驱动接回。
+        // 导出中途失败也要收回，让原驱动接回。
         let guard = ReleaseGuard { host, key, turn };
-        match f(&*guard.host, &guard.key) {
-            Ok(v) => Ok((v, guard)),
+        match guard.host.export(&guard.key) {
+            Ok((info, kernel)) => Ok((info, kernel, guard)),
             Err(e) => {
                 drop(turns);
                 Err(e)
@@ -237,7 +224,8 @@ pub struct AttachGuard {
     launcher: Option<Arc<dyn Launcher>>,
     instance: String,
     runtime_id: String,
-    names: Vec<String>,
+    /// 放进容器的：（`/dev/aos/` 下的名字，设备文件）。
+    devs: Vec<(String, PathBuf)>,
     /// 模拟驱动：拆除时只记下事件。
     sim: bool,
     /// 挂进容器的 U 盘：名称和宿主上的目录（模拟驱动为空目录）（第 4 批）。
@@ -277,7 +265,7 @@ impl Drop for AttachGuard {
                 });
             }
         }
-        if self.sim && !self.names.is_empty() {
+        if self.sim && !self.devs.is_empty() {
             super::host::fake()
                 .events
                 .lock()
@@ -285,14 +273,18 @@ impl Drop for AttachGuard {
                 .push(format!(
                     "remove {} {}",
                     self.runtime_id,
-                    self.names.join(",")
+                    self.devs
+                        .iter()
+                        .map(|(n, _)| n.as_str())
+                        .collect::<Vec<_>>()
+                        .join(",")
                 ));
         }
-        if let (Some(l), false) = (self.launcher.clone(), self.names.is_empty()) {
+        if let (Some(l), false) = (self.launcher.clone(), self.devs.is_empty()) {
             let (i, r, n) = (
                 self.instance.clone(),
                 self.runtime_id.clone(),
-                std::mem::take(&mut self.names),
+                std::mem::take(&mut self.devs),
             );
             if let Ok(h) = tokio::runtime::Handle::try_current() {
                 h.spawn(async move { l.remove_devices(&i, &r, &n).await });
@@ -386,8 +378,7 @@ impl Endpoint {
                 super::emul::open(&cfg, &k, &n, &p).map(|(i, s)| (i, s, None, None))
             } else {
                 let nets = host.net_interfaces(&k);
-                ReleaseGuard::take(host, k, |h, k| h.export(k))
-                    .map(|((i, s), g)| (i, s, Some(g), nets))
+                ReleaseGuard::export(host, k).map(|(i, s, g)| (i, s, Some(g), nets))
             }
         })
         .await
@@ -441,7 +432,7 @@ impl Endpoint {
                         launcher: None,
                         instance: instance.into(),
                         runtime_id: runtime_id.into(),
-                        names: vec![],
+                        devs: vec![],
                         sim: false,
                         media: None,
                     },
@@ -459,7 +450,7 @@ impl Endpoint {
                     launcher: None,
                     instance: instance.into(),
                     runtime_id: runtime_id.into(),
-                    names: vec![],
+                    devs: vec![],
                     sim: false,
                     media: None,
                 };
@@ -496,14 +487,14 @@ impl Endpoint {
                         .collect::<Vec<_>>()
                         .join(",")
                 ));
-            guard.names = devs.iter().map(|(n, _)| n.clone()).collect();
+            guard.devs = devs.to_vec();
             guard.sim = true;
             return Ok(());
         }
         let l = self.launcher()?;
         // 先记下再放：中途失败时已放进去的也要拆除。
         guard.launcher = Some(l.clone());
-        guard.names = devs.iter().map(|(n, _)| n.clone()).collect();
+        guard.devs = devs.to_vec();
         l.add_devices(instance, runtime_id, devs)
             .await
             .map_err(|e| e.to_string())
@@ -621,8 +612,7 @@ impl Endpoint {
         Ok(())
     }
 
-    /// 同一节点：容器直接放入原来的设备文件；虚拟机在本机把导出接到硬件通道。
-    /// 模拟的设备一律在本机导出再挂入。
+    /// 同一节点：在本机导出再挂入，不经过 Main。
     pub async fn local(
         &self,
         instance: &str,
@@ -632,72 +622,30 @@ impl Endpoint {
         params: &serde_json::Value,
         source: Option<&super::source::Registered>,
     ) -> Result<LocalLink, String> {
-        let allow_net = params["allow_net"].as_bool().unwrap_or(false);
-        // USB/IP 来源：在本机导入再挂入（第 5 批）。
-        if let Some(src) = source {
-            let iso = if self.sim {
-                Isolation::Container
-            } else {
-                self.isolation_of(instance, runtime_id)
-            };
-            if iso == Isolation::Gvisor {
-                return Err("gVisor 实例不能使用硬件".into());
-            }
-            let ex = self.export_source(src, false).await?;
-            let att = self.attach(instance, runtime_id, name, &ex.info).await?;
-            return Ok(LocalLink::Vm(
-                Box::new(ex),
-                Box::new(att),
-                allow_net || iso != Isolation::Kvm,
-            ));
-        }
         let iso = if self.sim {
             Isolation::Container
         } else {
             self.isolation_of(instance, runtime_id)
         };
-        if Kind::of_key(key).is_some_and(|k| k != Kind::Usb) {
-            if iso == Isolation::Gvisor {
-                return Err("gVisor 实例不能使用硬件".into());
-            }
-            let ex = self.export(key, false, name, params).await?;
-            let att = self.attach(instance, runtime_id, name, &ex.info).await?;
-            return Ok(LocalLink::Vm(Box::new(ex), Box::new(att), true));
+        if iso == Isolation::Gvisor {
+            return Err("gVisor 实例不能使用硬件".into());
         }
-        match iso {
-            Isolation::Gvisor => Err("gVisor 实例不能使用硬件".into()),
-            Isolation::Container => {
-                let (host, k) = (self.host.clone(), key.to_string());
-                let (nodes, held) = tokio::task::spawn_blocking(move || {
-                    ReleaseGuard::take(host, k, |h, k| h.local_nodes(k))
-                })
-                .await
-                .map_err(|e| e.to_string())?
-                .map_err(|e| e.to_string())?;
-                let mut guard = AttachGuard {
-                    host: self.host.clone(),
-                    port: None,
-                    launcher: None,
-                    instance: instance.into(),
-                    runtime_id: runtime_id.into(),
-                    names: vec![],
-                    sim: false,
-                    media: None,
-                };
-                self.inject(instance, runtime_id, &dev_names(name, &nodes), &mut guard)
-                    .await?;
-                if let Some(disk) = super::storage::disks(&nodes).first() {
-                    self.attach_media(instance, runtime_id, name, disk, &mut guard)
-                        .await?;
-                }
-                Ok(LocalLink::Container(guard, held))
-            }
-            Isolation::Kvm => {
-                let ex = self.export(key, false, name, params).await?;
-                let att = self.attach(instance, runtime_id, name, &ex.info).await?;
-                Ok(LocalLink::Vm(Box::new(ex), Box::new(att), allow_net))
-            }
-        }
+        let ex = match source {
+            // USB/IP 来源：在本机导入（第 5 批）。
+            Some(src) => self.export_source(src, false).await?,
+            None => self.export(key, false, name, params).await?,
+        };
+        let att = self.attach(instance, runtime_id, name, &ex.info).await?;
+        let target = match iso {
+            Isolation::Kvm => Target::Vm,
+            _ => Target::Container,
+        };
+        Ok(LocalLink {
+            allow_net: params["allow_net"].as_bool().unwrap_or(false),
+            ex,
+            att,
+            target,
+        })
     }
 }
 
@@ -764,10 +712,11 @@ impl Attachment {
     }
 }
 
-pub enum LocalLink {
-    /// 设备文件和对硬件的占用。
-    Container(AttachGuard, ReleaseGuard),
-    Vm(Box<Exported>, Box<Attachment>, bool),
+pub struct LocalLink {
+    ex: Exported,
+    att: Attachment,
+    target: Target,
+    allow_net: bool,
 }
 
 impl LocalLink {
@@ -776,35 +725,21 @@ impl LocalLink {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        match self {
-            LocalLink::Container(guard, held) => {
-                let mut buf = [0u8; 64];
-                while let Ok(n) = ctl.read(&mut buf).await {
-                    if n == 0 {
-                        break;
-                    }
-                }
-                drop(guard);
-                drop(held);
-            }
-            LocalLink::Vm(ex, att, allow_net) => {
-                let (a, b) = tokio::io::duplex(256 * 1024);
-                let exp = ex.run(a, Target::Vm, allow_net);
-                let att = att.run(b);
-                let mut buf = [0u8; 64];
-                let watch = async {
-                    while let Ok(n) = ctl.read(&mut buf).await {
-                        if n == 0 {
-                            break;
-                        }
-                    }
-                };
-                tokio::select! {
-                    _ = exp => {}
-                    _ = att => {}
-                    _ = watch => {}
+        let (a, b) = tokio::io::duplex(256 * 1024);
+        let exp = self.ex.run(a, self.target, self.allow_net);
+        let att = self.att.run(b);
+        let mut buf = [0u8; 64];
+        let watch = async {
+            while let Ok(n) = ctl.read(&mut buf).await {
+                if n == 0 {
+                    break;
                 }
             }
+        };
+        tokio::select! {
+            _ = exp => {}
+            _ = att => {}
+            _ = watch => {}
         }
     }
 }
@@ -818,9 +753,8 @@ mod tests {
     fn a_late_release_does_not_undo_a_newer_export() {
         let host = Arc::new(super::super::host::FakeHost::default());
         let key = "usb-late-release-test".to_string();
-        let take = || ReleaseGuard::take(host.clone(), key.clone(), |h, k| h.export(k)).unwrap();
-        let (_a, old) = take();
-        let (_b, new) = take();
+        let (_, _, old) = ReleaseGuard::export(host.clone(), key.clone()).unwrap();
+        let (_, _, new) = ReleaseGuard::export(host.clone(), key.clone()).unwrap();
         drop(old);
         assert_eq!(host.events().len(), 2, "{:?}", host.events());
         drop(new);
@@ -829,42 +763,53 @@ mod tests {
 
     #[test]
     fn names_and_paths() {
+        let names = |name: &str, nodes: &[&str]| -> Vec<String> {
+            let nodes: Vec<String> = nodes.iter().map(|n| n.to_string()).collect();
+            dev_names(name, &nodes)
+                .into_iter()
+                .map(|(n, _)| n)
+                .collect()
+        };
+        let raw = "bus/usb/007/003";
+        // 最能代表设备的只有一个：用硬件名称，其他的加后缀。
+        assert_eq!(names("sdr", &[raw]), ["sdr"]);
         assert_eq!(
-            dev_names("meter", &["ttyUSB0".into()]),
-            vec![("meter".to_string(), PathBuf::from("/dev/ttyUSB0"))]
+            names("scanner", &["hidraw1", raw]),
+            ["scanner", "scanner-usb"]
         );
-        let m = dev_names("modem", &["ttyUSB1".into(), "ttyUSB2".into()]);
-        assert_eq!(m[0].0, "modem-ttyUSB1");
-        let snd = dev_names(
-            "mic",
-            &["card1".into(), "controlC1".into(), "pcmC1D0c".into()],
+        assert_eq!(
+            names("meter", &["gpiochip2", "ttyUSB0", raw]),
+            ["meter-gpiochip2", "meter", "meter-usb"]
         );
-        assert_eq!(snd.len(), 2);
-        assert_eq!(snd[1].1, PathBuf::from("/dev/snd/pcmC1D0c"));
-        // FT232R 自带的 GPIO 控制器不改变串口的名字；声卡的按键单独放。
-        let ftdi = dev_names("meter", &["gpiochip2".into(), "ttyUSB0".into()]);
-        assert_eq!(ftdi[0].0, "meter-gpiochip2");
-        assert_eq!(ftdi[1].0, "meter");
-        let hid = dev_names("mic", &["controlC1".into(), "hidraw0".into()]);
-        assert_eq!(hid[0].0, "mic/controlC1");
-        assert_eq!(hid[1].0, "mic-hidraw0");
-        let kbd = dev_names("kbd", &["hidraw1".into(), "hidraw2".into()]);
-        assert_eq!(kbd[0].0, "kbd-hidraw1");
+        assert_eq!(names("printer", &["usb/lp0", raw])[0], "printer");
+        assert_eq!(
+            names("ups", &["hidraw0", "usb/hiddev0"]),
+            ["ups", "ups-usb-hiddev0"]
+        );
+        // 有几个时都加后缀。
+        assert_eq!(
+            names("modem", &["ttyUSB1", "ttyUSB2"]),
+            ["modem-ttyUSB1", "modem-ttyUSB2"]
+        );
+        assert_eq!(names("kbd", &["hidraw1", "hidraw2"])[0], "kbd-hidraw1");
+        // 声卡放在目录里，单个设备文件也一样。
+        assert_eq!(
+            names("mic", &["snd/controlC1", "snd/pcmC1D0c", "hidraw0"]),
+            ["mic/controlC1", "mic/pcmC1D0c", "mic-hidraw0"]
+        );
+        assert_eq!(names("mic", &["snd/controlC1"]), ["mic/controlC1"]);
+        assert_eq!(
+            dev_names("mic", &["snd/pcmC1D0c".into()])[0].1,
+            PathBuf::from("/dev/snd/pcmC1D0c")
+        );
+        assert!(names("x", &["a/../../b c"]).is_empty());
+        assert!(valid_node(Path::new("/dev/bus/usb/001/002")));
+        for bad in ["/dev", "/dev/../etc/x", "/proc/x", "ttyUSB0"] {
+            assert!(!valid_node(Path::new(bad)), "{bad}");
+        }
         assert!(valid_dev_name("modem-ttyUSB1"));
         assert!(valid_dev_path("mic/pcmC1D0c"));
         assert!(!valid_dev_path("a/b/c") && !valid_dev_path("../x") && !valid_dev_path("a//b"));
-        // 声卡放在目录里，单个设备文件也一样。
-        let n = dev_names(
-            "mic",
-            &["controlC1".into(), "pcmC1D0c".into(), "card1".into()],
-        );
-        assert_eq!(
-            n.iter().map(|(a, _)| a.as_str()).collect::<Vec<_>>(),
-            vec!["mic/controlC1", "mic/pcmC1D0c"]
-        );
-        assert_eq!(n[1].1, PathBuf::from("/dev/snd/pcmC1D0c"));
-        let n = dev_names("cam", &["video0".into()]);
-        assert_eq!(n[0].0, "cam");
         for bad in ["", ".", "..", "a/b", "x y", &"a".repeat(65)] {
             assert!(!valid_dev_name(bad), "{bad}");
         }

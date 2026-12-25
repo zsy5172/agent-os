@@ -255,27 +255,6 @@ pub fn seccomp(caps: &[&str]) -> Value {
     })
 }
 
-/// 授权硬件可能用到的字符设备主设备号：USB 串口、ACM、video4linux、声卡、USB 原始设备、
-/// USB 杂项（24）。
-pub const USB_MAJORS: [u32; 6] = [188, 166, 81, 116, 189, 180];
-
-/// `/dev/i2c-*` 的主设备号（24 第 3 批）。
-pub const I2C_MAJOR: u32 = 89;
-
-/// `/proc/devices` 里字符设备的主设备号（`gpiochip`、`hidraw` 是动态分配的）。
-pub fn char_major(name: &str) -> Option<u32> {
-    let s = std::fs::read_to_string("/proc/devices").ok()?;
-    s.lines()
-        .skip_while(|l| !l.starts_with("Character devices"))
-        .skip(1)
-        .take_while(|l| !l.trim().is_empty())
-        .find_map(|l| {
-            let mut it = l.split_whitespace();
-            let major = it.next()?.parse().ok()?;
-            (it.next()? == name).then_some(major)
-        })
-}
-
 /// runc 容器的模板（25）：在 runsc 模板上加用户命名空间、seccomp、设备规则，以及与 runc
 /// 默认相同的遮蔽和只读路径。`userns` 是节点建好的用户命名空间，编号映射已经写好，runc
 /// 不接受同时再给映射。`p` 里的系统目录、工作区和工具目录是已经建好的映射挂载点。
@@ -286,17 +265,13 @@ pub fn container(p: &OciParams<'_>, userns: &Path, tools_version_dir: &Path) -> 
         ns.push(json!({"type": "user", "path": userns}));
     }
     l["seccomp"] = seccomp(CAPABILITIES);
-    let mut devices = vec![json!({"allow": false, "access": "rwm"})];
-    // 授权的 USB 设备由节点挂进 /dev/aos（24）：放行这几类字符设备的主设备号。
-    for major in USB_MAJORS
-        .into_iter()
-        .chain([I2C_MAJOR])
-        .chain(char_major("gpiochip"))
-        .chain(char_major("hidraw"))
-    {
-        devices.push(json!({"allow": true, "type": "c", "major": major, "access": "rwm"}));
-    }
-    l["resources"]["devices"] = Value::Array(devices);
+    // 授权的硬件由节点把设备文件放进 /dev/aos（24），不必按类型列主设备号：容器里的 root 建不了
+    // 设备节点，除 /dev 外的挂载都带 nodev，能打开的只有节点放进去的。块设备不放行，U 盘由节点
+    // 挂载后交给容器。
+    l["resources"]["devices"] = json!([
+        {"allow": false, "access": "rwm"},
+        {"allow": true, "type": "c", "access": "rw"},
+    ]);
     l["maskedPaths"] = json!([
         "/proc/acpi",
         "/proc/asound",
@@ -458,24 +433,11 @@ mod tests {
         );
         assert!(l["uidMappings"].is_null() && l["gidMappings"].is_null());
         assert_eq!(
-            l["resources"]["devices"][0],
-            json!({"allow": false, "access": "rwm"})
-        );
-        assert_eq!(
-            l["resources"]["devices"][1],
-            json!({"allow": true, "type": "c", "major": 188, "access": "rwm"})
-        );
-        let n = l["resources"]["devices"].as_array().unwrap().len();
-        let dynamic = ["gpiochip", "hidraw"]
-            .iter()
-            .filter(|n| char_major(n).is_some())
-            .count();
-        assert_eq!(n, 8 + dynamic);
-        assert!(
-            l["resources"]["devices"]
-                .as_array()
-                .unwrap()
-                .contains(&json!({"allow": true, "type": "c", "major": 89, "access": "rwm"}))
+            l["resources"]["devices"],
+            json!([
+                {"allow": false, "access": "rwm"},
+                {"allow": true, "type": "c", "access": "rw"},
+            ])
         );
         assert!(
             l["maskedPaths"]

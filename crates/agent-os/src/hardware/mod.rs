@@ -100,7 +100,7 @@ pub struct Interface {
     pub protocol: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driver: Option<String>,
-    /// 接口下的设备文件名，例如 `ttyUSB0`、`video0`、`sda`、`pcmC1D0p`。
+    /// 接口下的设备文件（`/dev/` 下的路径）和网卡名，例如 `ttyUSB0`、`sda`、`snd/pcmC1D0p`。
     pub nodes: Vec<String>,
     pub net: bool,
 }
@@ -133,6 +133,18 @@ pub struct Device {
     /// 序列号重复时：按序列号算出的那个 ID（原来可能按它启用过）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces: Option<String>,
+}
+
+impl Device {
+    /// 宿主上的全部设备文件，含 USB 设备本身的原始文件。
+    pub fn nodes(&self) -> Vec<String> {
+        let raw = self
+            .busid
+            .as_ref()
+            .and_then(|b| devname(&Path::new("/sys/bus/usb/devices").join(b)));
+        let ifaces = self.interfaces.iter().flat_map(|i| i.nodes.clone());
+        ifaces.chain(raw).collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -224,53 +236,45 @@ fn names(dir: &Path) -> Vec<String> {
     v
 }
 
-/// 在接口目录下找设备文件名：`tty`、`net`、`video4linux`、`sound`、`block`、`hidraw` 等子目录
-/// 里的条目。
-/// 不跟随符号链接，最多向下 5 层。
+/// 内核为设备建的设备文件，`/dev/` 下的路径（`ttyUSB0`、`snd/pcmC1D0p`、`bus/usb/001/005`）。
+pub(crate) fn devname(dir: &Path) -> Option<String> {
+    std::fs::read_to_string(dir.join("uevent"))
+        .ok()?
+        .lines()
+        .find_map(|l| l.strip_prefix("DEVNAME="))
+        .map(str::to_string)
+}
+
+/// 接口下的全部设备文件：（子系统，`/dev/` 下的路径）。不看设备是什么类型，只有几个例外：
+/// 网卡没有设备文件，记网卡名；输入设备在宿主上失效，不给出；U 盘只要整盘，分区和绕过文件
+/// 系统的 SCSI 接口不要。不跟随符号链接。
 pub(crate) fn find_nodes(dir: &Path, depth: u32, out: &mut Vec<(String, String)>) {
-    if depth > 5 {
+    if depth > 8 {
         return;
     }
     for name in names(dir) {
         let p = dir.join(&name);
-        let Ok(m) = std::fs::symlink_metadata(&p) else {
-            continue;
-        };
-        if !m.is_dir() {
+        if !std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) {
             continue;
         }
-        // `gpio/gpiochipN` 是旧的 sysfs 接口，编号与设备文件无关。
-        if name == "gpio" {
-            continue;
-        }
-        // GPIO 控制器：设备目录下直接是 `gpiochipN`（24 第 3 批）。
-        if name.starts_with("gpiochip") && name[8..].bytes().all(|b| b.is_ascii_digit()) {
-            out.push(("gpio".into(), name.clone()));
-            continue;
-        }
-        if matches!(
-            name.as_str(),
-            "tty" | "net" | "video4linux" | "sound" | "block" | "i2c-dev" | "hidraw"
-        ) {
-            for n in names(&p) {
-                if !std::fs::symlink_metadata(p.join(&n)).is_ok_and(|m| m.is_dir()) {
-                    continue;
-                }
-                // 声卡：`cardN` 不是设备文件，能打开的在它下面一层。
-                if name == "sound" && n.starts_with("card") {
-                    for d in names(&p.join(&n)) {
-                        if ["pcm", "control", "midi", "hw"]
-                            .iter()
-                            .any(|k| d.starts_with(k))
-                        {
-                            out.push((name.clone(), d));
-                        }
-                    }
-                    continue;
-                }
-                out.push((name.clone(), n));
+        let sub = std::fs::read_link(p.join("subsystem"))
+            .ok()
+            .and_then(|l| l.file_name()?.to_str().map(str::to_string))
+            .unwrap_or_default();
+        match sub.as_str() {
+            "input" | "scsi_generic" | "bsg" => continue,
+            "net" => {
+                out.push((sub, name));
+                continue;
             }
-            continue;
+            _ => {}
+        }
+        if let Some(dev) = devname(&p) {
+            let whole = sub == "block";
+            out.push((sub, dev));
+            if whole {
+                continue;
+            }
         }
         find_nodes(&p, depth + 1, out);
     }
@@ -653,7 +657,7 @@ pub fn opened_by(root: &Path, nodes: &[String]) -> Option<String> {
     if nodes.is_empty() {
         return None;
     }
-    let targets: Vec<PathBuf> = nodes.iter().filter_map(|n| link::dev_path(n)).collect();
+    let targets: Vec<PathBuf> = nodes.iter().map(|n| Path::new("/dev").join(n)).collect();
     for pid in names(&root.join("proc")) {
         if !pid.chars().all(|c| c.is_ascii_digit()) {
             continue;
@@ -702,15 +706,8 @@ pub fn check(cfg: &HardwareConfig, sim: bool, key: &str, kind: Kind) -> Result<C
     if let Some(r) = &d.reason {
         return Err(r.clone());
     }
-    if !sim {
-        let nodes: Vec<String> = d
-            .interfaces
-            .iter()
-            .flat_map(|i| i.nodes.iter().cloned())
-            .collect();
-        if let Some(p) = opened_by(Path::new("/"), &nodes) {
-            return Err(format!("已被 {p} 打开"));
-        }
+    if !sim && let Some(p) = opened_by(Path::new("/"), &d.nodes()) {
+        return Err(format!("已被 {p} 打开"));
     }
     Ok(Checked {
         key: None,
@@ -1036,6 +1033,18 @@ mod tests {
         std::fs::write(p, s).unwrap();
     }
 
+    /// sysfs 里的一个设备：子系统和设备文件。
+    fn sys_dev(dir: &Path, subsystem: &str, devname: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        symlink(format!("/sys/class/{subsystem}"), dir.join("subsystem")).unwrap();
+        let v = if devname.is_empty() || subsystem == "net" {
+            "INTERFACE=x\n".to_string()
+        } else {
+            format!("MAJOR=1\nMINOR=2\nDEVNAME={devname}\n")
+        };
+        std::fs::write(dir.join("uevent"), v).unwrap();
+    }
+
     fn usb_dev(
         root: &Path,
         busid: &str,
@@ -1060,7 +1069,7 @@ mod tests {
             w(&ip.join("bInterfaceSubClass"), sub);
             w(&ip.join("bInterfaceProtocol"), proto);
             if !kind.is_empty() {
-                std::fs::create_dir_all(ip.join("x").join(kind).join(node)).unwrap();
+                sys_dev(&ip.join("x").join(kind).join(node), kind, node);
             }
         }
     }
@@ -1188,13 +1197,8 @@ mod tests {
             &[("ff", "ff", "ff", "tty", "ttyUSB0")],
         );
         let ip = r.join("sys/bus/usb/devices/1-1/1-1:1.0");
-        for d in [
-            "gpio/gpiochip508",
-            "gpiochip2",
-            "0003:1A2B:0001.0001/hidraw/hidraw3",
-        ] {
-            std::fs::create_dir_all(ip.join(d)).unwrap();
-        }
+        sys_dev(&ip.join("gpio/gpiochip508"), "gpio", "");
+        sys_dev(&ip.join("gpiochip2"), "gpio", "gpiochip2");
         let real = r.join("sys/devices/platform/vhci_hcd.0/usb7/7-1");
         w(&real.join("idVendor"), "0403");
         w(&real.join("idProduct"), "6001");
@@ -1209,9 +1213,39 @@ mod tests {
         let (devs, gpio, _) = discover(r);
         assert_eq!(devs.len(), 1, "{devs:#?}");
         assert!(gpio.is_empty(), "{gpio:?}");
+        assert_eq!(devs[0].interfaces[0].nodes, ["gpiochip2", "ttyUSB0"]);
+    }
+
+    /// 不认类型：没见过的设备也给出，例外的几种不给出。
+    #[test]
+    fn device_files_of_any_kind() {
+        let t = tempfile::tempdir().unwrap();
+        let ip = t.path();
+        let hid = ip.join("0003:1A2B:0001.0001");
+        sys_dev(&hid.join("hidraw/hidraw3"), "hidraw", "hidraw3");
+        sys_dev(&hid.join("input/input5"), "input", "");
+        sys_dev(&hid.join("input/input5/event4"), "input", "input/event4");
+        sys_dev(&ip.join("sound/card1"), "sound", "");
+        sys_dev(&ip.join("sound/card1/pcmC1D0p"), "sound", "snd/pcmC1D0p");
+        sys_dev(&ip.join("usbmisc/lp0"), "usbmisc", "usb/lp0");
+        sys_dev(&ip.join("net/eth3"), "net", "");
+        let disk = ip.join("host6/target6:0:0/6:0:0:0");
+        sys_dev(&disk.join("block/sdb"), "block", "sdb");
+        sys_dev(&disk.join("block/sdb/sdb1"), "block", "sdb1");
+        sys_dev(&disk.join("scsi_generic/sg1"), "scsi_generic", "sg1");
+        let mut out = vec![];
+        find_nodes(ip, 0, &mut out);
+        let mut names: Vec<_> = out.iter().map(|(s, n)| (s.as_str(), n.as_str())).collect();
+        names.sort();
         assert_eq!(
-            devs[0].interfaces[0].nodes,
-            ["hidraw3", "gpiochip2", "ttyUSB0"]
+            names,
+            [
+                ("block", "sdb"),
+                ("hidraw", "hidraw3"),
+                ("net", "eth3"),
+                ("sound", "snd/pcmC1D0p"),
+                ("usbmisc", "usb/lp0"),
+            ]
         );
     }
 
@@ -1324,7 +1358,7 @@ mod tests {
         w(&r.join("proc/43/comm"), "pulseaudio");
         symlink("/dev/snd/controlC1", r.join("proc/43/fd/9")).unwrap();
         assert_eq!(
-            opened_by(r, &["controlC1".into(), "pcmC1D0p".into()]).as_deref(),
+            opened_by(r, &["snd/controlC1".into(), "snd/pcmC1D0p".into()]).as_deref(),
             Some("pulseaudio")
         );
     }

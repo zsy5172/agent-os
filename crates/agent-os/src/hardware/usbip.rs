@@ -241,6 +241,20 @@ pub fn blocked_of(config: &[u8], known: &[u8]) -> Blocked {
     b
 }
 
+/// 从 sysfs 的 `descriptors`（设备描述符和各套配置）里取出一套配置。
+pub fn config_of(descriptors: &[u8], value: u8) -> Option<&[u8]> {
+    let mut rest = descriptors.get(18..)?;
+    while rest.len() >= 9 && rest[1] == 2 {
+        let total = u16::from_le_bytes([rest[2], rest[3]]) as usize;
+        let c = rest.get(..total.max(9))?;
+        if c[5] == value {
+            return Some(c);
+        }
+        rest = &rest[c.len()..];
+    }
+    None
+}
+
 /// 删去被挡的接口（及其后的类描述符和端点）和只覆盖它们的接口关联描述符，
 /// 改写 `wTotalLength` 和 `bNumInterfaces`。
 pub fn rewrite_config(config: &[u8], b: &Blocked) -> Vec<u8> {
@@ -673,6 +687,20 @@ mod tests {
         let total = d.len() as u16;
         d[2..4].copy_from_slice(&total.to_le_bytes());
         d
+    }
+
+    #[test]
+    fn picks_the_active_configuration() {
+        let (one, mut two) = (composite(), composite());
+        two[5] = 2;
+        let mut d = vec![0u8; 18];
+        d.extend(&one);
+        d.extend(&two);
+        assert_eq!(config_of(&d, 1), Some(&one[..]));
+        assert_eq!(config_of(&d, 2), Some(&two[..]));
+        assert_eq!(config_of(&d, 3), None);
+        assert_eq!(config_of(&d[..60], 2), None);
+        assert_eq!(config_of(&[], 1), None);
     }
 
     #[test]

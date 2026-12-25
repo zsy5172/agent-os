@@ -66,7 +66,7 @@ pub trait UsbHost: Send + Sync {
     /// 靠这条套接字上的数据才能完成枚举，调用方要立即开始搬运，同时调用 [`UsbHost::settle`]。
     fn attach(&self, info: &DeviceInfo) -> io::Result<(u32, UnixStream)>;
     /// B：等端口上的设备枚举完，核对厂商号和产品号，授权允许的接口，等设备文件出现，返回
-    /// 设备文件名。会阻塞，设备断开时返回错误。
+    /// 设备文件（`/dev/` 下的路径）。会阻塞，设备断开时返回错误。
     fn settle(&self, info: &DeviceInfo, port: u32) -> io::Result<Vec<String>>;
     /// B：让端口上设备的键盘、鼠标输入在宿主上失效的操作，把设备的数据交给内核之前执行。
     fn quiet(&self, port: u32) -> Before {
@@ -75,9 +75,6 @@ pub trait UsbHost: Send + Sync {
     }
     /// B：断开挂入的设备。
     fn detach(&self, port: u32);
-    /// 同一节点：不经过 USB/IP，直接给出硬件的设备文件名。它的键盘、鼠标输入在宿主上失效，
-    /// 直到 [`UsbHost::release`]。
-    fn local_nodes(&self, key: &str) -> io::Result<Vec<String>>;
 }
 
 fn write_sys(p: &Path, v: &str) -> io::Result<()> {
@@ -149,54 +146,22 @@ fn quiet_inputs(
             };
             if p.components().any(|c| c.as_os_str() == id.as_str()) {
                 // 内核先建目录的链接，后建开关，这时还没有事件。下次再看。
-                if !p.join("inhibited").exists() {
+                let f = p.join("inhibited");
+                if !f.exists() {
                     continue;
                 }
-                set_inhibited(&p, true)?;
+                // 设备刚好消失时不算错。
+                if let Err(e) = write_sys(&f, "1")
+                    && f.exists()
+                {
+                    return Err(e);
+                }
             }
         }
         now.insert(name);
     }
     *seen = now;
     Ok(())
-}
-
-/// 内核没有这个开关，或设备刚好消失时不算错。
-fn set_inhibited(input: &Path, on: bool) -> io::Result<()> {
-    let f = input.join("inhibited");
-    let v = if on { "1" } else { "0" };
-    match read_sys(&f) {
-        Some(x) if x != v => match write_sys(&f, v) {
-            Err(e) if f.exists() => Err(e),
-            _ => Ok(()),
-        },
-        _ => Ok(()),
-    }
-}
-
-/// 设备下面的输入设备目录（`inputN`）。不跟随符号链接。
-fn inputs(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
-    if depth > 8 {
-        return;
-    }
-    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        if !e.file_type().is_ok_and(|t| t.is_dir()) {
-            continue;
-        }
-        let p = e.path();
-        if e.file_name().to_string_lossy().starts_with("input") && p.join("inhibited").exists() {
-            out.push(p);
-        } else {
-            inputs(&p, depth + 1, out);
-        }
-    }
-}
-
-/// 让本机的一台设备的输入在宿主上失效或恢复。
-fn inhibit(dev: &Path, on: bool) -> io::Result<()> {
-    let mut found = Vec::new();
-    inputs(dev, 0, &mut found);
-    found.iter().try_for_each(|p| set_inhibited(p, on))
 }
 
 /// 真实内核。
@@ -208,6 +173,8 @@ pub struct SysHost {
 
 /// 挂入后等设备枚举完、等设备文件出现，各自最多等这么久（自定）。跨 WiFi 时枚举要一两秒。
 const SETTLE: Duration = Duration::from_secs(10);
+/// 这段时间后仍没有接口有驱动，就不再等设备文件（自定）。
+const UNCLAIMED: Duration = Duration::from_secs(3);
 /// 设备文件的数量在这段时间里不变，才算全部出现（自定）。
 const STABLE: Duration = Duration::from_millis(500);
 const POLL: Duration = Duration::from_millis(100);
@@ -343,8 +310,7 @@ impl UsbHost for SysHost {
             .busid
             .clone()
             .ok_or_else(|| io::Error::other("硬件不是 USB 设备"))?;
-        let nodes: Vec<String> = d.interfaces.iter().flat_map(|i| i.nodes.clone()).collect();
-        if let Some(p) = super::opened_by(Path::new("/"), &nodes) {
+        if let Some(p) = super::opened_by(Path::new("/"), &d.nodes()) {
             return Err(io::Error::other(format!("已被 {p} 打开")));
         }
         modprobe("usbip-host")?;
@@ -385,8 +351,6 @@ impl UsbHost for SysHost {
         let _ = write_sys(&drv.join("unbind"), &busid);
         let _ = write_sys(&drv.join("match_busid"), &format!("del {busid}"));
         let _ = write_sys(&Path::new(USB).join("drivers_probe"), &busid);
-        // 同一节点的容器用过：键盘、鼠标在宿主上恢复。
-        let _ = inhibit(&dev, false);
     }
 
     fn attach(&self, info: &DeviceInfo) -> io::Result<(u32, UnixStream)> {
@@ -451,6 +415,18 @@ impl UsbHost for SysHost {
             );
         }
         write_sys(&dev.join("authorized"), "1")?;
+        // 网卡的数据接口本身不是网卡类，也要一起挡：容器能用原始 USB 文件直接收发。
+        let nets = if self.restrict {
+            read_sys(&dev.join("bConfigurationValue"))
+                .and_then(|v| v.parse().ok())
+                .and_then(|v| {
+                    let d = std::fs::read(dev.join("descriptors")).ok()?;
+                    Some(super::usbip::blocked_of(super::usbip::config_of(&d, v)?, &[]).interfaces)
+                })
+                .ok_or_else(|| io::Error::other("读不到设备的配置描述符"))?
+        } else {
+            Default::default()
+        };
         let name = dev
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -465,7 +441,10 @@ impl UsbHost for SysHost {
             let c = read_sys(&ip.join("bInterfaceClass")).unwrap_or_default();
             let s = read_sys(&ip.join("bInterfaceSubClass")).unwrap_or_default();
             let p = read_sys(&ip.join("bInterfaceProtocol")).unwrap_or_default();
-            if !self.restrict || (interface_allowed(&c, &s, &p) && (hid || c != "03")) {
+            let net = read_sys(&ip.join("bInterfaceNumber"))
+                .and_then(|n| u8::from_str_radix(&n, 16).ok())
+                .is_none_or(|n| nets.contains(&n));
+            if !self.restrict || (interface_allowed(&c, &s, &p) && !net && (hid || c != "03")) {
                 write_sys(&ip.join("authorized"), "1")?;
                 allowed.push(ip);
             }
@@ -480,17 +459,28 @@ impl UsbHost for SysHost {
         }
         // 等允许的接口下出现设备文件。有多个时会先后出现，数量稳定后才算完。
         let quiet = self.quiet(port);
-        let deadline = Instant::now() + SETTLE;
+        let since = Instant::now();
+        let deadline = since + SETTLE;
         let mut last = (Vec::new(), Instant::now());
         // CP2112 的 GPIO 控制器出现得比 hidraw 晚。
         let gpio = is_cp2112(info);
         let emulated = read_sys(&dev.join("manufacturer")).as_deref() == Some(super::emul::MAKER);
+        // 设备本身的原始文件，供 libusb 使用。模拟的设备用不着。
+        let raw = (!emulated).then(|| super::devname(&dev)).flatten();
         loop {
             Self::port_device(port)?;
             quiet()?;
             let mut found = Vec::new();
-            for ip in &allowed {
-                super::find_nodes(ip, 0, &mut found);
+            for ip in std::mem::take(&mut allowed) {
+                let mut f = Vec::new();
+                super::find_nodes(&ip, 0, &mut f);
+                // 类别是厂商自定义、驱动却建了网卡（例如 RTL8153）：撤销授权，网卡随之消失。
+                if self.restrict && f.iter().any(|(s, _)| s == "net") {
+                    write_sys(&ip.join("authorized"), "0")?;
+                    continue;
+                }
+                found.extend(f);
+                allowed.push(ip);
             }
             let has_gpio = found.iter().any(|(s, _)| s == "gpio");
             let nodes: Vec<String> = found
@@ -502,15 +492,20 @@ impl UsbHost for SysHost {
             if nodes != last.0 {
                 last = (nodes, Instant::now());
             }
-            let ready = !last.0.is_empty() && (has_gpio || !gpio);
+            let ready = if last.0.is_empty() {
+                // 没有驱动的设备只有原始 USB 文件，给驱动模块留出加载的时间。
+                since.elapsed() >= UNCLAIMED && !allowed.iter().any(|p| p.join("driver").exists())
+            } else {
+                has_gpio || !gpio
+            };
             if ready && last.1.elapsed() >= STABLE {
-                return Ok(last.0);
+                return Ok(last.0.into_iter().chain(raw).collect());
             }
             if Instant::now() >= deadline {
                 if gpio && emulated {
                     return Err(io::Error::other("内核没有 hid-cp2112 驱动，不能使用 GPIO"));
                 }
-                return Ok(last.0);
+                return Ok(last.0.into_iter().chain(raw).collect());
             }
             std::thread::sleep(POLL);
         }
@@ -531,18 +526,6 @@ impl UsbHost for SysHost {
 
     fn detach(&self, port: u32) {
         let _ = write_sys(&Path::new(VHCI).join("detach"), &port.to_string());
-    }
-
-    fn local_nodes(&self, key: &str) -> io::Result<Vec<String>> {
-        let d = self.device(key)?;
-        if let Some(b) = &d.busid {
-            inhibit(&Path::new(USB).join("devices").join(b), true)?;
-        }
-        Ok(d.interfaces
-            .iter()
-            .filter(|i| interface_allowed(&i.class, &i.subclass, &i.protocol))
-            .flat_map(|i| i.nodes.clone())
-            .collect())
     }
 }
 
@@ -570,8 +553,8 @@ impl FakeHost {
     }
 }
 
-/// 模拟目录里的设备：厂商号、产品号和设备文件。不在目录里的用 FTDI 串口。
-fn sim_device(key: &str) -> (String, String, Vec<String>) {
+/// 模拟目录里的设备：厂商号和产品号。不在目录里的用 FTDI 串口。
+fn sim_device(key: &str) -> (String, String) {
     super::simulated()
         .0
         .into_iter()
@@ -580,10 +563,9 @@ fn sim_device(key: &str) -> (String, String, Vec<String>) {
             (
                 d.vendor.unwrap_or_else(|| "0403".into()),
                 d.product.unwrap_or_else(|| "6001".into()),
-                d.interfaces.into_iter().flat_map(|i| i.nodes).collect(),
             )
         })
-        .unwrap_or_else(|| ("0403".into(), "6001".into(), vec!["ttyUSB0".into()]))
+        .unwrap_or_else(|| ("0403".into(), "6001".into()))
 }
 
 impl UsbHost for FakeHost {
@@ -600,7 +582,7 @@ impl UsbHost for FakeHost {
                 }
             }
         });
-        let (vendor, product, _) = sim_device(key);
+        let (vendor, product) = sim_device(key);
         Ok((
             DeviceInfo {
                 busnum: 1,
@@ -646,11 +628,6 @@ impl UsbHost for FakeHost {
     fn detach(&self, port: u32) {
         self.log(format!("detach {port}"));
     }
-
-    fn local_nodes(&self, key: &str) -> io::Result<Vec<String>> {
-        self.log(format!("local {key}"));
-        Ok(sim_device(key).2)
-    }
 }
 
 /// 进程内唯一的模拟内核（模拟驱动的 Main 和测试里的节点共用，事件按硬件 ID 区分）。
@@ -677,9 +654,6 @@ impl UsbHost for Shared {
     }
     fn detach(&self, port: u32) {
         fake().detach(port)
-    }
-    fn local_nodes(&self, key: &str) -> io::Result<Vec<String>> {
-        fake().local_nodes(key)
     }
 }
 
@@ -721,27 +695,6 @@ mod tests {
         assert!(kernel_at_least("6.1.31-sun50iw9", (5, 11)));
         assert!(!kernel_at_least("5.10.160", (5, 11)));
         assert!(!kernel_at_least("", (5, 11)));
-    }
-
-    #[test]
-    fn inhibits_every_input_below_the_device() {
-        let t = tempfile::tempdir().unwrap();
-        let hid = t.path().join("7-1:1.0/0003:1D6B:0104.0002");
-        let mut files = Vec::new();
-        // 普通键盘，以及无线接收器下面后来配对的键盘。
-        for d in ["input/input7", "0003:046D:4004.0003/input/input8"] {
-            let d = hid.join(d);
-            std::fs::create_dir_all(d.join("event3")).unwrap();
-            std::fs::write(d.join("inhibited"), "0\n").unwrap();
-            files.push(d.join("inhibited"));
-        }
-        std::fs::create_dir_all(hid.join("hidraw/hidraw1")).unwrap();
-        inhibit(t.path(), true).unwrap();
-        for f in &files {
-            assert_eq!(std::fs::read_to_string(f).unwrap().trim_end(), "1");
-        }
-        inhibit(t.path(), false).unwrap();
-        assert!(files.iter().all(|f| read_sys(f).as_deref() == Some("0")));
     }
 
     /// 只管挂在虚拟控制器上的设备，本机自己的键盘不动；后来出现的也要处理。

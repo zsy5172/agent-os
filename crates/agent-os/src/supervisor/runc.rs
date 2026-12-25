@@ -22,7 +22,7 @@ use super::rootfs;
 use super::tools::ToolStore;
 use super::{DriverError, StartRequest, Stats};
 use crate::config::RuntimeConfig;
-use crate::hardware::storage;
+use crate::hardware::{link, storage};
 use crate::store::Network as NetMode;
 
 /// inotify 限额的下限（isolation.md 的“启动前检查”）。
@@ -71,38 +71,48 @@ impl Drop for TempNode {
     }
 }
 
-/// 声卡的设备文件在 `/dev/aos/<名称>/` 目录里，对应的 `/dev/snd/` 路径。
-fn sound_link(name: &str) -> Option<PathBuf> {
-    name.split_once('/')
-        .map(|(_, f)| Path::new("/dev/snd").join(f))
+/// 删去放进容器的一个设备文件：`dst` 是内核给的路径，上面挂着设备节点。留下的空目录一并删去。
+/// 在容器的挂载命名空间里运行。
+fn drop_device(dst: &Path) {
+    let _ = idmap::in_parent(dst, |n| {
+        let _ = idmap::unmount(n);
+        std::fs::remove_file(n)
+    });
+    let mut dir = dst.parent();
+    while let Some(d) = dir.filter(|d| *d != Path::new("/dev") && d.starts_with("/dev")) {
+        if idmap::in_parent(d, |n| std::fs::remove_dir(n)).is_err() {
+            break;
+        }
+        dir = d.parent();
+    }
 }
 
-/// `/dev/aos` 下的设备文件，声卡的在下一层目录里。
-fn device_names(root: &Path) -> Vec<String> {
-    let list = |d: &Path| -> Vec<(String, bool)> {
-        std::fs::read_dir(d)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| {
-                let dir = e.file_type().ok()?.is_dir();
-                Some((e.file_name().into_string().ok()?, dir))
-            })
-            .collect()
-    };
-    let mut out = Vec::new();
-    for (name, dir) in list(root) {
-        if dir {
-            out.extend(
-                list(&root.join(&name))
-                    .into_iter()
-                    .map(|(n, _)| format!("{name}/{n}")),
-            );
-        } else {
-            out.push(name);
+/// 删去 `/dev/aos` 下目标已不在的链接，声卡的在下一层目录里。在容器的挂载命名空间里运行。
+fn sweep_links(dir: &Path) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        match e.file_type() {
+            Ok(t) if t.is_dir() => {
+                sweep_links(&p);
+                let _ = std::fs::remove_dir(&p);
+            }
+            Ok(t) if t.is_symlink() && !p.exists() => {
+                let _ = std::fs::remove_file(&p);
+            }
+            _ => {}
         }
     }
-    out
+}
+
+/// `mountinfo` 里来自设备号为 `dev` 的文件系统的挂载点。
+fn mounts_from(mountinfo: &str, dev: &str) -> Vec<PathBuf> {
+    mountinfo
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split(' ').collect();
+            (f.len() > 5 && f[2] == dev).then(|| PathBuf::from(f[4]))
+        })
+        .collect()
 }
 
 fn read_u64(p: &str) -> Option<u64> {
@@ -211,24 +221,35 @@ impl RuncLauncher {
         else {
             return;
         };
+        // 设备节点都来自节点自己的 tmpfs，按它找挂载点，不信容器里的名字。
+        let nodes = rustix::fs::stat(self.run_dir.join("dev"))
+            .ok()
+            .zip(std::fs::read_to_string(format!("/proc/{pid}/mountinfo")).ok())
+            .map(|(st, info)| {
+                let (major, minor) = (rustix::fs::major(st.st_dev), rustix::fs::minor(st.st_dev));
+                mounts_from(&info, &format!("{major}:{minor}"))
+            })
+            .unwrap_or_default();
         let media = storage::mounted(runtime_id);
         let disks = media.clone();
-        let names = tokio::task::spawn_blocking(move || {
+        let _ = tokio::task::spawn_blocking(move || {
             idmap::in_mount_ns(pid as u32, owner, move || {
                 for n in &disks {
-                    storage::unmount_all(&Path::new("/media").join(n));
+                    let _ = idmap::in_parent(&Path::new("/media").join(n), |n| {
+                        storage::unmount_all(n);
+                        Ok(())
+                    });
                 }
-                Ok(device_names(Path::new("/dev/aos")))
+                for n in &nodes {
+                    drop_device(n);
+                }
+                sweep_links(Path::new("/dev/aos"));
+                Ok(())
             })
         })
         .await;
         for n in &media {
             storage::unmount_all(&storage::host_dir(runtime_id, n));
-        }
-        if let Ok(Ok(names)) = names
-            && !names.is_empty()
-        {
-            self.remove_devices(instance, runtime_id, &names).await;
         }
     }
 
@@ -527,10 +548,6 @@ impl Launcher for RuncLauncher {
                     &pinned.dir,
                 )
                 .map_err(|e| fail(format!("无法建立映射挂载：{e}")))?;
-            // `hidraw` 的主设备号要等 HID 模块加载后才有，没接过键盘的服务器上可能还没有。
-            if oci::char_major("hidraw").is_none() {
-                let _ = std::process::Command::new("modprobe").arg("hid").status();
-            }
             let cfg = oci::container(
                 &OciParams {
                     instance: &req.instance,
@@ -717,13 +734,13 @@ impl Launcher for RuncLauncher {
         let mut trees = Vec::new();
         let mut nodes = Vec::new();
         for (name, path) in devices {
-            if !super::super::hardware::link::valid_dev_path(name) {
+            if !link::valid_dev_path(name) || !link::valid_node(path) {
                 return Err(fail(format!("设备文件名无效：{name}")));
             }
             let (tree, node) = self
                 .device_tree(path, id, gid)
                 .map_err(|e| fail(format!("无法准备设备文件 {}：{e}", path.display())))?;
-            trees.push((name.clone(), tree, path.starts_with("/dev/snd")));
+            trees.push((name.clone(), tree, path.clone()));
             nodes.push(node);
         }
         tokio::task::spawn_blocking(move || {
@@ -732,32 +749,30 @@ impl Launcher for RuncLauncher {
                     .recursive(true)
                     .mode(0o755)
                     .create("/dev/aos")?;
-                for (name, tree, sound) in &trees {
-                    let dst = Path::new("/dev/aos").join(name);
-                    // 声卡的设备文件在以硬件名称命名的目录里。
-                    if let Some(parent) = dst.parent() {
-                        std::fs::DirBuilder::new()
-                            .recursive(true)
-                            .mode(0o755)
-                            .create(parent)?;
+                for (name, tree, path) in &trees {
+                    // 与虚拟机相同：设备文件在内核给的路径上（/dev/ttyUSB0、/dev/snd/…），多数
+                    // 程序按它找设备；/dev/aos 下是名字固定的链接。
+                    let link = Path::new("/dev/aos").join(name);
+                    for p in [path, &link] {
+                        if let Some(parent) = p.parent() {
+                            std::fs::DirBuilder::new()
+                                .recursive(true)
+                                .mode(0o755)
+                                .create(parent)?;
+                        }
                     }
-                    let _ = idmap::unmount(&dst);
-                    let _ = std::fs::remove_file(&dst);
-                    std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .mode(0o600)
-                        .open(&dst)?;
-                    idmap::move_tree(tree.as_fd(), &dst)?;
-                    // ALSA 只在 /dev/snd/ 下按文件名找声卡。
-                    if let (true, Some(link)) = (*sound, sound_link(name)) {
-                        std::fs::DirBuilder::new()
-                            .recursive(true)
-                            .mode(0o755)
-                            .create("/dev/snd")?;
-                        let _ = std::fs::remove_file(&link);
-                        std::os::unix::fs::symlink(&dst, &link)?;
-                    }
+                    idmap::in_parent(path, |n| {
+                        let _ = idmap::unmount(n);
+                        let _ = std::fs::remove_file(n);
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .mode(0o600)
+                            .open(n)?;
+                        idmap::move_tree(tree.as_fd(), n)
+                    })?;
+                    let _ = std::fs::remove_file(&link);
+                    std::os::unix::fs::symlink(path, &link)?;
                 }
                 Ok(())
             })
@@ -857,7 +872,12 @@ impl Launcher for RuncLauncher {
         }
     }
 
-    async fn remove_devices(&self, instance: &str, runtime_id: &str, names: &[String]) {
+    async fn remove_devices(
+        &self,
+        instance: &str,
+        runtime_id: &str,
+        devices: &[(String, PathBuf)],
+    ) {
         let Ok(owner) = self.owner(instance) else {
             return;
         };
@@ -868,28 +888,17 @@ impl Launcher for RuncLauncher {
         else {
             return;
         };
-        let names: Vec<String> = names
+        let paths: Vec<PathBuf> = devices
             .iter()
-            .filter(|n| super::super::hardware::link::valid_dev_path(n))
-            .cloned()
+            .map(|(_, p)| p.clone())
+            .filter(|p| link::valid_node(p))
             .collect();
         let _ = tokio::task::spawn_blocking(move || {
             idmap::in_mount_ns(pid as u32, owner, move || {
-                for n in &names {
-                    let dst = Path::new("/dev/aos").join(n);
-                    if let Some(link) = sound_link(n)
-                        && std::fs::read_link(&link).is_ok_and(|t| t == dst)
-                    {
-                        let _ = std::fs::remove_file(&link);
-                    }
-                    let _ = idmap::unmount(&dst);
-                    let _ = std::fs::remove_file(&dst);
-                    if n.contains('/')
-                        && let Some(parent) = dst.parent()
-                    {
-                        let _ = std::fs::remove_dir(parent);
-                    }
+                for p in &paths {
+                    drop_device(p);
                 }
+                sweep_links(Path::new("/dev/aos"));
                 Ok(())
             })
         })
@@ -928,16 +937,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lists_device_files_one_level_deep() {
+    fn sweeps_dangling_links_and_empty_dirs() {
+        use std::os::unix::fs::symlink;
         let t = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(t.path().join("mic/sub")).unwrap();
-        for f in ["meter", "mic/controlC1", "mic/pcmC1D0c"] {
-            std::fs::write(t.path().join(f), "").unwrap();
-        }
-        let mut v = device_names(t.path());
-        v.sort();
-        assert_eq!(v, ["meter", "mic/controlC1", "mic/pcmC1D0c", "mic/sub"]);
-        assert!(device_names(&t.path().join("none")).is_empty());
+        let aos = t.path();
+        std::fs::create_dir(aos.join("mic")).unwrap();
+        std::fs::write(aos.join("real"), "").unwrap();
+        symlink("/none-such/pcmC1D0p", aos.join("mic/pcmC1D0p")).unwrap();
+        symlink("/none-such/ttyUSB0", aos.join("meter")).unwrap();
+        symlink("/dev/null", aos.join("alive")).unwrap();
+        sweep_links(aos);
+        let mut left: Vec<_> = std::fs::read_dir(aos)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["alive", "real"]);
+        sweep_links(&aos.join("none"));
+    }
+
+    #[test]
+    fn finds_mounts_of_the_device_tmpfs() {
+        let info = "30 27 0:55 /abc /dev/ttyUSB0 rw,nosuid - tmpfs tmpfs rw\n\
+                    31 27 0:55 /def /dev/snd/pcmC3D0p rw shared:9 - tmpfs tmpfs rw\n\
+                    32 27 0:5 /null /dev/null rw - devtmpfs udev rw\n";
+        assert_eq!(
+            mounts_from(info, "0:55"),
+            [Path::new("/dev/ttyUSB0"), Path::new("/dev/snd/pcmC3D0p")]
+        );
+        assert!(mounts_from(info, "0:9").is_empty());
+    }
+
+    /// 容器里的上级目录可能被换成符号链接。
+    #[test]
+    fn in_parent_does_not_follow_links() {
+        let t = tempfile::tempdir().unwrap();
+        let (t2, r) = (t.path().canonicalize().unwrap(), t.path().join("real/f"));
+        std::fs::create_dir(t2.join("real")).unwrap();
+        std::fs::write(&r, "").unwrap();
+        std::os::unix::fs::symlink(t2.join("real"), t2.join("link")).unwrap();
+        // 换当前目录只影响这个线程。
+        std::thread::spawn(move || {
+            assert_eq!(unsafe { libc::unshare(libc::CLONE_FS) }, 0);
+            let seen = |p: &str| idmap::in_parent(&t2.join(p), |n| Ok(n.exists()));
+            assert!(seen("real/f").unwrap());
+            assert!(seen("link/f").is_err());
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

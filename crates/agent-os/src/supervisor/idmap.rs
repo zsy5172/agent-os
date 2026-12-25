@@ -202,13 +202,13 @@ fn cstr(p: &Path) -> io::Result<CString> {
     CString::new(p.as_os_str().as_bytes()).map_err(io::Error::other)
 }
 
-/// 把 `src` 克隆成带映射的挂载，放到 `dst`（须是已存在的空目录）。
+/// 把 `src` 克隆成带映射的挂载，放到 `dst`（须是已存在的空目录）。里面的设备文件一律不能打开。
 pub fn bind(
     src: &Path,
     dst: &Path,
     userns: BorrowedFd<'_>,
     readonly: bool,
-    nosuid_nodev: bool,
+    nosuid: bool,
 ) -> io::Result<()> {
     let s = cstr(src)?;
     let d = cstr(dst)?;
@@ -224,12 +224,12 @@ pub fn bind(
             return Err(io::Error::last_os_error());
         }
         let tree = OwnedFd::from_raw_fd(fd as i32);
-        let mut set = MOUNT_ATTR_IDMAP;
+        let mut set = MOUNT_ATTR_IDMAP | MOUNT_ATTR_NODEV;
         if readonly {
             set |= MOUNT_ATTR_RDONLY;
         }
-        if nosuid_nodev {
-            set |= MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV;
+        if nosuid {
+            set |= MOUNT_ATTR_NOSUID;
         }
         let attr = MountAttr {
             attr_set: set,
@@ -360,6 +360,26 @@ pub fn in_mount_ns<T: Send + 'static>(
     })
     .join()
     .map_err(|_| io::Error::other("进入挂载命名空间的线程异常结束"))?
+}
+
+/// 只在 [`in_mount_ns`] 里用：打开 `path` 的上级目录，把当前目录换过去，再对文件名运行 `f`。
+/// 上级目录归容器的 root 管，不跟随里面的符号链接，否则卸载可能落到 `/proc` 的遮蔽上。
+pub fn in_parent<T>(path: &Path, f: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
+    use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    };
+    let dir = openat2(
+        CWD,
+        parent,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )?;
+    rustix::process::fchdir(&dir)?;
+    let r = f(Path::new(name));
+    rustix::process::chdir("/")?;
+    r
 }
 
 /// 卸载 `dst` 上的挂载（分离方式，正在使用也会立即从目录树移除）。没有挂载时不报错。
