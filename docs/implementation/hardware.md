@@ -202,9 +202,66 @@ Main 的接通器（`manage/hwlink.rs`）每 5 秒核对一次，授权和收回
 - 节点离线时收回授权：硬件和实例在同一个离线节点上时，授权行记 `revoke_pending = 1`，页面显示“节点恢复连接后生效”；节点重连后 Main 先发 `hw_stop {key}` 让节点断开本机的连接，确认后删除授权行，再接通其他硬件。其他情况数据都经过 Main，收回时直接断开并删除授权行。
 - 重新接通后程序需要重新打开设备，断开期间的数据不补发。
 
-## 第 3 至 5 批的方向
+## 节点模拟的串口、I²C 和 GPIO（第 3 批）
 
-- **模拟适配器**。A 的节点程序自己应答 USB/IP：串口模拟 CDC ACM，线路设置作用到真实串口；I²C 模拟内核已有驱动的 USB I²C 适配器（候选 `i2c-tiny-usb`），只放行启用的地址；GPIO 模拟 DLN-2，选定前实测。GPIO 输出断开满宽限时间后置为安全值，最近 1000 次操作留在节点内存。
+板载串口、I²C 地址和 GPIO 引脚不整台交出，由 A 的节点程序自己扮演一台 USB 设备，应答 USB/IP 的数据阶段。B 一侧和整台传递完全相同（vhci 挂入、按接口授权、放入设备文件或交给虚拟机里的 daemon），实例里用内核自带的驱动。
+
+### 模拟设备的框架
+
+- `hardware/emul.rs` 在导出的那一端代替 `usbip-host`：读 `CMD_SUBMIT` 和 `CMD_UNLINK`，写 `RET_SUBMIT` 和 `RET_UNLINK`。设备信息为总线号 0、设备号 1、全速，厂商号和产品号取模拟的型号。
+- 端点 0 的标准请求由框架应答：`GET_DESCRIPTOR`（设备、配置、字符串；`DEVICE_QUALIFIER` 等其他种类回 `-EPIPE`）、`SET_CONFIGURATION`、`GET_CONFIGURATION`、`SET_INTERFACE`（只有备用设置 0）、`GET_STATUS`、`CLEAR_FEATURE`。类请求和厂商请求交给具体型号。字符串：厂商“agent-os”、产品为硬件名称、序列号为硬件 ID 的末 8 位。
+- 批量和中断的 IN 请求先排队，型号有数据时按顺序完成；OUT 请求的数据交给型号后立即完成。`CMD_UNLINK` 找到排队中的请求时答复 `-ECONNRESET` 并不再答复它，找不到时答复 0。
+- 实例一侧的内核把收到的一切交给 A，A 把它们当不可信输入：长度不符、未知的请求一律 `-EPIPE`，单次数据最多 4096 字节。
+- 模拟的设备没有网卡接口，不经过网卡过滤。
+- 同一节点也走模拟：A 在本机导出模拟的设备，再在本机挂入（容器）或接到 vsock（虚拟机），不经过 Main。
+- 硬件 ID 的前缀决定型号：`serial-`、`i2c-`、`gpio-`。节点收到导出请求时重新枚举控制器，按 ID 规则找回对应的端口、总线地址或引脚，找不到时答复“硬件已不在”。
+
+### 串口：CDC ACM
+
+- 型号为 Linux 串口 gadget 的 ACM 模式（`0525:a4a7`）：通信接口（类 02、子类 02、协议 01，一个中断 IN 端点）和数据接口（类 0a，批量 IN 和 OUT），以 IAD 关联。实例里由 `cdc_acm` 驱动出现 `ttyACM*`，`/dev/aos/<名称>` 指向它。
+- A 以 `O_RDWR | O_NOCTTY | O_NONBLOCK` 打开真实端口并设为原始模式。`SET_LINE_CODING` 的波特率、停止位、校验和数据位用 `TCSETS2`（`BOTHER`，任意波特率）作用到真实端口；`GET_LINE_CODING` 回当前值；`SET_CONTROL_LINE_STATE` 用 `TIOCMBIS`/`TIOCMBIC` 设 DTR 和 RTS；`SEND_BREAK` 用 `TIOCSBRK`、等待、`TIOCCBRK`（最长 10 秒）。
+- 批量 OUT 写到端口，批量 IN 从端口读。中断 IN 端点不发通知（请求一直排队）。
+- 连接断开时关闭端口。
+
+### I²C：i2c-tiny-usb
+
+- 型号为 `0403:c631`，一个厂商类接口，没有端点，`bcdDevice` 为 0x0104。实例里由 `i2c-tiny-usb` 驱动出现一条 I²C 总线，`/dev/aos/<名称>` 指向它的 `i2c-dev` 设备文件（`/dev/i2c-*`）。挂入的一侧在挂入前 `modprobe i2c-dev`。
+- 厂商请求：`CMD_ECHO`（回送 `wValue`）、`CMD_GET_FUNC`（`I2C_FUNC_I2C | I2C_FUNC_SMBUS_EMUL`）、`CMD_SET_DELAY`（接受，不作用）、`CMD_GET_STATUS`（上一条消息的地址应答）、`CMD_I2C_IO` 加 `BEGIN`/`END` 标志（`wValue` 为消息标志，`wIndex` 为地址）。
+- 地址不是启用的那个、标志里有 `I2C_M_RD` 以外的位、长度超过 512 字节时，状态为 `ADDRESS_NAK`，实例收到“没有这个设备”（`ENXIO`）。
+- 驱动每条消息一次控制传输。为了保留重复起始条件，A 把写消息先存下，等到读消息或带 `END` 的消息时，把存下的写消息和这一条合成一次 `I2C_RDWR` 交给真实总线（`/dev/i2c-N`）。存下的写消息先回“地址应答”，真实总线失败时合并后的那条消息失败，实例收到 `EIO`。
+
+### GPIO：DLN-2
+
+- 型号为 `a257:2013`，一个厂商类接口，批量 OUT `0x01` 和批量 IN `0x81`（64 字节）。实例里由 `dln2` 和 `gpio-dln2` 驱动出现一个只有 1 个引脚的 GPIO 控制器，`/dev/aos/<名称>` 指向它的 `/dev/gpiochip*`，引脚号为 0。
+- 报文头为 `size`、`id`、`echo`、`handle`（各 2 字节，小端），答复另加 2 字节 `result`。A 原样带回 `echo` 和 `handle`，按 `id` 应答：
+  - 控制：`GET_DEVICE_VER` 回 0x200，`GET_DEVICE_SN` 回硬件 ID 散列出的 32 位数。
+  - GPIO：`GET_PIN_COUNT` 回 1；`PIN_ENABLE`、`PIN_DISABLE`、`SET_DEBOUNCE` 接受；`PIN_GET_DIRECTION` 回启用时的方向；`PIN_SET_DIRECTION` 与启用时相同才接受；`PIN_GET_VAL` 读真实引脚；`PIN_GET_OUT_VAL` 回上次写的值；`PIN_SET_OUT_VAL` 写真实引脚（输入引脚拒绝）；`PIN_SET_EVENT_CFG` 设置是否送出边沿事件。
+  - 其他（引脚号不是 0、I²C、SPI、ADC 等）回结果 0x81，内核把对应的子驱动当作不可用。
+- 输入引脚的边沿由 A 检测（申请引脚时带双边沿），事件类型不是“无”时送出事件报文：`handle` 0、`id` 为 `CONDITION_MET_EV`，内容为计数、类型、引脚 0 和电平。
+- 内核的驱动每次等待答复 200 毫秒，跨节点的往返超过这个时间时操作失败。
+- `gpio-dln2` 不给引脚起名，实例里不能按名称找到引脚（libgpiod 的 `gpioset pump=1` 不可用），要用设备文件和引脚号：`gpioset -c /dev/aos/pump 0=1`。提示词里写明这一点。这是提案“线名就是硬件名称”做不到的地方，要等找到能带线名的模拟型号再改。
+- A 用 GPIO 字符设备的 v2 接口申请真实引脚（`GPIO_V2_GET_LINE_IOCTL`，使用者为 `agent-os`），按启用参数设方向、`ACTIVE_LOW` 和上下拉；输出的初始值为安全值。
+- **安全值**。Main 收回授权或实例停止而断开时，先给 A 发 `hw_stop {key}`，A 立即把输出置为安全值。流异常断开（网络、节点会话断开）时，A 等宽限时间（默认 10 秒）后置为安全值；宽限时间内重新接通则保持原值。置为安全值后保持安全值，直到实例重新设置。A 在本次运行期间一直占着引脚，使输出保持；节点程序退出时释放。
+- **最近操作**。A 在内存中为每个引脚保留最近 1000 条写操作（写值、改方向、置安全值），每条有时间、操作和值。`hw_activity {key}` 返回这些记录。
+
+### 添加 GPIO 引脚和 I²C 地址
+
+- `POST /api/nodes/{id}/hardware` 另接受 `{"kind": "gpio", "controller": <控制器 ID>, "line": <引脚号>, "name", "params"}` 和 `{"kind": "i2c", "controller": <总线 ID>, "address": <地址>, "name", "params"}`。Main 把它们交给节点的 `hardware_check`（新增可选字段 `controller`、`line`、`address`），由节点算出硬件 ID 并检查：引脚号小于引脚数且内核没有占用（`GPIO_V2_GET_LINEINFO_IOCTL` 的 `USED`）；地址在 `0x08`–`0x77` 且内核没有登记。答复里带上算出的 `key`。
+- 启用参数：
+  - GPIO：`direction`（`in`、`out`，必填）、`active_low`（默认假）、`bias`（`as-is`、`pull-up`、`pull-down`、`disabled`，默认 `as-is`）、`safe`（0 或 1，只对输出，默认 0）、`grace_secs`（0–3600，默认 10）。
+  - I²C：没有参数。
+  - 板载串口：没有参数（与 USB 串口相同，从识别结果里启用）。
+- 显示：GPIO 为“GPIO · <控制器标签> 第 N 脚”，I²C 为“I²C · <总线名称> 地址 0x44”。
+- `GET /api/hardware/{hw}/activity` 返回 `{"connected": 是否接通, "ops": [...]}`。`ops` 只对 GPIO 有内容，节点离线时为空并带 `node_offline`。
+- 管理页的节点硬件对话框增加“添加 GPIO 引脚”和“添加 I²C 地址”：先选控制器或总线，再填引脚号或地址和参数。GPIO 的行可以打开“最近操作”。
+- 接通器对这三类不核对识别结果里有没有，由 A 在导出时核对，失败后按 10 秒的间隔重试。
+
+### 容器的设备规则
+
+在第 2 批的主设备号之外，再放行 I²C（89），以及节点上 `/proc/devices` 里 `gpiochip` 的主设备号（动态分配，容器创建时读取）。挂入一侧的节点识别设备文件时，另找 `i2c-dev` 下的 `i2c-*` 和名为 `gpiochip*` 的目录。
+
+## 第 4、5 批的方向
+
 - **U 盘**。实例一侧把单次传输上限提到 1 MB，失败退回默认；容器由节点以 `nosuid,nodev,noexec` 挂到 `/media/<名称>`；弹出时先卸载，占用时返回冲突。
 - **USB/IP 来源**。节点代替来源充当 A，只转发数据，设备不进入节点内核；`allow_usbip = false` 时拒绝添加。
 
@@ -212,6 +269,7 @@ Main 的接通器（`manage/hwlink.rs`）每 5 秒核对一次，授权和收回
 
 - 批 1：模拟目录的识别结果和 ID 规则；宿主在用的原因；`allow` 收紧后只上报开放的种类；启用、重名、按插口的提示、带路径的参数被拒、离线时 `node_offline`；授权的冲突和并发只有一个成功、gVisor 和归档被拒、跨节点在 `allow_remote = false` 时被拒；系统事件不唤醒、提示词附加说明；恢复旧修订不改变授权、归档收回；`agent admin hardware` 的列表、授权、收回和启用被拒；审计的操作者。
 - 批 2 起：USB/IP 导入阶段的报文编解码、流的对接和关闭、接口过滤规则、描述符改写，用模拟的 sysfs 和套接字测试。真实传递按 A110、A111、A116、A117 在开发板和 KVM 机器上验证。
+- 批 3：三种模拟型号各用一段按内核驱动的请求顺序写成的 USB/IP 报文测试（枚举、驱动探测、读写、错误），背后接模拟的端口、总线和引脚；I²C 的地址限制和写读合并；GPIO 的方向限制、边沿事件、安全值和宽限时间、最近操作；添加 GPIO 引脚和 I²C 地址的接口和检查。真实驱动能否识别要在有 vhci 的机器上验证。
 
 ## 实现记录
 
