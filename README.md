@@ -161,7 +161,7 @@ On a 1 GiB ARM64 Orange Pi running Main and two local Arch Linux ARM sandboxes, 
 
 ## Roadmap
 
-- Boot virtual machines on ARM64 KVM hosts and finish hardware passthrough on an ARM64 board (GPIO, onboard serial, I²C sensors, cameras, USB sticks), then remove gVisor.
+- Boot virtual machines on ARM64 KVM hosts and finish hardware passthrough on an ARM64 board (onboard serial, I²C sensors, cameras, USB sticks), then remove gVisor.
 - Exercise the official API-key flow and real rate limits for Codex. Evaluate Claude Code and other backends.
 - Test the Anthropic adapter against a live endpoint and expand routine dual-architecture sandbox coverage.
 
