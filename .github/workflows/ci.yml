@@ -60,6 +60,32 @@ jobs:
       - name: Test on PostgreSQL
         run: cargo test --locked
 
+  # 真实的容器和虚拟机（见 docs/implementation/isolation.md）。托管的 x86_64 runner 有
+  # /dev/kvm。
+  sandbox:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools bash-static mmdebstrap debian-archive-keyring zstd containernetworking-plugins iptables
+          rustup toolchain install 1.97.0 --profile minimal --target x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build tools, base system and virtual machine files
+        run: |
+          dir="$RUNNER_TEMP/sandbox"
+          scripts/build-tools.sh "$dir/tools"
+          sudo scripts/build-rootfs.sh debian-13 "$dir/images"
+          scripts/package-vm.sh "$dir"
+          mkdir "$dir/vm"
+          tar --zstd -xf "$dir/vm-x86_64.tar.zst" -C "$dir/vm"
+      - name: Test real containers and virtual machines
+        run: scripts/check-sandbox.sh "$RUNNER_TEMP/sandbox"
+
   # 管理端前端（见 docs/implementation/admin-frontend.md）：类型检查、单元测试、构建。
   web:
     runs-on: ubuntu-24.04

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 仅在一次性 Linux runner 上运行。用发行包里的工具和待发布镜像执行真实沙箱测试。
+# 仅在一次性 Linux runner 上运行。用发行包里的工具、待发布的镜像和虚拟机文件执行真实沙箱测试。
 set -euo pipefail
 tarball=$(realpath "${1:?需要发行包}")
 dir="${RUNNER_TEMP:?}/sandbox-test"
@@ -32,20 +32,12 @@ esac
     tar --zstd -xf gvisor.tar.zstd
     ./runsc --version
 )
-for name in bridge static; do
-    if ! test -x "/usr/lib/cni/$name"; then
-        # Ubuntu 同时列出真实文件和 /opt 下的链接，只选一个可执行文件。
-        for plugin in "/usr/bin/containernetworking-plugins/$name" "/opt/cni/bin/$name"; do
-            if test -x "$plugin"; then
-                sudo install -Dm755 "$plugin" "/usr/lib/cni/$name"
-                break
-            fi
-        done
-        test -x "/usr/lib/cni/$name"
-    fi
-done
 mkdir -p "$dir/images"
 ln "$RUNNER_TEMP/images/debian-13.tar.zst" "$dir/images/debian-13.tar.zst"
+mkdir -p "$dir/vm"
+tar --zstd -xf "$(dirname "$tarball")/vm-$arch.tar.zst" -C "$dir/vm"
+# 容器和虚拟机，同时装好 gVisor 测试也要用的 CNI 插件。
+"$(dirname "$0")/check-sandbox.sh" "$dir"
 test_bin=$(CARGO_PROFILE_DEV_DEBUG=0 cargo test --locked --test a45_runsc --no-run --message-format=json |
     jq -r 'select(.target.name == "a45_runsc" and .executable != null) | .executable')
 test -x "$test_bin"

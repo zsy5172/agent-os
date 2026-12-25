@@ -8,9 +8,16 @@ arch="$(uname -m)"
 case "$arch" in x86_64|aarch64) ;; *) echo "不支持的架构 $arch" >&2; exit 2 ;; esac
 pkg="agent-os-$version-$arch"
 image="rootfs-debian-13-$arch.tar.zst"
+files=("$pkg.tar.gz" "$image")
+args=(--rootfs "$image" --rootfs-name debian-13)
+# 能用虚拟机的机器一并安装虚拟机文件；ARM64 还要求中断控制器是 GICv3（isolation.md）。
+if [ -c /dev/kvm ] && { [ "$arch" = x86_64 ] || grep -qE 'GICv[34]' /proc/interrupts; }; then
+    files+=("vm-$arch.tar.zst")
+    args+=(--vm "vm-$arch.tar.zst")
+fi
 stage="$(mktemp -d)"
 trap 'rm -rf -- "$stage"' EXIT
-for f in SHA256SUMS "$pkg.tar.gz" "$image"; do
+for f in SHA256SUMS "${files[@]}"; do
     if [ -n "${2:-}" ]; then
         cp "$2/$f" "$stage/$f"
     else
@@ -18,11 +25,11 @@ for f in SHA256SUMS "$pkg.tar.gz" "$image"; do
     fi
 done
 cd "$stage"
-for f in "$pkg.tar.gz" "$image"; do
+for f in "${files[@]}"; do
     awk -v file="$f" '$2 == file { print }' SHA256SUMS | sha256sum --check -
 done
 tar -xzf "$pkg.tar.gz"
-"$pkg/install.sh" --rootfs "$image" --rootfs-name debian-13
+"$pkg/install.sh" "${args[@]}"
 if [ -t 0 ]; then
     /usr/local/bin/agent-os node join
 else

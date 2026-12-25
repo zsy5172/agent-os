@@ -64,7 +64,9 @@ jobs:
         run: |
           sudo scripts/build-rootfs.sh debian-13 "$RUNNER_TEMP/images"
           sudo chown "$(id -u):$(id -g)" "$RUNNER_TEMP/images/debian-13.tar.zst"
-      - name: Check standalone Codex and real runsc sandboxes
+      - name: Build virtual machine files
+        run: scripts/package-vm.sh dist
+      - name: Check standalone Codex and real sandboxes
         run: scripts/check-release.sh "dist/agent-os-$RELEASE_TAG-${{ matrix.arch }}.tar.gz"
       - name: Stage tested base system
         run: |
@@ -95,6 +97,7 @@ jobs:
           for arch in x86_64 aarch64; do
             test -s "agent-os-$RELEASE_TAG-$arch.tar.gz"
             test -s "rootfs-debian-13-$arch.tar.zst"
+            test -s "vm-$arch.tar.zst"
           done
           test -s install-node.sh
           sha256sum -- * > SHA256SUMS

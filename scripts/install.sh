@@ -2,7 +2,7 @@
 # 安装或更新 agent-os（09）。在解开的发行包目录里以 root 运行，可重复执行。
 # 不启用、不启动、不重启服务，不覆盖已有配置。见 docs/implementation/release.md。
 #
-# 用法：./install.sh [--codex-exec-server FILE] [--root DIR] [--rootfs FILE [--rootfs-name NAME]] [--images-dir DIR] [--data-dir DIR]
+# 用法：./install.sh [--codex-exec-server FILE] [--root DIR] [--rootfs FILE [--rootfs-name NAME]] [--images-dir DIR] [--vm FILE] [--data-dir DIR]
 set -euo pipefail
 src="$(cd "$(dirname "$0")" && pwd)"
 version="$(cat "$src/VERSION")"
@@ -11,6 +11,7 @@ codex_exec=
 rootfs=
 rootfs_name="debian-13-$version"
 rootfs_name_given=no
+vm=
 images_dir=/var/lib/agent-os/images
 data_dir=/var/lib/agent-os
 
@@ -21,6 +22,7 @@ while [ $# -gt 0 ]; do
         --rootfs) rootfs="$2"; shift 2 ;;
         --rootfs-name) rootfs_name="$2"; rootfs_name_given=yes; shift 2 ;;
         --images-dir) images_dir="$2"; shift 2 ;;
+        --vm) vm="$2"; shift 2 ;;
         --data-dir) data_dir="$2"; shift 2 ;;
         -h|--help) sed -n '2,5p' "$0"; exit 0 ;;
         *) echo "未知选项：$1" >&2; exit 2 ;;
@@ -59,7 +61,17 @@ if [ -n "$rootfs" ]; then
     fi
 fi
 
+# 虚拟机文件（可选）：先核对归档内容，避免装了一半才失败。
+if [ -n "$vm" ]; then
+    [ -f "$vm" ] || { echo "找不到 $vm" >&2; exit 1; }
+    vm_files="$(tar --zstd -tf "$vm")"
+    for f in cloud-hypervisor virtiofsd initrd.img versions; do
+        grep -qxF "./$f" <<<"$vm_files" || { echo "$vm 不是虚拟机文件归档：缺少 $f" >&2; exit 1; }
+    done
+fi
+
 bin="$root/usr/local/bin"
+vm_dir="$root/usr/lib/agent-os/vm"
 tools="$root/opt/agent-os"
 etc="$root/etc/agent-os"
 unit_dir="$root/usr/lib/systemd/system"
@@ -134,6 +146,24 @@ if [ -n "$rootfs" ]; then
         mv "$dest.new" "$dest"
         echo "基础系统已安装：$dest"
         echo "把 \"$rootfs_name\" 加入配置的 [runtime] base_systems 后新建或重建实例时可选用"
+    fi
+fi
+
+# 6. 虚拟机文件：运行中的虚拟机仍挂着旧的模块目录，上一份留作 .prev。
+if [ -n "$vm" ]; then
+    rm -rf -- "$vm_dir.new"
+    install -d -m 0755 "$vm_dir.new"
+    tar --zstd --no-same-owner -xf "$vm" -C "$vm_dir.new"
+    if [ -f "$vm_dir/versions" ] && diff -r "$vm_dir" "$vm_dir.new" >/dev/null 2>&1; then
+        rm -rf -- "$vm_dir.new"
+        echo "虚拟机文件已安装，内容相同，跳过"
+    else
+        if [ -e "$vm_dir" ]; then
+            rm -rf -- "$vm_dir.prev"
+            mv "$vm_dir" "$vm_dir.prev"
+        fi
+        mv "$vm_dir.new" "$vm_dir"
+        echo "虚拟机文件已安装：$vm_dir（$(paste -sd ';' "$vm_dir/versions")）"
     fi
 fi
 
