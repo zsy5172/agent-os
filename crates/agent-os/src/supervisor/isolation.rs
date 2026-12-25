@@ -81,7 +81,16 @@ fn gic_v3() -> Result<(), String> {
     Err("中断控制器不是 GICv3，Cloud Hypervisor 需要 GICv3".into())
 }
 
-/// `[runtime.vm]` 的程序、内核和模块目录都在（25）。
+/// 路径的每一级上级目录里，第一个其他用户进不去的。
+fn closed_parent(p: &Path) -> Option<&Path> {
+    use std::os::unix::fs::PermissionsExt;
+    p.ancestors()
+        .skip(1)
+        .filter(|a| !a.as_os_str().is_empty())
+        .find(|a| std::fs::metadata(a).is_ok_and(|m| m.permissions().mode() & 0o001 == 0))
+}
+
+/// `[runtime.vm]` 的程序、内核和模块目录都在，低权限的编号能进入它们所在的目录（25）。
 pub fn vm_files(vm: &crate::config::VmConfig) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     for (p, exe) in [
@@ -94,6 +103,13 @@ pub fn vm_files(vm: &crate::config::VmConfig) -> Result<(), String> {
         match std::fs::metadata(p) {
             Ok(m) if !exe || m.permissions().mode() & 0o111 != 0 => {}
             _ => return Err(format!("找不到 {}", p.display())),
+        }
+        if let Some(d) = closed_parent(p) {
+            return Err(format!(
+                "其他用户进不了 {}，虚拟机程序以低权限运行，用不了 {}",
+                d.display(),
+                p.display()
+            ));
         }
     }
     if !["/usr/sbin/mkfs.ext4", "/sbin/mkfs.ext4"]
@@ -292,6 +308,29 @@ mod tests {
 
     fn c(name: &str, ok: bool, detail: &str) -> Value {
         json!({"name": name, "ok": ok, "detail": detail})
+    }
+
+    #[test]
+    fn vm_files_must_be_reachable_by_other_users() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let sub = d.path().join("a/b");
+        std::fs::create_dir_all(&sub).unwrap();
+        let mode =
+            |p: &Path, m| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        for p in [d.path(), &d.path().join("a"), &sub] {
+            mode(p, 0o755);
+        }
+        let f = sub.join("vmlinux");
+        // 临时目录自己的上级不在测试控制之内，只看这几级。
+        let closed = |f: &Path| {
+            closed_parent(f)
+                .filter(|p| p.starts_with(d.path()))
+                .is_some()
+        };
+        assert!(!closed(&f));
+        mode(&d.path().join("a"), 0o750);
+        assert_eq!(closed_parent(&f), Some(d.path().join("a").as_path()));
     }
 
     #[test]

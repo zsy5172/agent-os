@@ -706,11 +706,13 @@ pub async fn checks(rt: &RuntimeConfig) -> (Vec<Check>, Vec<String>) {
         Ok(()) => ok("data_dir", rt.data_dir.display().to_string()),
         Err(e) => fail("data_dir", format!("{}：{e}", rt.data_dir.display())),
     });
-    // 运行方式（25）。
+    // 运行方式（25）。模拟驱动不检查本机，与 Main 的本机节点相同。
     let rt2 = rt.clone();
-    if let Ok(cs) =
-        tokio::task::spawn_blocking(move || crate::supervisor::isolation::checks(&rt2)).await
-    {
+    let cs = tokio::task::spawn_blocking(move || match rt2.driver {
+        crate::config::Driver::Sim => crate::supervisor::isolation::simulated(&rt2),
+        crate::config::Driver::Runsc => crate::supervisor::isolation::checks(&rt2),
+    });
+    if let Ok(cs) = cs.await {
         out.extend(cs);
     }
     let mut bases = Vec::new();

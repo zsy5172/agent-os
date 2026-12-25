@@ -58,6 +58,12 @@ fn node_env(dir: &Path, launcher: Arc<dyn agent_os::supervisor::launcher::Launch
     env
 }
 
+/// 模拟硬件和运行方式：只提供容器，与测试机能不能运行容器无关。
+fn simulate(env: &mut NodeEnv) {
+    env.rt.driver = agent_os::config::Driver::Sim;
+    env.rt.isolation = Some(vec![agent_os::store::Isolation::Container]);
+}
+
 fn launcher(dir: &Path) -> Arc<dyn agent_os::supervisor::launcher::Launcher> {
     Arc::new(agent_os::supervisor::launcher::ProcessLauncher::new(
         Path::new(env!("CARGO_BIN_EXE_agent")),
@@ -703,7 +709,7 @@ async fn a108_remote_node_reports_and_checks_hardware() {
     let l = launcher(nd.path());
     let mut env = node_env(nd.path(), l.clone());
     let nid = join(&h, &c, &env).await;
-    env.rt.driver = agent_os::config::Driver::Sim;
+    simulate(&mut env);
     env.rt.hardware.allow_remote = false;
     let serve = tokio::spawn(async move { node::serve(&env).await });
     let path = format!("/api/nodes/{nid}/hardware");
@@ -751,14 +757,14 @@ async fn a110_cross_node_usb_link() {
     let da = tempfile::tempdir().unwrap();
     let mut ea = node_env(da.path(), launcher(da.path()));
     let na = join(&h, &c, &ea).await;
-    ea.rt.driver = agent_os::config::Driver::Sim;
+    simulate(&mut ea);
     ea.rt.hardware.allow_remote = true;
     let sa = tokio::spawn(async move { node::serve(&ea).await });
     // 节点 B：实例所在节点。
     let db = tempfile::tempdir().unwrap();
     let mut eb = node_env(db.path(), launcher(db.path()));
     let nb = join(&h, &c, &eb).await;
-    eb.rt.driver = agent_os::config::Driver::Sim;
+    simulate(&mut eb);
     let sb = tokio::spawn(async move { node::serve(&eb).await });
 
     let path = format!("/api/nodes/{na}/hardware");
@@ -840,7 +846,7 @@ async fn a109_revoke_while_node_offline() {
     let dir = tempfile::tempdir().unwrap();
     let mut env = node_env(dir.path(), launcher(dir.path()));
     let nid = join(&h, &c, &env).await;
-    env.rt.driver = agent_os::config::Driver::Sim;
+    simulate(&mut env);
     let serve = tokio::spawn(async move { node::serve(&env).await });
     let path = format!("/api/nodes/{nid}/hardware");
     eventually(|| async { c.get(&path).await.body["reported"] == true }).await;
@@ -887,7 +893,7 @@ async fn a109_revoke_while_node_offline() {
     assert_eq!(r.body["grant"]["revoke_pending"], true, "{}", r.text);
 
     let mut env = node_env(dir.path(), launcher(dir.path()));
-    env.rt.driver = agent_os::config::Driver::Sim;
+    simulate(&mut env);
     let serve = tokio::spawn(async move { node::serve(&env).await });
     eventually_for(Duration::from_secs(30), || async {
         let v = c.get(&format!("/api/instances/{inst}/hardware")).await.body;
@@ -912,13 +918,13 @@ async fn a118_usbip_source_on_remote_node() {
     let da = tempfile::tempdir().unwrap();
     let mut ea = node_env(da.path(), launcher(da.path()));
     let na = join(&h, &c, &ea).await;
-    ea.rt.driver = agent_os::config::Driver::Sim;
+    simulate(&mut ea);
     ea.rt.hardware.allow_remote = true;
     let sa = tokio::spawn(async move { node::serve(&ea).await });
     let db = tempfile::tempdir().unwrap();
     let mut eb = node_env(db.path(), launcher(db.path()));
     let nb = join(&h, &c, &eb).await;
-    eb.rt.driver = agent_os::config::Driver::Sim;
+    simulate(&mut eb);
     let sb = tokio::spawn(async move { node::serve(&eb).await });
     for n in [&na, &nb] {
         let p = format!("/api/nodes/{n}/hardware");

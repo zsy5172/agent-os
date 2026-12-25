@@ -8,7 +8,8 @@
 //! AGENT_OS_TEST_VM="$DIR" cargo test --test a121_vm
 //! ```
 //!
-//! 设置 `AGENT_OS_TEST_VM_CNI`（CNI 插件目录）时第二个实例联网，检查固定地址和 tap 转发。
+//! `AGENT_OS_TEST_VM_FILES` 指定虚拟机文件的目录（默认 `$DIR/vm`），其他用户要能进入。设置
+//! `AGENT_OS_TEST_VM_CNI`（CNI 插件目录）时第二个实例联网，检查固定地址和 tap 转发。
 //! 模型是本机回环地址上的假服务，只用合成数据。
 
 mod common;
@@ -25,12 +26,15 @@ use tokio::io::AsyncReadExt;
 
 struct Env {
     dir: PathBuf,
+    vm: PathBuf,
     cni: Option<String>,
 }
 
 fn env() -> Option<Env> {
+    let dir = PathBuf::from(std::env::var_os("AGENT_OS_TEST_VM")?);
     Some(Env {
-        dir: std::env::var_os("AGENT_OS_TEST_VM")?.into(),
+        vm: std::env::var_os("AGENT_OS_TEST_VM_FILES").map_or_else(|| dir.join("vm"), Into::into),
+        dir,
         cni: std::env::var("AGENT_OS_TEST_VM_CNI").ok(),
     })
 }
@@ -38,7 +42,7 @@ fn env() -> Option<Env> {
 async fn harness(e: &Env, model: &str) -> Harness {
     let key = e.dir.join("model-key");
     std::fs::write(&key, "synthetic-test-key\n").unwrap();
-    let f = |n: &str| e.dir.join("vm").join(n).display().to_string();
+    let f = |n: &str| e.vm.join(n).display().to_string();
     Harness::with(Opts {
         driver: "runsc",
         sim_echo: false,

@@ -27,7 +27,12 @@ run() {
 }
 run a122_container AGENT_OS_TEST_RUNC="$dir" AGENT_OS_TEST_RUNC_CNI=/usr/lib/cni
 if test -c /dev/kvm; then
-    run a121_vm AGENT_OS_TEST_VM="$dir" AGENT_OS_TEST_VM_CNI=/usr/lib/cni
+    # 虚拟机程序以低权限的编号运行，进不了 runner 的主目录，放到正式的安装位置。
+    sudo rm -rf /usr/lib/agent-os/vm
+    sudo mkdir -p /usr/lib/agent-os
+    sudo cp -r --no-preserve=ownership "$dir/vm" /usr/lib/agent-os/vm
+    run a121_vm AGENT_OS_TEST_VM="$dir" AGENT_OS_TEST_VM_CNI=/usr/lib/cni \
+        AGENT_OS_TEST_VM_FILES=/usr/lib/agent-os/vm
 elif [ "$(uname -m)" = x86_64 ]; then
     echo "x86_64 runner 上没有 /dev/kvm，虚拟机没有测到" >&2
     exit 1
