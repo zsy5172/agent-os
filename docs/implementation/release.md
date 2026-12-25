@@ -1,7 +1,7 @@
 ---
 doc_status: implemented
 doc_owner: agent-os
-status_reviewed: 2026-12-19
+status_reviewed: 2026-12-25
 ---
 
 # 发行包、安装与更新
@@ -14,6 +14,7 @@ status_reviewed: 2026-12-19
 | --- | --- |
 | 宿主发行包 | `scripts/package.sh` 生成 `agent-os-<版本>-<架构>.tar.gz`：静态 `agent-os`、工具目录、示例配置、systemd unit、安装脚本 |
 | 基础系统归档 | `scripts/build-rootfs.sh` 不变，发布时每种架构生成一份，资产名 `rootfs-debian-13-<架构>.tar.zst` |
+| 虚拟机文件归档 | `scripts/package-vm.sh` 在 Debian 13 容器里运行 `build-vm.sh`，每种架构一份，资产名 `vm-<架构>.tar.zst`（25） |
 | 安装与更新 | 包内的 `install.sh`，可重复执行。更新即用新包再执行一次，然后重启服务 |
 | 服务管理 | 包内的 `agent-os.service`，由管理员启用 |
 | 发布 | `.github/workflows/release.yml`：版本标签触发，测试、按架构构建、检查后发布 |
@@ -24,6 +25,8 @@ status_reviewed: 2026-12-19
 
 ```text
 scripts/package.sh              构建并打包一种架构（本机架构）
+scripts/package-vm.sh           构建虚拟机文件归档
+scripts/check-sandbox.sh        用真实的容器和虚拟机跑沙箱测试
 scripts/install.sh              随包分发的安装脚本
 scripts/install-node.sh         发行页提供的独立节点安装与加入脚本
 scripts/agent-os.service        宿主上的 systemd unit
@@ -62,6 +65,7 @@ agent-os-<版本>-<架构>/
 | `--codex-exec-server FILE` | 升级沿用现有独立执行端 | 从可执行文件安装到 `/opt/agent-os/bin/codex-exec-server`，与宿主 app-server 同版本 |
 | `--rootfs FILE` | 无 | 同时安装一份基础系统归档 |
 | `--rootfs-name NAME` | `debian-13-<版本>` | 归档安装为 `<images_dir>/<NAME>.tar.zst`。没写这个选项、而 `images_dir` 里已有内容相同的归档时沿用它，不另存 |
+| `--vm FILE` | 无 | 同时安装虚拟机文件归档到 `/usr/lib/agent-os/vm`，只有用虚拟机的机器需要 |
 | `--data-dir DIR` | `/var/lib/agent-os` | 服务的数据目录，用来检查仍直接挂载旧工具目录的沙箱 |
 
 步骤：
@@ -72,7 +76,8 @@ agent-os-<版本>-<架构>/
 3. **配置**。`/etc/agent-os/agent-os.toml` 不存在时从示例复制，属主 root，权限 0640；已存在时不改动。示例另存为 `/etc/agent-os/agent-os.example.toml` 供对照，每次覆盖。
 4. **systemd unit**。写到 `/usr/lib/systemd/system/agent-os.service` 和 `agent-os-node.service`（节点用，见 [节点](nodes.md#node-端命令)）。目标根目录是 `/` 且有 `systemctl` 时执行 `systemctl daemon-reload`。脚本不启用、不启动、不重启服务。
 5. **基础系统**（给了 `--rootfs` 时）。没写 `--rootfs-name` 时，先在 `images_dir` 里找内容相同的 `*.tar.zst`（先比大小再逐字节比较）：找到就沿用那个名字，不另存，并提示配置里继续用它（默认名带版本号，内容相同的归档每次升级本来会另存一份，自定）。否则目标文件已存在且内容不同就拒绝，不覆盖已绑定实例可能还在用的归档（09）；内容相同时跳过；安装后提示把名字加入 `base_systems`。写了 `--rootfs-name` 时只按这个名字处理。
-6. 打印版本、安装的路径和下一步要执行的命令。
+6. **虚拟机文件**（给了 `--vm` 时）。改动任何文件之前先核对归档内容。解到 `vm.new`，与已安装的内容相同时跳过，否则把现有目录改名为 `vm.prev` 再换上。运行中的虚拟机仍挂着旧的模块目录，所以上一份保留到下次更新；连续更新两次之前，先停启仍在运行的虚拟机。归档里的 `versions` 记录 Cloud Hypervisor、`virtiofsd` 和内核包的版本。
+7. 打印版本、安装的路径和下一步要执行的命令。
 
 旧配置若指定 `exec_server = "/opt/agent-os/bin/codex"`，请先安装独立执行端，删除该配置项以使用新默认值，重启服务并停启相关实例。仍使用旧 CLI 时需要自行维护工具目录里的 CLI 和依赖。
 
@@ -80,15 +85,15 @@ agent-os-<版本>-<架构>/
 
 ## 安装执行节点
 
-在装有 systemd、runsc、CNI 的 `bridge` 和 `static` 插件、iptables、curl 和校验工具的 Linux 上，从对应版本的 Release 取回 `install-node.sh`，核对脚本来源后运行。把示例版本换成 Main 的发布标签。
+在装有 systemd、CNI 的 `bridge` 和 `static` 插件、iptables、curl 和校验工具的 Linux 上，从对应版本的 Release 取回 `install-node.sh`，核对脚本来源后运行。把示例版本换成 Main 的发布标签。
 
 ```sh
 sudo bash install-node.sh v1.2.3
 ```
 
-脚本按 `uname -m` 选择 x86_64 或 aarch64，从项目的 GitHub Release 下载 `SHA256SUMS`、发行包和 Debian 13 基础系统。校验两个归档后调用包内安装脚本，镜像名为 `debian-13`。安装成功后用 `node join` 提示输入邀请并启动节点服务。也可把邀请从标准输入传入。邀请不会决定下载地址或安装参数。
+脚本按 `uname -m` 选择 x86_64 或 aarch64，从项目的 GitHub Release 下载 `SHA256SUMS`、发行包和 Debian 13 基础系统。有可用的 KVM 时（ARM64 还要求 GICv3）另取虚拟机文件归档；没有 KVM 的机器要装 runc。校验各个归档后调用包内安装脚本，镜像名为 `debian-13`。安装成功后用 `node join` 提示输入邀请并启动节点服务。也可把邀请从标准输入传入。邀请不会决定下载地址或安装参数。
 
-离线安装时，第二个参数可指定包含上述三个文件的本地发行目录。校验清单和产物来自同一发布源，仍需信任该来源。脚本用于首次安装，已有同名但内容不同的镜像会中止安装。升级沿用下文的手工流程。打包时把发行版本传给编译器，节点协商与 `agent-os --version` 使用同一版本。
+离线安装时，第二个参数可指定包含上述文件的本地发行目录。校验清单和产物来自同一发布源，仍需信任该来源。脚本用于首次安装，已有同名但内容不同的镜像会中止安装。升级沿用下文的手工流程。打包时把发行版本传给编译器，节点协商与 `agent-os --version` 使用同一版本。
 
 ## 宿主 unit
 
@@ -125,8 +130,8 @@ RestartSec=5
 
 | 任务 | 权限 | 内容 |
 | --- | --- | --- |
-| `test` | 只读 | 复用 ci.yml 的格式、静态检查、SQLite、PostgreSQL、前端和 Chromium 测试 |
-| `build`（x86_64、aarch64 两个原生 runner） | 只读 | `package.sh`、`check-package.sh`、`build-rootfs.sh`，再用 `check-release.sh` 检验独立执行端和真实 runsc，上传已测产物 |
+| `test` | 只读 | 复用 ci.yml 的格式、静态检查、SQLite、PostgreSQL、真实的容器和虚拟机、前端和 Chromium 测试 |
+| `build`（x86_64、aarch64 两个原生 runner） | 只读 | `package.sh`、`check-package.sh`、`build-rootfs.sh`、`package-vm.sh`，再用 `check-release.sh` 对这些产物检验独立执行端、真实的容器、虚拟机和 runsc，上传已测产物。托管的 ARM64 runner 没有 `/dev/kvm`，虚拟机只在 x86_64 上测 |
 | `publish` | `contents: write` | 下载产物，生成 `SHA256SUMS`，用 `gh release create --verify-tag` 发布 |
 
 - 测试与构建并行，两者均通过后才发布。只有 `publish` 取得写权限，且不检出代码、不运行构建产物。

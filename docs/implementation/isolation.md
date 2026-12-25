@@ -14,7 +14,7 @@ status_reviewed: 2026-12-25
 | --- | --- | --- |
 | 1 | 运行方式字段、节点检查与上报、新建与切换、接口与页面、`agent admin create --isolation`、启动器按运行方式分派 | 能 |
 | 2 | 容器启动器 | 能，需要 runc 和可用的用户命名空间 |
-| 3 | 虚拟机启动器、daemon 的 vsock 通道、内核与磁盘镜像 | 只能验证程序逻辑，开机要在有 KVM 的机器上 |
+| 3 | 虚拟机启动器、daemon 的 vsock 通道、内核与磁盘镜像 | 程序逻辑能；开机需要 KVM，见[真机验证记录](#真机验证记录) |
 | 4 | 迁移提示：管理页列出仍用 gVisor 的实例 | 能 |
 
 移除 gVisor 按 25 号留到之后的版本，不在本文范围。
@@ -59,6 +59,8 @@ status_reviewed: 2026-12-25
 - `launch` 按请求里的运行方式选择。选中的启动器为空时启动失败，原因为对应检查的文字。
 - 启动前在 bundle 目录 `instances/<id>/bundles/<runtime_id>/` 里写一个 `isolation` 文件，内容是运行方式。其余调用只带 `runtime_id`，组合启动器读这个文件决定交给谁。文件不存在时按 `gvisor` 处理，覆盖本功能之前的 bundle。
 - 停止、核对、接回、用量和执行的行为与 runsc 驱动相同，只是各自的底层调用不同，见下两节。
+- `Launcher::running` 列出本机仍在运行的沙箱，供 `node leave --stop` 和备份、恢复核对：runsc 和 runc 用各自的 `list`，虚拟机看进程记录。状态目录里没有本项目的沙箱时不要求装有对应的程序；有记录却查不了时报错，不当成没有在运行。
+- 不重建就启动时先核对系统的格式：实例目录里只有另一种格式的系统（容器的 `system/` 或虚拟机的 `disk/system.img`）时拒绝启动，提示重建或恢复对应的备份，不会另建一份盖掉它。
 
 ## 容器
 
@@ -77,6 +79,7 @@ status_reviewed: 2026-12-25
 
 ### 用户命名空间
 
+- **命名空间由节点建立**。节点用子进程换成实例编号段的起点（保留能力）后 `unshare(CLONE_NEWUSER)`，所以命名空间归实例的编号所有。`config.json` 里只给它的路径（节点进程的描述符，`runc create` 完成前一直开着），不给编号映射，runc 不接受两者同时出现。归属有实际影响：inotify 等限额除了记在实例自己的编号上，还逐级记在命名空间的所有者上，由 runc 自己建立时归宿主 root，所有实例会和宿主的 root 进程共用一份 `max_user_instances`。
 - **编号段**。每个实例独占一段 65536 个编号，宿主上的起点为 `1073741824 + 槽位 × 65536`。槽位由节点分配，记在 `instances/<id>/idmap`：在锁内扫描本机全部实例目录，取最小的空闲槽位。实例目录删除时槽位释放。不同实例的编号段因此不重叠（A122）。
 - **映射挂载**。系统目录、工作区和工具版本目录都用映射挂载，宿主上的文件属主不变：实例里的 root 写出的文件在宿主上仍属于 root。三处都由节点建立：用 `open_tree` 克隆源目录，`mount_setattr` 加上实例的映射，再 `move_mount` 到 `/run/agent-os/mnt/<runtime_id>/` 下的 `rootfs`、`workspace`、`tools`。工作区加 `nosuid,nodev`，工具目录再加只读。挂载点放在 `/run/agent-os` 而不放在数据目录里，是因为映射后的 root 要能逐级进入挂载点的每一层上级目录，而数据目录是 `0700`；`/run/agent-os`、`mnt` 和每个 `<runtime_id>` 目录为 `0711`，只能进入，列不出其他实例。`config.json` 里的根目录、工作区和工具目录都指向这三个挂载点。建立映射挂载失败时启动失败，不退回到没有映射的容器。停止或启动失败时卸载三处并删除目录。
 - **工具版本**。挂载点不再带工具版本号，节点把本代钉住的工具版本目录写进 `config.json` 的注解 `io.agent-os.tools`，接回时从注解读出版本。
@@ -93,12 +96,12 @@ status_reviewed: 2026-12-25
 
 ### 启动前检查
 
-- `/proc/sys/fs/inotify/max_user_instances` 小于 128 或 `max_user_watches` 小于 8192 时启动失败，原因写明当前值和处理命令，例如 `sysctl -w fs.inotify.max_user_instances=128`。节点不自行修改宿主设置。每个实例的 root 在宿主上是不同的用户，限额按用户计算，实例之间互不占用。
+- `/proc/sys/fs/inotify/max_user_instances` 小于 128 或 `max_user_watches` 小于 8192 时启动失败，原因写明当前值和处理命令，例如 `sysctl -w fs.inotify.max_user_instances=128`。节点不自行修改宿主设置。每个实例的 root 在宿主上是不同的用户，用户命名空间也归它所有（见“用户命名空间”），限额按用户计算，实例之间、实例与宿主之间互不占用。
 - 映射后的 root 只经过 `/run/agent-os/mnt/<runtime_id>` 访问系统目录、工作区和工具，数据目录的模式不变。
 
 ### 网络
 
-与 runsc 相同：每代一个网络命名空间，CNI `bridge` 加 `static` 接入网桥。容器直接使用这个命名空间里的网卡，CNI `DEL` 能按网卡地址删除自己的规则。
+每代一个网络命名空间，CNI `bridge` 加 `static` 接入网桥，与 runsc 相同。不同的是这个命名空间建在实例的用户命名空间里，并由节点启用环回网卡：Debian 13 的 runc 1.1 先加入用户命名空间，归宿主所有的网络命名空间它加入不了。实例没有 `CAP_NET_ADMIN`，仍不能改自己的地址和路由。容器直接使用这个命名空间里的网卡，CNI `DEL` 能按网卡地址删除自己的规则。
 
 ## 虚拟机
 
@@ -115,10 +118,10 @@ modules = "/usr/lib/agent-os/vm/modules"
 disk_gib = 16
 ```
 
-- **准备文件**。`scripts/build-vm.sh <目录>` 在 Debian 13 上用 `apt-get download` 取 Debian 的 `cloud-hypervisor`、`virtiofsd` 和官方内核包，只解包不安装。x86_64 从 `vmlinuz` 解出未压缩的 `vmlinux`（PVH 启动），ARM64 用 `Image`。模块目录按 `<版本>/` 的布局放进 `modules`。初始内存盘只含静态 busybox 和所需模块（virtio PCI、virtio 磁盘、ext4、virtiofs、vsock、virtio 网卡及其依赖，压缩的模块解压后放入），加载模块后挂 `/dev/vda` 并切换根目录。内核和模块不放进系统镜像，同一个系统归档在三种方式下通用。
-- **系统盘**。`instances/<id>/disk/system.img`，ext4，稀疏文件，大小 `disk_gib`。首次启动和重建时把基础系统归档解包到 `instances/<id>/system`，写好 `/etc` 的几个文件，建 `/workspace`、`/opt/agent-os`、`/lib/modules`；镜像里有 `systemd-networkd` 和 `systemd-network-generator` 时把它们设为开机启动；再用 `mkfs.ext4 -d` 生成镜像，删除解包目录。普通停启复用原镜像。系统目录标识的写法与 runsc 相同。从虚拟机改为容器并重建时，`disk` 目录随之删除。
+- **准备文件**。`scripts/build-vm.sh <目录>` 在 Debian 13 上运行。Debian 没有 `cloud-hypervisor` 包，脚本下载官方发布的静态程序，版本（v55.0）和两个架构的 sha256 固定在脚本里。`virtiofsd` 和官方内核包用 `apt-get download` 取得，只解包不安装。x86_64 从 `vmlinuz` 解出未压缩的 `vmlinux`（PVH 启动），ARM64 用 `Image`。模块目录按 `<版本>/` 的布局放进 `modules`。初始内存盘只含静态 busybox 和所需模块（virtio PCI、virtio 磁盘、ext4、virtiofs、vsock、virtio 网卡及其依赖，压缩的模块解压后放入），加载模块后挂 `/dev/vda`，再把模块目录（virtiofs 标签 `modules`）只读挂到 `/lib/modules`，然后切换根目录。模块目录要在 systemd 启动前挂好：udev 开机时只扫一遍设备，由 systemd 挂载时已经晚了，`virtio_balloon`、`virtio-rng` 等驱动加载不上。内核和模块不放进系统镜像，同一个系统归档在三种方式下通用。
+- **系统盘**。`instances/<id>/disk/system.img`，ext4，稀疏文件，大小 `disk_gib`。首次启动和重建时把基础系统归档解包到 `disk/.system`，写好 `/etc` 的几个文件，建 `/workspace`、`/opt/agent-os`、`/lib/modules`；镜像里有 `systemd-networkd` 和 `systemd-network-generator` 时把它们设为开机启动；再用 `mkfs.ext4 -d` 生成镜像，删除解包目录。普通停启复用原镜像。系统目录标识的写法与 runsc 相同。基础系统里必须有 `udev` 和 `kmod`（`build-rootfs.sh` 已加入），缺少时拒绝生成系统盘并说明原因：没有 udev 时 `systemd-networkd` 一直等网卡初始化，联网实例没有地址也不报错；没有 `kmod` 时加载不了硬件驱动。从虚拟机改为容器并重建时，`disk` 目录随之删除。
 - **工作区、工具目录和模块**。各用一个 `virtiofsd` 共享：工作区可写，工具目录和模块目录只读。
-- **内核命令行**。`console=hvc0 root=/dev/vda rw net.ifnames=0 agent_os.instance=<ID> agent_os.epoch=<代次> systemd.mount-extra=workspace:/workspace:virtiofs systemd.mount-extra=tools:/opt/agent-os:virtiofs:ro systemd.mount-extra=modules:/lib/modules:virtiofs:ro`，联网实例另加 `ip=<地址>::<网关>:<掩码>::eth0:off`。
+- **内核命令行**。`console=hvc0 root=/dev/vda rw panic=1 net.ifnames=0 agent_os.instance=<ID> agent_os.epoch=<代次> systemd.mount-extra=workspace:/workspace:virtiofs systemd.mount-extra=tools:/opt/agent-os:virtiofs:ro`，联网实例另加 `ip=<地址>::<网关>:<掩码>::eth0:off`。
 - **实例里的 daemon**。`agent.service` 不变。虚拟机里 `AGENT_OS_INSTANCE` 和 `AGENT_OS_EPOCH` 为空，daemon 收到空参数时从 `/proc/cmdline` 读实例 ID 和代次。内核命令行带 `agent_os.instance=` 且有 `/dev/vsock` 时 daemon 才监听 vsock，宿主上的进程驱动、容器和 runsc 都不满足这个条件。
 
 ### 进程与权限
@@ -127,7 +130,7 @@ disk_gib = 16
 - **virtiofsd**。工作区、工具目录和模块目录先建成映射挂载（`/run/agent-os/mnt/<runtime_id>/` 下，与容器相同），映射为实例编号段。`virtiofsd` 进入只含这段映射的用户命名空间，在其中以 root 运行（宿主上是编号段的起点，没有宿主能力），实例里的 root 对应宿主上的 root 属主。参数为 `--fd=3 --shared-dir=<挂载点> --sandbox=namespace --cache=auto`，只读的两处另加 `--readonly`。监听套接字由节点建立，属于 Cloud Hypervisor 的编号、模式 `0600`，以描述符 3 交给 `virtiofsd`。
 - **套接字目录**。`/run/agent-os/vm/<runtime_id>/`，属于 Cloud Hypervisor 的编号，模式 `0700`，放 `api.sock`、`vsock.sock`、三个 `fs-*.sock`。系统盘的属主改为 Cloud Hypervisor 的编号，绑定挂到这个目录的 `system.img`，Cloud Hypervisor 不需要进入 `0700` 的数据目录。
 - **进程记录**。`/run/agent-os/vm/<runtime_id>.pid`，在 root 的目录里，虚拟机进程改不了：Cloud Hypervisor 的进程号、启动时间和三个 `virtiofsd` 的进程号。
-- **Cloud Hypervisor 参数**。`--kernel`、`--initramfs`、`--cmdline`、`--disk path=<套接字目录>/system.img`、`--fs tag=<标签>,socket=...` 三项、`--vsock cid=3,socket=<套接字目录>/vsock.sock`、`--net fd=3,mac=<地址>`（联网实例）、`--cpus boot=<核数向上取整>`、`--memory size=<上限>M,shared=on`（virtiofs 需要共享内存）、`--balloon size=0,free_page_reporting=on`、`--seccomp true`、`--landlock`、`--api-socket path=<套接字目录>/api.sock`、`--serial off --console off`。不提供其他设备。参数和工具版本记在 bundle 的 `vm.json`。
+- **Cloud Hypervisor 参数**。`--kernel`、`--initramfs`、`--cmdline`、`--disk path=<套接字目录>/system.img,image_type=raw`、`--fs tag=<标签>,socket=...` 三项、`--vsock cid=3,socket=<套接字目录>/vsock.sock`、`--net fd=3,mac=<地址>`（联网实例）、`--cpus boot=<核数向上取整>`、`--memory size=<上限>M,shared=on`（virtiofs 需要共享内存）、`--balloon size=0,free_page_reporting=on`、`--seccomp true`、`--landlock`、`--api-socket path=<套接字目录>/api.sock`、`--guest-reset-action exit-vmm`、`--serial off --console off`。不提供其他设备。磁盘格式必须写明，否则实例可以把盘头改成带后端文件的 qcow2 去读宿主文件。参数和工具版本记在 bundle 的 `vm.json`。
 - **cgroup**。虚拟机需要 cgroup v2。Cloud Hypervisor 和各 `virtiofsd` 在子进程里先把自己写进 `/agent-os/<runtime_id>` 再降权：内存上限为实例内存加 256 MiB（自定），进程数上限 64，CPU 上限与 runsc 相同。
 - **网络**。CNI 照常在本代命名空间建 `eth0`。节点在命名空间里以 `TUNSETIFF` 建一个不持久的 `tap0`（描述符关闭即删除），用 `tc` 的 `mirred` 在 `eth0` 与 `tap0` 之间互相转发全部帧，清掉 `eth0` 上的地址，把 `eth0` 的网卡地址交给虚拟机。虚拟机里的地址由 `systemd-networkd` 按内核命令行配置。宿主访问边界仍在宿主上的 iptables 链里，不受影响。
 
@@ -141,6 +144,8 @@ disk_gib = 16
 | 1025 | 执行 | 第一行为 JSON `{"argv":[...]}`，之后双方按“类型 1 字节 + 长度 4 字节（大端）+ 内容”交换：类型 0 为 stdin，1 为 stdout，2 为 stderr，3 为退出码（4 字节，被信号结束时为 128 加信号），4 为关闭 stdin。程序在 `/workspace` 运行，环境变量与作业相同。宿主断开时结束程序 |
 
 - daemon 只接受对端 CID 为 2（宿主）的连接，其余立即关闭。端口被占用时 daemon 报错退出，按 unit 设置实例关机。
+- API 应答后 Cloud Hypervisor 不关闭连接，宿主按 `Content-Length` 判断收完。
+- 实例里执行 `reboot`，或内核崩溃（`panic=1` 随即重启）时，Cloud Hypervisor 退出，宿主按 `init_crash` 开始新一代。不能原地重启：`virtiofsd` 在 Cloud Hypervisor 断开后已经退出。
 - 停止时经端口 1025 执行 `/usr/bin/systemctl --no-block poweroff`，5 秒内没有成功就经 API 套接字发送 `vm.power-button`。强制停止先发 `vm.power-button`，10 秒后进程还在就结束 Cloud Hypervisor。
 - 宿主侧的 bridge 和执行流没有子进程，`Proc` 的结束作用在转发任务和连接上，等待即等连接结束或拿到退出码。
 
@@ -155,7 +160,8 @@ disk_gib = 16
 ### 备份与工作区
 
 - 实例停机时工作区仍是宿主上的普通目录，管理页、备份和记忆照常访问（25）。
-- 备份的 `system` 部分对虚拟机实例是 `disk` 目录（其中只有 `system.img`）：实例目录里有 `disk/system.img` 且没有 `system` 时按虚拟机处理。归档里系统盘按完整大小存放，空洞读出为零，用 `.tar.zst` 时几乎不占空间；恢复时整块为零的部分写回为空洞。恢复到从未以虚拟机启动过的实例时，系统盘会写进 `system` 目录，启动时不会用到，需要先启动一次再恢复。
+- 备份的 `system` 部分对虚拟机实例是 `disk` 目录（其中只有 `system.img`）。清单记录运行方式和系统格式，恢复按清单决定写到 `disk` 还是 `system`，目标机器上不需要先启动过一次；实例的运行方式与备份的格式不符时拒绝，见[备份与恢复](backup.md#虚拟机的系统盘)。
+- 归档里系统盘按完整大小存放，空洞读出为零，用 `.tar.zst` 时几乎不占空间；恢复时整块为零的部分写回为空洞。
 
 ## 迁移提示
 
@@ -177,7 +183,7 @@ disk_gib = 16
 
 - 批 1：迁移后旧实例为 `gvisor`；节点检查和所有者限制；新建时的默认值、可用方式和 422；修改运行方式进入待应用、重建后生效；`agent admin create --isolation`；组合启动器按 `isolation` 文件分派；旧版本节点只算 `gvisor`。
 - 批 2：用真实的系统归档跑容器（`tests/a122_container.rs`，设置 `AGENT_OS_TEST_RUNC` 时运行），覆盖 A120 中可在一台机器上完成的部分，以及 A122：宿主上的编号、两个实例编号段不重叠、加载模块和写内核参数被拒、打不开未授权设备、看不到其他实例、映射挂载不支持时拒绝启动、inotify 限额不足时的报告。
-- 批 3：命令行参数、vsock `CONNECT` 握手、执行流的分帧、daemon 拒绝非宿主连接、内核命令行解析、API 响应解析、备份的空洞写回，用模拟的套接字测试。真实开机、低权限运行、tap 转发、接回和 A121 其余部分要在有 KVM 的机器上运行。
+- 批 3：命令行参数、vsock `CONNECT` 握手、执行流的分帧、daemon 拒绝非宿主连接、内核命令行解析、API 响应解析、备份的空洞写回，用模拟的套接字测试。真实开机用 `tests/a121_vm.rs`（设置 `AGENT_OS_TEST_VM` 时运行，需要 root 和 KVM）：两个实例（设置 `AGENT_OS_TEST_VM_CNI` 时一个联网）开机到没有失败的服务、宿主上的编号和能力、实例内部连自己的执行端口被拒、经 tap 访问实例、`reboot` 和内核崩溃后换代、停止后不留进程、挂载和套接字。
 - 批 4：迁移提示的显示条件。
 
 ## 实现记录
@@ -185,9 +191,44 @@ disk_gib = 16
 | 批次 | 提交 | 结果 |
 | --- | --- | --- |
 | 1 | 4f4d423 | 运行方式字段、`runtime_id` 改名（迁移 13）、三项节点检查和可用方式、新建与修改的校验和 422、`agent admin create/config set --isolation`、组合启动器、管理页的选择和节点提示。`cargo test -p agent-os` 在 SQLite 和本机 PostgreSQL 16 上各 382 项通过，clippy 无警告；前端类型检查、59 个单元测试和构建通过。虚拟机和容器在本批记为“尚未实现” |
-| 2 | 待写 | |
-| 3 | 待写 | |
-| 4 | 待写 | |
 | 2 | 1dce3b4 | runc 容器启动器：编号段槽位、三处映射挂载、cgroup 委托（v2 与混合挂载）、Docker 默认 seccomp、设备全拒、遮蔽与只读路径、inotify 检查、联网实例只读绑定 `/sys`；节点检查加映射挂载探测；容器记为已实现。真实测试在云端一台 cgroup 混合挂载、内核 6.18 的机器上以 root 运行，Debian 软件源在这里访问不了，改用按 `build-rootfs.sh` 同样步骤做的 Ubuntu 24.04 系统归档：两个实例（一个离线、一个联网）都开机到 systemd 无失败服务，编号段不重叠，写内核参数、自建设备节点、`unshare` 和联网实例改地址都被拒绝，宿主设备不可见，实例写的文件在宿主上属于 root，停止、再启动和用量正常，停止后不留挂载。没测到的：在不支持映射挂载的文件系统上拒绝启动（只有检查项和启动器的出错路径），纯 cgroup v2 宿主上的委托，Debian 13 系统归档。`cargo test -p agent-os` 在 SQLite 和 PostgreSQL 16 上各 387 项通过，clippy 无警告 |
 | 3 | 6a91b83 | 虚拟机启动器 `supervisor/vm.rs`：系统盘、三个 `virtiofsd`、低权限的 Cloud Hypervisor、cgroup、tap 转发、vsock 的 bridge 与执行、停止、核对、接回和用量；实例内 daemon 的 vsock 监听和从内核命令行读身份（`guest/vsock.rs`）；`[runtime.vm]` 配置、`isolation:kvm` 检查补全、虚拟机记为已实现；备份的系统盘和空洞写回；`scripts/build-vm.sh`。云端没有 KVM、Cloud Hypervisor 和 Debian 软件源，只做了单元测试（命令行、握手、分帧、断开结束程序、只收宿主连接、HTTP 解析、空洞写回）；`build-vm.sh` 只查过语法。真实开机、低权限运行能否打开 `/dev/kvm`、`virtiofsd` 在用户命名空间里的运行、tap 转发、接回都没有验证，要在有 KVM 的 Debian 13 机器上跑。`cargo test -p agent-os` 在 SQLite 和 PostgreSQL 16 上各 398 项通过，clippy 无警告 |
 | 4 | 0f7a027 | 迁移提示：实例概要的 `isolation`、`gvisor_hint`，节点的 `gvisor_instances`，侧栏标签、概览横幅和节点页的实例数。`cargo test -p agent-os` 在 SQLite 和 PostgreSQL 16 上各 399 项通过，clippy 无警告；前端类型检查、60 个单元测试和构建通过。gVisor 的启动器按 25 号留到以后的版本再删 |
+| 真机修正 | 见[真机验证记录](#真机验证记录) | 2026-12-25 在有 KVM 的 Debian 13 上首次开机，修正 `build-vm.sh`、系统镜像、虚拟机和容器启动器，补上 `tests/a121_vm.rs`，CI 增加真实的容器和虚拟机测试 |
+
+## 真机验证记录
+
+2026-12-25，x86_64，Debian 13，内核 6.12.96，16 核 31 GiB，纯 cgroup v2，宿主装有 Docker。Cloud Hypervisor v55.0，`virtiofsd` 1.13.2，虚拟机内核 6.12.122，runc 1.3.6（另用 Debian 13 自带的 1.1.15 复验容器），基础系统由 `build-rootfs.sh` 构建。服务用独立的数据目录、端口和网桥，模型是本机的假服务。
+
+### 发现并修正的问题
+
+| 现象 | 原因与处理 |
+| --- | --- |
+| `build-vm.sh` 报 `Unable to locate package cloud-hypervisor` | Debian 各版本都没有这个包。改为下载官方静态程序，固定版本和 sha256 |
+| `build-vm.sh` 报“内核包里没有模块目录” | Debian 13 的内核包把模块放在 `/usr/lib/modules`。解包后补 `lib` 链接 |
+| `Image type required for disk` | v55.0 要求写明磁盘格式。加 `image_type=raw`，也防止实例改盘头冒充 qcow2 |
+| 打开系统盘 `Permission denied` | 启动时先绑定系统盘，建立共享目录前的清理又把它卸掉了。清理改在最前面 |
+| 虚拟机已开机，启动仍报“停止超时” | Cloud Hypervisor 应答后不关闭连接，读到连接结束才返回的写法每次都等满 5 秒。改为按 `Content-Length` 收完 |
+| 联网实例的 `eth0` 没有地址；`systemd-modules-load` 失败 | 系统镜像里没有 `udev` 和 `kmod`。加入镜像，缺少时拒绝生成系统盘 |
+| `virtio_balloon` 没有加载，空闲内存不归还 | 模块目录由 systemd 挂载，晚于 udev 扫描设备。改由初始内存盘挂载 |
+| 实例里 `reboot` 后一直连不上；内核崩溃后一个核占满 | 原地重启时 `virtiofsd` 已经退出；崩溃后内核原地循环。加 `--guest-reset-action exit-vmm` 和 `panic=1`，两种情况都换代 |
+| 容器启动 2 秒后退出，没有日志 | systemd 的 `inotify_init1` 返回 `EMFILE`。用户命名空间由 runc 建立时归宿主 root 所有，限额与宿主 root 的进程共用，这台宿主已用满 128 个。改由节点以实例的编号建立 |
+
+### 核对结果
+
+| 项目 | 结果 |
+| --- | --- |
+| 开机 | 从启动到就绪约 3 秒，系统内约 2.8 秒，`systemctl is-system-running` 为 `running`，没有失败的服务。每台空闲时占宿主约 150 MiB |
+| 低权限 | Cloud Hypervisor 以编号段的最后一个编号运行，没有生效的能力，`no_new_privs`，补充组只有 `/dev/kvm` 的属组，能打开 `/dev/kvm`；seccomp 和 Landlock 都已启用。三个 `virtiofsd` 在只含本段映射的用户命名空间里运行 |
+| 通道 | 实例内的 root 加载 `vsock_loopback` 后能连到自己的 1024 至 1026 端口，但连接立即被关闭，命令没有执行。端口被别的程序占用时实例关机，启动失败 |
+| 联网 | 宿主与实例经 tap 转发互通，实例能解析域名、访问外网和用 `apt` 安装软件，访问宿主被拒。宿主 `FORWARD` 默认为 `DROP`，测外网时临时放行了测试网段（[Runtime 的限制](runtime.md#限制)） |
+| 接回 | 重启节点服务后进程号、代次和虚拟机的 boot id 不变。作业运行到一半时停掉服务 8 秒再启动，20 行输出和退出码完整，作业只执行一次 |
+| 内存 | 占用 600 MiB 后释放，宿主上的占用 5 秒内从 779 降到 273 MiB，15 秒后为 205 MiB |
+| 占满资源 | 8 个死循环加不断申请内存加写大文件：占用停在 1280 MiB（1 GiB 加 256 MiB）和 2 核以内，没有进程被杀，同一宿主上另一台实例执行命令约 30 毫秒 |
+| 停止 | 空闲时约 1 秒，有前台脚本时约 7 秒；内核崩溃的实例强制停止 11 秒。停止后不留进程、挂载、套接字和 cgroup |
+| 备份 | 16 GiB 的系统盘归档为 126 MB；移走整个实例目录后直接恢复并启动，系统盘里的文件还在，恢复后仍是稀疏文件（占 397 MB） |
+| 容器 | `a122_container` 在纯 cgroup v2 和 Debian 13 归档上通过，补上了批 2 没测到的两项。runc 1.1.15 和 1.3.6 上离线、联网都正常，环回可用，不能改自己的地址 |
+| gVisor | 镜像加入 `udev` 和 `kmod` 后 `a45_runsc` 两项仍通过 |
+| 节点维护 | 没有安装 runsc 的节点上，运行中的虚拟机和容器都拒绝备份；`node leave --stop` 4 秒内正常关闭两者，之后可以备份 |
+
+没有验证：ARM64 上的虚拟机、虚拟机里的真实 USB 设备、宿主重启后的恢复，以及长时间运行。

@@ -6,7 +6,7 @@ English · [简体中文](README.zh-CN.md)
 
 Agent OS is a Rust service you install on an existing Linux server. It runs many independent agents side by side and gives each one its own sandboxed Linux machine: a terminal, a filesystem, a message inbox and its own working habits. You describe the job in plain language, and the agent gets it done with Bash on its own computer.
 
-> **Status: early and experimental.** The design is written up in full, and a working core exists: the [admin backend](docs/implementation/admin-backend.md), the [runtime](docs/implementation/runtime.md) (in-sandbox daemon and bridge, native model loop), [instance isolation](docs/implementation/isolation.md) with KVM virtual machines and runc containers, [execution nodes](docs/implementation/nodes.md), [hardware passthrough](docs/implementation/hardware.md), [storage](docs/implementation/storage.md) on SQLite or PostgreSQL, [admin agents with instance-to-instance messaging](docs/implementation/main-agent.md), [chat-app entry](docs/implementation/im-entry.md) for Feishu and WeCom, the [Codex backend](docs/implementation/agent-backends.md), [release packaging](docs/implementation/release.md), [instance backup and restore](docs/implementation/backup.md), and the [web admin console](docs/implementation/admin-frontend.md). Virtual-machine boot and real hardware passthrough have only been tested with unit tests and simulations so far. No release has been published yet, so expect rough edges and breaking changes. Feedback and contributions are very welcome.
+> **Status: early and experimental.** The design is written up in full, and a working core exists: the [admin backend](docs/implementation/admin-backend.md), the [runtime](docs/implementation/runtime.md) (in-sandbox daemon and bridge, native model loop), [instance isolation](docs/implementation/isolation.md) with KVM virtual machines and runc containers, [execution nodes](docs/implementation/nodes.md), [hardware passthrough](docs/implementation/hardware.md), [storage](docs/implementation/storage.md) on SQLite or PostgreSQL, [admin agents with instance-to-instance messaging](docs/implementation/main-agent.md), [chat-app entry](docs/implementation/im-entry.md) for Feishu and WeCom, the [Codex backend](docs/implementation/agent-backends.md), [release packaging](docs/implementation/release.md), [instance backup and restore](docs/implementation/backup.md), and the [web admin console](docs/implementation/admin-frontend.md). Virtual machines and containers are tested on a real x86_64 KVM host and in CI; real hardware passthrough has only been tested with unit tests and simulations so far. No release has been published yet, so expect rough edges and breaking changes. Feedback and contributions are very welcome.
 
 ## Why Agent OS?
 
@@ -155,13 +155,13 @@ Agent OS is developed docs-first: designs are written as proposals, and what has
 
 ## Releases and verification
 
-[GitHub Releases](https://github.com/zsy5172/agent-os/releases) hosts native Linux packages, Debian 13 root filesystems and SHA256SUMS. For Codex, keep the CLI and code-mode helper on the host. Pass `--codex-exec-server /path/to/codex-exec-server` to the installer on each execution host. Use the same Codex version throughout.
+[GitHub Releases](https://github.com/zsy5172/agent-os/releases) hosts native Linux packages, Debian 13 root filesystems, virtual machine files (install them with `install.sh --vm`) and SHA256SUMS. For Codex, keep the CLI and code-mode helper on the host. Pass `--codex-exec-server /path/to/codex-exec-server` to the installer on each execution host. Use the same Codex version throughout.
 
 On a 1 GiB ARM64 Orange Pi running Main and two local Arch Linux ARM sandboxes, Codex 0.178.0 ran a reconciliation script and gpt-6.1-terra checked its output. The shared tool snapshot shrank from 371 to 81.5 MiB and survived a full stop and service restart. See the [test setup and limitations](docs/implementation/arm64-validation.md).
 
 ## Roadmap
 
-- Boot virtual machines on real KVM hosts and verify hardware passthrough on an ARM64 board (serial, relays, I²C sensors, cameras, USB sticks), then remove gVisor.
+- Boot virtual machines on ARM64 KVM hosts and verify hardware passthrough on an ARM64 board (serial, relays, I²C sensors, cameras, USB sticks), then remove gVisor.
 - Exercise the official API-key flow and real rate limits for Codex. Evaluate Claude Code and other backends.
 - Test the Anthropic adapter against a live endpoint and expand routine dual-architecture sandbox coverage.
 

@@ -30,11 +30,19 @@
   {"format": 1, "agent_os": "0.1.0", "created_at": "…",
    "instance": "inst-…", "name": "…", "workspace_id": "ws-…",
    "parts": ["workspace", "system"],
+   "isolation": "container", "system_format": "directory",
    "skipped": [{"path": "workspace/mnt", "reason": "mount"}]}
   ```
 
 - 其余条目名以 `workspace/` 或 `system/` 开头，后接相对路径；每部分的根目录自身也是一个条目，记录根目录的权限和属主。
 - 保留权限位（含 setuid、setgid、粘滞位）、属主和修改时间。不保留扩展属性、ACL 和文件能力（自定）。系统目录需要保留 setuid，否则实例里的 `su`、`passwd` 等无法工作。
+
+### 虚拟机的系统盘
+
+- **清单**。`isolation` 是备份时实例的运行方式，节点没有记录时不写。`system_format` 是系统部分的格式：`directory` 是解开的系统目录（容器和 gVisor），`ext4-image` 是虚拟机的系统盘，这时归档里只有 `system/system.img`。没有系统部分时不写；旧备份没有这个字段，按 `directory` 处理。
+- **格式号**。系统部分为 `ext4-image` 的备份 `format` 为 2，不认识系统盘的旧版本会拒绝，不会恢复到错误的位置。其余仍为 1。
+- **恢复位置**。由 `system_format` 决定，`directory` 写到 `instances/<id>/system`，`ext4-image` 写到 `instances/<id>/disk`。目标机器上不需要有原来的系统，也不需要先启动过一次。
+- **核对**。恢复系统部分前，备份的格式必须与实例的运行方式一致。节点从 `node/instances.json` 读最近一次启动的运行方式，没有记录时以实例目录里现有的系统为准，两者都没有时接受备份的格式。不一致时拒绝，提示加 `--only workspace`，或先改运行方式并重建。
 
 ## 恢复
 
@@ -68,10 +76,11 @@ agent-os restore --instance <ID> --from <文件> [--only workspace|system]
 ```
 
 - 两个命令都读配置文件（`--config`）。先在管理页停止实例，再到实例所属的机器上执行。
-- **执行节点**。远端实例由 Node 读取 `node/instances.json` 确认实例和工作区绑定。清单的名称字段填实例 ID。取得操作锁后用本机 `runsc list` 确认没有活动沙箱。启动和远端工作区操作也使用这把锁。Node 无需访问 Main 数据库，Main 也不会跨机器传输归档。
+- **执行节点**。远端实例由 Node 读取 `node/instances.json` 确认实例和工作区绑定。清单的名称字段填实例 ID。取得操作锁后确认没有活动沙箱（见下一条）。启动和远端工作区操作也使用这把锁。Node 无需访问 Main 数据库，Main 也不会跨机器传输归档。
 - **本机实例**。在 Main 上运行，按配置读取数据库里的名称、工作区 ID 和状态。
   本机命令只处理已停用的实例：`enabled = false` 且状态为 `stopped` 或 `error`，或已归档。否则拒绝并说明当前状态。宿主服务可以在运行，管理页先停止实例即可。
-- **互斥**。命令执行期间独占 `instances/<id>/ops.lock`（`flock`）。runsc 驱动启动实例时在准备目录前以非阻塞方式取同一把锁，取不到就报错“实例正在备份或恢复”，不会和恢复同时写系统目录。
+- **活动沙箱**。两种情况都列出本机仍在运行的容器、虚拟机和 gVisor 沙箱，其中有这个实例时拒绝。本机实例也要查：停止超时后状态为 `error`，沙箱可能还在运行。节点只装其中一种运行程序时照常可用，见[运行方式](isolation.md#启动器分派)。
+- **互斥**。命令执行期间独占 `instances/<id>/ops.lock`（`flock`）。启动实例时在准备目录前以非阻塞方式取同一把锁，取不到就报错“实例正在备份或恢复”，不会和恢复同时写系统目录。
 - 不带 `--only` 时备份两部分，恢复归档中包含的全部部分。
 - 完成后在标准输出打印一行 JSON：写入或恢复的部分、条目数、字节数和跳过的条目。跳过的条目逐条打到标准错误。
 
@@ -100,6 +109,7 @@ agent-os restore --instance <ID> --from <文件> [--only workspace|system]
 - `remove_tree` 删除工作区时外部样本不变，挂载点内容不变，并报告留下的挂载点。
 - 恢复出的目录的上级目录是 `0700`。
 - 实例未停用时命令拒绝；持锁期间 runsc 启动报错。
+- 虚拟机的系统盘：删掉整个实例目录后恢复到 `disk`；实例改为容器后拒绝恢复系统部分，单独恢复工作区成功。
 
 `safefs` 另有单元测试覆盖逐层打开、链接读取和删除。
 

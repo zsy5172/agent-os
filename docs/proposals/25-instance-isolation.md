@@ -201,9 +201,11 @@ envd 只把[退出结果保留 30 秒](https://github.com/e2b-dev/runtime/blob/f
 
 ### 没有验证的部分
 
-- 虚拟机：ARM64 上的 KVM、接到节点现有网桥、节点服务重启后接回，以及 vsock 上的真实 USB 设备。
-- 容器：`agent.service` 和 bridge 的运行，以及实例内的 Docker。
-- 两种方式：Codex 执行端、多个实例同时运行、长时间运行，以及抵御恶意代码的能力。
+实现后在真机上补验了接入节点网桥、节点服务重启后接回和两种方式下的 `agent.service`，见[运行方式实现](../implementation/isolation.md#真机验证记录)。仍没有验证：
+
+- 虚拟机：ARM64 上的 KVM，以及 vsock 上的真实 USB 设备。
+- 容器：实例内的 Docker。
+- 两种方式：Codex 执行端、长时间运行，以及抵御恶意代码的能力。
 
 ## 暂不做
 

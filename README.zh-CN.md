@@ -6,7 +6,7 @@
 
 Agent OS 是一个安装在已有 Linux 服务器上的 Rust 服务。它在同一台服务器上运行多个独立的 Agent，每个 Agent 都有一台属于自己的沙箱 Linux 电脑：终端、文件、消息收件箱和自己的工作习惯。你用自然语言交代任务，它用 Bash 操作自己的电脑完成。
 
-> **状态：早期、实验性。** 设计已完整成文，核心部分已实现：[管理端后端](docs/implementation/admin-backend.md)、[Runtime](docs/implementation/runtime.md)（实例内的 daemon 与 bridge、原生模型循环）、KVM 虚拟机和 runc 容器两种[运行方式](docs/implementation/isolation.md)、[执行节点](docs/implementation/nodes.md)、[硬件传递](docs/implementation/hardware.md)、支持 SQLite 和 PostgreSQL 的[存储层](docs/implementation/storage.md)，[管理 Agent 与实例间消息](docs/implementation/main-agent.md)、飞书和企业微信的[即时消息入口](docs/implementation/im-entry.md)、[Codex 后端](docs/implementation/agent-backends.md)、[发行包](docs/implementation/release.md)、[实例备份与恢复](docs/implementation/backup.md)以及[管理页面](docs/implementation/admin-frontend.md)。虚拟机开机和真实硬件的传递目前只有单元测试和模拟测试。还没有发布过版本，接口仍可能变化。欢迎反馈和参与。
+> **状态：早期、实验性。** 设计已完整成文，核心部分已实现：[管理端后端](docs/implementation/admin-backend.md)、[Runtime](docs/implementation/runtime.md)（实例内的 daemon 与 bridge、原生模型循环）、KVM 虚拟机和 runc 容器两种[运行方式](docs/implementation/isolation.md)、[执行节点](docs/implementation/nodes.md)、[硬件传递](docs/implementation/hardware.md)、支持 SQLite 和 PostgreSQL 的[存储层](docs/implementation/storage.md)，[管理 Agent 与实例间消息](docs/implementation/main-agent.md)、飞书和企业微信的[即时消息入口](docs/implementation/im-entry.md)、[Codex 后端](docs/implementation/agent-backends.md)、[发行包](docs/implementation/release.md)、[实例备份与恢复](docs/implementation/backup.md)以及[管理页面](docs/implementation/admin-frontend.md)。虚拟机和容器在一台有 KVM 的 x86_64 机器和 CI 上做过真实测试，真实硬件的传递目前只有单元测试和模拟测试。还没有发布过版本，接口仍可能变化。欢迎反馈和参与。
 
 ## 为什么需要 Agent OS？
 
@@ -155,13 +155,13 @@ Agent OS 以文档驱动开发：设计写成提案，已实现的行为另行�
 
 ## 发布与验证
 
-[GitHub Releases](https://github.com/zsy5172/agent-os/releases) 提供两种架构的 Linux 发行包、Debian 13 基础系统及 SHA256SUMS。使用 Codex 时，CLI 和 code-mode 辅助程序留在宿主。每台执行主机安装时传入 `--codex-exec-server /path/to/codex-exec-server`，各组件版本须一致。
+[GitHub Releases](https://github.com/zsy5172/agent-os/releases) 提供两种架构的 Linux 发行包、Debian 13 基础系统、虚拟机文件（用 `install.sh --vm` 安装）及 SHA256SUMS。使用 Codex 时，CLI 和 code-mode 辅助程序留在宿主。每台执行主机安装时传入 `--codex-exec-server /path/to/codex-exec-server`，各组件版本须一致。
 
 在 1 GiB ARM64 香橙派上，Main 与两个 Arch Linux ARM 本地沙箱同时运行。Codex 0.178.0 执行对账脚本，gpt-6.1-terra 独立复核。共享工具快照从 371 MiB 降至 81.5 MiB，全部停机并重启服务后仍可复用。详见[测试条件与限制](docs/implementation/arm64-validation.md)。
 
 ## 路线图
 
-- 在真实的 KVM 机器上启动虚拟机，在 ARM64 开发板上验证硬件传递（串口、继电器、I²C 传感器、摄像头、U 盘），之后移除 gVisor。
+- 在 ARM64 的 KVM 机器上启动虚拟机，在 ARM64 开发板上验证硬件传递（串口、继电器、I²C 传感器、摄像头、U 盘），之后移除 gVisor。
 - 验证 Codex 官方 API 密钥登录和真实限流，继续调研 Claude Code 等后端。
 - 用真实接口测试 Anthropic 适配器，扩展双架构沙箱的常规测试范围。
 

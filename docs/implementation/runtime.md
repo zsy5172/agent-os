@@ -392,7 +392,7 @@ agent schedule add --cron "0 9 * * *" --tz Asia/Shanghai --message "生成日报
 ## 工具目录与基础系统
 
 - `scripts/build-tools.sh` 以 `x86_64-unknown-linux-musl` 或 `aarch64-unknown-linux-musl` 构建静态 `agent`，与 Debian `bash-static` 软件包中的静态 Bash 一起放进 `<输出>/bin/`。宿主配置 `tools_dir` 指向这个目录，默认 `/opt/agent-os`。
-- `scripts/build-rootfs.sh` 用 mmdebstrap 构建 Debian 13 和 systemd，启用 `agent.service`。镜像不保留构建时的 `policy-rc.d`，屏蔽对沙箱内核参数的批量写入（`systemd-sysctl.service`）。
+- `scripts/build-rootfs.sh` 用 mmdebstrap 构建 Debian 13 和 systemd，启用 `agent.service`。镜像不保留构建时的 `policy-rc.d`，屏蔽对沙箱内核参数的批量写入（`systemd-sysctl.service`）。`udev` 和 `kmod` 供虚拟机使用，容器和 gVisor 里 udevd 不启动（[运行方式](isolation.md#文件与配置)）。
 
 ## 配置
 
