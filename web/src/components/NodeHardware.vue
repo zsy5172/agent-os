@@ -42,6 +42,7 @@ const nameOk = computed(() => validName(name.value))
 function startEnable(d: HardwareDevice) {
   target.value = d
   adding.value = null
+  addingSource.value = false
   name.value = ''
   allowNet.value = false
   notice.value = null
@@ -85,6 +86,7 @@ const addOk = computed(() => nameOk.value && !!chosen.value && numberValue.value
 function startAdd(kind: 'gpio' | 'i2c') {
   adding.value = kind
   target.value = null
+  addingSource.value = false
   controller.value = (kind === 'gpio' ? data.value?.gpio : data.value?.i2c)?.[0]?.id ?? ''
   number.value = ''
   name.value = ''
@@ -114,6 +116,52 @@ async function add() {
     }
     await api.addHardware(props.node, body)
     adding.value = null
+    await load()
+  } catch (e) {
+    error.value = errorText(e)
+  } finally {
+    busy.value = false
+  }
+}
+
+// USB/IP 来源（第 5 批）
+const addingSource = ref(false)
+const srcHost = ref('')
+const srcPort = ref(3240)
+const srcBus = ref('')
+const sourceOk = computed(
+  () =>
+    /^[A-Za-z0-9.:\[\]-]{1,253}$/.test(srcHost.value) &&
+    srcPort.value >= 1 &&
+    srcPort.value <= 65535 &&
+    /^[0-9][0-9.-]{0,30}$/.test(srcBus.value),
+)
+function startSource() {
+  addingSource.value = true
+  adding.value = null
+  target.value = null
+  srcHost.value = ''
+  srcPort.value = 3240
+  srcBus.value = ''
+  notice.value = null
+}
+async function addSource() {
+  if (!sourceOk.value) return
+  busy.value = true
+  try {
+    await api.addUsbipSource(props.node, { host: srcHost.value, port: srcPort.value, busid: srcBus.value })
+    addingSource.value = false
+    await load()
+  } catch (e) {
+    error.value = errorText(e)
+  } finally {
+    busy.value = false
+  }
+}
+async function removeSource(d: HardwareDevice) {
+  busy.value = true
+  try {
+    await api.removeUsbipSource(d.id)
     await load()
   } catch (e) {
     error.value = errorText(e)
@@ -200,6 +248,13 @@ async function disable(h: HardwareEnabled) {
                     :disabled="busy"
                     @click="disable(d.enabled)"
                   >停用</button>
+                  <button
+                    v-if="d.source && !d.enabled"
+                    type="button"
+                    class="btn small"
+                    :disabled="busy"
+                    @click="removeSource(d)"
+                  >移除</button>
                 </td>
               </tr>
               <tr v-if="expanded === d.id && d.interfaces.length">
@@ -244,12 +299,40 @@ async function disable(h: HardwareEnabled) {
             </tr>
           </tbody>
         </table>
-        <div v-if="data.gpio.length || data.i2c.length" class="row">
+        <div class="row">
           <button v-if="data.gpio.length" type="button" class="btn small" :disabled="busy || !data.online" @click="startAdd('gpio')">添加 GPIO 引脚</button>
           <button v-if="data.i2c.length" type="button" class="btn small" :disabled="busy || !data.online" @click="startAdd('i2c')">添加 I²C 地址</button>
+          <button
+            v-if="data.allow_usbip !== false"
+            type="button"
+            class="btn small"
+            :disabled="busy || !data.online"
+            @click="startSource"
+          >添加 USB/IP 来源</button>
         </div>
       </template>
     </template>
+
+    <form v-if="addingSource" class="stack card" @submit.prevent="addSource">
+      <strong>添加 USB/IP 来源</strong>
+      <p class="small muted">另一台运行 usbipd 的机器上的 USB 设备，由这个节点导入后传给实例。来源和节点之间不加密，只在可信的网络里使用。</p>
+      <label>
+        地址
+        <input v-model.trim="srcHost" autocomplete="off" placeholder="例如 192.168.1.20" />
+      </label>
+      <label>
+        端口
+        <input v-model.number="srcPort" type="number" min="1" max="65535" />
+      </label>
+      <label>
+        总线号
+        <input v-model.trim="srcBus" autocomplete="off" placeholder="例如 1-1.2" />
+      </label>
+      <div class="row">
+        <button type="submit" class="btn primary" :disabled="busy || !sourceOk">添加</button>
+        <button type="button" class="btn" @click="addingSource = false">取消</button>
+      </div>
+    </form>
 
     <form v-if="adding" class="stack card" @submit.prevent="add">
       <strong>{{ adding === 'gpio' ? '添加 GPIO 引脚' : '添加 I²C 地址' }}</strong>

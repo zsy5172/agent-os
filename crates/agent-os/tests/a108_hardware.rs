@@ -266,7 +266,8 @@ async fn a109_admin_agent_can_grant_but_not_enable() {
 async fn a108_owner_limits_and_gvisor() {
     let h = Harness::with(Opts {
         runtime_extra: "isolation = [\"gvisor\"]".into(),
-        extra: "\n[hardware]\nallow = [\"usb\"]\nallow_remote = false\n".into(),
+        extra: "\n[hardware]\nallow = [\"usb\"]\nallow_remote = false\nallow_usbip = false\n"
+            .into(),
         ..Default::default()
     })
     .await;
@@ -297,6 +298,14 @@ async fn a108_owner_limits_and_gvisor() {
     let r = grant(&c, "meter", &g).await;
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(r.code(), "hardware_gvisor");
+    // 节点所有者关掉了 USB/IP 来源。
+    let r = c
+        .post(
+            "/api/nodes/local/usbip",
+            json!({"host": "127.0.0.1", "port": 3240, "busid": "1-1"}),
+        )
+        .await;
+    assert_eq!(r.code(), "hardware_usbip_closed", "{}", r.text);
 }
 
 /// A110：同一节点的硬件流。实例运行时接通（放入设备文件），收回后拆除。
@@ -523,4 +532,87 @@ async fn a113_usb_disk_mount_and_eject() {
         StatusCode::OK
     );
     common::eventually(|| async { count("umount ") == 1 }).await;
+}
+
+/// A114：USB/IP 来源的登记、启用、接通和移除（24 第 5 批）。
+#[tokio::test(flavor = "multi_thread")]
+async fn a114_usbip_source() {
+    use agent_os::hardware::host::fake;
+    let (port, _srv) = agent_os::hardware::source::fake_server("1-1.2", 0x1234, 0x5678).unwrap();
+    let h = Harness::start().await;
+    let c = h.admin().await;
+    let add = |body: Value| {
+        let c = &c;
+        async move { c.post("/api/nodes/local/usbip", body).await }
+    };
+    let r = add(json!({"host": "127.0.0.1", "port": port, "busid": "1-1;rm"})).await;
+    assert_eq!(r.code(), "invalid_request", "{}", r.text);
+    let r = add(json!({"host": "127.0.0.1", "port": port, "busid": "9-9"})).await;
+    assert_eq!(r.code(), "hardware_refused", "{}", r.text);
+    let r = add(json!({"host": "127.0.0.1", "port": port, "busid": "1-1.2"})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(
+        (r.body["vendor"].as_str(), r.body["product"].as_str()),
+        (Some("1234"), Some("5678"))
+    );
+    let id = r.body["id"].as_str().unwrap().to_string();
+    assert!(id.starts_with("usb-"));
+    let r = add(json!({"host": "127.0.0.1", "port": port, "busid": "1-1.2"})).await;
+    assert_eq!(r.code(), "usbip_exists", "{}", r.text);
+
+    let list = c.get("/api/nodes/local/hardware").await.body;
+    let d = device(&list, |d| d["id"] == id.as_str());
+    assert_eq!(d["label"], "USB/IP 来源");
+    assert_eq!(d["source"]["busid"], "1-1.2");
+    let r = enable(&c, &id, "remote-cam", json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["kind"], "usb");
+    let r = c.delete(&format!("/api/usbip/{id}"), None).await;
+    assert_eq!(r.code(), "hardware_enabled", "{}", r.text);
+
+    // 授权给运行中的实例：本机导入来源，再挂入。
+    let v = c.create("远程", json!({"start": true})).await;
+    let inst = v["id"].as_str().unwrap().to_string();
+    if let Some(op) = v["operation"]["id"].as_str() {
+        c.wait_op(op).await;
+    }
+    assert_eq!(grant(&c, "remote-cam", &inst).await.status, StatusCode::OK);
+    common::eventually(|| async {
+        let ev = fake().events();
+        ev.iter().any(|e| e == "attach 1234:5678")
+            && ev
+                .iter()
+                .any(|e| e.starts_with("inject ") && e.ends_with(" remote-cam"))
+            && ev.iter().any(|e| e.contains("usbip-source-device"))
+    })
+    .await;
+
+    // 收回、停用后才能移除。
+    assert_eq!(
+        c.delete(&format!("/api/hardware/remote-cam/grants/{inst}"), None)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    common::eventually(|| async {
+        fake()
+            .events()
+            .iter()
+            .any(|e| e.starts_with("remove ") && e.ends_with(" remote-cam"))
+    })
+    .await;
+    assert_eq!(
+        c.delete("/api/hardware/remote-cam", None).await.status,
+        StatusCode::OK
+    );
+    let r = c.delete(&format!("/api/usbip/{id}"), None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let list = c.get("/api/nodes/local/hardware").await.body;
+    assert!(
+        !list["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["id"] == id.as_str())
+    );
 }

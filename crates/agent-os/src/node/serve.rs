@@ -307,8 +307,12 @@ impl Executor {
                 name,
                 params,
                 remote,
+                source,
                 ..
-            } => match self.hw.export(&key, remote, &name, &params).await {
+            } => match match &source {
+                Some(src) => self.hw.export_source(src, remote).await,
+                None => self.hw.export(&key, remote, &name, &params).await,
+            } {
                 Ok(ex) => {
                     let device = serde_json::to_value(&ex.info).unwrap_or(Value::Null);
                     if rpc::write_json(&mut s, &ok(json!({"device": device})))
@@ -352,6 +356,7 @@ impl Executor {
                 name,
                 key,
                 params,
+                source,
             } => {
                 if let Err(e) = self.check_running(&instance, epoch, &runtime_id).await {
                     let _ = rpc::write_json(&mut s, &invalid(&e)).await;
@@ -359,7 +364,14 @@ impl Executor {
                 }
                 match self
                     .hw
-                    .local(&instance, &runtime_id, &name, &key, &params)
+                    .local(
+                        &instance,
+                        &runtime_id,
+                        &name,
+                        &key,
+                        &params,
+                        source.as_ref(),
+                    )
                     .await
                 {
                     Ok(l) => {
@@ -591,6 +603,22 @@ impl Executor {
                 ok(Value::Null)
             }
             Req::HwActivity { key } => ok(crate::hardware::emul::activity(&key)),
+            Req::UsbipProbe { source } => {
+                let (cfg, _) = self.hardware.clone();
+                if !cfg.allows(crate::hardware::Kind::Usb) || !cfg.allow_usbip {
+                    return ok(json!({"refused": "节点未开放 USB/IP 来源"}));
+                }
+                if !source.valid() {
+                    return invalid("来源的地址或总线号无效");
+                }
+                match tokio::task::spawn_blocking(move || crate::hardware::source::probe(&source))
+                    .await
+                {
+                    Ok(Ok(r)) => ok(serde_json::to_value(r).unwrap_or(Value::Null)),
+                    Ok(Err(e)) => ok(json!({"refused": e.to_string()})),
+                    Err(e) => invalid(&e.to_string()),
+                }
+            }
             Req::HwEject {
                 instance,
                 epoch,

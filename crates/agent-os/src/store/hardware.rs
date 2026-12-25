@@ -25,6 +25,35 @@ pub struct HardwareRow {
     pub grant: Option<Grant>,
 }
 
+/// 管理员登记的 USB/IP 来源（24 第 5 批）。`id` 就是硬件 ID。
+#[derive(Debug, Clone, Serialize)]
+pub struct UsbipSource {
+    pub id: String,
+    pub node_id: String,
+    pub host: String,
+    pub port: u16,
+    pub busid: String,
+    pub vendor: String,
+    pub product: String,
+    pub added_at: String,
+}
+
+fn usbip_row(r: &db::Row) -> db::Result<UsbipSource> {
+    Ok(UsbipSource {
+        id: r.get(0)?,
+        node_id: r.get(1)?,
+        host: r.get(2)?,
+        port: r.get::<i64>(3)? as u16,
+        busid: r.get(4)?,
+        vendor: r.get(5)?,
+        product: r.get(6)?,
+        added_at: r.get(7)?,
+    })
+}
+
+const USBIP_COLS: &str =
+    "id, node_id, host, port, busid, vendor, product, added_at FROM usbip_sources";
+
 const COLS: &str = "h.id, h.node_id, h.hw_key, h.kind, h.name, h.params, h.label, h.detail, \
     h.enabled_at, h.enabled_by, g.instance_id, g.granted_by, g.granted_at, g.revoke_pending \
     FROM hardware h LEFT JOIN hardware_grants g ON g.hardware_id = h.id";
@@ -252,5 +281,68 @@ impl Store {
             .query_map([instance], row)?
             .collect::<db::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    pub fn list_usbip_sources(&self) -> Result<Vec<UsbipSource>> {
+        let conn = self.conn();
+        let rows = conn
+            .prepare(&format!("SELECT {USBIP_COLS} ORDER BY added_at, id"))?
+            .query_map((), usbip_row)?
+            .collect::<db::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_usbip_source(&self, id: &str) -> Result<UsbipSource> {
+        self.conn()
+            .query_row(
+                &format!("SELECT {USBIP_COLS} WHERE id = ?1"),
+                [id],
+                usbip_row,
+            )
+            .optional()?
+            .ok_or(StoreError::NotFound)
+    }
+
+    /// 登记来源。已登记返回 `Conflict("usbip_exists")`。
+    pub fn insert_usbip_source(&self, s: &UsbipSource) -> Result<()> {
+        let res = self.conn().execute(
+            "INSERT INTO usbip_sources (id, node_id, host, port, busid, vendor, product, added_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                s.id,
+                s.node_id,
+                s.host,
+                i64::from(s.port),
+                s.busid,
+                s.vendor,
+                s.product,
+                s.added_at
+            ],
+        );
+        match res {
+            Ok(_) => Ok(()),
+            Err(e) if e.is_unique_violation() => Err(StoreError::Conflict("usbip_exists".into())),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// 移除来源。已启用时返回 `Conflict("hardware_enabled")`。
+    pub fn delete_usbip_source(&self, id: &str) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let enabled: Option<String> = tx
+            .query_row("SELECT id FROM hardware WHERE hw_key = ?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if enabled.is_some() {
+            return Err(StoreError::Conflict("hardware_enabled".into()));
+        }
+        let n = tx.execute("DELETE FROM usbip_sources WHERE id = ?1", [id])?;
+        if n == 0 {
+            return Err(StoreError::NotFound);
+        }
+        tx.commit()?;
+        Ok(())
     }
 }

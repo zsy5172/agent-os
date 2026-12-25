@@ -895,3 +895,63 @@ async fn a110_revoke_while_node_offline() {
     .await;
     serve.abort();
 }
+
+/// A114：登记在远端节点上的 USB/IP 来源，传给另一个节点上的实例。
+#[tokio::test(flavor = "multi_thread")]
+async fn a114_usbip_source_on_remote_node() {
+    use agent_os::hardware::host::fake;
+    let (sport, _srv) = agent_os::hardware::source::fake_server("3-2", 0x4321, 0x8765).unwrap();
+    let (_fake, base) = fake_model().await;
+    let h = harness(&base).await;
+    let c = h.admin().await;
+    let da = tempfile::tempdir().unwrap();
+    let mut ea = node_env(da.path(), launcher(da.path()));
+    let na = join(&h, &c, &ea).await;
+    ea.rt.driver = agent_os::config::Driver::Sim;
+    ea.rt.hardware.allow_remote = true;
+    let sa = tokio::spawn(async move { node::serve(&ea).await });
+    let db = tempfile::tempdir().unwrap();
+    let mut eb = node_env(db.path(), launcher(db.path()));
+    let nb = join(&h, &c, &eb).await;
+    eb.rt.driver = agent_os::config::Driver::Sim;
+    let sb = tokio::spawn(async move { node::serve(&eb).await });
+    for n in [&na, &nb] {
+        let p = format!("/api/nodes/{n}/hardware");
+        eventually(|| async { c.get(&p).await.body["reported"] == true }).await;
+    }
+    let r = c
+        .post(
+            &format!("/api/nodes/{na}/usbip"),
+            json!({"host": "127.0.0.1", "port": sport, "busid": "3-2"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let id = r.body["id"].as_str().unwrap().to_string();
+    let r = c
+        .post(
+            &format!("/api/nodes/{na}/hardware"),
+            json!({"key": id, "name": "far-cam", "params": {}}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let inst = create_on(&c, &nb).await;
+    let r = c
+        .put(
+            &format!("/api/hardware/far-cam/grants/{inst}"),
+            json!({}),
+            ("x-unused", "1"),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    eventually_for(Duration::from_secs(30), || async {
+        let ev = fake().events();
+        ev.iter().any(|e| e == "attach 4321:8765")
+            && ev
+                .iter()
+                .any(|e| e.starts_with("inject ") && e.ends_with(" far-cam"))
+            && ev.iter().any(|e| e.contains("usbip-source-device"))
+    })
+    .await;
+    sa.abort();
+    sb.abort();
+}

@@ -38,6 +38,21 @@ pub fn valid_name(n: &str) -> bool {
         && !n.ends_with('-')
 }
 
+fn source_of(s: &crate::store::UsbipSource) -> crate::hardware::source::Source {
+    crate::hardware::source::Source {
+        host: s.host.clone(),
+        port: s.port,
+        busid: s.busid.clone(),
+    }
+}
+
+fn source_detail(s: &crate::store::UsbipSource) -> String {
+    format!(
+        "USB/IP {}:{} 总线 {} · {}:{}",
+        s.host, s.port, s.busid, s.vendor, s.product
+    )
+}
+
 /// 规范化启用参数，拒绝未知字段（24：不接受路径和设备号）。
 pub fn normalize_params(kind: Kind, p: &Value) -> ApiResult<Value> {
     let empty = serde_json::Map::new();
@@ -170,6 +185,23 @@ impl Control {
                 devices.push(v);
             }
         }
+        // 管理员登记的 USB/IP 来源（第 5 批）。
+        let sources: Vec<crate::store::UsbipSource> = self
+            .store
+            .list_usbip_sources()?
+            .into_iter()
+            .filter(|s| s.node_id == node)
+            .collect();
+        for s in &sources {
+            let row = enabled.iter().find(|h| h.hw_key == s.id);
+            devices.push(json!({
+                "id": s.id, "kind": "usb", "label": "USB/IP 来源",
+                "detail": source_detail(s), "vendor": s.vendor, "product": s.product,
+                "by_port": false, "interfaces": [], "state": "free", "supported": true,
+                "source": {"host": s.host, "port": s.port, "busid": s.busid},
+                "enabled": row.map_or(Value::Null, |h| self.hardware_view(h)),
+            }));
+        }
         // 管理员添加的 GPIO 引脚和 I²C 地址（第 3 批）。
         let added_kind = |h: &HardwareRow| matches!(h.kind.as_str(), "gpio" | "i2c");
         let added: Vec<Value> = enabled
@@ -181,6 +213,7 @@ impl Control {
         let missing: Vec<Value> = enabled
             .iter()
             .filter(|h| !added_kind(h))
+            .filter(|h| !sources.iter().any(|s| s.id == h.hw_key))
             .filter(|h| {
                 catalog
                     .as_ref()
@@ -336,6 +369,135 @@ impl Control {
         Ok(self.hardware_view(&self.store.get_hardware(&h.id)?))
     }
 
+    /// 在节点上探测 USB/IP 来源。
+    async fn probe_on_node(
+        &self,
+        node: &str,
+        src: &crate::hardware::source::Source,
+    ) -> ApiResult<Value> {
+        let refused = |r: String| unprocessable("hardware_refused", r);
+        let v = if node == LOCAL {
+            let cfg = self.config();
+            let hw = cfg.runtime.hardware.clone();
+            if !hw.allows(Kind::Usb) || !hw.allow_usbip {
+                return Err(unprocessable(
+                    "hardware_usbip_closed",
+                    "节点未开放 USB/IP 来源",
+                ));
+            }
+            let s = src.clone();
+            let r = tokio::task::spawn_blocking(move || crate::hardware::source::probe(&s))
+                .await
+                .map_err(ApiError::internal)?
+                .map_err(|e| refused(e.to_string()))?;
+            serde_json::to_value(r).unwrap_or(Value::Null)
+        } else {
+            let launcher = self
+                .node_hub()
+                .and_then(|h| h.launcher(node))
+                .ok_or_else(|| unprocessable("node_offline", format!("节点 {node} 未连接")))?;
+            launcher
+                .hardware_call(crate::node::rpc::Req::UsbipProbe {
+                    source: src.clone(),
+                })
+                .await
+                .map_err(|e| unprocessable("node_offline", e.to_string()))?
+        };
+        if let Some(r) = v.get("refused").and_then(Value::as_str) {
+            return Err(refused(r.to_string()));
+        }
+        Ok(v)
+    }
+
+    /// `POST /api/nodes/{id}/usbip`：登记 USB/IP 来源（第 5 批）。
+    pub async fn add_usbip_source(
+        &self,
+        actor: &Actor,
+        node: &str,
+        body: &Value,
+    ) -> ApiResult<Value> {
+        admin_only(actor)?;
+        let n = self.store.get_node(node)?;
+        if n.status != "active" {
+            return Err(unprocessable("node_offline", "节点已撤销或退出"));
+        }
+        if self.hardware_catalog(node).is_some_and(|c| !c.allow_usbip) {
+            return Err(unprocessable(
+                "hardware_usbip_closed",
+                "节点未开放 USB/IP 来源",
+            ));
+        }
+        let src = crate::hardware::source::Source {
+            host: body["host"].as_str().unwrap_or_default().trim().to_string(),
+            port: match body.get("port") {
+                None | Some(Value::Null) => 3240,
+                Some(v) => v
+                    .as_u64()
+                    .and_then(|p| u16::try_from(p).ok())
+                    .ok_or_else(|| invalid("port 须在 1–65535"))?,
+            },
+            busid: body["busid"]
+                .as_str()
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+        };
+        if !src.valid() {
+            return Err(invalid("地址只能是主机名或 IP，总线号形如 1-1.2"));
+        }
+        let id = src.key();
+        if self.store.get_usbip_source(&id).is_ok() {
+            return Err(ApiError::conflict("usbip_exists", "这个来源已登记"));
+        }
+        let r = self.probe_on_node(node, &src).await?;
+        let row = crate::store::UsbipSource {
+            id: id.clone(),
+            node_id: node.to_string(),
+            host: src.host.clone(),
+            port: src.port,
+            busid: src.busid.clone(),
+            vendor: r["vendor"].as_str().unwrap_or_default().to_string(),
+            product: r["product"].as_str().unwrap_or_default().to_string(),
+            added_at: crate::util::now(),
+        };
+        self.store.insert_usbip_source(&row).map_err(|e| match e {
+            StoreError::Conflict(_) => ApiError::conflict("usbip_exists", "这个来源已登记"),
+            other => other.into(),
+        })?;
+        self.audit(
+            actor,
+            "hardware.usbip_add",
+            None,
+            "success",
+            json!({"node": node, "host": src.host, "port": src.port, "busid": src.busid}),
+        );
+        Ok(
+            json!({"id": id, "node_id": node, "host": row.host, "port": row.port,
+                  "busid": row.busid, "vendor": row.vendor, "product": row.product,
+                  "detail": source_detail(&row)}),
+        )
+    }
+
+    /// `DELETE /api/usbip/{source}`：移除来源，已启用时冲突。
+    pub fn remove_usbip_source(&self, actor: &Actor, id: &str) -> ApiResult<Value> {
+        admin_only(actor)?;
+        let s = self.store.get_usbip_source(id)?;
+        self.store.delete_usbip_source(id).map_err(|e| match e {
+            StoreError::Conflict(_) => {
+                ApiError::conflict("hardware_enabled", "这个来源已启用，先停用再移除")
+            }
+            other => other.into(),
+        })?;
+        self.audit(
+            actor,
+            "hardware.usbip_remove",
+            None,
+            "success",
+            json!({"node": s.node_id, "host": s.host, "port": s.port, "busid": s.busid}),
+        );
+        Ok(json!({"ok": true}))
+    }
+
     /// `GET /api/hardware/{hw}/activity`：是否接通和 GPIO 最近的写操作（第 3 批）。
     pub async fn hardware_activity(&self, actor: &Actor, hw: &str) -> ApiResult<Value> {
         self.authorize(actor)?;
@@ -408,6 +570,28 @@ impl Control {
                 .check_added_on_node(node, kind, controller, field, number)
                 .await?;
             (kind, c)
+        } else if let Some(s) = body["key"]
+            .as_str()
+            .and_then(|k| self.store.get_usbip_source(k).ok())
+            .filter(|s| s.node_id == node)
+        {
+            // USB/IP 来源：再探测一次（第 5 批）。
+            let r = self.probe_on_node(node, &source_of(&s)).await?;
+            if r["vendor"] != s.vendor.as_str() || r["product"] != s.product.as_str() {
+                return Err(unprocessable(
+                    "hardware_refused",
+                    "来源上的设备与登记时不同",
+                ));
+            }
+            let c = crate::hardware::Checked {
+                key: Some(s.id.clone()),
+                kind: Kind::Usb,
+                label: "USB/IP 来源".into(),
+                detail: source_detail(&s),
+                warning: None,
+            };
+            normalize_params(Kind::Usb, &body["params"])?;
+            (Kind::Usb, c)
         } else {
             let key = body["key"].as_str().ok_or_else(|| invalid("缺少 key"))?;
             // 种类按节点的识别结果确定，再由节点核对。

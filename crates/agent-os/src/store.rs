@@ -13,7 +13,7 @@ use crate::util::{now, random_id};
 
 mod hardware;
 mod instances;
-pub use hardware::{Grant, HardwareRow, NewHardware};
+pub use hardware::{Grant, HardwareRow, NewHardware, UsbipSource};
 mod jobs;
 mod memory;
 mod messages;

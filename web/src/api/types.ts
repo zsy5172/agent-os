@@ -642,6 +642,8 @@ export interface HardwareDevice {
   reason?: string
   supported: boolean
   enabled: HardwareEnabled | null
+  /** 管理员登记的 USB/IP 来源（第 5 批）。 */
+  source?: { host: string; port: number; busid: string }
 }
 
 export interface HardwareController {

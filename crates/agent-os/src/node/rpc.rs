@@ -81,6 +81,14 @@ pub enum Req {
         params: Value,
         /// 实例在其他节点上。
         remote: bool,
+        /// USB/IP 来源（第 5 批）：节点连接来源导入，代替本机的设备。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<crate::hardware::source::Registered>,
+    },
+    /// 探测 USB/IP 来源（第 5 批）。
+    UsbipProbe {
+        #[serde(flatten)]
+        source: crate::hardware::source::Source,
     },
     /// 硬件流：B 挂入，答复后转为 USB/IP 数据流。
     HwAttach {
@@ -100,6 +108,8 @@ pub enum Req {
         name: String,
         key: String,
         params: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<crate::hardware::source::Registered>,
     },
     /// 断开本机的硬件流：离线时收回的授权在节点重连后生效；GPIO 输出立即置为安全值（24）。
     HwStop { key: String },
@@ -156,6 +166,7 @@ impl Req {
             Req::HwStop { .. } => "hw_stop",
             Req::HwActivity { .. } => "hw_activity",
             Req::HwEject { .. } => "hw_eject",
+            Req::UsbipProbe { .. } => "usbip_probe",
         }
     }
 }

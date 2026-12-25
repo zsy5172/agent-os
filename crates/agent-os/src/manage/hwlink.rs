@@ -202,7 +202,8 @@ impl HwLinks {
             };
             // GPIO 引脚和 I²C 地址不在识别结果里，由 A 在导出时核对。
             let listed = matches!(h.kind.as_str(), "gpio" | "i2c")
-                || cat.devices.iter().any(|d| d.id == h.hw_key);
+                || cat.devices.iter().any(|d| d.id == h.hw_key)
+                || self.store.get_usbip_source(&h.hw_key).is_ok();
             if !listed || (h.node_id != inst.node_id && !cat.allow_remote) {
                 continue;
             }
@@ -340,6 +341,21 @@ impl HwLinks {
 
     /// 一条硬件流：准备两端，搬运到任一端关闭。
     async fn run(&self, h: &HardwareRow, inst: &Instance, rid: &str) -> Result<(), String> {
+        // USB/IP 来源（第 5 批）。
+        let source = self
+            .store
+            .get_usbip_source(&h.hw_key)
+            .ok()
+            .filter(|s| s.node_id == h.node_id)
+            .map(|s| crate::hardware::source::Registered {
+                source: crate::hardware::source::Source {
+                    host: s.host,
+                    port: s.port,
+                    busid: s.busid,
+                },
+                vendor: s.vendor,
+                product: s.product,
+            });
         let allow_net = h.params["allow_net"].as_bool().unwrap_or(false);
         let target = if inst.runtime_applied.isolation == Isolation::Kvm {
             Target::Vm
@@ -350,7 +366,14 @@ impl HwLinks {
             if h.node_id == LOCAL {
                 let ep = self.local.as_ref().ok_or("本机执行已关闭")?;
                 let l = ep
-                    .local(&inst.id, rid, &h.name, &h.hw_key, &h.params)
+                    .local(
+                        &inst.id,
+                        rid,
+                        &h.name,
+                        &h.hw_key,
+                        &h.params,
+                        source.as_ref(),
+                    )
                     .await?;
                 let (ctl, _keep) = tokio::io::duplex(64);
                 l.run(ctl).await;
@@ -366,6 +389,7 @@ impl HwLinks {
                     name: h.name.clone(),
                     key: h.hw_key.clone(),
                     params: h.params.clone(),
+                    source: source.clone(),
                 },
             )
             .await?;
@@ -387,6 +411,7 @@ impl HwLinks {
                     name: h.name.clone(),
                     params: h.params.clone(),
                     remote: true,
+                    source: source.clone(),
                 },
             )
             .await?;
@@ -395,7 +420,10 @@ impl HwLinks {
             (Some(s), None, info)
         } else {
             let ep = self.local.as_ref().ok_or("本机执行已关闭")?;
-            let ex = ep.export(&h.hw_key, true, &h.name, &h.params).await?;
+            let ex = match &source {
+                Some(src) => ep.export_source(src, true).await?,
+                None => ep.export(&h.hw_key, true, &h.name, &h.params).await?,
+            };
             let info = ex.info.clone();
             (None, Some(ex), info)
         };

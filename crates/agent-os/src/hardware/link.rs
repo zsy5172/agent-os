@@ -247,6 +247,33 @@ impl Endpoint {
             .ok_or_else(|| "本机没有启动器".to_string())
     }
 
+    /// A：从 USB/IP 来源导入（第 5 批）。
+    pub async fn export_source(
+        &self,
+        src: &super::source::Registered,
+        remote: bool,
+    ) -> Result<Exported, String> {
+        if !self.cfg.allows(Kind::Usb) || !self.cfg.allow_usbip {
+            return Err("节点未开放 USB/IP 来源".into());
+        }
+        if remote && !self.cfg.allow_remote {
+            return Err("节点不允许其他节点上的实例使用本机硬件".into());
+        }
+        let s = src.clone();
+        let (info, kernel) = tokio::task::spawn_blocking(move || {
+            super::source::export(&s.source, &s.vendor, &s.product)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        Ok(Exported {
+            info,
+            kernel: Some(tokio_stream(kernel).map_err(|e| e.to_string())?),
+            guard: None,
+            emulated: false,
+        })
+    }
+
     /// A：导出。`remote` 为真时要求节点允许其他节点上的实例使用。USB 设备整台交出，
     /// 板载串口、I²C 地址和 GPIO 引脚由节点模拟（第 3 批）。
     pub async fn export(
@@ -510,8 +537,23 @@ impl Endpoint {
         name: &str,
         key: &str,
         params: &serde_json::Value,
+        source: Option<&super::source::Registered>,
     ) -> Result<LocalLink, String> {
         let allow_net = params["allow_net"].as_bool().unwrap_or(false);
+        // USB/IP 来源：在本机导入再挂入（第 5 批）。
+        if let Some(src) = source {
+            let iso = if self.sim {
+                Isolation::Container
+            } else {
+                self.isolation_of(instance, runtime_id)
+            };
+            if iso == Isolation::Gvisor {
+                return Err("gVisor 实例不能使用硬件".into());
+            }
+            let ex = self.export_source(src, false).await?;
+            let att = self.attach(instance, runtime_id, name, &ex.info).await?;
+            return Ok(LocalLink::Vm(ex, att, allow_net || iso != Isolation::Kvm));
+        }
         let iso = if self.sim {
             Isolation::Container
         } else {
