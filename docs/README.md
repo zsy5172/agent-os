@@ -18,7 +18,7 @@
 
 ## 能接上真实硬件吗？
 
-按[硬件提案](proposals/24-hardware-devices.md)，把 USB 设备、传感器或继电器接到任一节点上，在管理页启用，再勾选哪个实例可以使用。实例不必和硬件在同一台机器上，里面看到的是标准设备，GPIO 也一样，用法与普通电脑相同。这要求实例改用[虚拟机或容器](proposals/25-instance-isolation.md)运行。两项功能都尚未实现。
+按[硬件提案](proposals/24-hardware-devices.md)，把 USB 设备、传感器或继电器接到任一节点上，在管理页启用，再勾选哪个实例可以使用。实例不必和硬件在同一台机器上，里面看到的是标准设备，GPIO 也一样，用法与普通电脑相同。这要求实例改用[虚拟机或容器](proposals/25-instance-isolation.md)运行。两项功能已实现，见 [isolation](implementation/isolation.md) 和 [hardware](implementation/hardware.md)；虚拟机的启动和真实硬件的传递还要在 KVM 机器和开发板上验证。
 
 ## Agent 看到什么？
 

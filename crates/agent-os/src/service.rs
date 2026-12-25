@@ -381,6 +381,8 @@ pub async fn run(config_path: &Path) -> Result<()> {
         }
     }
     tracing::info!("正在停止服务");
+    // 本机节点的 GPIO 输出先置为安全值（24）。
+    crate::hardware::gpio::make_all_safe();
     if let Some(nh) = rt.ctl.node_hub() {
         nh.shutdown();
     }

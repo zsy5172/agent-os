@@ -474,6 +474,19 @@ pub fn hold(
     Ok(h)
 }
 
+/// 节点服务正常退出：全部输出置为安全值。
+pub fn make_all_safe() {
+    let all: Vec<Arc<Hold>> = holds()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .cloned()
+        .collect();
+    for h in all {
+        h.make_safe();
+    }
+}
+
 pub fn find(key: &str) -> Option<Arc<Hold>> {
     holds()
         .lock()

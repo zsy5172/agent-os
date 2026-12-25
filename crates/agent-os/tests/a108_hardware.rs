@@ -442,9 +442,9 @@ async fn a112_add_gpio_pin_and_i2c_address() {
     assert_eq!(r.code(), "hardware_eject_vm", "{}", r.text);
 }
 
-/// A113：U 盘挂进容器、弹出、换代或重新授权后再接通（24 第 4 批）。
+/// A114：U 盘挂进容器、弹出、换代或重新授权后再接通（24 第 4 批）。
 #[tokio::test(flavor = "multi_thread")]
-async fn a113_usb_disk_mount_and_eject() {
+async fn a114_usb_disk_mount_and_eject() {
     use agent_os::hardware::host::fake;
     // 弹出只对容器：实例用容器方式。
     let h = Harness::with(Opts {
@@ -534,9 +534,9 @@ async fn a113_usb_disk_mount_and_eject() {
     common::eventually(|| async { count("umount ") == 1 }).await;
 }
 
-/// A114：USB/IP 来源的登记、启用、接通和移除（24 第 5 批）。
+/// A118：USB/IP 来源的登记、启用、接通和移除（24 第 5 批）。
 #[tokio::test(flavor = "multi_thread")]
-async fn a114_usbip_source() {
+async fn a118_usbip_source() {
     use agent_os::hardware::host::fake;
     let (port, _srv) = agent_os::hardware::source::fake_server("1-1.2", 0x1234, 0x5678).unwrap();
     let h = Harness::start().await;

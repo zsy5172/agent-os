@@ -825,9 +825,9 @@ async fn a110_cross_node_usb_link() {
     sb.abort();
 }
 
-/// A110：硬件和实例在同一个离线节点上时收回授权，节点重连后先断开再删除授权行。
+/// A109：硬件和实例在同一个离线节点上时收回授权，节点重连后先断开再删除授权行。
 #[tokio::test(flavor = "multi_thread")]
-async fn a110_revoke_while_node_offline() {
+async fn a109_revoke_while_node_offline() {
     use agent_os::hardware::host::fake;
     let (_fake, base) = fake_model().await;
     let h = harness(&base).await;
@@ -896,9 +896,9 @@ async fn a110_revoke_while_node_offline() {
     serve.abort();
 }
 
-/// A114：登记在远端节点上的 USB/IP 来源，传给另一个节点上的实例。
+/// A118：登记在远端节点上的 USB/IP 来源，传给另一个节点上的实例。
 #[tokio::test(flavor = "multi_thread")]
-async fn a114_usbip_source_on_remote_node() {
+async fn a118_usbip_source_on_remote_node() {
     use agent_os::hardware::host::fake;
     let (sport, _srv) = agent_os::hardware::source::fake_server("3-2", 0x4321, 0x8765).unwrap();
     let (_fake, base) = fake_model().await;

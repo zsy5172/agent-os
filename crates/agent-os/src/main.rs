@@ -209,7 +209,23 @@ fn node(config: &std::path::Path, cmd: NodeCmd) -> anyhow::Result<()> {
             }
             Ok(())
         }
-        NodeCmd::Serve => rt.block_on(node::serve(&env)),
+        NodeCmd::Serve => rt.block_on(async {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut term = signal(SignalKind::terminate())?;
+            let mut int = signal(SignalKind::interrupt())?;
+            tokio::select! {
+                r = node::serve(&env) => r,
+                // 正常退出：GPIO 输出先置为安全值（24）。
+                _ = term.recv() => {
+                    agent_os::hardware::gpio::make_all_safe();
+                    Ok(())
+                }
+                _ = int.recv() => {
+                    agent_os::hardware::gpio::make_all_safe();
+                    Ok(())
+                }
+            }
+        }),
         NodeCmd::Leave { stop, no_service } => {
             if env.binding()?.is_none() {
                 anyhow::bail!("这台机器没有加入 Main");
