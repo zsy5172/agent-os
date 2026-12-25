@@ -455,7 +455,7 @@ fn restore_entries<R: Read>(
                 )
                 .with_context(ctx)?;
                 let mut f = File::from(fd);
-                let n = io::copy(&mut e, &mut f).with_context(ctx)?;
+                let n = copy_sparse(&mut e, &mut f).with_context(ctx)?;
                 apply_fd(f.as_fd(), &meta).with_context(ctx)?;
                 sum.bytes += n;
             }
@@ -463,6 +463,40 @@ fn restore_entries<R: Read>(
         sum.entries += 1;
     }
     Ok(())
+}
+
+/// 复制文件内容，整块为零的部分留成空洞（虚拟机的系统盘是稀疏文件，25）。
+fn copy_sparse<R: Read>(r: &mut R, f: &mut File) -> io::Result<u64> {
+    use std::io::{Seek, SeekFrom};
+    const BLOCK: usize = 64 * 1024;
+    let mut buf = vec![0u8; BLOCK];
+    let mut total = 0u64;
+    loop {
+        // 读满一块（最后一块可能不满）。
+        let mut n = 0;
+        while n < BLOCK {
+            match r.read(&mut buf[n..]) {
+                Ok(0) => break,
+                Ok(k) => n += k,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if n == 0 {
+            break;
+        }
+        if buf[..n].iter().all(|&b| b == 0) {
+            f.seek(SeekFrom::Current(n as i64))?;
+        } else {
+            f.write_all(&buf[..n])?;
+        }
+        total += n as u64;
+        if n < BLOCK {
+            break;
+        }
+    }
+    f.set_len(total)?;
+    Ok(total)
 }
 
 /// 所有文件和目录写完后才建链接，再从深到浅设置目录属性。
@@ -659,6 +693,16 @@ pub fn check_idle(inst: &crate::store::Instance) -> Result<()> {
     Ok(())
 }
 
+/// 系统部分的目录：虚拟机实例为放系统盘的 `disk`，其余为 `system`（25）。
+pub fn system_part(inst_dir: &Path) -> PathBuf {
+    let disk = inst_dir.join("disk");
+    if disk.join("system.img").exists() && !inst_dir.join("system").exists() {
+        disk
+    } else {
+        inst_dir.join("system")
+    }
+}
+
 struct Ctx {
     id: String,
     name: String,
@@ -711,7 +755,7 @@ fn context(config: &Path, instance: &str) -> Result<Ctx> {
         name,
         workspace: data.join("workspaces").join(&workspace_id),
         workspace_id,
-        system: dir.join("system"),
+        system: system_part(&dir),
         _lock: lock,
     })
 }
@@ -783,4 +827,44 @@ pub fn run_restore(config: &Path, instance: &str, from: &Path, only: Option<Part
         Part::System => c.system.clone(),
     })?;
     print_summary(from, &sum)
+}
+
+#[cfg(test)]
+mod sparse_tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn copy_keeps_zero_blocks_as_holes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut data = vec![0u8; 8 * 1024 * 1024];
+        data[10] = 1;
+        data[8 * 1024 * 1024 - 1] = 2;
+        let p = dir.path().join("img");
+        let mut f = File::create(&p).unwrap();
+        let n = copy_sparse(&mut &data[..], &mut f).unwrap();
+        drop(f);
+        assert_eq!(n, data.len() as u64);
+        assert_eq!(std::fs::read(&p).unwrap(), data);
+        let m = std::fs::metadata(&p).unwrap();
+        assert!(
+            m.blocks() * 512 < m.len() / 4,
+            "中间的零留成空洞：{}",
+            m.blocks()
+        );
+        // 末尾全零也保持长度。
+        let p2 = dir.path().join("img2");
+        let mut f = File::create(&p2).unwrap();
+        copy_sparse(&mut &[7u8, 0, 0][..], &mut f).unwrap();
+        assert_eq!(std::fs::read(&p2).unwrap(), vec![7, 0, 0]);
+    }
+
+    #[test]
+    fn system_part_follows_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(system_part(dir.path()), dir.path().join("system"));
+        std::fs::create_dir(dir.path().join("disk")).unwrap();
+        std::fs::write(dir.path().join("disk/system.img"), b"").unwrap();
+        assert_eq!(system_part(dir.path()), dir.path().join("disk"));
+    }
 }

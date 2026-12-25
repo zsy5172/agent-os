@@ -14,7 +14,7 @@ use crate::node::wire::Check;
 use crate::store::Isolation;
 
 /// 本版本已实现启动器的方式。尚未实现的方式检查结果记为不通过。
-pub const IMPLEMENTED: &[Isolation] = &[Isolation::Container, Isolation::Gvisor];
+pub const IMPLEMENTED: &[Isolation] = &[Isolation::Kvm, Isolation::Container, Isolation::Gvisor];
 
 /// 节点所有者没有开放时的原因。
 pub const NOT_ALLOWED: &str = "节点所有者没有开放";
@@ -81,7 +81,39 @@ fn gic_v3() -> Result<(), String> {
     Err("中断控制器不是 GICv3，Cloud Hypervisor 需要 GICv3".into())
 }
 
-fn kvm_probe() -> Result<String, String> {
+/// `[runtime.vm]` 的程序、内核和模块目录都在（25）。
+pub fn vm_files(vm: &crate::config::VmConfig) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    for (p, exe) in [
+        (&vm.cloud_hypervisor, true),
+        (&vm.virtiofsd, true),
+        (&vm.kernel, false),
+        (&vm.initrd, false),
+        (&vm.modules, false),
+    ] {
+        match std::fs::metadata(p) {
+            Ok(m) if !exe || m.permissions().mode() & 0o111 != 0 => {}
+            _ => return Err(format!("找不到 {}", p.display())),
+        }
+    }
+    if !["/usr/sbin/mkfs.ext4", "/sbin/mkfs.ext4"]
+        .iter()
+        .any(|p| Path::new(p).exists())
+    {
+        return Err("找不到 mkfs.ext4（e2fsprogs）".into());
+    }
+    if !Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
+        return Err("没有 cgroup v2".into());
+    }
+    Ok(())
+}
+
+/// 启动选定虚拟机的实例前再检查一次（A119）。
+pub fn kvm_check(vm: &crate::config::VmConfig) -> Result<String, String> {
+    kvm_probe(vm)
+}
+
+fn kvm_probe(vm: &crate::config::VmConfig) -> Result<String, String> {
     std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -91,7 +123,8 @@ fn kvm_probe() -> Result<String, String> {
             _ => format!("无法打开 /dev/kvm：{e}"),
         })?;
     gic_v3()?;
-    Ok("/dev/kvm".into())
+    vm_files(vm)?;
+    version(&vm.cloud_hypervisor)
 }
 
 fn container_probe(rt: &RuntimeConfig) -> Result<String, String> {
@@ -138,7 +171,7 @@ fn allowed(
 /// 本机的三项检查。
 /// 会运行 `runc --version` 和 `runsc --version`，在阻塞线程里调用。
 pub fn checks(rt: &RuntimeConfig) -> Vec<Check> {
-    let kvm = gate(Isolation::Kvm, kvm_probe());
+    let kvm = gate(Isolation::Kvm, kvm_probe(&rt.vm));
     let container = gate(Isolation::Container, container_probe(rt));
     let gvisor = version(&rt.runsc);
     [

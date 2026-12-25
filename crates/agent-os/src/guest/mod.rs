@@ -5,6 +5,7 @@ pub mod bridge;
 pub mod cli;
 pub mod daemon;
 mod jobs;
+pub mod vsock;
 
 use std::path::PathBuf;
 

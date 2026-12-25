@@ -33,7 +33,7 @@ status_reviewed: 2026-12-25
 
 | 检查 | 通过条件 | 不通过时的原因示例 |
 | --- | --- | --- |
-| `isolation:kvm` | 能以读写方式打开 `/dev/kvm`；ARM64 上 `/proc/interrupts` 或设备树表明中断控制器是 GICv3；`[runtime.vm]` 配置的 Cloud Hypervisor、`virtiofsd`、内核和初始内存盘都存在且可执行或可读 | `没有 /dev/kvm`、`中断控制器是 GICv2，Cloud Hypervisor 需要 GICv3`、`找不到 /usr/lib/agent-os/vm/cloud-hypervisor` |
+| `isolation:kvm` | 能以读写方式打开 `/dev/kvm`；ARM64 上 `/proc/interrupts` 或设备树表明中断控制器是 GICv3；`[runtime.vm]` 配置的 Cloud Hypervisor、`virtiofsd`、内核、初始内存盘和模块目录都存在且可执行或可读；有 `mkfs.ext4`；cgroup v2 | `没有 /dev/kvm`、`中断控制器是 GICv2，Cloud Hypervisor 需要 GICv3`、`找不到 /usr/lib/agent-os/vm/cloud-hypervisor` |
 | `isolation:container` | `runc --version` 成功；`/proc/sys/user/max_user_namespaces` 大于 0；cgroup v2（或混合挂载里同时有 v2 层和 `name=systemd` 层）；内核支持映射挂载（在数据目录所在的文件系统上实际建一次映射挂载） | `内核不支持映射挂载`、`没有 cgroup v2` |
 | `isolation:gvisor` | 现有的 runsc 检查 | 现有文字 |
 
@@ -115,41 +115,47 @@ modules = "/usr/lib/agent-os/vm/modules"
 disk_gib = 16
 ```
 
-- **内核**。Debian 官方内核。`scripts/build-vm.sh` 从 Debian 的内核包解出内核、模块目录，x86_64 另解出未压缩的 `vmlinux`；再用一个只含所需模块的初始内存盘（virtio 磁盘、virtiofs、vsock、virtio 网卡、ext4），由同一脚本生成。内核和模块不放进系统镜像，同一个系统镜像在三种方式下通用。
-- **系统盘**。`instances/<id>/system.img`，ext4，稀疏文件，大小 `disk_gib`。首次启动和重建时把基础系统归档解包到临时目录，用 `mkfs.ext4 -d` 生成镜像，再删除临时目录。普通停启复用原镜像。系统目录标识的写法与 runsc 相同。
-- **工作区和工具目录**。各用一个 `virtiofsd` 共享：工作区可写，工具目录只读。模块目录也用只读的 virtiofs 挂入 `/lib/modules`。
-- **内核命令行**。`console=hvc0 root=/dev/vda rw agent_os.instance=<ID> agent_os.epoch=<代次> systemd.mount-extra=workspace:/workspace:virtiofs systemd.mount-extra=tools:/opt/agent-os:virtiofs:ro systemd.mount-extra=modules:/lib/modules:virtiofs:ro`。`agent.service` 改为在 `AGENT_OS_INSTANCE` 为空时从 `/proc/cmdline` 读取实例 ID 和代次，容器和 runsc 照旧用环境变量。
+- **准备文件**。`scripts/build-vm.sh <目录>` 在 Debian 13 上用 `apt-get download` 取 Debian 的 `cloud-hypervisor`、`virtiofsd` 和官方内核包，只解包不安装。x86_64 从 `vmlinuz` 解出未压缩的 `vmlinux`（PVH 启动），ARM64 用 `Image`。模块目录按 `<版本>/` 的布局放进 `modules`。初始内存盘只含静态 busybox 和所需模块（virtio PCI、virtio 磁盘、ext4、virtiofs、vsock、virtio 网卡及其依赖，压缩的模块解压后放入），加载模块后挂 `/dev/vda` 并切换根目录。内核和模块不放进系统镜像，同一个系统归档在三种方式下通用。
+- **系统盘**。`instances/<id>/disk/system.img`，ext4，稀疏文件，大小 `disk_gib`。首次启动和重建时把基础系统归档解包到 `instances/<id>/system`，写好 `/etc` 的几个文件，建 `/workspace`、`/opt/agent-os`、`/lib/modules`；镜像里有 `systemd-networkd` 和 `systemd-network-generator` 时把它们设为开机启动；再用 `mkfs.ext4 -d` 生成镜像，删除解包目录。普通停启复用原镜像。系统目录标识的写法与 runsc 相同。从虚拟机改为容器并重建时，`disk` 目录随之删除。
+- **工作区、工具目录和模块**。各用一个 `virtiofsd` 共享：工作区可写，工具目录和模块目录只读。
+- **内核命令行**。`console=hvc0 root=/dev/vda rw net.ifnames=0 agent_os.instance=<ID> agent_os.epoch=<代次> systemd.mount-extra=workspace:/workspace:virtiofs systemd.mount-extra=tools:/opt/agent-os:virtiofs:ro systemd.mount-extra=modules:/lib/modules:virtiofs:ro`，联网实例另加 `ip=<地址>::<网关>:<掩码>::eth0:off`。
+- **实例里的 daemon**。`agent.service` 不变。虚拟机里 `AGENT_OS_INSTANCE` 和 `AGENT_OS_EPOCH` 为空，daemon 收到空参数时从 `/proc/cmdline` 读实例 ID 和代次。内核命令行带 `agent_os.instance=` 且有 `/dev/vsock` 时 daemon 才监听 vsock，宿主上的进程驱动、容器和 runsc 都不满足这个条件。
 
 ### 进程与权限
 
-- **低权限用户**。Cloud Hypervisor 和 `virtiofsd` 以实例编号段里的一个普通编号运行（与容器共用槽位分配，起点加 65535），不带任何能力，没有对应的系统账号。工作区和工具目录先建成映射到该编号段的映射挂载，`virtiofsd` 在只包含这段映射的用户命名空间里运行，实例里的 root 对应宿主上的 root 属主。`/dev/kvm` 和网卡由节点在启动前打开，把描述符交给子进程，子进程本身不需要访问这些设备文件的权限（需实测）。
-- **Cloud Hypervisor 参数**。`--kernel`、`--initramfs`、`--cmdline`、`--disk path=system.img`、`--fs` 两到三项、`--vsock cid=3,socket=<bundle>/vsock.sock`、`--net fd=<描述符>`（联网实例）、`--cpus boot=<核数>`、`--memory size=<上限>M,shared=on`（virtiofs 需要共享内存）、`--balloon free_page_reporting=on`、`--seccomp true`、`--landlock`、`--api-socket <bundle>/api.sock`、`--serial off --console off`。不提供其他设备。
-- **cgroup**。Cloud Hypervisor 和各 `virtiofsd` 放进 `/agent-os/<runtime_id>`，内存上限为实例内存加 256 MiB（自定），进程数上限 64。
-- **网络**。节点在本代网络命名空间里建一个 tap 设备，CNI 把它接入网桥，地址由虚拟机里的 systemd-networkd 按内核命令行 `ip=<地址>::<网关>:<掩码>::eth0:off` 配置。
+- **编号**。Cloud Hypervisor 以实例编号段的最后一个编号（起点加 65535）运行，补充组只有 `/dev/kvm` 的属组，设置 `no_new_privs`，不带任何能力，没有对应的系统账号。槽位与容器共用一套分配。
+- **virtiofsd**。工作区、工具目录和模块目录先建成映射挂载（`/run/agent-os/mnt/<runtime_id>/` 下，与容器相同），映射为实例编号段。`virtiofsd` 进入只含这段映射的用户命名空间，在其中以 root 运行（宿主上是编号段的起点，没有宿主能力），实例里的 root 对应宿主上的 root 属主。参数为 `--fd=3 --shared-dir=<挂载点> --sandbox=namespace --cache=auto`，只读的两处另加 `--readonly`。监听套接字由节点建立，属于 Cloud Hypervisor 的编号、模式 `0600`，以描述符 3 交给 `virtiofsd`。
+- **套接字目录**。`/run/agent-os/vm/<runtime_id>/`，属于 Cloud Hypervisor 的编号，模式 `0700`，放 `api.sock`、`vsock.sock`、三个 `fs-*.sock`。系统盘的属主改为 Cloud Hypervisor 的编号，绑定挂到这个目录的 `system.img`，Cloud Hypervisor 不需要进入 `0700` 的数据目录。
+- **进程记录**。`/run/agent-os/vm/<runtime_id>.pid`，在 root 的目录里，虚拟机进程改不了：Cloud Hypervisor 的进程号、启动时间和三个 `virtiofsd` 的进程号。
+- **Cloud Hypervisor 参数**。`--kernel`、`--initramfs`、`--cmdline`、`--disk path=<套接字目录>/system.img`、`--fs tag=<标签>,socket=...` 三项、`--vsock cid=3,socket=<套接字目录>/vsock.sock`、`--net fd=3,mac=<地址>`（联网实例）、`--cpus boot=<核数向上取整>`、`--memory size=<上限>M,shared=on`（virtiofs 需要共享内存）、`--balloon size=0,free_page_reporting=on`、`--seccomp true`、`--landlock`、`--api-socket path=<套接字目录>/api.sock`、`--serial off --console off`。不提供其他设备。参数和工具版本记在 bundle 的 `vm.json`。
+- **cgroup**。虚拟机需要 cgroup v2。Cloud Hypervisor 和各 `virtiofsd` 在子进程里先把自己写进 `/agent-os/<runtime_id>` 再降权：内存上限为实例内存加 256 MiB（自定），进程数上限 64，CPU 上限与 runsc 相同。
+- **网络**。CNI 照常在本代命名空间建 `eth0`。节点在命名空间里以 `TUNSETIFF` 建一个不持久的 `tap0`（描述符关闭即删除），用 `tc` 的 `mirred` 在 `eth0` 与 `tap0` 之间互相转发全部帧，清掉 `eth0` 上的地址，把 `eth0` 的网卡地址交给虚拟机。虚拟机里的地址由 `systemd-networkd` 按内核命令行配置。宿主访问边界仍在宿主上的 iptables 链里，不受影响。
 
 ### 命令通道
 
-宿主侧经 Cloud Hypervisor 的 vsock 套接字连接实例：连到 `<bundle>/vsock.sock`，写入 `CONNECT <端口>\n`，读到 `OK <端口>\n` 后就是到实例内该端口的字节流。套接字文件模式 `0600`，属于运行 Cloud Hypervisor 的编号，只有节点服务（root）能打开。
+宿主侧经 Cloud Hypervisor 的 vsock 套接字连接实例：连到 `vsock.sock`，写入 `CONNECT <端口>\n`，读到 `OK ...\n` 后就是到实例内该端口的字节流。端口没有监听时 Cloud Hypervisor 直接关闭连接。
 
 | 端口 | 用途 | 内容 |
 | --- | --- | --- |
-| 1024 | bridge | 与 `bridge.sock` 完全相同的帧流 |
-| 1025 | 执行 | 第一行为 JSON `{"argv":[...]}`，之后双方按“类型 1 字节 + 长度 4 字节 + 内容”交换：类型 0 为 stdin，1 为 stdout，2 为 stderr，3 为退出码（4 字节），4 为关闭 stdin |
+| 1024 | bridge | 与 `bridge.sock` 完全相同的帧流，daemon 把连接接到自己的 `bridge.sock` |
+| 1025 | 执行 | 第一行为 JSON `{"argv":[...]}`，之后双方按“类型 1 字节 + 长度 4 字节（大端）+ 内容”交换：类型 0 为 stdin，1 为 stdout，2 为 stderr，3 为退出码（4 字节，被信号结束时为 128 加信号），4 为关闭 stdin。程序在 `/workspace` 运行，环境变量与作业相同。宿主断开时结束程序 |
 
-- daemon 在虚拟机里监听这两个端口，`--vsock` 启动参数由 `agent.service` 在检测到 `/dev/vsock` 时加上。只接受对端 CID 为 2（宿主）的连接，其余立即关闭。端口被占用时 daemon 报错退出，按 unit 设置实例关机。
-- 停止时经端口 1025 执行 `/usr/bin/systemctl --no-block poweroff`。通道不可用或强制停止时，经 API 套接字发送 `vm.power-button`，超时后结束 Cloud Hypervisor 进程。
-- 宿主侧的 bridge 和执行流没有子进程，`Proc` 的结束和等待作用在连接上。
+- daemon 只接受对端 CID 为 2（宿主）的连接，其余立即关闭。端口被占用时 daemon 报错退出，按 unit 设置实例关机。
+- 停止时经端口 1025 执行 `/usr/bin/systemctl --no-block poweroff`，5 秒内没有成功就经 API 套接字发送 `vm.power-button`。强制停止先发 `vm.power-button`，10 秒后进程还在就结束 Cloud Hypervisor。
+- 宿主侧的 bridge 和执行流没有子进程，`Proc` 的结束作用在转发任务和连接上，等待即等连接结束或拿到退出码。
 
 ### 核对与接回
 
-- Cloud Hypervisor 用 `setsid` 启动，不随节点服务退出。进程号和启动时间写在 bundle 的 `vmm.pid`。核对时进程仍在、启动时间一致且 API 套接字的 `vm.info` 返回运行中，就算运行中。
+- Cloud Hypervisor 和 `virtiofsd` 用 `setsid` 启动，不随节点服务退出。没有进程记录为不存在；记录里的进程号不在或启动时间不符为已停止；否则问 API 的 `vm.info`，运行中、暂停或已创建都算运行中，API 暂时不应答也按运行中，交给停止流程处理。
+- 启动后最多等 15 秒，直到 `vm.info` 应答；Cloud Hypervisor 先退出时，失败原因取它日志的最后一行（`logs/cloud-hypervisor.log`，`virtiofsd` 的日志在 `logs/virtiofsd-<标签>.log`）。
 - 节点服务重启后按上述核对接回，不另开一份（A121）。
-- 用量：CPU 和内存取 Cloud Hypervisor 与 `virtiofsd` 所在 cgroup 的统计，进程数取不到，显示为空。
+- 用量：CPU 和内存取 cgroup 的 `cpu.stat` 与 `memory.current`，进程数取不到，显示为空。
+- 销毁时结束仍在的进程，拆网络，卸载映射挂载和系统盘的绑定挂载，删除套接字目录、进程记录和 cgroup。
 
 ### 备份与工作区
 
 - 实例停机时工作区仍是宿主上的普通目录，管理页、备份和记忆照常访问（25）。
-- 备份的 `system` 部分对虚拟机实例是一个条目 `system.img`，按稀疏文件写入归档，恢复时写回。
+- 备份的 `system` 部分对虚拟机实例是 `disk` 目录（其中只有 `system.img`）：实例目录里有 `disk/system.img` 且没有 `system` 时按虚拟机处理。归档里系统盘按完整大小存放，空洞读出为零，用 `.tar.zst` 时几乎不占空间；恢复时整块为零的部分写回为空洞。恢复到从未以虚拟机启动过的实例时，系统盘会写进 `system` 目录，启动时不会用到，需要先启动一次再恢复。
 
 ## 迁移提示
 
@@ -170,7 +176,7 @@ disk_gib = 16
 
 - 批 1：迁移后旧实例为 `gvisor`；节点检查和所有者限制；新建时的默认值、可用方式和 422；修改运行方式进入待应用、重建后生效；`agent admin create --isolation`；组合启动器按 `isolation` 文件分派；旧版本节点只算 `gvisor`。
 - 批 2：用真实的系统归档跑容器（`tests/a122_container.rs`，设置 `AGENT_OS_TEST_RUNC` 时运行），覆盖 A120 中可在一台机器上完成的部分，以及 A122：宿主上的编号、两个实例编号段不重叠、加载模块和写内核参数被拒、打不开未授权设备、看不到其他实例、映射挂载不支持时拒绝启动、inotify 限额不足时的报告。
-- 批 3：命令行参数、vsock `CONNECT` 握手、执行流的分帧、daemon 拒绝非宿主连接和端口被占用时退出，用模拟的套接字测试。真实开机、接回和 A121 其余部分要在有 KVM 的机器上运行。
+- 批 3：命令行参数、vsock `CONNECT` 握手、执行流的分帧、daemon 拒绝非宿主连接、内核命令行解析、API 响应解析、备份的空洞写回，用模拟的套接字测试。真实开机、低权限运行、tap 转发、接回和 A121 其余部分要在有 KVM 的机器上运行。
 - 批 4：迁移提示的显示条件。
 
 ## 实现记录
@@ -182,3 +188,4 @@ disk_gib = 16
 | 3 | 待写 | |
 | 4 | 待写 | |
 | 2 | 1dce3b4 | runc 容器启动器：编号段槽位、三处映射挂载、cgroup 委托（v2 与混合挂载）、Docker 默认 seccomp、设备全拒、遮蔽与只读路径、inotify 检查、联网实例只读绑定 `/sys`；节点检查加映射挂载探测；容器记为已实现。真实测试在云端一台 cgroup 混合挂载、内核 6.18 的机器上以 root 运行，Debian 软件源在这里访问不了，改用按 `build-rootfs.sh` 同样步骤做的 Ubuntu 24.04 系统归档：两个实例（一个离线、一个联网）都开机到 systemd 无失败服务，编号段不重叠，写内核参数、自建设备节点、`unshare` 和联网实例改地址都被拒绝，宿主设备不可见，实例写的文件在宿主上属于 root，停止、再启动和用量正常，停止后不留挂载。没测到的：在不支持映射挂载的文件系统上拒绝启动（只有检查项和启动器的出错路径），纯 cgroup v2 宿主上的委托，Debian 13 系统归档。`cargo test -p agent-os` 在 SQLite 和 PostgreSQL 16 上各 387 项通过，clippy 无警告 |
+| 3 | （本批提交） | 虚拟机启动器 `supervisor/vm.rs`：系统盘、三个 `virtiofsd`、低权限的 Cloud Hypervisor、cgroup、tap 转发、vsock 的 bridge 与执行、停止、核对、接回和用量；实例内 daemon 的 vsock 监听和从内核命令行读身份（`guest/vsock.rs`）；`[runtime.vm]` 配置、`isolation:kvm` 检查补全、虚拟机记为已实现；备份的系统盘和空洞写回；`scripts/build-vm.sh`。云端没有 KVM、Cloud Hypervisor 和 Debian 软件源，只做了单元测试（命令行、握手、分帧、断开结束程序、只收宿主连接、HTTP 解析、空洞写回）；`build-vm.sh` 只查过语法。真实开机、低权限运行能否打开 `/dev/kvm`、`virtiofsd` 在用户命名空间里的运行、tap 转发、接回都没有验证，要在有 KVM 的 Debian 13 机器上跑。`cargo test -p agent-os` 在 SQLite 和 PostgreSQL 16 上各 398 项通过，clippy 无警告 |

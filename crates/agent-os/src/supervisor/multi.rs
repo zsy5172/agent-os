@@ -38,7 +38,8 @@ impl MultiLauncher {
     pub fn for_config(rt: &crate::config::RuntimeConfig) -> Self {
         let gvisor = Arc::new(super::runsc::RunscLauncher::new(rt)) as Arc<dyn Launcher>;
         let container = Arc::new(super::runc::RuncLauncher::new(rt)) as Arc<dyn Launcher>;
-        Self::new(&rt.data_dir, Some(gvisor), Some(container), None)
+        let kvm = Arc::new(super::vm::VmLauncher::new(rt)) as Arc<dyn Launcher>;
+        Self::new(&rt.data_dir, Some(gvisor), Some(container), Some(kvm))
     }
 
     fn slot(&self, i: Isolation) -> Option<&Arc<dyn Launcher>> {

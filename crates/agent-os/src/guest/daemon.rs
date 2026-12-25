@@ -49,12 +49,29 @@ impl DaemonArgs {
             let mut val = || it.next().cloned().ok_or(format!("{k} 缺少参数"));
             match k.as_str() {
                 "--instance" => a.instance = val()?,
-                "--epoch" => a.epoch = val()?.parse().map_err(|_| "--epoch 无效")?,
+                // 虚拟机里 unit 的环境变量为空，参数也为空，下面改从内核命令行读（25）。
+                "--epoch" => {
+                    let v = val()?;
+                    if !v.is_empty() {
+                        a.epoch = v.parse().map_err(|_| "--epoch 无效")?;
+                    }
+                }
                 "--run-dir" => a.run_dir = val()?.into(),
                 "--workspace" => a.workspace = val()?.into(),
                 "--bash" => a.bash = val()?.into(),
                 "--path" => a.path = val()?,
                 other => return Err(format!("未知参数 {other}")),
+            }
+        }
+        if a.instance.is_empty() || a.epoch < 0 {
+            let (i, e) = super::vsock::from_cmdline(
+                &std::fs::read_to_string("/proc/cmdline").unwrap_or_default(),
+            );
+            if a.instance.is_empty() {
+                a.instance = i.unwrap_or_default();
+            }
+            if a.epoch < 0 {
+                a.epoch = e.unwrap_or(-1);
             }
         }
         if a.instance.is_empty() || a.epoch < 0 {
@@ -122,6 +139,21 @@ pub async fn run(args: DaemonArgs) -> std::io::Result<()> {
         .create(&scripts)?;
     let bridge = listen(&args.run_dir.join("bridge.sock"))?;
     let cli = listen(&args.run_dir.join("cli.sock"))?;
+    // 虚拟机里经 vsock 接宿主（25）：内核命令行带实例 ID 且有 /dev/vsock 才监听，宿主上
+    // 的进程驱动和容器都不会满足。端口被占用时出错退出，unit 随即关机。
+    let in_vm = super::vsock::from_cmdline(
+        &std::fs::read_to_string("/proc/cmdline").unwrap_or_default(),
+    )
+    .0
+    .is_some();
+    let vsock = if in_vm && Path::new("/dev/vsock").exists() {
+        Some((
+            super::vsock::VsockListener::bind(super::vsock::PORT_BRIDGE)?,
+            super::vsock::VsockListener::bind(super::vsock::PORT_EXEC)?,
+        ))
+    } else {
+        None
+    };
 
     let mut vars = vec![
         ("PATH".to_string(), args.path.clone()),
@@ -164,6 +196,36 @@ pub async fn run(args: DaemonArgs) -> std::io::Result<()> {
             }
         }
     });
+    if let Some((vb, ve)) = vsock {
+        let run_dir = daemon.args.run_dir.clone();
+        tokio::spawn(async move {
+            loop {
+                if let Ok((s, cid)) = vb.accept().await {
+                    if !super::vsock::peer_allowed(cid) {
+                        continue;
+                    }
+                    let d = run_dir.clone();
+                    tokio::spawn(async move {
+                        let _ = super::vsock::serve_bridge(s, d).await;
+                    });
+                }
+            }
+        });
+        let (cwd, vars) = (daemon.args.workspace.clone(), vars_for_exec(&daemon.args));
+        tokio::spawn(async move {
+            loop {
+                if let Ok((s, cid)) = ve.accept().await {
+                    if !super::vsock::peer_allowed(cid) {
+                        continue;
+                    }
+                    let (cwd, vars) = (cwd.clone(), vars.clone());
+                    tokio::spawn(async move {
+                        let _ = super::vsock::serve_exec(s, &cwd, &vars).await;
+                    });
+                }
+            }
+        });
+    }
     let i = daemon.clone();
     tokio::spawn(async move {
         loop {
@@ -183,6 +245,17 @@ pub async fn run(args: DaemonArgs) -> std::io::Result<()> {
     }
     daemon.jobs.stop_all().await;
     Ok(())
+}
+
+/// 执行通道的环境变量：与作业相同的固定变量（25）。
+fn vars_for_exec(a: &DaemonArgs) -> Vec<(String, String)> {
+    vec![
+        ("PATH".to_string(), a.path.clone()),
+        ("HOME".into(), "/root".into()),
+        ("LANG".into(), "C.UTF-8".into()),
+        ("TERM".into(), "dumb".into()),
+        ("USER".into(), "root".into()),
+    ]
 }
 
 fn listen(path: &Path) -> std::io::Result<UnixListener> {

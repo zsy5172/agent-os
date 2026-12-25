@@ -336,6 +336,10 @@ impl Launcher for RuncLauncher {
                 m.epoch, req.epoch
             )));
         }
+        if req.reset_system {
+            // 从虚拟机改为容器时，旧的系统盘随重建删除（25）。
+            let _ = std::fs::remove_dir_all(inst_dir.join("disk"));
+        }
         if req.reset_system || rootfs::missing(&system) {
             let (images, name, dir, sys, epoch) = (
                 self.images_dir.clone(),

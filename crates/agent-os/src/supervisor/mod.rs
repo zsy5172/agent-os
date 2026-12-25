@@ -25,6 +25,7 @@ pub mod runsc;
 mod sandbox;
 mod sim;
 pub mod tools;
+pub mod vm;
 
 pub use sandbox::{SandboxSupervisor, host_boot_id};
 pub use sim::SimSupervisor;

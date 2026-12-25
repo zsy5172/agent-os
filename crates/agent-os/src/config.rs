@@ -425,6 +425,64 @@ pub struct RuntimeConfig {
     pub message_grace_secs: u64,
     #[serde(default)]
     pub network: NetworkConfig,
+    /// 虚拟机用的程序和内核（25）。
+    #[serde(default)]
+    pub vm: VmConfig,
+}
+
+/// `[runtime.vm]`（25，isolation.md 的“虚拟机”）。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VmConfig {
+    #[serde(default = "default_ch")]
+    pub cloud_hypervisor: PathBuf,
+    #[serde(default = "default_virtiofsd")]
+    pub virtiofsd: PathBuf,
+    #[serde(default = "default_kernel")]
+    pub kernel: PathBuf,
+    #[serde(default = "default_initrd")]
+    pub initrd: PathBuf,
+    #[serde(default = "default_modules")]
+    pub modules: PathBuf,
+    #[serde(default = "default_disk_gib")]
+    pub disk_gib: u64,
+}
+
+impl Default for VmConfig {
+    fn default() -> Self {
+        Self {
+            cloud_hypervisor: default_ch(),
+            virtiofsd: default_virtiofsd(),
+            kernel: default_kernel(),
+            initrd: default_initrd(),
+            modules: default_modules(),
+            disk_gib: default_disk_gib(),
+        }
+    }
+}
+
+const VM_DIR: &str = "/usr/lib/agent-os/vm";
+fn default_ch() -> PathBuf {
+    Path::new(VM_DIR).join("cloud-hypervisor")
+}
+fn default_virtiofsd() -> PathBuf {
+    Path::new(VM_DIR).join("virtiofsd")
+}
+fn default_kernel() -> PathBuf {
+    Path::new(VM_DIR).join(if cfg!(target_arch = "aarch64") {
+        "Image"
+    } else {
+        "vmlinux"
+    })
+}
+fn default_initrd() -> PathBuf {
+    Path::new(VM_DIR).join("initrd.img")
+}
+fn default_modules() -> PathBuf {
+    Path::new(VM_DIR).join("modules")
+}
+fn default_disk_gib() -> u64 {
+    16
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -501,6 +559,7 @@ impl Default for RuntimeConfig {
             foreground_timeout_secs: default_foreground_timeout(),
             message_grace_secs: default_message_grace(),
             network: NetworkConfig::default(),
+            vm: VmConfig::default(),
         }
     }
 }
