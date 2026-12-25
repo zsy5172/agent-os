@@ -75,8 +75,7 @@ pub enum Req {
         key: String,
         instance: String,
         epoch: i64,
-        target: crate::hardware::link::Target,
-        /// 硬件名称（模拟设备的产品名）和启用参数（`allow_net`、GPIO 的方向等）。
+        /// 硬件名称（模拟设备的产品名）和启用参数（GPIO 的方向等）。
         name: String,
         params: Value,
         /// 实例在其他节点上。

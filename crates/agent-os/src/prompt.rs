@@ -41,6 +41,7 @@ U 盘挂在 /media/ 下同名目录；如果那里没有，就自己挂载 /dev/
 GPIO 引脚是一个只有 0 号引脚的控制器，按设备文件和引脚号操作，例如 gpioset -c /dev/aos/pump 0=1；不能按名称查找。
 键盘、扫码枪、USB 继电器这类 HID 设备以 hidraw 设备文件出现，按原始报文读写。
 名称后带 -usb 的是设备的原始 USB 文件，供 libusb 程序使用。
+USB 网卡的网卡名就是硬件名称，默认没有配置地址。用 dhcpcd -4 -m 2048 -C resolv.conf 网卡名 获取地址，不影响原来的默认路由和 DNS；要用它的 DNS 就去掉 -C resolv.conf。
 ";
 
 pub fn default_prompt() -> String {

@@ -62,18 +62,7 @@ pub fn normalize_params(kind: Kind, p: &Value) -> ApiResult<Value> {
         _ => return Err(invalid("params 必须是对象")),
     };
     match kind {
-        Kind::Usb => {
-            if let Some(k) = obj.keys().find(|k| *k != "allow_net") {
-                return Err(invalid(format!("USB 设备不接受参数 {k}")));
-            }
-            let allow_net = match obj.get("allow_net") {
-                None => false,
-                Some(Value::Bool(b)) => *b,
-                Some(_) => return Err(invalid("allow_net 必须是布尔值")),
-            };
-            Ok(json!({"allow_net": allow_net}))
-        }
-        Kind::Serial | Kind::I2c => {
+        Kind::Usb | Kind::Serial | Kind::I2c => {
             if let Some(k) = obj.keys().next() {
                 return Err(invalid(format!("这类硬件不接受参数 {k}")));
             }
@@ -854,14 +843,9 @@ mod tests {
         }
         assert_eq!(
             normalize_params(Kind::Usb, &Value::Null).unwrap(),
-            json!({"allow_net": false})
-        );
-        assert_eq!(
-            normalize_params(Kind::Usb, &json!({"allow_net": true})).unwrap(),
-            json!({"allow_net": true})
+            json!({})
         );
         assert!(normalize_params(Kind::Usb, &json!({"path": "/dev/ttyUSB0"})).is_err());
-        assert!(normalize_params(Kind::Usb, &json!({"allow_net": "yes"})).is_err());
         assert_eq!(
             normalize_params(Kind::Gpio, &json!({})).unwrap_err().code,
             "invalid_request"

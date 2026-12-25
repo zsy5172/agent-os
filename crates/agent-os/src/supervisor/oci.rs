@@ -23,6 +23,10 @@ pub const CAPABILITIES: &[&str] = &[
     "CAP_AUDIT_WRITE",
 ];
 
+/// runc 容器另加的能力，只在它自己的网络命名空间里有效：配置授权给它的网卡，DHCP 要用原始
+/// 套接字。虚拟机里的 root 本来就有这些权限。
+const NET_CAPABILITIES: [&str; 2] = ["CAP_NET_ADMIN", "CAP_NET_RAW"];
+
 pub const TOOLS_MOUNT: &str = "/opt/agent-os";
 
 /// 用 `runsc list` 或 `runc list` 列出没有停止的沙箱，两者的参数和输出格式相同。状态目录
@@ -264,7 +268,8 @@ pub fn container(p: &OciParams<'_>, userns: &Path, tools_version_dir: &Path) -> 
     if let Some(ns) = l["namespaces"].as_array_mut() {
         ns.push(json!({"type": "user", "path": userns}));
     }
-    l["seccomp"] = seccomp(CAPABILITIES);
+    let caps = [CAPABILITIES, &NET_CAPABILITIES].concat();
+    l["seccomp"] = seccomp(&caps);
     // 授权的硬件由节点把设备文件放进 /dev/aos（24），不必按类型列主设备号：容器里的 root 建不了
     // 设备节点，除 /dev 外的挂载都带 nodev，能打开的只有节点放进去的。块设备不放行，U 盘由节点
     // 挂载后交给容器。
@@ -292,6 +297,9 @@ pub fn container(p: &OciParams<'_>, userns: &Path, tools_version_dir: &Path) -> 
         "/proc/sys",
         "/proc/sysrq-trigger"
     ]);
+    for set in ["bounding", "effective", "permitted"] {
+        v["process"]["capabilities"][set] = json!(caps);
+    }
     // 联网实例加入宿主建立的网络命名空间，它不属于实例的用户命名空间，内核不许在里面
     // 新挂 sysfs；改为递归只读绑定宿主的 /sys（与 runc 无特权模式相同）。
     if p.netns.is_some()

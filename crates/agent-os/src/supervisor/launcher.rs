@@ -180,6 +180,19 @@ pub trait Launcher: Send + Sync {
             "这种运行方式不能直接放入设备文件".into(),
         ))
     }
+    /// 把宿主上刚出现的网卡 `nic` 移进实例，用硬件名称作网卡名（24：容器）。返回实际的名字。
+    async fn add_nic(
+        &self,
+        instance: &str,
+        runtime_id: &str,
+        nic: &str,
+        hardware: &str,
+    ) -> Result<String, DriverError> {
+        let _ = (instance, runtime_id, nic, hardware);
+        Err(DriverError::Unavailable(
+            "这种运行方式不能直接放入网卡".into(),
+        ))
+    }
     /// 从实例里删去这些设备文件和链接。
     async fn remove_devices(
         &self,

@@ -784,6 +784,25 @@ impl Launcher for RuncLauncher {
         Ok(())
     }
 
+    async fn add_nic(
+        &self,
+        _instance: &str,
+        runtime_id: &str,
+        nic: &str,
+        hardware: &str,
+    ) -> Result<String, DriverError> {
+        let pid = self
+            .state_json(runtime_id)
+            .await
+            .and_then(|v| v["pid"].as_u64())
+            .ok_or_else(|| fail("容器不在运行"))? as u32;
+        let (n, h) = (nic.to_string(), hardware.to_string());
+        tokio::task::spawn_blocking(move || crate::hardware::nic::move_into(&n, &h, pid))
+            .await
+            .map_err(fail)?
+            .map_err(fail)
+    }
+
     async fn add_media(
         &self,
         instance: &str,

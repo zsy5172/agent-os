@@ -8,7 +8,6 @@ import {
   deviceState,
   gpioParams,
   grantText,
-  hasNet,
   interfaceLine,
   opText,
   parseAddress,
@@ -37,23 +36,19 @@ watch(() => props.node, () => void load(), { immediate: true })
 // 启用
 const target = ref<HardwareDevice | null>(null)
 const name = ref('')
-const allowNet = ref(false)
 const nameOk = computed(() => validName(name.value))
 function startEnable(d: HardwareDevice) {
   target.value = d
   adding.value = null
   addingSource.value = false
   name.value = ''
-  allowNet.value = false
   notice.value = null
 }
 async function enable() {
   if (!target.value || !nameOk.value) return
   busy.value = true
   try {
-    const params: Record<string, unknown> = {}
-    if (hasNet(target.value)) params.allow_net = allowNet.value
-    const r = await api.enableHardware(props.node, target.value.id, name.value, params)
+    const r = await api.enableHardware(props.node, target.value.id, name.value, {})
     notice.value = r.warning ?? null
     target.value = null
     await load()
@@ -409,10 +404,6 @@ async function disable(h: HardwareEnabled) {
       </label>
       <p v-if="name && !nameOk" class="small error">只能含小写字母、数字和连字符，1–32 个字符。</p>
       <p v-if="target.by_port" class="small warn">这台设备没有序列号，授权跟着插口走，同型号的设备互换插口时分辨不出。</p>
-      <label v-if="hasNet(target)" class="check">
-        <input v-model="allowNet" type="checkbox" />
-        允许网卡（只对虚拟机有效，实例会多出不受网络规则约束的出口）
-      </label>
       <div class="row">
         <button type="submit" class="btn primary" :disabled="busy || !nameOk">启用</button>
         <button type="button" class="btn" @click="target = null">取消</button>

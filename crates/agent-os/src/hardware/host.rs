@@ -46,28 +46,27 @@ pub fn speed_code(mbps: &str) -> u32 {
     }
 }
 
-/// B 一侧允许授权的接口：不放行网卡类接口和无线控制器类。HID 放行，但要先能让它在宿主上
-/// 不作为键盘、鼠标使用，见 [`quiet_inputs`]。
+/// B 一侧允许授权的接口：不放行无线控制器类（蓝牙），同一类里的 RNDIS 网卡除外。HID 放行，
+/// 但要先能让它在宿主上不作为键盘、鼠标使用，见 [`quiet_inputs`]。
 pub fn interface_allowed(class: &str, subclass: &str, protocol: &str) -> bool {
-    class != "e0" && !super::is_net_class(class, subclass, protocol)
+    class != "e0" || super::is_net_class(class, subclass, protocol)
 }
+
+/// 把一块刚出现的网卡交给实例。
+pub type Nic<'a> = &'a dyn Fn(&str) -> io::Result<String>;
 
 pub trait UsbHost: Send + Sync {
     /// A：导出硬件，返回设备信息和接到内核的套接字。
     fn export(&self, key: &str) -> io::Result<(DeviceInfo, UnixStream)>;
-    /// A：宿主上由驱动建了网卡的接口：当前的配置号和接口号。导出之前调用。
-    fn net_interfaces(&self, key: &str) -> Option<(u8, Vec<u8>)> {
-        let _ = key;
-        None
-    }
     /// A：收回导出，原驱动接回。
     fn release(&self, key: &str);
     /// B：把设备交给内核的一个空闲端口，返回端口和接到内核的套接字。不等设备出现：设备要
     /// 靠这条套接字上的数据才能完成枚举，调用方要立即开始搬运，同时调用 [`UsbHost::settle`]。
     fn attach(&self, info: &DeviceInfo) -> io::Result<(u32, UnixStream)>;
     /// B：等端口上的设备枚举完，核对厂商号和产品号，授权允许的接口，等设备文件出现，返回
-    /// 设备文件（`/dev/` 下的路径）。会阻塞，设备断开时返回错误。
-    fn settle(&self, info: &DeviceInfo, port: u32) -> io::Result<Vec<String>>;
+    /// 设备文件（`/dev/` 下的路径）。出现网卡时调用 `nic`，由它把网卡交给实例，返回交接后的
+    /// 名字。会阻塞，设备断开时返回错误。
+    fn settle(&self, info: &DeviceInfo, port: u32, nic: Nic<'_>) -> io::Result<Vec<String>>;
     /// B：让端口上设备的键盘、鼠标输入在宿主上失效的操作，把设备的数据交给内核之前执行。
     fn quiet(&self, port: u32) -> Before {
         let _ = port;
@@ -291,19 +290,6 @@ pub fn parse_free_port(status: &str, hub: &str) -> Option<u32> {
 }
 
 impl UsbHost for SysHost {
-    fn net_interfaces(&self, key: &str) -> Option<(u8, Vec<u8>)> {
-        let d = self.device(key).ok()?;
-        let dev = Path::new(USB).join("devices").join(d.busid.as_ref()?);
-        let config = read_sys(&dev.join("bConfigurationValue"))?.parse().ok()?;
-        let nets: Vec<u8> = d
-            .interfaces
-            .iter()
-            .filter(|i| i.net)
-            .map(|i| i.number)
-            .collect();
-        (!nets.is_empty()).then_some((config, nets))
-    }
-
     fn export(&self, key: &str) -> io::Result<(DeviceInfo, UnixStream)> {
         let d = self.device(key)?;
         let busid = d
@@ -387,7 +373,7 @@ impl UsbHost for SysHost {
         Ok((port, ours))
     }
 
-    fn settle(&self, info: &DeviceInfo, port: u32) -> io::Result<Vec<String>> {
+    fn settle(&self, info: &DeviceInfo, port: u32, nic: Nic<'_>) -> io::Result<Vec<String>> {
         // 等新设备出现，核对厂商号和产品号。
         let deadline = Instant::now() + SETTLE;
         let dev = loop {
@@ -415,18 +401,6 @@ impl UsbHost for SysHost {
             );
         }
         write_sys(&dev.join("authorized"), "1")?;
-        // 网卡的数据接口本身不是网卡类，也要一起挡：容器能用原始 USB 文件直接收发。
-        let nets = if self.restrict {
-            read_sys(&dev.join("bConfigurationValue"))
-                .and_then(|v| v.parse().ok())
-                .and_then(|v| {
-                    let d = std::fs::read(dev.join("descriptors")).ok()?;
-                    Some(super::usbip::blocked_of(super::usbip::config_of(&d, v)?, &[]).interfaces)
-                })
-                .ok_or_else(|| io::Error::other("读不到设备的配置描述符"))?
-        } else {
-            Default::default()
-        };
         let name = dev
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -441,10 +415,7 @@ impl UsbHost for SysHost {
             let c = read_sys(&ip.join("bInterfaceClass")).unwrap_or_default();
             let s = read_sys(&ip.join("bInterfaceSubClass")).unwrap_or_default();
             let p = read_sys(&ip.join("bInterfaceProtocol")).unwrap_or_default();
-            let net = read_sys(&ip.join("bInterfaceNumber"))
-                .and_then(|n| u8::from_str_radix(&n, 16).ok())
-                .is_none_or(|n| nets.contains(&n));
-            if !self.restrict || (interface_allowed(&c, &s, &p) && !net && (hid || c != "03")) {
+            if !self.restrict || (interface_allowed(&c, &s, &p) && (hid || c != "03")) {
                 write_sys(&ip.join("authorized"), "1")?;
                 allowed.push(ip);
             }
@@ -461,7 +432,9 @@ impl UsbHost for SysHost {
         let quiet = self.quiet(port);
         let since = Instant::now();
         let deadline = since + SETTLE;
-        let mut last = (Vec::new(), Instant::now());
+        let mut last = ((Vec::new(), 0), Instant::now());
+        // 已经交给实例的网卡（交接后的名字）。
+        let mut nics = BTreeSet::new();
         // CP2112 的 GPIO 控制器出现得比 hidraw 晚。
         let gpio = is_cp2112(info);
         let emulated = read_sys(&dev.join("manufacturer")).as_deref() == Some(super::emul::MAKER);
@@ -471,16 +444,21 @@ impl UsbHost for SysHost {
             Self::port_device(port)?;
             quiet()?;
             let mut found = Vec::new();
-            for ip in std::mem::take(&mut allowed) {
-                let mut f = Vec::new();
-                super::find_nodes(&ip, 0, &mut f);
-                // 类别是厂商自定义、驱动却建了网卡（例如 RTL8153）：撤销授权，网卡随之消失。
-                if self.restrict && f.iter().any(|(s, _)| s == "net") {
-                    write_sys(&ip.join("authorized"), "0")?;
+            for ip in &allowed {
+                super::find_nodes(ip, 0, &mut found);
+            }
+            // 交接失败时重试：udev 可能正在给它改名。
+            let mut failed = None;
+            for (_, n) in found.iter().filter(|(s, _)| s == "net") {
+                if nics.contains(n) {
                     continue;
                 }
-                found.extend(f);
-                allowed.push(ip);
+                match nic(n) {
+                    Ok(new) => {
+                        nics.insert(new);
+                    }
+                    Err(e) => failed = Some(e),
+                }
             }
             let has_gpio = found.iter().any(|(s, _)| s == "gpio");
             let nodes: Vec<String> = found
@@ -489,23 +467,30 @@ impl UsbHost for SysHost {
                 .filter(|(s, _)| s != "net" && (s == "gpio" || !(gpio && emulated)))
                 .map(|(_, n)| n)
                 .collect();
-            if nodes != last.0 {
-                last = (nodes, Instant::now());
+            let now = (nodes, nics.len());
+            if now != last.0 {
+                last = (now, Instant::now());
             }
-            let ready = if last.0.is_empty() {
+            let ready = if failed.is_some() {
+                false
+            } else if last.0 == (vec![], 0) {
                 // 没有驱动的设备只有原始 USB 文件，给驱动模块留出加载的时间。
                 since.elapsed() >= UNCLAIMED && !allowed.iter().any(|p| p.join("driver").exists())
             } else {
                 has_gpio || !gpio
             };
             if ready && last.1.elapsed() >= STABLE {
-                return Ok(last.0.into_iter().chain(raw).collect());
+                return Ok(last.0.0.into_iter().chain(raw).collect());
             }
             if Instant::now() >= deadline {
+                // 不把别人的网卡留在宿主上。
+                if let Some(e) = failed {
+                    return Err(io::Error::other(format!("网卡没有交给实例：{e}")));
+                }
                 if gpio && emulated {
                     return Err(io::Error::other("内核没有 hid-cp2112 驱动，不能使用 GPIO"));
                 }
-                return Ok(last.0.into_iter().chain(raw).collect());
+                return Ok(last.0.0.into_iter().chain(raw).collect());
             }
             std::thread::sleep(POLL);
         }
@@ -616,7 +601,7 @@ impl UsbHost for FakeHost {
         Ok((0, ours))
     }
 
-    fn settle(&self, info: &DeviceInfo, _port: u32) -> io::Result<Vec<String>> {
+    fn settle(&self, info: &DeviceInfo, _port: u32, _nic: Nic<'_>) -> io::Result<Vec<String>> {
         // 模拟的 U 盘出现块设备。
         Ok(if info.product == "5583" {
             vec!["sda".into()]
@@ -649,8 +634,8 @@ impl UsbHost for Shared {
     fn attach(&self, info: &DeviceInfo) -> io::Result<(u32, UnixStream)> {
         fake().attach(info)
     }
-    fn settle(&self, info: &DeviceInfo, port: u32) -> io::Result<Vec<String>> {
-        fake().settle(info, port)
+    fn settle(&self, info: &DeviceInfo, port: u32, nic: Nic<'_>) -> io::Result<Vec<String>> {
+        fake().settle(info, port, nic)
     }
     fn detach(&self, port: u32) {
         fake().detach(port)
@@ -689,7 +674,8 @@ mod tests {
         assert!(interface_allowed("ff", "00", "00"));
         assert!(interface_allowed("02", "02", "01"), "ACM 串口放行");
         assert!(interface_allowed("03", "01", "01"), "HID 放行");
-        assert!(!interface_allowed("02", "06", "00"), "ECM 网卡不放行");
+        assert!(interface_allowed("02", "06", "00"), "ECM 网卡放行");
+        assert!(interface_allowed("e0", "01", "03"), "RNDIS 网卡放行");
         assert!(!interface_allowed("e0", "01", "01"), "无线控制器不放行");
         assert!(kernel_at_least("5.11.0-rc1", (5, 11)));
         assert!(kernel_at_least("6.1.31-sun50iw9", (5, 11)));

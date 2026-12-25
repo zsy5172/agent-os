@@ -236,13 +236,15 @@ where
     let copy = tokio::io::copy_bidirectional(&mut s, &mut k);
     tokio::pin!(copy);
     let h = host.clone();
-    let dev = req.device.clone();
+    let (dev, name) = (req.device.clone(), req.name.clone());
     let nodes = tokio::select! {
         r = &mut copy => {
             host.detach(port);
             return r.map(|_| ());
         }
-        r = tokio::task::spawn_blocking(move || h.settle(&dev, port)) => r.map_err(io::Error::other)?,
+        r = tokio::task::spawn_blocking(move || {
+            h.settle(&dev, port, &|n| crate::hardware::nic::rename(n, &name))
+        }) => r.map_err(io::Error::other)?,
     };
     let nodes = match nodes {
         Ok(n) => n,

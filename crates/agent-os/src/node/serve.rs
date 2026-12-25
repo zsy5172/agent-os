@@ -309,7 +309,6 @@ impl Executor {
             }
             Req::HwExport {
                 key,
-                target,
                 name,
                 params,
                 remote,
@@ -325,8 +324,7 @@ impl Executor {
                         .await
                         .is_ok()
                     {
-                        let allow_net = params["allow_net"].as_bool().unwrap_or(false);
-                        ex.run(s, target, allow_net).await;
+                        ex.run(s).await;
                     }
                 }
                 Err(e) => {

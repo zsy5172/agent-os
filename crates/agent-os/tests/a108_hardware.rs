@@ -60,7 +60,7 @@ async fn a108_discover_and_enable() {
     let r = enable(&c, &key, "meter", json!({})).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!(r.body["name"], "meter");
-    assert_eq!(r.body["params"], json!({"allow_net": false}));
+    assert_eq!(r.body["params"], json!({}));
     assert!(r.body.get("warning").is_none());
     let r = enable(&c, &key, "meter2", json!({})).await;
     assert_eq!(r.status, StatusCode::CONFLICT);
@@ -93,15 +93,15 @@ async fn a108_discover_and_enable() {
     let meter = device(&list, |d| d["id"] == key.as_str());
     assert_eq!(meter["enabled"]["name"], "meter");
 
-    // 改名和改参数；停用。
+    // 改名；停用。
     let r = c
         .send(
             c.req(reqwest::Method::PATCH, "/api/hardware/probe")
-                .json(&json!({"name": "probe-a", "params": {"allow_net": true}})),
+                .json(&json!({"name": "probe-a", "params": {}})),
         )
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-    assert_eq!(r.body["params"]["allow_net"], true);
+    assert_eq!(r.body["name"], "probe-a");
     let r = c.delete("/api/hardware/probe-a", None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
 

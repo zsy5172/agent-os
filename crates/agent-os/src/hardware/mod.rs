@@ -11,6 +11,7 @@ pub mod emul;
 pub mod gpio;
 pub mod host;
 pub mod link;
+pub mod nic;
 pub mod source;
 pub mod storage;
 pub mod usbip;

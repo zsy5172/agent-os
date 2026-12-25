@@ -9,7 +9,7 @@ use serde_json::Value;
 use tokio::task::JoinHandle;
 
 use crate::hardware::host::DeviceInfo;
-use crate::hardware::link::{Endpoint, Target};
+use crate::hardware::link::Endpoint;
 use crate::node::hub::NodeHub;
 use crate::node::mux::Stream;
 use crate::node::rpc::{self, Reply, Req};
@@ -356,12 +356,6 @@ impl HwLinks {
                 vendor: s.vendor,
                 product: s.product,
             });
-        let allow_net = h.params["allow_net"].as_bool().unwrap_or(false);
-        let target = if inst.runtime_applied.isolation == Isolation::Kvm {
-            Target::Vm
-        } else {
-            Target::Container
-        };
         if h.node_id == inst.node_id {
             if h.node_id == LOCAL {
                 let ep = self.local.as_ref().ok_or("本机执行已关闭")?;
@@ -407,7 +401,6 @@ impl HwLinks {
                     key: h.hw_key.clone(),
                     instance: inst.id.clone(),
                     epoch: inst.epoch,
-                    target,
                     name: h.name.clone(),
                     params: h.params.clone(),
                     remote: true,
@@ -452,7 +445,7 @@ impl HwLinks {
                 let mut b = attach_stream;
                 let _ = tokio::io::copy_bidirectional(&mut a, &mut b).await;
             }
-            (None, Some(ex)) => ex.run(attach_stream, target, allow_net).await,
+            (None, Some(ex)) => ex.run(attach_stream).await,
             (None, None) => {}
         }
         Ok(())

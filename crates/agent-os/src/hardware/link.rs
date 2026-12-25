@@ -15,14 +15,6 @@ use super::{HardwareConfig, Kind, usbip};
 use crate::store::Isolation;
 use crate::supervisor::launcher::Launcher;
 
-/// 实例要的是虚拟机还是容器（决定 A 是否过滤网卡接口）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Target {
-    Vm,
-    Container,
-}
-
 /// `/dev/aos/` 下的文件名：字母、数字、连字符、下划线和点，不含路径。
 pub fn valid_dev_name(n: &str) -> bool {
     !n.is_empty()
@@ -131,10 +123,6 @@ pub struct Exported {
     kernel: Option<UnixStream>,
     /// 整台传递时收回导出；模拟的设备没有要收回的。
     guard: Option<ReleaseGuard>,
-    /// 节点模拟的设备：没有网卡接口，不经过过滤。
-    emulated: bool,
-    /// 宿主上由驱动建了网卡的接口。
-    nets: Option<(u8, Vec<u8>)>,
 }
 
 struct ReleaseGuard {
@@ -203,11 +191,27 @@ impl Pending {
             port,
         } = self;
         let host = ep.host.clone();
-        let nodes = tokio::task::spawn_blocking(move || host.settle(&info, port))
+        let (instance, runtime_id) = (guard.instance.clone(), guard.runtime_id.clone());
+        let nic = {
+            let (l, i, r, n) = (
+                ep.launcher.clone(),
+                instance.clone(),
+                runtime_id.clone(),
+                name.clone(),
+            );
+            let rt = tokio::runtime::Handle::current();
+            move |nic: &str| {
+                let l = l
+                    .as_ref()
+                    .ok_or_else(|| std::io::Error::other("本机没有启动器"))?;
+                rt.block_on(l.add_nic(&i, &r, nic, &n))
+                    .map_err(std::io::Error::other)
+            }
+        };
+        let nodes = tokio::task::spawn_blocking(move || host.settle(&info, port, &nic))
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
-        let (instance, runtime_id) = (guard.instance.clone(), guard.runtime_id.clone());
         ep.inject(&instance, &runtime_id, &dev_names(&name, &nodes), guard)
             .await?;
         if let Some(disk) = super::storage::disks(&nodes).first() {
@@ -349,8 +353,6 @@ impl Endpoint {
             info,
             kernel: Some(tokio_stream(kernel).map_err(|e| e.to_string())?),
             guard: None,
-            emulated: false,
-            nets: None,
         })
     }
 
@@ -373,12 +375,11 @@ impl Endpoint {
         let emulated = kind != Kind::Usb;
         let (host, k) = (self.host.clone(), key.to_string());
         let (cfg, sim, n, p) = (self.cfg.clone(), self.sim, name.to_string(), params.clone());
-        let (info, kernel, guard, nets) = tokio::task::spawn_blocking(move || {
+        let (info, kernel, guard) = tokio::task::spawn_blocking(move || {
             if emulated && !sim {
-                super::emul::open(&cfg, &k, &n, &p).map(|(i, s)| (i, s, None, None))
+                super::emul::open(&cfg, &k, &n, &p).map(|(i, s)| (i, s, None))
             } else {
-                let nets = host.net_interfaces(&k);
-                ReleaseGuard::export(host, k).map(|(i, s, g)| (i, s, Some(g), nets))
+                ReleaseGuard::export(host, k).map(|(i, s, g)| (i, s, Some(g)))
             }
         })
         .await
@@ -388,8 +389,6 @@ impl Endpoint {
             info,
             kernel: Some(tokio_stream(kernel).map_err(|e| e.to_string())?),
             guard,
-            emulated,
-            nets,
         })
     }
 
@@ -636,39 +635,20 @@ impl Endpoint {
             None => self.export(key, false, name, params).await?,
         };
         let att = self.attach(instance, runtime_id, name, &ex.info).await?;
-        let target = match iso {
-            Isolation::Kvm => Target::Vm,
-            _ => Target::Container,
-        };
-        Ok(LocalLink {
-            allow_net: params["allow_net"].as_bool().unwrap_or(false),
-            ex,
-            att,
-            target,
-        })
+        Ok(LocalLink { ex, att })
     }
 }
 
 impl Exported {
-    /// 把导出接到对端，直到任一端关闭。虚拟机且不允许网卡时经过过滤代理。
-    pub async fn run<S>(mut self, peer: S, target: Target, allow_net: bool)
+    /// 把导出接到对端，直到任一端关闭。
+    pub async fn run<S>(mut self, mut peer: S)
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let Some(kernel) = self.kernel.take() else {
+        let Some(mut kernel) = self.kernel.take() else {
             return;
         };
-        if target == Target::Vm && !allow_net && !self.emulated {
-            let _ = usbip::proxy(
-                kernel,
-                peer,
-                usbip::Filter::with_known(false, self.nets.take()),
-            )
-            .await;
-        } else {
-            let (mut k, mut p) = (kernel, peer);
-            let _ = tokio::io::copy_bidirectional(&mut k, &mut p).await;
-        }
+        let _ = tokio::io::copy_bidirectional(&mut kernel, &mut peer).await;
         drop(self.guard);
     }
 }
@@ -715,8 +695,6 @@ impl Attachment {
 pub struct LocalLink {
     ex: Exported,
     att: Attachment,
-    target: Target,
-    allow_net: bool,
 }
 
 impl LocalLink {
@@ -726,7 +704,7 @@ impl LocalLink {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let (a, b) = tokio::io::duplex(256 * 1024);
-        let exp = self.ex.run(a, self.target, self.allow_net);
+        let exp = self.ex.run(a);
         let att = self.att.run(b);
         let mut buf = [0u8; 64];
         let watch = async {

@@ -6,7 +6,7 @@ name="${1:-debian-13}"
 images="${2:-/var/lib/agent-os/images}"
 arch="${3:-$(dpkg --print-architecture)}"
 # udev、kmod 供虚拟机使用：networkd 等 udev 初始化网卡，硬件驱动要能加载模块。容器里 /sys 只读，udevd 不启动。
-packages=systemd,systemd-sysv,udev,kmod,dbus,bash,ca-certificates,curl,git,python3,procps,iproute2,iputils-ping,less,nano,xz-utils,zstd,unzip,openssh-client,locales
+packages=systemd,systemd-sysv,udev,kmod,dbus,bash,ca-certificates,curl,git,python3,procps,iproute2,iputils-ping,dhcpcd-base,less,nano,xz-utils,zstd,unzip,openssh-client,locales
 install -d -m 0755 "$images"
 out="$images/$name.tar.zst"
 unit=$(realpath "$(dirname "$0")/agent.service")

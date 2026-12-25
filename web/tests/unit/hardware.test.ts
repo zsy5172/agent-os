@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { HardwareDevice } from '@/api/types'
-import { deviceState, gpioParams, grantText, hasNet, interfaceLine, opText, parseAddress, validName } from '@/lib/hardware'
+import { deviceState, gpioParams, grantText, interfaceLine, opText, parseAddress, validName } from '@/lib/hardware'
 
 const dev = (over: Partial<HardwareDevice> = {}): HardwareDevice => ({
   id: 'usb-1',
@@ -25,8 +25,7 @@ describe('硬件', () => {
     expect(deviceState(dev({ state: 'host', reason: '系统控制台' }))).toBe('宿主在用')
     expect(deviceState(dev({ supported: false }))).toBe('本版本尚未支持')
   })
-  it('接口和网卡', () => {
-    expect(hasNet(dev())).toBe(false)
+  it('接口', () => {
     expect(interfaceLine(dev())[0]).toContain('ttyUSB0')
   })
   it('授权文字', () => {

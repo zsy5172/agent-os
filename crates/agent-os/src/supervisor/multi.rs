@@ -201,6 +201,18 @@ impl Launcher for MultiLauncher {
             .await
     }
 
+    async fn add_nic(
+        &self,
+        instance: &str,
+        runtime_id: &str,
+        nic: &str,
+        hardware: &str,
+    ) -> Result<String, DriverError> {
+        self.of(runtime_id)?
+            .add_nic(instance, runtime_id, nic, hardware)
+            .await
+    }
+
     async fn remove_devices(
         &self,
         instance: &str,

@@ -22,11 +22,6 @@ export function deviceState(d: HardwareDevice): string {
   return d.enabled.grant ? '已授权' : '已启用'
 }
 
-/** 设备是否有网卡接口（启用时可勾选“允许网卡”）。 */
-export function hasNet(d: HardwareDevice): boolean {
-  return d.interfaces.some(i => i.net)
-}
-
 /** 接口的一行说明。 */
 export function interfaceLine(d: HardwareDevice): string[] {
   return d.interfaces.map(i => {
