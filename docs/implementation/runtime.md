@@ -226,7 +226,8 @@ gVisor 的 `runsc-fd-parking` 进程由 `runsc run` 带出，不进沙箱的 cgr
 宿主访问边界和地址转换用 iptables 实现（[05](../proposals/05-root-and-gateway.md)）：
 
 - 链 `AOS-INPUT`（挂在 `INPUT`）：来自实例网段、目的为本机的包，只放行已建立的连接、DHCP 与 DNS（UDP/TCP 53），其余丢弃。这同时挡住管理端口和宿主上其他服务。
-- 链 `AOS-FORWARD`（挂在 `FORWARD`）：来自实例网段、目的为 `169.254.0.0/16` 的包丢弃，其余不处理，实例之间、实例到外部的转发是否放行取决于宿主原有规则（见[限制](#限制)）。
+- 链 `AOS-FORWARD`（挂在 `FORWARD` 开头）：先经跨节点的拒绝链，再丢弃去往 `169.254.0.0/16` 的包，然后放行三种：同一网桥上实例互访、实例主动访问外面、外面对这些连接的答复。外面主动连进实例的不放行，留给宿主原有规则。放行按网桥和网段匹配，不看宿主的默认策略，所以装了 Docker（默认 `DROP`）的机器上也能用。
+  去往 Docker 网桥（`docker0`、`br-*`）的包不放行，返回给后面的规则：Docker 容器没有公开的端口靠默认拒绝挡着，不能因为这里放行就让实例连得上。公开的端口仍由 Docker 自己的规则放行。
 - 链 `AOS-POSTROUTING`（挂在 nat 表的 `POSTROUTING`）：来自实例网段的包，目的在网段内的不转换，组播不转换，其余伪装成宿主地址，与插件的 `ipMasq` 相同。
 
 规则在服务内第一次建立实例网络时按固定参数建立，只增删本项目的链，不改动其他规则（自定的实现方式；提案只要求结果）。建好之后删除旧版本留下的插件地址转换规则：`POSTROUTING` 中注释为 `name: "agent-os" id: "aos-…"` 的规则及其跳转的 `CNI-…` 链。`network = "offline"` 的实例用 `--network=none`，仍可经 bridge 使用 CLI。
@@ -616,14 +617,17 @@ cni_bin_dir = "/usr/lib/cni"
 - 手工检查升级：修正前的服务启动实例 A（带插件规则）后停止服务，修正后的服务接回 A（代次不变），启动实例 B 时删除了 A 的旧规则。之后 A、B 访问外部 HTTPS 都成功，`MASQUERADE` 计数增加；归档后没有 CNI 规则、链和命名空间文件。
 - `cargo fmt --check`、`cargo clippy --all-targets --locked -- -D warnings`、`cargo test --locked`（SQLite）通过。
 
-这台宿主 `FORWARD` 的默认策略为 `DROP`（Docker 所设），实例访问外部时转发被丢弃，修正前后都一样。上面的出网检查临时在 `AOS-FORWARD` 里放行了测试网段，检查后删除。见[限制](#限制)。
+这台宿主 `FORWARD` 的默认策略为 `DROP`（Docker 所设），实例访问外部时转发被丢弃，修正前后都一样。上面的出网检查临时在 `AOS-FORWARD` 里放行了测试网段，检查后删除。2026-12-25 起由 `AOS-FORWARD` 自己放行，见下。
+
+2026-12-25 在这台宿主（Docker 29.6，`FORWARD` 默认 `DROP`）上核对放行规则：去掉时实例访问外部和同节点互访都超时，加上后虚拟机和容器都能访问外部 HTTPS、局域网和彼此。访问宿主的 22 端口、Docker 容器的内部地址（宿主自己能连）、`169.254.169.254` 仍超时，从模拟的外部网段主动连实例也超时。清空 `AOS-FORWARD` 后 10 秒内补回。一台 ARM64 节点（默认策略为 `ACCEPT`）上访问外部、拒绝访问宿主，以及与它之间的跨节点 TCP 都正常。
 
 ## 限制
 
 - 13 号已取消本机模型代理，配置里的开关已删除，见[存储](storage.md)的迁移版本 3。
 - `responses` 适配器已通过 New API 连接 gpt-6.1-terra 运行[双实例对账](arm64-validation.md)，消息阶段的实际出现比例需要开发者的真实模型试验（[12](../proposals/12-implementation-plan.md)）。
 - 主分支常规 CI 跳过 `a45_runsc`，发布工作流使用 root、runsc 和 CNI 插件在双架构实测。
-- 宿主 `FORWARD` 的默认策略为 `DROP` 时（例如装了 Docker），实例到外部的转发被丢弃。`AOS-FORWARD` 只丢弃、不放行，[05](../proposals/05-root-and-gateway.md) 要求保留的网关转发目前靠宿主原有规则放行。
+- `AOS-FORWARD` 排在宿主其他转发规则前面。管理员在 `FORWARD` 或 `DOCKER-USER` 里另写的、拦截实例出网的规则因此不起作用，要拦就写在上游网关，或在 `mangle` 表的 `FORWARD` 里写。
+- 只管 iptables。`firewalld` 等用独立的 nftables 表拦截转发时，仍要在它那边放行实例网桥。
 - 首次建立网络或接回已有网络时安装宿主规则，之后每 10 秒用一次 `iptables-save` 核对跳转、宿主链和中继链条数。发现链被清空或跳转丢失时重装，截获端口恢复可用时重新监听。复查存在时间窗口，条数相同的规则替换也可能漏检。
 - `AOS-*` 链按固定名称在每个服务里清空重建。同一宿主上的多个服务（或并行的 `a45_runsc` 用例）会互相覆盖，只保留最后建立的网段的访问边界和地址转换。
 - OpenAI 官方直连未单独验证。`anthropic` 适配器没有对真实接口测试。
