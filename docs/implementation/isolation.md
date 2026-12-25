@@ -175,7 +175,7 @@ disk_gib = 16
 
 | 批次 | 提交 | 结果 |
 | --- | --- | --- |
-| 1 | 见提交记录 | 运行方式字段、`runtime_id` 改名（迁移 13）、三项节点检查和可用方式、新建与修改的校验和 422、`agent admin create/config set --isolation`、组合启动器、管理页的选择和节点提示。`cargo test -p agent-os` 在 SQLite 和本机 PostgreSQL 16 上各 382 项通过，clippy 无警告；前端类型检查、59 个单元测试和构建通过。虚拟机和容器在本批记为“尚未实现” |
+| 1 | 4f4d423 | 运行方式字段、`runtime_id` 改名（迁移 13）、三项节点检查和可用方式、新建与修改的校验和 422、`agent admin create/config set --isolation`、组合启动器、管理页的选择和节点提示。`cargo test -p agent-os` 在 SQLite 和本机 PostgreSQL 16 上各 382 项通过，clippy 无警告；前端类型检查、59 个单元测试和构建通过。虚拟机和容器在本批记为“尚未实现” |
 | 2 | 待写 | |
 | 3 | 待写 | |
 | 4 | 待写 | |
