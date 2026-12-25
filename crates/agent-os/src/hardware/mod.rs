@@ -1,6 +1,7 @@
 //! 硬件识别与启用前的检查（24，docs/implementation/hardware.md 的“识别”）。
 //!
-//! 节点只读 sysfs 和 `/proc`，不打开设备、不探测 I²C 地址。识别结果随会话的 `report`
+//! 节点只读 sysfs 和 `/proc`，不打开设备（GPIO 控制器除外，只问名称和引脚数），不探测
+//! I²C 地址。识别结果随会话的 `report`
 //! 上报，本机节点由 Main 直接调用。所有路径都相对一个根目录，测试用临时目录模拟。
 
 use std::collections::HashMap;
@@ -223,7 +224,8 @@ fn names(dir: &Path) -> Vec<String> {
     v
 }
 
-/// 在接口目录下找设备文件名：`tty`、`net`、`video4linux`、`sound`、`block` 子目录里的条目。
+/// 在接口目录下找设备文件名：`tty`、`net`、`video4linux`、`sound`、`block`、`hidraw` 等子目录
+/// 里的条目。
 /// 不跟随符号链接，最多向下 5 层。
 pub(crate) fn find_nodes(dir: &Path, depth: u32, out: &mut Vec<(String, String)>) {
     if depth > 5 {
@@ -237,14 +239,18 @@ pub(crate) fn find_nodes(dir: &Path, depth: u32, out: &mut Vec<(String, String)>
         if !m.is_dir() {
             continue;
         }
-        // 模拟的 GPIO 适配器：设备目录下直接是 `gpiochipN`（24 第 3 批）。
+        // `gpio/gpiochipN` 是旧的 sysfs 接口，编号与设备文件无关。
+        if name == "gpio" {
+            continue;
+        }
+        // GPIO 控制器：设备目录下直接是 `gpiochipN`（24 第 3 批）。
         if name.starts_with("gpiochip") && name[8..].bytes().all(|b| b.is_ascii_digit()) {
             out.push(("gpio".into(), name.clone()));
             continue;
         }
         if matches!(
             name.as_str(),
-            "tty" | "net" | "video4linux" | "sound" | "block" | "i2c-dev"
+            "tty" | "net" | "video4linux" | "sound" | "block" | "i2c-dev" | "hidraw"
         ) {
             for n in names(&p) {
                 if !std::fs::symlink_metadata(p.join(&n)).is_ok_and(|m| m.is_dir()) {
@@ -407,6 +413,16 @@ fn host_reason(
     None
 }
 
+/// 其他节点传来、挂在本机供容器使用的设备，不是本机的硬件。
+fn attached(p: &Path) -> bool {
+    std::fs::canonicalize(p).is_ok_and(|p| is_attached(&p))
+}
+
+/// 设备在 `/sys/devices` 里的路径经过虚拟控制器。
+fn is_attached(p: &Path) -> bool {
+    p.to_string_lossy().contains("/vhci_hcd.")
+}
+
 /// 识别 sysfs 里的硬件。
 pub fn discover(root: &Path) -> (Vec<Device>, Vec<Controller>, Vec<Controller>) {
     let host = host_state(root);
@@ -428,7 +444,7 @@ pub fn discover(root: &Path) -> (Vec<Device>, Vec<Controller>, Vec<Controller>) 
             continue;
         }
         let d = usb_dir.join(&busid);
-        if read(&d.join("bDeviceClass")).as_deref() == Some("09") {
+        if read(&d.join("bDeviceClass")).as_deref() == Some("09") || attached(&d) {
             continue;
         }
         let (Some(vendor), Some(product)) = (read(&d.join("idVendor")), read(&d.join("idProduct")))
@@ -577,17 +593,24 @@ pub fn discover(root: &Path) -> (Vec<Device>, Vec<Controller>, Vec<Controller>) 
     let gpio_dir = root.join("sys/bus/gpio/devices");
     let gpio = names(&gpio_dir)
         .into_iter()
-        .filter(|n| n.starts_with("gpiochip"))
+        .filter(|n| n.starts_with("gpiochip") && !attached(&gpio_dir.join(n)))
         .map(|n| {
             let d = gpio_dir.join(&n);
             let rel = std::fs::canonicalize(&d)
                 .ok()
                 .and_then(|p| p.strip_prefix(root.join("sys")).ok().map(Path::to_path_buf))
                 .unwrap_or_else(|| PathBuf::from(&n));
+            // 较新的内核不在 sysfs 里给出名称和引脚数，要问设备文件。
+            let info = (root == Path::new("/"))
+                .then(|| gpio::chip_info(&format!("/dev/{n}")).ok())
+                .flatten();
+            let (label, lines) = info.map_or((None, None), |(l, n)| (Some(l), Some(n)));
             Controller {
                 id: hw_id("gpiochip", &format!("gpiochip:{}", rel.display())),
-                label: read(&d.join("label")).unwrap_or(n.clone()),
-                lines: read(&d.join("ngpio")).and_then(|s| s.parse().ok()),
+                label: label
+                    .or_else(|| read(&d.join("label")))
+                    .unwrap_or(n.clone()),
+                lines: lines.or_else(|| read(&d.join("ngpio")).and_then(|s| s.parse().ok())),
                 registered: vec![],
                 path: rel.display().to_string(),
                 dev: n.clone(),
@@ -600,7 +623,7 @@ pub fn discover(root: &Path) -> (Vec<Device>, Vec<Controller>, Vec<Controller>) 
     let i2c = all_i2c
         .iter()
         .filter_map(|n| n.strip_prefix("i2c-").map(|b| (n, b)))
-        .filter(|(_, b)| b.chars().all(|c| c.is_ascii_digit()))
+        .filter(|(n, b)| b.chars().all(|c| c.is_ascii_digit()) && !attached(&i2c_dir.join(n)))
         .map(|(n, bus)| {
             let d = i2c_dir.join(n);
             let rel = std::fs::canonicalize(&d)
@@ -1148,6 +1171,48 @@ mod tests {
         assert_eq!(net.reason.as_deref(), Some("承载宿主的默认路由"));
         assert!(net.interfaces[0].net);
         assert_eq!(by("2-2").reason.as_deref(), Some("已挂载"));
+    }
+
+    /// FT232R：串口之外还有一个 GPIO 控制器，旧接口的编号不是设备文件。挂在虚拟控制器上的
+    /// 设备不算本机的硬件。
+    #[test]
+    fn finds_device_files_and_skips_attached_devices() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        usb_dev(
+            r,
+            "1-1",
+            "0403",
+            "6001",
+            Some("A1"),
+            &[("ff", "ff", "ff", "tty", "ttyUSB0")],
+        );
+        let ip = r.join("sys/bus/usb/devices/1-1/1-1:1.0");
+        for d in [
+            "gpio/gpiochip508",
+            "gpiochip2",
+            "0003:1A2B:0001.0001/hidraw/hidraw3",
+        ] {
+            std::fs::create_dir_all(ip.join(d)).unwrap();
+        }
+        let real = r.join("sys/devices/platform/vhci_hcd.0/usb7/7-1");
+        w(&real.join("idVendor"), "0403");
+        w(&real.join("idProduct"), "6001");
+        std::fs::create_dir_all(real.join("gpiochip3")).unwrap();
+        symlink(&real, r.join("sys/bus/usb/devices/7-1")).unwrap();
+        std::fs::create_dir_all(r.join("sys/bus/gpio/devices")).unwrap();
+        symlink(
+            real.join("gpiochip3"),
+            r.join("sys/bus/gpio/devices/gpiochip3"),
+        )
+        .unwrap();
+        let (devs, gpio, _) = discover(r);
+        assert_eq!(devs.len(), 1, "{devs:#?}");
+        assert!(gpio.is_empty(), "{gpio:?}");
+        assert_eq!(
+            devs[0].interfaces[0].nodes,
+            ["hidraw3", "gpiochip2", "ttyUSB0"]
+        );
     }
 
     #[test]

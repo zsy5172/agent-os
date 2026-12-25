@@ -14,6 +14,27 @@ pub fn host_dir(runtime_id: &str, name: &str) -> PathBuf {
     Path::new("/run/agent-os/media").join(runtime_id).join(name)
 }
 
+/// 一个沙箱在宿主上挂着的 U 盘的名称。
+pub fn mounted(runtime_id: &str) -> Vec<String> {
+    std::fs::read_dir(host_dir(runtime_id, ""))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect()
+}
+
+/// 反复卸载 `dir`：上次运行留下的挂载可能有几层。
+pub fn unmount_all(dir: &Path) {
+    use rustix::mount::UnmountFlags;
+    for _ in 0..16 {
+        if rustix::mount::unmount(dir, UnmountFlags::DETACH | UnmountFlags::NOFOLLOW).is_err() {
+            break;
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
+}
+
 /// 设备文件里的整盘（`sdX`）。
 pub fn disks(nodes: &[String]) -> Vec<String> {
     nodes

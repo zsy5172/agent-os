@@ -262,7 +262,7 @@ pub const USB_MAJORS: [u32; 6] = [188, 166, 81, 116, 189, 180];
 /// `/dev/i2c-*` 的主设备号（24 第 3 批）。
 pub const I2C_MAJOR: u32 = 89;
 
-/// `/proc/devices` 里字符设备的主设备号（`gpiochip` 是动态分配的）。
+/// `/proc/devices` 里字符设备的主设备号（`gpiochip`、`hidraw` 是动态分配的）。
 pub fn char_major(name: &str) -> Option<u32> {
     let s = std::fs::read_to_string("/proc/devices").ok()?;
     s.lines()
@@ -292,6 +292,7 @@ pub fn container(p: &OciParams<'_>, userns: &Path, tools_version_dir: &Path) -> 
         .into_iter()
         .chain([I2C_MAJOR])
         .chain(char_major("gpiochip"))
+        .chain(char_major("hidraw"))
     {
         devices.push(json!({"allow": true, "type": "c", "major": major, "access": "rwm"}));
     }
@@ -465,7 +466,11 @@ mod tests {
             json!({"allow": true, "type": "c", "major": 188, "access": "rwm"})
         );
         let n = l["resources"]["devices"].as_array().unwrap().len();
-        assert_eq!(n, 8 + usize::from(char_major("gpiochip").is_some()));
+        let dynamic = ["gpiochip", "hidraw"]
+            .iter()
+            .filter(|n| char_major(n).is_some())
+            .count();
+        assert_eq!(n, 8 + dynamic);
         assert!(
             l["resources"]["devices"]
                 .as_array()

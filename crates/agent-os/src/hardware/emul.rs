@@ -1,7 +1,7 @@
 //! 节点模拟的 USB 设备（24 第 3 批，hardware.md 的“节点模拟的串口、I²C 和 GPIO”）。
 //!
 //! A 在导出的那一端代替 `usbip-host` 应答 USB/IP 的数据阶段：串口模拟 CDC ACM，I²C 模拟
-//! i2c-tiny-usb，GPIO 模拟 DLN-2。实例里的内核可以被替换，所以收到的一切都按不可信输入
+//! i2c-tiny-usb，GPIO 模拟 CP2112。实例里的内核可以被替换，所以收到的一切都按不可信输入
 //! 检查。框架在一个线程里读命令，型号的后台线程有数据时调用 [`Wake`] 完成排队的 IN 请求。
 
 use std::collections::{HashMap, VecDeque};
@@ -10,7 +10,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::gpio;
 use super::host::DeviceInfo;
@@ -18,6 +18,8 @@ use super::usbip::{CMD_SUBMIT, CMD_UNLINK, HEADER, Pdu, RET_SUBMIT, RET_UNLINK};
 
 const EPIPE: i32 = -32;
 const ECONNRESET: i32 = -104;
+/// 模拟的设备的厂商字符串，挂入的一侧据此认出它们。
+pub const MAKER: &str = "agent-os";
 /// 单次数据的上限。
 pub const MAX_DATA: usize = 4096;
 
@@ -150,6 +152,10 @@ pub trait Model: Send {
     fn ident(&self) -> Ident;
     /// 完整的配置描述符。
     fn config(&self) -> Vec<u8>;
+    /// 向接口要的描述符（HID 的报文描述符，0x22）。
+    fn interface_descriptor(&self, _kind: u8) -> Option<Vec<u8>> {
+        None
+    }
     /// 类请求和厂商请求。`Err` 回 `-EPIPE`。
     fn control(&mut self, setup: &Setup, data: &[u8]) -> Result<Vec<u8>, Stall>;
     /// 批量或中断 OUT。
@@ -238,11 +244,15 @@ impl Emu {
             1 | 3 | 5 => Ok(vec![]),
             6 => {
                 let (kind, index) = ((s.value >> 8) as u8, (s.value & 0xff) as u8);
+                // 接收方是接口：HID 的报文描述符。
+                if s.request_type & 0x1f == 1 {
+                    return st.model.interface_descriptor(kind).ok_or(Stall);
+                }
                 match (kind, index) {
                     (1, _) => Ok(device_descriptor(&st.ident)),
                     (2, 0) => Ok(st.model.config()),
                     (3, 0) => Ok(vec![4, 3, 0x09, 0x04]),
-                    (3, 1) => Ok(string_descriptor("agent-os")),
+                    (3, 1) => Ok(string_descriptor(MAKER)),
                     (3, 2) => Ok(string_descriptor(&st.ident.product_name)),
                     (3, 3) => Ok(string_descriptor(&st.ident.serial)),
                     _ => Err(Stall),
@@ -321,7 +331,7 @@ impl Emu {
                     Ok(()) => self.send(&ret_submit(&cmd, 0, cmd.body.len(), &[])),
                     Err(Stall) => self.send(&ret_submit(&cmd, EPIPE, 0, &[])),
                 };
-                // OUT 可能产生答复（DLN-2）：试着完成排队的 IN 请求。
+                // OUT 可能产生答复：试着完成排队的 IN 请求。
                 let eps: Vec<u8> = self
                     .state
                     .lock()
@@ -914,118 +924,143 @@ impl I2cBus for SysI2c {
     }
 }
 
-// ---- GPIO：DLN-2 ----
+// ---- GPIO：CP2112 ----
 
-const DLN2_HANDLE_EVENT: u16 = 0;
-const DLN2_HANDLE_CTRL: u16 = 1;
-const DLN2_HANDLE_GPIO: u16 = 2;
-const CMD_GET_DEVICE_VER: u16 = 0x30;
-const CMD_GET_DEVICE_SN: u16 = 0x31;
-const GPIO_GET_PIN_COUNT: u16 = 0x0101;
-const GPIO_SET_DEBOUNCE: u16 = 0x0104;
-const GPIO_PIN_GET_VAL: u16 = 0x010B;
-const GPIO_PIN_SET_OUT_VAL: u16 = 0x010C;
-const GPIO_PIN_GET_OUT_VAL: u16 = 0x010D;
-pub const GPIO_CONDITION_MET_EV: u16 = 0x010F;
-const GPIO_PIN_ENABLE: u16 = 0x0110;
-const GPIO_PIN_DISABLE: u16 = 0x0111;
-const GPIO_PIN_SET_DIRECTION: u16 = 0x0113;
-const GPIO_PIN_GET_DIRECTION: u16 = 0x0114;
-const GPIO_PIN_SET_EVENT_CFG: u16 = 0x011E;
-const DLN2_ERROR: u16 = 0x81;
-const DLN2_HW_ID: u32 = 0x200;
+const REPORT_GPIO_CONFIG: u8 = 0x02;
+const REPORT_GET_GPIO: u8 = 0x03;
+const REPORT_SET_GPIO: u8 = 0x04;
+const REPORT_VERSION: u8 = 0x05;
+const REPORT_SMBUS_CONFIG: u8 = 0x06;
+const REPORT_LOCK: u8 = 0x20;
 
-/// DLN-2 报文：`size`、`id`、`echo`、`handle`。
-fn dln2_msg(id: u16, echo: u16, handle: u16, payload: &[u8]) -> Vec<u8> {
-    let size = (8 + payload.len()) as u16;
-    let mut v = Vec::with_capacity(size as usize);
-    for x in [size, id, echo, handle] {
-        v.extend_from_slice(&x.to_le_bytes());
+/// 报文描述符：厂商自定义的用途，各报文的编号和长度与芯片相同，I²C 只留驱动探测要的几个。
+#[rustfmt::skip]
+const CP2112_REPORTS: &[u8] = &[
+    0x06, 0x00, 0xff, 0x09, 0x01, 0xa1, 0x01, 0x09, 0x01,
+    0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08,
+    // 特性报文：编号、长度（不含编号）。
+    0x85, REPORT_GPIO_CONFIG, 0x95, 4, 0x09, 0x01, 0xb1, 0x02,
+    0x85, REPORT_GET_GPIO, 0x95, 1, 0x09, 0x01, 0xb1, 0x02,
+    0x85, REPORT_SET_GPIO, 0x95, 2, 0x09, 0x01, 0xb1, 0x02,
+    0x85, REPORT_VERSION, 0x95, 2, 0x09, 0x01, 0xb1, 0x02,
+    0x85, REPORT_SMBUS_CONFIG, 0x95, 13, 0x09, 0x01, 0xb1, 0x02,
+    0x85, REPORT_LOCK, 0x95, 1, 0x09, 0x01, 0xb1, 0x02,
+    // I²C 的状态（输入）和请求（输出）。
+    0x85, 0x16, 0x95, 6, 0x09, 0x01, 0x81, 0x02,
+    0x85, 0x15, 0x95, 1, 0x09, 0x01, 0x91, 0x02,
+    0xc0,
+];
+
+/// 驱动每隔 10 个时钟节拍（40 至 100 毫秒，另加往返）读一次电平来发现边沿。两次读取相隔
+/// 不超过这么久才算在等边沿。
+const POLL_GAP: Duration = Duration::from_millis(500);
+
+/// 内核发现变化后会马上再读一次，判断是上升还是下降。变化后的这段时间内仍给同一个电平，
+/// 小于两次轮询的间隔。
+const REREAD: Duration = Duration::from_millis(30);
+
+/// 报给实例的输入电平。两次读取之间变了又变回来时补报一次相反的电平，免得漏掉短脉冲。
+#[derive(Default)]
+struct Pulse {
+    /// 上次报的电平和时间。
+    last: Option<(u8, Instant)>,
+    /// 上次之后出现过相反的电平。
+    missed: bool,
+    /// 上次报的是变化，下一次读取在这段时间内仍给它。
+    hold: Duration,
+}
+
+impl Pulse {
+    fn edge(&mut self, value: u8) {
+        if self.last.is_some_and(|(v, _)| v != value) {
+            self.missed = true;
+        }
     }
-    v.extend_from_slice(payload);
-    v
+
+    fn report(&mut self, level: u8) -> u8 {
+        let last = self.last.filter(|(_, at)| at.elapsed() < POLL_GAP);
+        let (v, hold) = match last {
+            Some((v, at)) if at.elapsed() < self.hold => (v, Duration::ZERO),
+            Some((v, _)) if v != level => (level, REREAD),
+            // 补报的电平与真实电平相反，一定要维持到内核再读一次。
+            Some(_) if self.missed => (level ^ 1, POLL_GAP),
+            _ => (level, Duration::ZERO),
+        };
+        *self = Self {
+            last: Some((v, Instant::now())),
+            missed: false,
+            hold,
+        };
+        v
+    }
 }
 
-fn dln2_response(id: u16, echo: u16, handle: u16, result: u16, payload: &[u8]) -> Vec<u8> {
-    let mut p = result.to_le_bytes().to_vec();
-    p.extend_from_slice(payload);
-    dln2_msg(id, echo, handle, &p)
-}
-
-pub struct Dln2 {
-    pub name: String,
-    pub serial: String,
-    serial_no: u32,
+pub struct Cp2112 {
+    name: String,
+    serial: String,
     hold: Arc<gpio::Hold>,
-    /// 事件类型（0 表示不送出）。
-    event: Arc<Mutex<u8>>,
-    queue: Arc<Mutex<VecDeque<Vec<u8>>>>,
-    count: Arc<Mutex<u16>>,
+    pulse: Arc<Mutex<Pulse>>,
 }
 
-impl Dln2 {
-    pub fn new(name: &str, serial: &str, serial_no: u32, hold: Arc<gpio::Hold>) -> Self {
+impl Cp2112 {
+    pub fn new(name: &str, serial: &str, hold: Arc<gpio::Hold>) -> Self {
         Self {
             name: name.into(),
             serial: serial.into(),
-            serial_no,
             hold,
-            event: Arc::default(),
-            queue: Arc::default(),
-            count: Arc::default(),
+            pulse: Arc::default(),
         }
     }
 
-    fn respond(&self, cmd: u16, echo: u16, handle: u16, payload: &[u8]) -> Vec<u8> {
-        let result = |ok: bool| if ok { 0 } else { DLN2_ERROR };
-        let pin_ok = payload.len() >= 2 && le16(payload, 0) == 0;
-        let dir_out = self.hold.params.direction == gpio::Direction::Out;
-        let pin_val = |v: u8| vec![0, 0, v];
-        let r = |res: u16, p: &[u8]| dln2_response(cmd, echo, handle, res, p);
-        match handle {
-            DLN2_HANDLE_CTRL => match cmd {
-                CMD_GET_DEVICE_VER => r(0, &DLN2_HW_ID.to_le_bytes()),
-                CMD_GET_DEVICE_SN => r(0, &self.serial_no.to_le_bytes()),
-                _ => r(DLN2_ERROR, &[]),
-            },
-            DLN2_HANDLE_GPIO => match cmd {
-                GPIO_GET_PIN_COUNT => r(0, &1u16.to_le_bytes()),
-                GPIO_SET_DEBOUNCE => r(0, &[]),
-                GPIO_PIN_ENABLE | GPIO_PIN_DISABLE => r(result(pin_ok), &[]),
-                GPIO_PIN_GET_DIRECTION if pin_ok => r(0, &pin_val(u8::from(dir_out))),
-                GPIO_PIN_SET_DIRECTION if pin_ok && payload.len() >= 3 => {
-                    let ok = (payload[2] == 1) == dir_out;
-                    if ok {
-                        self.hold.record("direction", payload[2]);
-                    }
-                    r(result(ok), &[])
-                }
-                GPIO_PIN_GET_VAL if pin_ok => match self.hold.line.get() {
-                    Ok(v) => r(0, &pin_val(v)),
-                    Err(_) => r(DLN2_ERROR, &[]),
-                },
-                GPIO_PIN_GET_OUT_VAL if pin_ok => {
-                    r(0, &pin_val(self.hold.out.load(Ordering::SeqCst)))
-                }
-                GPIO_PIN_SET_OUT_VAL if pin_ok && payload.len() >= 3 && dir_out => {
-                    r(result(self.hold.set(payload[2]).is_ok()), &[])
-                }
-                GPIO_PIN_SET_EVENT_CFG if pin_ok && payload.len() >= 3 => {
-                    *self.event.lock().unwrap_or_else(|e| e.into_inner()) = payload[2] & 0x0f;
-                    r(0, &[])
-                }
-                _ => r(DLN2_ERROR, &[]),
-            },
-            _ => r(DLN2_ERROR, &[]),
+    fn output(&self) -> bool {
+        self.hold.params.direction == gpio::Direction::Out
+    }
+
+    fn get(&self, report: u8) -> Result<Vec<u8>, Stall> {
+        Ok(match report {
+            // 方向（1 为输出）、推挽、特殊功能、时钟分频。
+            REPORT_GPIO_CONFIG => vec![report, u8::from(self.output()), 0xff, 0, 0],
+            REPORT_GET_GPIO => {
+                let v = self.hold.line.get().map_err(|_| Stall)?;
+                let mut p = self.pulse.lock().unwrap_or_else(|e| e.into_inner());
+                vec![report, p.report(v & 1)]
+            }
+            // 芯片型号 0x0c，版本 2。
+            REPORT_VERSION => vec![report, 0x0c, 0x02],
+            // 100 kHz，其余为零。
+            REPORT_SMBUS_CONFIG => {
+                let mut v = vec![0; 14];
+                v[0] = report;
+                v[1..5].copy_from_slice(&100_000u32.to_be_bytes());
+                v
+            }
+            // 芯片的序列号等不能改。
+            REPORT_LOCK => vec![report, 0],
+            _ => return Err(Stall),
+        })
+    }
+
+    fn set(&self, report: u8, data: &[u8]) -> Result<(), Stall> {
+        match (report, data) {
+            // 引脚 0 的方向要与启用时相同，其他引脚不存在，只接受输入。
+            (REPORT_GPIO_CONFIG, &[_, dir, _, _, _]) if dir == u8::from(self.output()) => {
+                self.hold.record("direction", dir);
+                Ok(())
+            }
+            (REPORT_SET_GPIO, &[_, value, 1]) if self.output() => {
+                self.hold.set(value & 1).map_err(|_| Stall)
+            }
+            (REPORT_SMBUS_CONFIG, d) if d.len() == 14 => Ok(()),
+            _ => Err(Stall),
         }
     }
 }
 
-impl Model for Dln2 {
+impl Model for Cp2112 {
     fn ident(&self) -> Ident {
         Ident {
-            vendor: 0xa257,
-            product: 0x2013,
+            vendor: 0x10c4,
+            product: 0xea90,
             bcd_device: 0x0100,
             class: (0, 0, 0),
             product_name: self.name.clone(),
@@ -1034,74 +1069,54 @@ impl Model for Dln2 {
     }
 
     fn config(&self) -> Vec<u8> {
+        let len = (CP2112_REPORTS.len() as u16).to_le_bytes();
         config_with(
             1,
             &[
-                9, 4, 0, 0, 2, 0xff, 0, 0, 0, //
-                7, 5, 0x81, 0x02, 64, 0, 0, //
-                7, 5, 0x01, 0x02, 64, 0, 0,
+                9, 4, 0, 0, 2, 0x03, 0, 0, 0, //
+                9, 0x21, 0x11, 0x01, 0, 1, 0x22, len[0], len[1], //
+                7, 5, 0x81, 0x03, 64, 0, 10, //
+                7, 5, 0x01, 0x03, 64, 0, 10,
             ],
         )
     }
 
-    fn control(&mut self, _s: &Setup, _data: &[u8]) -> Result<Vec<u8>, Stall> {
+    fn interface_descriptor(&self, kind: u8) -> Option<Vec<u8>> {
+        (kind == 0x22).then(|| CP2112_REPORTS.to_vec())
+    }
+
+    fn control(&mut self, s: &Setup, data: &[u8]) -> Result<Vec<u8>, Stall> {
+        let (kind, report) = ((s.value >> 8) as u8, (s.value & 0xff) as u8);
+        match (s.request_type, s.request) {
+            _ if s.index != 0 => Err(Stall),
+            // GET_REPORT、SET_REPORT：只有特性报文。
+            (0xa1, 1) if kind == 3 => self.get(report),
+            (0x21, 9) if kind == 3 && data.first() == Some(&report) => {
+                self.set(report, data).map(|()| vec![])
+            }
+            // SET_IDLE、SET_PROTOCOL。
+            (0x21, 0x0a | 0x0b) => Ok(vec![]),
+            _ => Err(Stall),
+        }
+    }
+
+    /// I²C 的请求：这里没有总线。
+    fn out(&mut self, _ep: u8, _data: &[u8]) -> Result<(), Stall> {
         Err(Stall)
     }
 
-    fn out(&mut self, ep: u8, data: &[u8]) -> Result<(), Stall> {
-        if ep != 1 || data.len() < 8 || le16(data, 0) as usize != data.len() {
-            return Err(Stall);
-        }
-        let (id, echo, handle) = (le16(data, 2), le16(data, 4), le16(data, 6));
-        let rsp = self.respond(id, echo, handle, &data[8..]);
-        self.queue
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push_back(rsp);
-        Ok(())
+    fn take_in(&mut self, _ep: u8, _max: usize) -> Option<Vec<u8>> {
+        None
     }
 
-    fn take_in(&mut self, ep: u8, max: usize) -> Option<Vec<u8>> {
-        if ep != 0x81 {
-            return None;
-        }
-        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        // 一个 IN 请求只放一条报文：内核按一条报文核对长度。
-        if q.front().is_some_and(|m| m.len() > max) {
-            q.pop_front();
-            return None;
-        }
-        q.pop_front()
-    }
-
-    fn start(&mut self, wake: Wake) {
+    fn start(&mut self, _wake: Wake) {
         self.hold.connect();
-        let (event, queue, count) = (self.event.clone(), self.queue.clone(), self.count.clone());
+        let pulse = self.pulse.clone();
         self.hold.subscribe(Some(Arc::new(move |e: gpio::Edge| {
-            let kind = *event.lock().unwrap_or_else(|x| x.into_inner());
-            let send = match kind {
-                1 => true,
-                2 => e.value == 1,
-                3 => e.value == 0,
-                _ => false,
-            };
-            if !send {
-                return;
-            }
-            let n = {
-                let mut c = count.lock().unwrap_or_else(|x| x.into_inner());
-                *c = c.wrapping_add(1);
-                *c
-            };
-            let mut p = n.to_le_bytes().to_vec();
-            p.push(kind);
-            p.extend_from_slice(&0u16.to_le_bytes());
-            p.push(e.value);
-            queue
+            pulse
                 .lock()
                 .unwrap_or_else(|x| x.into_inner())
-                .push_back(dln2_msg(GPIO_CONDITION_MET_EV, 0, DLN2_HANDLE_EVENT, &p));
-            wake(0x81);
+                .edge(e.value);
         })));
     }
 
@@ -1153,8 +1168,7 @@ pub fn open(
             let hold = gpio::hold(key, &p, || {
                 Ok(Arc::new(gpio::SysLine::request(&dev, line, &p)?) as Arc<dyn gpio::Line>)
             })?;
-            let no = u32::from_str_radix(&serial, 16).unwrap_or(0);
-            Box::new(Dln2::new(name, &serial, no, hold))
+            Box::new(Cp2112::new(name, &serial, hold))
         }
     };
     spawn(model)

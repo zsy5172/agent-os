@@ -365,34 +365,45 @@ fn tiny_i2c_restricts_address_and_combines_write_read() {
 
 // ---- GPIO ----
 
-fn dln2_cmd(id: u16, echo: u16, handle: u16, payload: &[u8]) -> Vec<u8> {
-    dln2_msg(id, echo, handle, payload)
+fn get_report(h: &mut Host, id: u8, len: u16) -> Ret {
+    h.ctrl(
+        Setup {
+            request_type: 0xa1,
+            request: 1,
+            value: 0x0300 | u16::from(id),
+            index: 0,
+            length: len,
+        },
+        &[],
+    )
 }
 
-struct Dln2Host {
-    h: Host,
+fn set_report(h: &mut Host, data: &[u8]) -> i32 {
+    let s = Setup {
+        request_type: 0x21,
+        request: 9,
+        value: 0x0300 | u16::from(data[0]),
+        index: 0,
+        length: data.len() as u16,
+    };
+    h.ctrl(s, data).status
 }
 
-impl Dln2Host {
-    /// 像 dln2 驱动一样：先排好 IN 请求，再发命令，等对应 echo 的答复。
-    fn call(&mut self, id: u16, echo: u16, handle: u16, payload: &[u8]) -> (u16, Vec<u8>) {
-        let seq = self.h.submit(1, true, 512, [0; 8], &[]);
-        let m = dln2_cmd(id, echo, handle, payload);
-        self.h.submit(1, false, m.len() as u32, [0; 8], &m);
-        let mut rsp = None;
-        for _ in 0..2 {
-            let r = self.h.read();
-            if r.seq == seq {
-                rsp = Some(r.data);
-            } else {
-                assert_eq!(r.status, 0);
-            }
+/// 报文描述符里的（编号，长度，是否特性报文）。
+fn reports(d: &[u8]) -> Vec<(u8, u8, bool)> {
+    let (mut at, mut id, mut count, mut out) = (0, 0, 0, vec![]);
+    while at < d.len() {
+        let n = [0, 1, 2, 4][(d[at] & 3) as usize];
+        match d[at] & 0xfc {
+            0x84 => id = d[at + 1],
+            0x94 => count = d[at + 1],
+            t @ (0x80 | 0x90 | 0xb0) => out.push((id, count, t == 0xb0)),
+            _ => {}
         }
-        let d = rsp.expect("没有答复");
-        assert_eq!(le16(&d, 0) as usize, d.len());
-        assert_eq!((le16(&d, 2), le16(&d, 4), le16(&d, 6)), (id, echo, handle));
-        (le16(&d, 8), d[10..].to_vec())
+        at += 1 + n;
     }
+    assert_eq!(at, d.len());
+    out
 }
 
 fn out_params() -> Params {
@@ -406,62 +417,65 @@ fn out_params() -> Params {
 }
 
 #[test]
-fn dln2_probe_and_output_pin() {
+fn cp2112_probe_and_output_pin() {
     let line = Arc::new(FakeLine::default());
     let hold = Arc::new(Hold::new(out_params(), line.clone()));
-    let (info, s) = spawn(Box::new(Dln2::new("pump", "p1", 77, hold.clone()))).unwrap();
+    let (info, s) = spawn(Box::new(Cp2112::new("pump", "p1", hold.clone()))).unwrap();
     assert_eq!(
         (info.vendor.as_str(), info.product.as_str()),
-        ("a257", "2013")
+        ("10c4", "ea90")
     );
-    let mut d = Dln2Host { h: Host::new(s) };
-    let (_, cfg) = d.h.enumerate();
-    assert!(cfg.windows(3).any(|w| w == [7, 5, 0x81]));
+    let mut h = Host::new(s);
+    let (_, cfg) = h.enumerate();
+    // usbhid 要求有中断 IN 端点；HID 描述符给出报文描述符的长度。
+    assert!(cfg.windows(4).any(|w| w == [7, 5, 0x81, 3]));
+    let at = cfg.windows(2).position(|w| w == [9, 0x21]).unwrap();
+    let len = le16(&cfg, at + 7);
+    let r = h.ctrl(
+        Setup {
+            request_type: 0x81,
+            request: 6,
+            value: 0x2200,
+            index: 0,
+            length: len,
+        },
+        &[],
+    );
+    assert_eq!((r.status, r.data.len()), (0, len as usize));
+    let declared = reports(&r.data);
 
-    // dln2_hw_init：型号和序列号。
-    let (res, p) = d.call(CMD_GET_DEVICE_VER, 0, DLN2_HANDLE_CTRL, &[]);
-    assert_eq!(
-        (res, u32::from_le_bytes([p[0], p[1], p[2], p[3]])),
-        (0, 0x200)
-    );
-    let (_, p) = d.call(CMD_GET_DEVICE_SN, 1, DLN2_HANDLE_CTRL, &[]);
-    assert_eq!(u32::from_le_bytes([p[0], p[1], p[2], p[3]]), 77);
-    // 其他子驱动（I²C）探测失败。
-    let (res, _) = d.call(0x0201, 0, 3, &[0]);
-    assert!(res > 0x80);
+    // hid-cp2112 的探测：版本、SMBus 设置读出后写回、锁定字节。长度与报文描述符一致。
+    for (id, len) in [(5u8, 3u16), (6, 14), (0x20, 2), (2, 5), (3, 2)] {
+        let r = get_report(&mut h, id, 64);
+        assert_eq!((r.status, r.data.len()), (0, len as usize), "报文 {id}");
+        assert_eq!(r.data[0], id);
+        assert!(declared.contains(&(id, len as u8 - 1, true)), "报文 {id}");
+    }
+    let mut smbus = get_report(&mut h, 6, 14).data;
+    smbus[13] = 1;
+    assert_eq!(set_report(&mut h, &smbus), 0);
+    // 没有 I²C 总线，其他报文也拒绝。
+    let seq = h.submit(1, false, 4, [0; 8], &[0x10, 0x90, 0, 1]);
+    let r = h.read();
+    assert_eq!((r.seq, r.status), (seq, EPIPE));
+    assert_eq!(get_report(&mut h, 0x21, 10).status, EPIPE);
 
-    // gpio-dln2：引脚数、申请、方向。
-    let (_, p) = d.call(GPIO_GET_PIN_COUNT, 2, DLN2_HANDLE_GPIO, &[]);
-    assert_eq!(le16(&p, 0), 1);
-    assert_eq!(d.call(GPIO_PIN_ENABLE, 3, DLN2_HANDLE_GPIO, &[0, 0]).0, 0);
-    let (_, p) = d.call(GPIO_PIN_GET_DIRECTION, 4, DLN2_HANDLE_GPIO, &[0, 0]);
-    assert_eq!(p, vec![0, 0, 1]);
-    // 引脚 1 不存在。
-    assert!(d.call(GPIO_PIN_ENABLE, 5, DLN2_HANDLE_GPIO, &[1, 0]).0 > 0x80);
-    // 改成输入被拒，设输出接受。
-    assert!(
-        d.call(GPIO_PIN_SET_DIRECTION, 6, DLN2_HANDLE_GPIO, &[0, 0, 0])
-            .0
-            > 0x80
-    );
-    assert_eq!(
-        d.call(GPIO_PIN_SET_OUT_VAL, 7, DLN2_HANDLE_GPIO, &[0, 0, 1])
-            .0,
-        0
-    );
-    assert_eq!(
-        d.call(GPIO_PIN_SET_DIRECTION, 8, DLN2_HANDLE_GPIO, &[0, 0, 1])
-            .0,
-        0
-    );
+    // 设为输出，再写电平。
+    assert_eq!(get_report(&mut h, 2, 5).data[1], 1);
+    assert_eq!(set_report(&mut h, &[2, 1, 0xff, 0, 0]), 0);
+    assert_eq!(set_report(&mut h, &[4, 0xff, 1]), 0);
     assert_eq!(*line.value.lock().unwrap(), 1);
-    let (_, p) = d.call(GPIO_PIN_GET_OUT_VAL, 9, DLN2_HANDLE_GPIO, &[0, 0]);
-    assert_eq!(p, vec![0, 0, 1]);
+    assert_eq!(get_report(&mut h, 3, 2).data, vec![3, 1]);
+    // 改成输入、用其他引脚、长度不对都被拒。
+    assert_eq!(set_report(&mut h, &[2, 0, 0xff, 0, 0]), EPIPE);
+    assert_eq!(set_report(&mut h, &[2, 3, 0xff, 0, 0]), EPIPE);
+    assert_eq!(set_report(&mut h, &[4, 0xff, 2]), EPIPE);
+    assert_eq!(set_report(&mut h, &[4, 0xff]), EPIPE);
     let ops: Vec<String> = hold.ops().into_iter().map(|o| o.op).collect();
-    assert_eq!(ops, vec!["set", "direction"]);
+    assert_eq!(ops, vec!["direction", "set"]);
 
     // 连接断开：宽限时间为 0，立即置安全值。
-    drop(d);
+    drop(h);
     let t = std::time::Instant::now();
     while *line.value.lock().unwrap() != 0 && t.elapsed() < Duration::from_secs(3) {
         std::thread::sleep(Duration::from_millis(20));
@@ -471,48 +485,42 @@ fn dln2_probe_and_output_pin() {
 }
 
 #[test]
-fn dln2_input_edges_become_events() {
+fn cp2112_input_reports_short_pulses() {
     let line = Arc::new(FakeLine::default());
     let mut p = out_params();
     p.direction = Direction::In;
     let hold = Arc::new(Hold::new(p, line.clone()));
     // 边沿线程只为占着的引脚启动；这里直接订阅。
-    let (_, s) = spawn(Box::new(Dln2::new("button", "b1", 1, hold.clone()))).unwrap();
-    let mut d = Dln2Host { h: Host::new(s) };
-    d.h.enumerate();
-    // 输入引脚不能写。
-    assert!(
-        d.call(GPIO_PIN_SET_OUT_VAL, 1, DLN2_HANDLE_GPIO, &[0, 0, 1])
-            .0
-            > 0x80
-    );
-    *line.value.lock().unwrap() = 1;
-    let (_, v) = d.call(GPIO_PIN_GET_VAL, 2, DLN2_HANDLE_GPIO, &[0, 0]);
-    assert_eq!(v, vec![0, 0, 1]);
-    // 打开双边沿事件，送出一次下降沿。
-    assert_eq!(
-        d.call(
-            GPIO_PIN_SET_EVENT_CFG,
-            3,
-            DLN2_HANDLE_GPIO,
-            &[0, 0, 1, 0, 0]
-        )
-        .0,
-        0
-    );
-    let seq = d.h.submit(1, true, 512, [0; 8], &[]);
-    // 模拟边沿线程送来的边沿。
+    let (_, s) = spawn(Box::new(Cp2112::new("button", "b1", hold.clone()))).unwrap();
+    let mut h = Host::new(s);
+    h.enumerate();
+    // 输入引脚不能改成输出，也不能写。
+    assert_eq!(set_report(&mut h, &[2, 1, 0xff, 0, 0]), EPIPE);
+    assert_eq!(set_report(&mut h, &[4, 0xff, 1]), EPIPE);
+    assert_eq!(set_report(&mut h, &[2, 0, 0xff, 0, 0]), 0);
+    let mut poll = || get_report(&mut h, 3, 2).data[1];
+    assert_eq!(poll(), 0);
     let sink = hold_sink(&hold);
+    // 两次读取之间按下又松开：补报高电平，内核再读一次时还是高电平。
+    sink(gpio::Edge { value: 1 });
     sink(gpio::Edge { value: 0 });
-    let r = d.h.read();
-    assert_eq!(r.seq, seq);
-    let m = r.data;
-    assert_eq!(
-        (le16(&m, 0) as usize, le16(&m, 2), le16(&m, 6)),
-        (m.len(), GPIO_CONDITION_MET_EV, DLN2_HANDLE_EVENT)
-    );
-    // 计数、类型、引脚、电平。
-    assert_eq!(&m[8..], &[1, 0, 1, 0, 0, 0]);
+    assert_eq!([poll(), poll(), poll(), poll()], [1, 1, 0, 0]);
+    // 读取抢在边沿事件之前：不重复报。
+    *line.value.lock().unwrap() = 1;
+    assert_eq!(poll(), 1);
+    sink(gpio::Edge { value: 1 });
+    assert_eq!([poll(), poll()], [1, 1]);
+    // 刚读到变化就变回去：内核再读一次时仍是变化后的电平，之后才是新电平。
+    *line.value.lock().unwrap() = 0;
+    assert_eq!(poll(), 0);
+    *line.value.lock().unwrap() = 1;
+    assert_eq!([poll(), poll()], [0, 1]);
+    std::thread::sleep(REREAD);
+    // 很久没有读取时不补报，直接给当前电平。
+    sink(gpio::Edge { value: 0 });
+    sink(gpio::Edge { value: 1 });
+    std::thread::sleep(POLL_GAP + Duration::from_millis(50));
+    assert_eq!(poll(), 1);
 }
 
 /// 取出当前的边沿接收者（测试里代替边沿线程）。

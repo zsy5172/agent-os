@@ -1,4 +1,4 @@
-//! GPIO 字符设备的 v2 接口（24 第 3 批，hardware.md 的“GPIO：DLN-2”）和 A 一侧占着的引脚。
+//! GPIO 字符设备的 v2 接口（24 第 3 批，hardware.md 的“GPIO：CP2112”）和 A 一侧占着的引脚。
 //!
 //! 引脚在节点程序本次运行期间一直占着，断开后按宽限时间置为安全值；每个引脚在内存中
 //! 保留最近 1000 条写操作。
@@ -7,7 +7,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -64,6 +64,13 @@ struct LineRequest {
 }
 
 #[repr(C)]
+struct ChipInfo {
+    name: [u8; MAX_NAME],
+    label: [u8; MAX_NAME],
+    lines: u32,
+}
+
+#[repr(C)]
 struct LineInfo {
     name: [u8; MAX_NAME],
     consumer: [u8; MAX_NAME],
@@ -99,6 +106,9 @@ const GET_LINE: u64 = iowr(0x07, size_of::<LineRequest>());
 const GET_VALUES: u64 = iowr(0x0E, size_of::<LineValues>());
 const SET_VALUES: u64 = iowr(0x0F, size_of::<LineValues>());
 
+const GET_CHIPINFO: u64 = (2 << 30) | ((size_of::<ChipInfo>() as u64) << 16) | (0xB4 << 8) | 1;
+
+const _: () = assert!(size_of::<ChipInfo>() == 68);
 const _: () = assert!(size_of::<LineRequest>() == 592);
 const _: () = assert!(size_of::<LineInfo>() == 256);
 
@@ -116,6 +126,30 @@ fn open_chip(chip: &str) -> io::Result<File> {
         .read(true)
         .write(true)
         .open(chip)
+}
+
+/// 控制器的名称和引脚数。
+pub fn chip_info(chip: &str) -> io::Result<(String, u32)> {
+    let f = open_chip(chip)?;
+    let mut info = ChipInfo {
+        name: [0; MAX_NAME],
+        label: [0; MAX_NAME],
+        lines: 0,
+    };
+    ioctl(f.as_raw_fd(), GET_CHIPINFO, &mut info)?;
+    let text = |b: &[u8]| {
+        String::from_utf8_lossy(b.split(|c| *c == 0).next().unwrap_or_default())
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+    };
+    let label = text(&info.label);
+    let label = if label.is_empty() {
+        text(&info.name)
+    } else {
+        label
+    };
+    Ok((label, info.lines))
 }
 
 /// 引脚是否被内核或其他程序占用（`USED`）。
@@ -288,8 +322,6 @@ pub const ACTIVITY: usize = 1000;
 pub struct Hold {
     pub params: Params,
     pub line: Arc<dyn Line>,
-    /// 上次写的值（`PIN_GET_OUT_VAL`）。
-    pub out: AtomicU8,
     /// 每次接通或断开加 1，过期的宽限计时不再生效。
     generation: AtomicU64,
     pub connected: AtomicBool,
@@ -310,11 +342,9 @@ fn now_ms() -> i64 {
 
 impl Hold {
     pub fn new(params: Params, line: Arc<dyn Line>) -> Self {
-        let out = params.safe & 1;
         Self {
             params,
             line,
-            out: AtomicU8::new(out),
             generation: AtomicU64::new(0),
             connected: AtomicBool::new(false),
             ops: Mutex::new(VecDeque::new()),
@@ -391,7 +421,6 @@ impl Hold {
     /// 写输出值并记下。
     pub fn set(&self, v: u8) -> io::Result<()> {
         self.line.set(v & 1)?;
-        self.out.store(v & 1, Ordering::SeqCst);
         self.record("set", v & 1);
         Ok(())
     }
@@ -403,7 +432,6 @@ impl Hold {
         }
         let s = self.params.safe & 1;
         if self.line.set(s).is_ok() {
-            self.out.store(s, Ordering::SeqCst);
             self.record("safe", s);
         }
     }

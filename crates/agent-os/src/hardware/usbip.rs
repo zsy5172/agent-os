@@ -286,6 +286,8 @@ pub fn rewrite_config(config: &[u8], b: &Blocked) -> Vec<u8> {
 #[derive(Debug, Clone, Copy)]
 enum Waiting {
     Plain,
+    /// 端点 0 以外的 IN 请求，等时传输除外：答复里可能有按键。
+    Data,
     /// 改写配置描述符，值为原请求的长度。
     Config(u16),
     /// 选定配置，值为配置号。
@@ -360,6 +362,13 @@ impl Filter {
         self.st().pending.get(&seq).is_some_and(|p| p.0)
     }
 
+    /// 已转发、还没有答复的请求是不是 [`Waiting::Data`]。没有这个请求时为空。
+    fn returns_data(&self, seq: u32) -> Option<bool> {
+        let st = self.st();
+        let p = st.pending.get(&seq)?;
+        Some(matches!(p.1, Waiting::Data))
+    }
+
     /// 处理对端的命令。对端的内核可以被替换，不能假定它按正常顺序枚举。
     pub fn command(&self, mut cmd: Pdu) -> Verdict {
         let mut st = self.st();
@@ -368,7 +377,12 @@ impl Filter {
             return Verdict::Forward(cmd);
         }
         let dir_in = cmd.direction_in();
-        let mut waiting = Waiting::Plain;
+        let iso = !matches!(iso_packets(be32(&cmd.head, 32)), Ok(0));
+        let mut waiting = if dir_in && cmd.ep() != 0 && !iso {
+            Waiting::Data
+        } else {
+            Waiting::Plain
+        };
         if !self.allow_net {
             let refuse = |cmd: &Pdu| Verdict::Reply(ret_submit(cmd, EPIPE, &[]));
             let ep = cmd.ep() as u8;
@@ -492,6 +506,124 @@ where
     tokio::select! {
         r = up => r,
         r = down => r,
+        r = writer => r,
+    }
+}
+
+/// 把设备的数据交给本机内核之前要做的事，会阻塞。
+pub type Before = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
+
+fn cancelled(unlink: u32) -> Pdu {
+    let mut head = [0u8; HEADER];
+    put32(&mut head, 0, RET_UNLINK);
+    put32(&mut head, 4, unlink);
+    put32(&mut head, 20, ECONNRESET as u32);
+    Pdu { head, body: vec![] }
+}
+
+/// [`guarded`] 扣着的数据和内核要取消的请求。
+#[derive(Default)]
+struct Held {
+    /// 数据还没有交给内核的请求。
+    data: HashSet<u32>,
+    /// 已转发的取消：要取消的请求 → 取消请求的序号。
+    unlinks: HashMap<u32, u32>,
+    /// 已经替对端答复的取消，对端的答复不再转交。
+    answered: HashSet<u32>,
+}
+
+/// 容器一侧（B）的搬运：`peer` 是对端的流，`kernel` 接到本机的 `vhci-hcd`。设备从端点送来的
+/// 每条数据交给内核之前先执行 `before`，失败时关闭这条流。
+///
+/// 让输入失效时内核可能在等控制传输的答复，或者取消正在等数据的请求，所以 `before` 执行期间
+/// 它们照常进行。被取消的请求如果数据已经送到，由这里丢掉数据并答复取消成功：对端的
+/// `usbip-host` 对已完成的请求不会及时答复。等时传输（声音、图像）直接转交。
+pub async fn guarded<S, K>(peer: S, kernel: K, before: Before) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    K: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    use tokio::sync::mpsc::unbounded_channel;
+    let (mut prd, mut pwr) = tokio::io::split(peer);
+    let (mut krd, mut kwr) = tokio::io::split(kernel);
+    let track = Filter::new(true);
+    let held = Mutex::new(Held::default());
+    let held = || held.lock().unwrap_or_else(|e| e.into_inner());
+    // 两个队列的长度都不超过内核发出的请求数。
+    let (tx, mut rx) = unbounded_channel::<Pdu>();
+    let (data_tx, mut data_rx) = unbounded_channel::<Pdu>();
+    let up = async {
+        while let Some(cmd) = read_cmd(&mut krd).await? {
+            if cmd.command() == CMD_UNLINK {
+                let target = be32(&cmd.head, 20);
+                let mut h = held();
+                if h.data.remove(&target) {
+                    let _ = tx.send(cancelled(cmd.seqnum()));
+                    continue;
+                }
+                h.unlinks.insert(target, cmd.seqnum());
+            }
+            if let Verdict::Forward(p) = track.command(cmd) {
+                pwr.write_all(&p.to_bytes()).await?;
+            }
+        }
+        Ok::<_, io::Error>(())
+    };
+    let down = async {
+        while let Some(ret) = read_ret(&mut prd, |s| track.direction_in(s)).await? {
+            let seq = ret.seqnum();
+            if ret.command() == RET_UNLINK {
+                let ret = track.reply(ret);
+                let mut h = held();
+                h.unlinks.retain(|_, u| *u != seq);
+                if !h.answered.remove(&seq) {
+                    let _ = tx.send(ret);
+                }
+                continue;
+            }
+            // 只看本机发出的请求，不信对端的说法；也不能答复没有发出的请求。
+            let data = track
+                .returns_data(seq)
+                .ok_or_else(|| bad("对端答复了不存在的请求"))?;
+            let ret = track.reply(ret);
+            if !data {
+                let _ = tx.send(ret);
+                continue;
+            }
+            let mut h = held();
+            if let Some(unlink) = h.unlinks.remove(&seq) {
+                h.answered.insert(unlink);
+                let _ = tx.send(cancelled(unlink));
+            } else {
+                h.data.insert(seq);
+                let _ = data_tx.send(ret);
+            }
+        }
+        Ok::<_, io::Error>(())
+    };
+    let check = async {
+        while let Some(ret) = data_rx.recv().await {
+            let f = before.clone();
+            tokio::task::spawn_blocking(move || f())
+                .await
+                .map_err(io::Error::other)??;
+            let mut h = held();
+            if h.data.remove(&ret.seqnum()) {
+                let _ = tx.send(ret);
+            }
+        }
+        Ok::<_, io::Error>(())
+    };
+    let writer = async {
+        while let Some(p) = rx.recv().await {
+            kwr.write_all(&p.to_bytes()).await?;
+        }
+        Ok::<_, io::Error>(())
+    };
+    tokio::select! {
+        r = up => r,
+        r = down => r,
+        r = check => r,
         r = writer => r,
     }
 }
@@ -705,5 +837,145 @@ mod tests {
         // 对端发送格式不对的报文时代理结束。
         p_peer.write_all(&[0u8; HEADER]).await.unwrap();
         assert!(task.await.unwrap().is_err());
+    }
+
+    /// 设备的数据到内核之前先处理；等时数据、OUT 的答复不处理；处理失败和伪造的答复关闭流。
+    #[tokio::test]
+    async fn guarded_runs_before_device_data_reaches_the_kernel() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let calls = Arc::new(AtomicU32::new(0));
+        let ok = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let start = || {
+            let (mut kernel, k) = tokio::io::duplex(1 << 16);
+            let (mut device, d) = tokio::io::duplex(1 << 16);
+            let (c, o) = (calls.clone(), ok.clone());
+            let run = tokio::spawn(guarded(
+                d,
+                k,
+                Arc::new(move || {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    if o.load(Ordering::SeqCst) {
+                        Ok(())
+                    } else {
+                        Err(io::Error::other("不行"))
+                    }
+                }),
+            ));
+            // 内核发出请求，设备一侧收到同样的请求。
+            let ask = async move |c: Pdu| {
+                kernel.write_all(&c.to_bytes()).await.unwrap();
+                assert_eq!(read_cmd(&mut device).await.unwrap().unwrap(), c);
+                (kernel, device)
+            };
+            (run, ask)
+        };
+        let mut iso = ret_submit(&cmd(3, true, 2, 4, [0; 8], &[]), 0, b"abcd");
+        put32(&mut iso.head, 32, 1);
+        iso.body.extend([0; ISO_DESC]);
+        let mut iso_cmd = cmd(3, true, 2, 4, [0; 8], &[0; ISO_DESC]);
+        put32(&mut iso_cmd.head, 32, 1);
+        let out = cmd(2, false, 1, 2, [0; 8], b"hi");
+        let mut out_ret = ret_submit(&out, 0, &[]);
+        put32(&mut out_ret.head, 24, 2);
+        let key = cmd(1, true, 1, 8, [0; 8], &[]);
+        let key_ret = ret_submit(&key, 0, &[2, 0, 0, 0, 0, 0, 0, 0]);
+        // 谎称是等时传输也要处理。
+        let mut lie = key_ret.clone();
+        put32(&mut lie.head, 32, 1);
+        lie.body.extend([0; ISO_DESC]);
+        for (c, r, n) in [
+            (&key, &key_ret, 1),
+            (&out, &out_ret, 1),
+            (&iso_cmd, &iso, 1),
+            (&key, &lie, 2),
+        ] {
+            let (_run, ask) = start();
+            let (mut kernel, mut device) = ask(c.clone()).await;
+            device.write_all(&r.to_bytes()).await.unwrap();
+            let mut got = vec![0; r.to_bytes().len()];
+            kernel.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, r.to_bytes());
+            assert_eq!(calls.load(Ordering::SeqCst), n);
+        }
+        // 答复没有发出的请求。
+        let (run, ask) = start();
+        let (_kernel, mut device) = ask(key.clone()).await;
+        let forged = ret_submit(&cmd(9, true, 1, 8, [0; 8], &[]), 0, &[]);
+        device.write_all(&forged.to_bytes()).await.unwrap();
+        assert!(run.await.unwrap().is_err());
+        // 不能让输入失效时，数据不交给内核。
+        ok.store(false, Ordering::SeqCst);
+        let (run, ask) = start();
+        let (mut kernel, mut device) = ask(key.clone()).await;
+        device.write_all(&key_ret.to_bytes()).await.unwrap();
+        assert!(run.await.unwrap().is_err());
+        assert_eq!(kernel.read(&mut [0; 8]).await.unwrap(), 0);
+    }
+
+    async fn put(w: &mut (impl AsyncWrite + Unpin), p: &Pdu) {
+        w.write_all(&p.to_bytes()).await.unwrap();
+    }
+
+    /// 处理还没有结束时，控制传输的答复先交给内核。内核取消请求时，不论数据是已经送到还是
+    /// 还在路上，都丢掉数据并马上答复，不等对端。
+    #[tokio::test]
+    async fn guarded_answers_cancellations_while_busy() {
+        let data = |seq| cmd(seq, true, 1, 1, [0; 8], &[]);
+        let ctrl = cmd(5, true, 0, 2, [0x80, 0, 0, 0, 0, 0, 2, 0], &[]);
+        let ctrl_ret = ret_submit(&ctrl, 0, &[0, 0]);
+        let mut unlink = cmd(6, false, 0, 0, [0; 8], &[]);
+        put32(&mut unlink.head, 0, CMD_UNLINK);
+        put32(&mut unlink.head, 20, 2);
+        for on_the_way in [false, true] {
+            let (free, wait) = std::sync::mpsc::channel::<()>();
+            let wait = Mutex::new(wait);
+            let (mut kernel, k) = tokio::io::duplex(1 << 16);
+            let (mut device, d) = tokio::io::duplex(1 << 16);
+            let run = tokio::spawn(guarded(
+                d,
+                k,
+                Arc::new(move || {
+                    let _ = wait.lock().unwrap().recv();
+                    Ok(())
+                }),
+            ));
+            for c in [&data(1), &data(2), &ctrl] {
+                put(&mut kernel, c).await;
+                read_cmd(&mut device).await.unwrap().unwrap();
+            }
+            // 请求 1 的数据一直在处理，请求 2 被取消。
+            put(&mut device, &ret_submit(&data(1), 0, b"a")).await;
+            if on_the_way {
+                put(&mut kernel, &unlink).await;
+                let c = read_cmd(&mut device).await.unwrap().unwrap();
+                assert_eq!(c, unlink);
+            }
+            put(&mut device, &ret_submit(&data(2), 0, b"b")).await;
+            put(&mut device, &ctrl_ret).await;
+            let mut got = Vec::new();
+            while got.len() < 2 {
+                got.push(read_ret(&mut kernel, |_| true).await.unwrap().unwrap());
+                if got.len() == 1 && !on_the_way {
+                    put(&mut kernel, &unlink).await;
+                }
+            }
+            assert!(
+                got.contains(&ctrl_ret) && got.contains(&cancelled(6)),
+                "{got:?}"
+            );
+            // 对端迟来的答复不再转交；处理结束后只有请求 1 的数据交给内核。
+            if on_the_way {
+                let mut done = cancelled(6);
+                put32(&mut done.head, 20, 0);
+                put(&mut device, &done).await;
+            }
+            free.send(()).unwrap();
+            let first = read_ret(&mut kernel, |_| true).await.unwrap().unwrap();
+            assert_eq!((first.seqnum(), first.body), (1, b"a".to_vec()));
+            drop(free);
+            drop(device);
+            assert!(run.await.unwrap().is_ok());
+            assert_eq!(kernel.read(&mut [0; 8]).await.unwrap(), 0);
+        }
     }
 }

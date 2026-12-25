@@ -57,8 +57,15 @@ pub fn dev_path(node: &str) -> Option<PathBuf> {
     Some(Path::new("/dev").join(node))
 }
 
-/// 设备文件在 `/dev/aos/` 下的名字：只有一个时为硬件名称，多个时加上设备文件名；声卡的
-/// 设备文件放在以硬件名称命名的目录里（第 4 批）。
+/// 附带的设备文件：USB 串口芯片自带的 GPIO 控制器、声卡按键的 `hidraw` 等。
+fn is_side(node: &str) -> bool {
+    ["gpiochip", "hidraw", "i2c-"]
+        .iter()
+        .any(|p| node.starts_with(p))
+}
+
+/// 设备文件在 `/dev/aos/` 下的名字：只有一个时为硬件名称，多个时加上设备文件名；除去附带的
+/// 只剩一个时，那一个仍用硬件名称。声卡的设备文件放在以硬件名称命名的目录里（第 4 批）。
 pub fn dev_names(name: &str, nodes: &[String]) -> Vec<(String, PathBuf)> {
     let files: Vec<(String, PathBuf)> = nodes
         .iter()
@@ -67,10 +74,21 @@ pub fn dev_names(name: &str, nodes: &[String]) -> Vec<(String, PathBuf)> {
     if files.len() == 1 && !is_sound(&files[0].0) {
         return vec![(name.to_string(), files[0].1.clone())];
     }
+    let main: Vec<&String> = files
+        .iter()
+        .map(|(n, _)| n)
+        .filter(|n| !is_side(n))
+        .collect();
+    let main = match main[..] {
+        [n] if !is_sound(n) => Some(n.clone()),
+        _ => None,
+    };
     files
         .into_iter()
         .map(|(n, p)| {
-            if is_sound(&n) {
+            if main.as_ref() == Some(&n) {
+                (name.to_string(), p)
+            } else if is_sound(&n) {
                 (format!("{name}/{n}"), p)
             } else {
                 (format!("{name}-{n}"), p)
@@ -130,30 +148,32 @@ pub struct Exported {
     nets: Option<(u8, Vec<u8>)>,
 }
 
-struct ReleaseGuard {
+/// 对本机一个硬件的占用，结束时归还给宿主。
+pub struct ReleaseGuard {
     host: Arc<dyn UsbHost>,
     key: String,
     turn: u64,
 }
 
-/// 每个硬件最近一次导出的序号。同一硬件断开后马上重新导出时，旧流可能后结束，它只能收回
+/// 每个硬件最近一次占用的序号。同一硬件断开后马上重新导出时，旧流可能后结束，它只能收回
 /// 自己那一次。导出和收回都在锁内进行。
 static EXPORTS: std::sync::Mutex<std::collections::BTreeMap<String, u64>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 impl ReleaseGuard {
-    /// 导出并登记。会阻塞。
-    fn export(
+    /// 占用（导出，或同一节点直接使用）并登记。会阻塞。
+    fn take<T>(
         host: Arc<dyn UsbHost>,
         key: String,
-    ) -> std::io::Result<(DeviceInfo, StdStream, ReleaseGuard)> {
+        f: impl FnOnce(&dyn UsbHost, &str) -> std::io::Result<T>,
+    ) -> std::io::Result<(T, ReleaseGuard)> {
         let mut turns = EXPORTS.lock().unwrap_or_else(|e| e.into_inner());
         let turn = turns.get(&key).copied().unwrap_or(0) + 1;
         turns.insert(key.clone(), turn);
-        // 导出中途失败也要收回，让原驱动接回。
+        // 中途失败也要收回，让原驱动接回。
         let guard = ReleaseGuard { host, key, turn };
-        match guard.host.export(&guard.key) {
-            Ok((info, kernel)) => Ok((info, kernel, guard)),
+        match f(&*guard.host, &guard.key) {
+            Ok(v) => Ok((v, guard)),
             Err(e) => {
                 drop(turns);
                 Err(e)
@@ -366,7 +386,8 @@ impl Endpoint {
                 super::emul::open(&cfg, &k, &n, &p).map(|(i, s)| (i, s, None, None))
             } else {
                 let nets = host.net_interfaces(&k);
-                ReleaseGuard::export(host, k).map(|(i, s, g)| (i, s, Some(g), nets))
+                ReleaseGuard::take(host, k, |h, k| h.export(k))
+                    .map(|((i, s), g)| (i, s, Some(g), nets))
             }
         })
         .await
@@ -647,10 +668,12 @@ impl Endpoint {
             Isolation::Gvisor => Err("gVisor 实例不能使用硬件".into()),
             Isolation::Container => {
                 let (host, k) = (self.host.clone(), key.to_string());
-                let nodes = tokio::task::spawn_blocking(move || host.local_nodes(&k))
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .map_err(|e| e.to_string())?;
+                let (nodes, held) = tokio::task::spawn_blocking(move || {
+                    ReleaseGuard::take(host, k, |h, k| h.local_nodes(k))
+                })
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
                 let mut guard = AttachGuard {
                     host: self.host.clone(),
                     port: None,
@@ -667,7 +690,7 @@ impl Endpoint {
                     self.attach_media(instance, runtime_id, name, disk, &mut guard)
                         .await?;
                 }
-                Ok(LocalLink::Container(guard))
+                Ok(LocalLink::Container(guard, held))
             }
             Isolation::Kvm => {
                 let ex = self.export(key, false, name, params).await?;
@@ -712,12 +735,21 @@ impl Attachment {
             return;
         };
         let mut p = peer;
-        let copy = tokio::io::copy_bidirectional(&mut s, &mut p);
         let Some(pending) = self.pending.take() else {
-            let _ = copy.await;
+            let _ = tokio::io::copy_bidirectional(&mut s, &mut p).await;
             return;
         };
         let name = pending.name.clone();
+        let sim = pending.ep.sim;
+        let quiet = pending.ep.host.quiet(pending.port);
+        let copy = async move {
+            // 模拟驱动的数据不是 USB/IP 报文。
+            if sim {
+                let _ = tokio::io::copy_bidirectional(&mut s, &mut p).await;
+            } else if let Err(e) = usbip::guarded(p, s, quiet).await {
+                tracing::debug!("硬件流结束：{e}");
+            }
+        };
         tokio::pin!(copy);
         let done = tokio::select! {
             _ = &mut copy => return,
@@ -725,7 +757,7 @@ impl Attachment {
         };
         match done {
             Ok(()) => {
-                let _ = copy.await;
+                copy.await;
             }
             Err(e) => tracing::warn!(hardware = %name, "硬件挂入失败：{e}"),
         }
@@ -733,7 +765,8 @@ impl Attachment {
 }
 
 pub enum LocalLink {
-    Container(AttachGuard),
+    /// 设备文件和对硬件的占用。
+    Container(AttachGuard, ReleaseGuard),
     Vm(Box<Exported>, Box<Attachment>, bool),
 }
 
@@ -744,7 +777,7 @@ impl LocalLink {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         match self {
-            LocalLink::Container(guard) => {
+            LocalLink::Container(guard, held) => {
                 let mut buf = [0u8; 64];
                 while let Ok(n) = ctl.read(&mut buf).await {
                     if n == 0 {
@@ -752,6 +785,7 @@ impl LocalLink {
                     }
                 }
                 drop(guard);
+                drop(held);
             }
             LocalLink::Vm(ex, att, allow_net) => {
                 let (a, b) = tokio::io::duplex(256 * 1024);
@@ -784,8 +818,9 @@ mod tests {
     fn a_late_release_does_not_undo_a_newer_export() {
         let host = Arc::new(super::super::host::FakeHost::default());
         let key = "usb-late-release-test".to_string();
-        let (_, _, old) = ReleaseGuard::export(host.clone(), key.clone()).unwrap();
-        let (_, _, new) = ReleaseGuard::export(host.clone(), key.clone()).unwrap();
+        let take = || ReleaseGuard::take(host.clone(), key.clone(), |h, k| h.export(k)).unwrap();
+        let (_a, old) = take();
+        let (_b, new) = take();
         drop(old);
         assert_eq!(host.events().len(), 2, "{:?}", host.events());
         drop(new);
@@ -806,6 +841,15 @@ mod tests {
         );
         assert_eq!(snd.len(), 2);
         assert_eq!(snd[1].1, PathBuf::from("/dev/snd/pcmC1D0c"));
+        // FT232R 自带的 GPIO 控制器不改变串口的名字；声卡的按键单独放。
+        let ftdi = dev_names("meter", &["gpiochip2".into(), "ttyUSB0".into()]);
+        assert_eq!(ftdi[0].0, "meter-gpiochip2");
+        assert_eq!(ftdi[1].0, "meter");
+        let hid = dev_names("mic", &["controlC1".into(), "hidraw0".into()]);
+        assert_eq!(hid[0].0, "mic/controlC1");
+        assert_eq!(hid[1].0, "mic-hidraw0");
+        let kbd = dev_names("kbd", &["hidraw1".into(), "hidraw2".into()]);
+        assert_eq!(kbd[0].0, "kbd-hidraw1");
         assert!(valid_dev_name("modem-ttyUSB1"));
         assert!(valid_dev_path("mic/pcmC1D0c"));
         assert!(!valid_dev_path("a/b/c") && !valid_dev_path("../x") && !valid_dev_path("a//b"));

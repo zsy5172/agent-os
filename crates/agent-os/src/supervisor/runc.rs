@@ -2,7 +2,7 @@
 //! `--root <data_dir>/runc`。实例用独立的用户命名空间编号段，系统目录、工作区和工具
 //! 目录以映射挂载交给容器。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -22,6 +22,7 @@ use super::rootfs;
 use super::tools::ToolStore;
 use super::{DriverError, StartRequest, Stats};
 use crate::config::RuntimeConfig;
+use crate::hardware::storage;
 use crate::store::Network as NetMode;
 
 /// inotify 限额的下限（isolation.md 的“启动前检查”）。
@@ -41,6 +42,8 @@ pub struct RuncLauncher {
     tools: ToolStore,
     problem: Option<String>,
     cpu: Mutex<HashMap<String, (u64, Instant)>>,
+    /// 本次运行启动或清理过的容器，见 `clear_leftovers`。
+    known: tokio::sync::Mutex<HashSet<String>>,
 }
 
 fn fail(e: impl std::fmt::Display) -> DriverError {
@@ -72,6 +75,34 @@ impl Drop for TempNode {
 fn sound_link(name: &str) -> Option<PathBuf> {
     name.split_once('/')
         .map(|(_, f)| Path::new("/dev/snd").join(f))
+}
+
+/// `/dev/aos` 下的设备文件，声卡的在下一层目录里。
+fn device_names(root: &Path) -> Vec<String> {
+    let list = |d: &Path| -> Vec<(String, bool)> {
+        std::fs::read_dir(d)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let dir = e.file_type().ok()?.is_dir();
+                Some((e.file_name().into_string().ok()?, dir))
+            })
+            .collect()
+    };
+    let mut out = Vec::new();
+    for (name, dir) in list(root) {
+        if dir {
+            out.extend(
+                list(&root.join(&name))
+                    .into_iter()
+                    .map(|(n, _)| format!("{name}/{n}")),
+            );
+        } else {
+            out.push(name);
+        }
+    }
+    out
 }
 
 fn read_u64(p: &str) -> Option<u64> {
@@ -115,6 +146,7 @@ impl RuncLauncher {
             tools: ToolStore::new(&cfg.tools_dir, &cfg.data_dir),
             problem: None,
             cpu: Mutex::new(HashMap::new()),
+            known: Default::default(),
         };
         me.problem = me.check();
         me
@@ -159,6 +191,45 @@ impl RuncLauncher {
     fn owner(&self, instance: &str) -> Result<u32, DriverError> {
         let slot = idmap::slot(&self.data_dir, instance).map_err(fail)?;
         u32::try_from(idmap::host_base(slot)).map_err(fail)
+    }
+
+    /// 本次运行第一次接触一个容器时，删去上次运行留在里面的设备文件和 U 盘挂载：硬件已随
+    /// 上次运行结束而断开，设备号以后可能分给宿主的其他设备。清理完之前不放入新的硬件
+    /// （U 盘总是先放设备文件，再挂载）。
+    async fn clear_leftovers(&self, instance: &str, runtime_id: &str) {
+        let mut known = self.known.lock().await;
+        if !known.insert(runtime_id.to_string()) {
+            return;
+        }
+        let Ok(owner) = self.owner(instance) else {
+            return;
+        };
+        let Some(pid) = self
+            .state_json(runtime_id)
+            .await
+            .and_then(|v| v["pid"].as_u64())
+        else {
+            return;
+        };
+        let media = storage::mounted(runtime_id);
+        let disks = media.clone();
+        let names = tokio::task::spawn_blocking(move || {
+            idmap::in_mount_ns(pid as u32, owner, move || {
+                for n in &disks {
+                    storage::unmount_all(&Path::new("/media").join(n));
+                }
+                Ok(device_names(Path::new("/dev/aos")))
+            })
+        })
+        .await;
+        for n in &media {
+            storage::unmount_all(&storage::host_dir(runtime_id, n));
+        }
+        if let Ok(Ok(names)) = names
+            && !names.is_empty()
+        {
+            self.remove_devices(instance, runtime_id, &names).await;
+        }
     }
 
     /// 按宿主上设备文件的设备号另建一个归实例 root 所有的节点，克隆成游离的挂载。不改宿主
@@ -456,6 +527,10 @@ impl Launcher for RuncLauncher {
                     &pinned.dir,
                 )
                 .map_err(|e| fail(format!("无法建立映射挂载：{e}")))?;
+            // `hidraw` 的主设备号要等 HID 模块加载后才有，没接过键盘的服务器上可能还没有。
+            if oci::char_major("hidraw").is_none() {
+                let _ = std::process::Command::new("modprobe").arg("hid").status();
+            }
             let cfg = oci::container(
                 &OciParams {
                     instance: &req.instance,
@@ -513,13 +588,15 @@ impl Launcher for RuncLauncher {
             self.cleanup_failed(&req.runtime_id, net.is_some()).await;
             return Err(e);
         }
+        self.known.lock().await.insert(req.runtime_id.clone());
         Ok(Launched {
             lan_address: net.and_then(|n| n.address),
             tools: Some(tools),
         })
     }
 
-    async fn bridge(&self, _instance: &str, runtime_id: &str) -> Result<BridgeIo, DriverError> {
+    async fn bridge(&self, instance: &str, runtime_id: &str) -> Result<BridgeIo, DriverError> {
+        self.clear_leftovers(instance, runtime_id).await;
         let mut c = self.base();
         c.arg("exec")
             .arg(runtime_id)
@@ -582,10 +659,15 @@ impl Launcher for RuncLauncher {
         self.network.teardown(runtime_id).await;
         self.unmount_all(runtime_id);
         let _ = std::fs::remove_dir_all(self.mount_dir(runtime_id));
+        for n in storage::mounted(runtime_id) {
+            storage::unmount_all(&storage::host_dir(runtime_id, &n));
+        }
+        let _ = std::fs::remove_dir(storage::host_dir(runtime_id, ""));
         self.cpu
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(runtime_id);
+        self.known.lock().await.remove(runtime_id);
         let _ = std::fs::remove_dir_all(self.bundle_dir(instance, runtime_id));
         self.tools.gc();
     }
@@ -621,6 +703,7 @@ impl Launcher for RuncLauncher {
         runtime_id: &str,
         devices: &[(String, PathBuf)],
     ) -> Result<(), DriverError> {
+        self.clear_leftovers(instance, runtime_id).await;
         let v = self
             .state_json(runtime_id)
             .await
@@ -843,6 +926,19 @@ impl Launcher for RuncLauncher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_device_files_one_level_deep() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(t.path().join("mic/sub")).unwrap();
+        for f in ["meter", "mic/controlC1", "mic/pcmC1D0c"] {
+            std::fs::write(t.path().join(f), "").unwrap();
+        }
+        let mut v = device_names(t.path());
+        v.sort();
+        assert_eq!(v, ["meter", "mic/controlC1", "mic/pcmC1D0c", "mic/sub"]);
+        assert!(device_names(&t.path().join("none")).is_empty());
+    }
 
     #[test]
     fn inotify_limits_report_values_and_commands() {

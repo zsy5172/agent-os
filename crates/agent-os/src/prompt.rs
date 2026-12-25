@@ -39,6 +39,7 @@ pub const HARDWARE_NOTE: &str =
 U 盘挂在 /media/ 下同名目录；如果那里没有，就自己挂载 /dev/aos/ 下的设备。
 声卡的设备文件在 /dev/aos/ 下同名目录里，aplay、arecord 可以直接用，先用 aplay -l 查卡号。
 GPIO 引脚是一个只有 0 号引脚的控制器，按设备文件和引脚号操作，例如 gpioset -c /dev/aos/pump 0=1；不能按名称查找。
+键盘、扫码枪、USB 继电器这类 HID 设备以 hidraw 设备文件出现，按原始报文读写。
 ";
 
 pub fn default_prompt() -> String {
