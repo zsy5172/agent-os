@@ -173,7 +173,8 @@ async fn a122_container_isolation_and_lifecycle() {
     if e.cni.is_some() {
         let addr = read(&ws[1], "addr");
         assert!(addr.contains("10.91.0."), "{addr}");
-        assert_eq!(read(&ws[1], "netadmin"), "no", "联网实例不能改自己的地址");
+        // 授权的 USB 网卡要由实例自己配置（24）。
+        assert_eq!(read(&ws[1], "netadmin"), "yes", "能配置自己的网络");
     }
     let a: u64 = read(&ws[0], "hostbase").parse().unwrap();
     let b: u64 = read(&ws[1], "hostbase").parse().unwrap();
