@@ -160,12 +160,12 @@ async fn editable_platform_replies_merges_progress_and_retries() {
 
 #[tokio::test]
 async fn windowed_platform_sends_directly_after_window() {
-    let (h, mock, c, id) = setup_with(MockAdapter::windowed(Duration::from_millis(200))).await;
+    let (h, mock, c, id) = setup_with(MockAdapter::windowed(Duration::from_secs(1))).await;
     let m = letter(&h, &c, &mock, &id, "w-1", "帮我看看日志").await;
     let st = &h.state.store;
     let (p1, _) = st.record_outbound(&id, "progress", &m, "在看").unwrap();
     wait_status(&h, &p1, "delivered").await;
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
     let (p2, _) = st.record_outbound(&id, "progress", &m, "快好了").unwrap();
     wait_status(&h, &p2, "delivered").await;
     let (r, _) = st
@@ -183,7 +183,7 @@ async fn windowed_platform_sends_directly_after_window() {
 
     // 窗口已过、没有进行中的流式消息：直接发到会话，开头注明回复哪条。
     let m2 = letter(&h, &c, &mock, &id, "w-2", "再查一件事").await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
     let (r2, _) = st.record_outbound(&id, "reply", &m2, "查完了").unwrap();
     wait_status(&h, &r2, "delivered").await;
     let last = mock.sent().last().cloned().unwrap();
