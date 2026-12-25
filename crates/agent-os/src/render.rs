@@ -186,6 +186,14 @@ pub fn render(row: &TimelineRow) -> String {
                     escape(str_of(p, "path"))
                 ));
             }
+            "hardware" => {
+                let name = escape(str_of(p, "name"));
+                if str_of(p, "action") == "granted" {
+                    out.push_str(&format!("[hardware {name} granted: /dev/aos/{name}]\n"));
+                } else {
+                    out.push_str(&format!("[hardware {name} revoked]\n"));
+                }
+            }
             "notice" => {
                 out.push_str(&format!("[{}]\n", escape(str_of(p, "text"))));
             }

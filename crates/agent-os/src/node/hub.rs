@@ -601,7 +601,7 @@ impl NodeHub {
                                 }
                                 self.seen.record(&node, now());
                             }
-                            Msg::Report { version, arch, boot_id: b, base_systems, checks, instances, relay } => {
+                            Msg::Report { version, arch, boot_id: b, base_systems, checks, instances, relay, hardware } => {
                                 if !b.is_empty() {
                                     *boot_id.lock().unwrap() = Some(b.clone());
                                 }
@@ -611,6 +611,7 @@ impl NodeHub {
                                     "checks": checks,
                                     "instances": instances,
                                     "relay": relay,
+                                    "hardware": hardware,
                                     "reported_at": now(),
                                 });
                                 self.reported(&node, &version, &arch, &report);

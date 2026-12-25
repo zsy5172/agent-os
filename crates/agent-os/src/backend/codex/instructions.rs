@@ -24,6 +24,10 @@ pub const SUB_NOTE: &str = "这是一台 Linux 电脑，你是 root。工作目�
 /// 会话使用的开发者说明。`role` 为 `main` 或 `sub`。
 pub fn developer_instructions(inst: &Instance, role: &str) -> String {
     let mut s = String::from(if role == "main" { MAIN_NOTE } else { SUB_NOTE });
+    if inst.has_hardware {
+        s.push('\n');
+        s.push_str(crate::prompt::HARDWARE_NOTE);
+    }
     if role == "main" && inst.can_manage {
         s.push('\n');
         s.push_str(MANAGER_NOTE);

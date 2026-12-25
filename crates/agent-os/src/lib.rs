@@ -8,6 +8,7 @@ pub mod backup;
 pub mod config;
 pub mod db;
 pub mod guest;
+pub mod hardware;
 pub mod im;
 pub mod lifecycle;
 pub mod manage;

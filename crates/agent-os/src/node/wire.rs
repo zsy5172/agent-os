@@ -67,6 +67,9 @@ pub enum Msg {
         /// 跨节点转发的状态（第 5 批）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         relay: Option<Value>,
+        /// 识别到的硬件（24）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hardware: Option<Value>,
     },
     Heartbeat {
         #[serde(default, skip_serializing_if = "Option::is_none")]

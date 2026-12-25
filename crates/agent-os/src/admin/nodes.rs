@@ -93,3 +93,71 @@ pub async fn connect(
             hub.serve_io(io, permit);
         })
 }
+
+// ---- 硬件（24）----
+
+pub async fn hardware(
+    State(state): State<Arc<AppState>>,
+    a: Authed,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(state.ctl.node_hardware(&a.actor(), &id)?))
+}
+
+pub async fn enable_hardware(
+    State(state): State<Arc<AppState>>,
+    a: Authed,
+    Path(id): Path<String>,
+    Body(b): Body<Value>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(state.ctl.enable_hardware(&a.actor(), &id, &b).await?))
+}
+
+pub async fn update_hardware(
+    State(state): State<Arc<AppState>>,
+    a: Authed,
+    Path(hw): Path<String>,
+    Body(b): Body<Value>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(state.ctl.update_hardware(&a.actor(), &hw, &b)?))
+}
+
+pub async fn disable_hardware(
+    State(state): State<Arc<AppState>>,
+    a: Authed,
+    Path(hw): Path<String>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(state.ctl.disable_hardware(&a.actor(), &hw)?))
+}
+
+pub async fn grant_hardware(
+    State(state): State<Arc<AppState>>,
+    a: Authed,
+    Path((hw, instance)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(state.ctl.grant_hardware(
+        &a.actor(),
+        &hw,
+        &instance,
+    )?))
+}
+
+pub async fn revoke_hardware(
+    State(state): State<Arc<AppState>>,
+    a: Authed,
+    Path((hw, instance)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(state.ctl.revoke_hardware(
+        &a.actor(),
+        &hw,
+        &instance,
+    )?))
+}
+
+pub async fn instance_hardware(
+    State(state): State<Arc<AppState>>,
+    a: Authed,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(state.ctl.instance_hardware(&a.actor(), &id)?))
+}

@@ -428,6 +428,9 @@ pub struct RuntimeConfig {
     /// 虚拟机用的程序和内核（25）。
     #[serde(default)]
     pub vm: VmConfig,
+    /// 顶层的 `[hardware]`（24），解析配置时填入，不写在 `[runtime]` 里。
+    #[serde(skip)]
+    pub hardware: crate::hardware::HardwareConfig,
 }
 
 /// `[runtime.vm]`（25，isolation.md 的“虚拟机”）。
@@ -560,6 +563,7 @@ impl Default for RuntimeConfig {
             message_grace_secs: default_message_grace(),
             network: NetworkConfig::default(),
             vm: VmConfig::default(),
+            hardware: Default::default(),
         }
     }
 }
@@ -982,6 +986,8 @@ struct RawFile {
     #[serde(default)]
     codex: Option<CodexConfig>,
     live: Option<LiveConfig>,
+    #[serde(default)]
+    hardware: crate::hardware::HardwareConfig,
 }
 
 impl Config {
@@ -1051,9 +1057,11 @@ impl Config {
                 );
             }
         }
+        let mut runtime = raw.runtime;
+        runtime.hardware = raw.hardware;
         Ok(Self {
             path: None,
-            runtime: raw.runtime,
+            runtime,
             model_connections: raw.model_connections,
             admin,
             database: raw.database,

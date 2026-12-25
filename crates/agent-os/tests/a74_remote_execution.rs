@@ -687,3 +687,49 @@ async fn a79_codex_account_shared_by_local_and_remote() {
     );
     serve.abort();
 }
+
+/// 24：远端节点上报硬件，启用时由节点重新检查；节点关闭跨节点使用时拒绝授权给本机实例。
+#[tokio::test(flavor = "multi_thread")]
+async fn a108_remote_node_reports_and_checks_hardware() {
+    let (_fake, base) = fake_model().await;
+    let h = harness(&base).await;
+    let c = h.admin().await;
+    let nd = tempfile::tempdir().unwrap();
+    let l = launcher(nd.path());
+    let mut env = node_env(nd.path(), l.clone());
+    let nid = join(&h, &c, &env).await;
+    env.rt.driver = agent_os::config::Driver::Sim;
+    env.rt.hardware.allow_remote = false;
+    let serve = tokio::spawn(async move { node::serve(&env).await });
+    let path = format!("/api/nodes/{nid}/hardware");
+    eventually(|| async { c.get(&path).await.body["reported"] == true }).await;
+    let list = c.get(&path).await.body;
+    assert_eq!(list["allow_remote"], false, "{list}");
+    let key = list["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["serial_tail"] == "4F2A")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = c
+        .post(&path, json!({"key": key, "name": "meter", "params": {}}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["node_id"], nid.as_str());
+    let local = c.create("本机", json!({})).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = c
+        .put(
+            &format!("/api/hardware/meter/grants/{local}"),
+            json!({}),
+            ("x-unused", "1"),
+        )
+        .await;
+    assert_eq!(r.code(), "hardware_remote_closed", "{}", r.text);
+    serve.abort();
+}

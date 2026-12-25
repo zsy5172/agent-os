@@ -3,6 +3,9 @@
 import { request, newKey } from './client'
 import type {
   AuditEntry,
+  HardwareEnabled,
+  InstanceHardware,
+  NodeHardware,
   BackendView,
   CodexAccount,
   NodeEndpoints,
@@ -109,6 +112,20 @@ export const api = {
 
   accounts: () => request<{ items: CodexAccount[] }>('/api/codex/accounts'),
   nodes: () => request<{ items: NodeSummary[] }>('/api/nodes'),
+  nodeHardware: (id: string) => request<NodeHardware>(`/api/nodes/${enc(id)}/hardware`),
+  enableHardware: (node: string, key: string, name: string, params: Record<string, unknown>) =>
+    request<HardwareEnabled>(`/api/nodes/${enc(node)}/hardware`, {
+      method: 'POST',
+      body: { key, name, params },
+    }),
+  updateHardware: (hw: string, body: { name?: string; params?: Record<string, unknown> }) =>
+    request<HardwareEnabled>(`/api/hardware/${enc(hw)}`, { method: 'PATCH', body }),
+  disableHardware: (hw: string) => request<{ ok: boolean }>(`/api/hardware/${enc(hw)}`, { method: 'DELETE' }),
+  grantHardware: (hw: string, instance: string) =>
+    request<HardwareEnabled>(`/api/hardware/${enc(hw)}/grants/${enc(instance)}`, { method: 'PUT', body: {} }),
+  revokeHardware: (hw: string, instance: string) =>
+    request<HardwareEnabled>(`/api/hardware/${enc(hw)}/grants/${enc(instance)}`, { method: 'DELETE' }),
+  instanceHardware: (id: string) => request<InstanceHardware>(`/api/instances/${enc(id)}/hardware`),
   revokeNode: (id: string) => request<NodeSummary>(`/api/nodes/${enc(id)}/revoke`, { method: 'POST' }),
   nodeInvites: () => request<{ items: NodeInvite[] }>('/api/node-invites'),
   createNodeInvite: () => request<NodeInviteText>('/api/node-invites', { method: 'POST' }),

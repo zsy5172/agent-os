@@ -37,7 +37,7 @@ impl Control {
         self.node_hub.get()
     }
 
-    fn online(&self, node: &str) -> bool {
+    pub(crate) fn online(&self, node: &str) -> bool {
         self.node_hub.get().is_some_and(|h| h.is_online(node))
     }
 

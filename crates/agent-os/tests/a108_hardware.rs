@@ -1,0 +1,295 @@
+//! A108、A109：硬件的识别、启用和授权（24 第 1 批）。模拟驱动用固定的模拟硬件目录。
+
+mod common;
+
+use common::*;
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+
+fn device(list: &Value, pred: impl Fn(&Value) -> bool) -> &Value {
+    list["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| pred(d))
+        .unwrap_or_else(|| panic!("找不到设备：{list}"))
+}
+
+async fn enable(c: &Client, key: &str, name: &str, params: Value) -> Resp {
+    c.post(
+        "/api/nodes/local/hardware",
+        json!({"key": key, "name": name, "params": params}),
+    )
+    .await
+}
+
+async fn grant(c: &Client, hw: &str, inst: &str) -> Resp {
+    c.put(
+        &format!("/api/hardware/{hw}/grants/{inst}"),
+        json!({}),
+        ("x-unused", "1"),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a108_discover_and_enable() {
+    let h = Harness::start().await;
+    let c = h.admin().await;
+    let list = c.get("/api/nodes/local/hardware").await.body;
+    assert_eq!(
+        list["allow"],
+        json!(["usb", "serial", "i2c", "gpio"]),
+        "{list}"
+    );
+    assert_eq!(list["devices"].as_array().unwrap().len(), 5);
+    assert!(!list["gpio"].as_array().unwrap().is_empty());
+    let meter = device(&list, |d| d["detail"].as_str().unwrap().contains("1-1"));
+    assert_eq!(meter["label"], "USB 串口");
+    assert_eq!(meter["serial_tail"], "4F2A");
+    assert_eq!(meter["supported"], true);
+    let key = meter["id"].as_str().unwrap().to_string();
+
+    // 名称、参数和路径。
+    let r = enable(&c, &key, "Meter", json!({})).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text);
+    let r = enable(&c, &key, "meter", json!({"path": "/dev/ttyUSB0"})).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(r.code(), "invalid_request");
+
+    let r = enable(&c, &key, "meter", json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["name"], "meter");
+    assert_eq!(r.body["params"], json!({"allow_net": false}));
+    assert!(r.body.get("warning").is_none());
+    let r = enable(&c, &key, "meter2", json!({})).await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    assert_eq!(r.code(), "hardware_enabled");
+
+    // 宿主在用、控制台、尚未支持的种类。
+    let net = device(&list, |d| d["label"] == "USB 网卡");
+    assert_eq!(net["state"], "host");
+    let r = enable(&c, net["id"].as_str().unwrap(), "net", json!({})).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(r.code(), "hardware_refused");
+    assert!(r.text.contains("默认路由"), "{}", r.text);
+    let tty = device(&list, |d| d["kind"] == "serial");
+    assert_eq!(tty["supported"], false);
+    let r = enable(&c, tty["id"].as_str().unwrap(), "console", json!({})).await;
+    assert_eq!(r.code(), "hardware_unsupported", "{}", r.text);
+
+    // 没有序列号：提示授权跟着插口走；重名冲突。
+    let port = device(&list, |d| d["by_port"] == true);
+    let r = enable(&c, port["id"].as_str().unwrap(), "meter", json!({})).await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    assert_eq!(r.code(), "hardware_name_taken");
+    let r = enable(&c, port["id"].as_str().unwrap(), "probe", json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.body["warning"].as_str().unwrap().contains("插口"));
+
+    let list = c.get("/api/nodes/local/hardware").await.body;
+    let meter = device(&list, |d| d["id"] == key.as_str());
+    assert_eq!(meter["enabled"]["name"], "meter");
+
+    // 改名和改参数；停用。
+    let r = c
+        .send(
+            c.req(reqwest::Method::PATCH, "/api/hardware/probe")
+                .json(&json!({"name": "probe-a", "params": {"allow_net": true}})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["params"]["allow_net"], true);
+    let r = c.delete("/api/hardware/probe-a", None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+
+    let audit = c.get("/api/audit").await.body;
+    let actions: Vec<&str> = audit["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["action"].as_str())
+        .collect();
+    for a in ["hardware.enable", "hardware.update", "hardware.disable"] {
+        assert!(actions.contains(&a), "{actions:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a109_grants_are_exclusive_and_visible_to_the_agent() {
+    let h = Harness::start().await;
+    let c = h.admin().await;
+    let list = c.get("/api/nodes/local/hardware").await.body;
+    let keys: Vec<String> = list["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["state"] == "free" && d["supported"] == true)
+        .map(|d| d["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(keys.len(), 3);
+    for (k, n) in keys.iter().zip(["meter", "probe", "spare"]) {
+        assert_eq!(enable(&c, k, n, json!({})).await.status, StatusCode::OK);
+    }
+    let a = c.create("日报", json!({})).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let b = c.create("开发", json!({})).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let r = grant(&c, "meter", &a).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["grant"]["name"], "日报");
+    // 重复授权给同一实例不报错，也不再写事件。
+    assert_eq!(grant(&c, "meter", &a).await.status, StatusCode::OK);
+    let r = grant(&c, "meter", &b).await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    assert_eq!(r.code(), "hardware_in_use");
+    assert_eq!(r.body["holder"]["name"], "日报");
+
+    // 并发授权只有一个成功。
+    let (r1, r2) = tokio::join!(grant(&c, "probe", &a), grant(&c, "probe", &b));
+    let ok = [&r1, &r2]
+        .iter()
+        .filter(|r| r.status == StatusCode::OK)
+        .count();
+    assert_eq!(ok, 1, "{} / {}", r1.text, r2.text);
+
+    // 系统事件和提示词。
+    let text = c.timeline_text(&a).await;
+    assert_eq!(text.matches("hardware meter granted").count(), 1, "{text}");
+    let p = c
+        .get(&format!("/api/instances/{a}/prompt-preview"))
+        .await
+        .body;
+    assert!(
+        p["system_prompt"].as_str().unwrap().contains("/dev/aos/"),
+        "{p}"
+    );
+    let ih = c.get(&format!("/api/instances/{a}/hardware")).await.body;
+    assert_eq!(ih["gvisor"], false);
+
+    // 有授权时不能停用；收回后可以。
+    let r = c.delete("/api/hardware/meter", None).await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    assert_eq!(r.code(), "hardware_granted");
+    let r = c
+        .delete(&format!("/api/hardware/meter/grants/{a}"), None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(c.timeline_text(&a).await.contains("hardware meter revoked"));
+    assert_eq!(
+        c.delete("/api/hardware/meter", None).await.status,
+        StatusCode::OK
+    );
+
+    // 归档收回全部授权。
+    assert_eq!(grant(&c, "spare", &b).await.status, StatusCode::OK);
+    let r = c
+        .operate(
+            &b,
+            "arch-1",
+            json!({"kind": "archive", "confirm_name": "开发"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text);
+    c.wait_op(r.body["id"].as_str().unwrap()).await;
+    let ih = c.get(&format!("/api/instances/{a}/hardware")).await.body;
+    let spare = ih["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["name"] == "spare")
+        .unwrap();
+    assert!(spare["grant"].is_null(), "{spare}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a109_admin_agent_can_grant_but_not_enable() {
+    let h = Harness::start().await;
+    let c = h.admin().await;
+    let list = c.get("/api/nodes/local/hardware").await.body;
+    let key = device(&list, |d| d["serial_tail"] == "4F2A")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        enable(&c, &key, "meter", json!({})).await.status,
+        StatusCode::OK
+    );
+    let m = c.running("总管").await;
+    assert_eq!(c.set_manager(&m, true).await.status, StatusCode::OK);
+    let w = c.create("浇水", json!({})).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let r = h
+        .cli(&m, &["admin", "hardware", "grant", "meter", &w], "")
+        .await;
+    assert_eq!(r.code, 0, "{r:?}");
+    let r = h.cli(&m, &["admin", "hardware", "--json"], "").await;
+    let v: Value = serde_json::from_str(r.out.trim()).unwrap();
+    assert_eq!(v["items"][0]["grant"]["instance"], w.as_str());
+    let r = h.cli(&m, &["admin", "hardware", "enable", "x"], "").await;
+    assert_eq!(r.code, 77, "{r:?}");
+    let r = h
+        .cli(&m, &["admin", "hardware", "revoke", "meter", &w], "")
+        .await;
+    assert_eq!(r.code, 0, "{r:?}");
+    let audit = c.get("/api/audit").await.body;
+    assert!(
+        audit["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["action"] == "hardware.grant"
+                && i["actor"].as_str().unwrap().starts_with("agent:")),
+        "{audit}"
+    );
+    // 管理 Agent 不能通过接口启用。
+    let r = h
+        .cli(&m, &["admin", "hardware", "grant", "nothing", &w], "")
+        .await;
+    assert_ne!(r.code, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a108_owner_limits_and_gvisor() {
+    let h = Harness::with(Opts {
+        runtime_extra: "isolation = [\"gvisor\"]".into(),
+        extra: "\n[hardware]\nallow = [\"usb\"]\nallow_remote = false\n".into(),
+        ..Default::default()
+    })
+    .await;
+    let c = h.admin().await;
+    let list = c.get("/api/nodes/local/hardware").await.body;
+    assert_eq!(list["allow"], json!(["usb"]));
+    assert_eq!(list["allow_remote"], false);
+    assert!(list["gpio"].as_array().unwrap().is_empty());
+    assert!(
+        list["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|d| d["kind"] == "usb")
+    );
+    let key = device(&list, |d| d["serial_tail"] == "4F2A")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        enable(&c, &key, "meter", json!({})).await.status,
+        StatusCode::OK
+    );
+    let g = c.create("旧式", json!({})).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = grant(&c, "meter", &g).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(r.code(), "hardware_gvisor");
+}

@@ -64,6 +64,9 @@ pub const ADMIN_HELP: &str = "agent admin：管理其他实例（17）
   memory delete ID FILE --etag SHA
   memory tidy ID
   audit [--before N]
+  hardware                                列出已启用的硬件、所在节点和授权
+  hardware grant HW ID                    把硬件 HW 授权给实例 ID（可以是自己）
+  hardware revoke HW ID                   收回
   peers resume ID ID                      恢复两个实例之间被暂停的消息
 
 所有命令都支持 --json。修改命令先在 stderr 写出 [key KEY]；以 76 退出时用
@@ -520,6 +523,19 @@ pub async fn admin(
         ["memory", "delete", id, file] => memory_delete(ctl, &actor, &a, id, file).await,
         ["memory", "tidy", id] => memory_tidy(ctl, &actor, &a, id).await,
         ["audit"] => audit(ctl, &actor, &a),
+        ["hardware"] => hardware(ctl, &actor, &a),
+        ["hardware", "grant", hw, id] => hardware_grant(ctl, &actor, &a, hw, id, true),
+        ["hardware", "revoke", hw, id] => hardware_grant(ctl, &actor, &a, hw, id, false),
+        [
+            "hardware",
+            verb @ ("enable" | "disable" | "update" | "set"),
+            ..,
+        ] => {
+            return CallReply::err(
+                EXIT_FORBIDDEN,
+                format!("agent: 管理命令不能 {verb} 硬件，启用、停用和修改参数只能在管理页进行\n"),
+            );
+        }
         ["peers", "resume", x, y] => resume(ctl, &actor, &a, x, y).await,
         _ => Err(usage(&format!("未知命令 agent admin {}", args.join(" ")))),
     };
@@ -1291,6 +1307,46 @@ fn audit(ctl: &Control, actor: &Actor, a: &Args) -> R {
             return "没有审计记录\n".into();
         }
         table(&["ID", "时间", "操作者", "操作", "实例", "结果"], &rows)
+    }))
+}
+
+fn hardware(ctl: &Control, actor: &Actor, a: &Args) -> R {
+    a.only(&[])?;
+    let v = api(ctl.hardware_list(actor))?;
+    Ok(out(a.json(), &v, || {
+        let rows: Vec<Vec<String>> = v["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|i| {
+                vec![
+                    s(i, "name"),
+                    s(i, "label"),
+                    s(i, "node_id"),
+                    i["grant"]["name"].as_str().unwrap_or("—").to_string(),
+                ]
+            })
+            .collect();
+        if rows.is_empty() {
+            return "没有已启用的硬件\n".into();
+        }
+        table(&["名称", "硬件", "节点", "授权给"], &rows)
+    }))
+}
+
+fn hardware_grant(ctl: &Control, actor: &Actor, a: &Args, hw: &str, id: &str, grant: bool) -> R {
+    a.only(&[])?;
+    let v = if grant {
+        api(ctl.grant_hardware(actor, hw, id))?
+    } else {
+        api(ctl.revoke_hardware(actor, hw, id))?
+    };
+    Ok(out(a.json(), &v, || {
+        if grant {
+            format!("已把 {} 授权给 {id}\n", s(&v, "name"))
+        } else {
+            format!("已收回 {}\n", s(&v, "name"))
+        }
     }))
 }
 

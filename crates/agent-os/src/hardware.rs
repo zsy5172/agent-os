@@ -1,0 +1,1088 @@
+//! 硬件识别与启用前的检查（24，docs/implementation/hardware.md 的“识别”）。
+//!
+//! 节点只读 sysfs 和 `/proc`，不打开设备、不探测 I²C 地址。识别结果随会话的 `report`
+//! 上报，本机节点由 Main 直接调用。所有路径都相对一个根目录，测试用临时目录模拟。
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Usb,
+    Serial,
+    I2c,
+    Gpio,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 4] = [Kind::Usb, Kind::Serial, Kind::I2c, Kind::Gpio];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Usb => "usb",
+            Kind::Serial => "serial",
+            Kind::I2c => "i2c",
+            Kind::Gpio => "gpio",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == s)
+    }
+
+    /// 本版本能启用的种类（第 1 批只有 USB 设备）。
+    pub fn supported(self) -> bool {
+        matches!(self, Kind::Usb)
+    }
+}
+
+/// `[hardware]`（24）。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HardwareConfig {
+    /// 不写时开放全部种类，空数组表示全部不开放。
+    #[serde(default)]
+    pub allow: Option<Vec<Kind>>,
+    #[serde(default = "yes")]
+    pub allow_remote: bool,
+    #[serde(default = "yes")]
+    pub allow_usbip: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for HardwareConfig {
+    fn default() -> Self {
+        Self {
+            allow: None,
+            allow_remote: true,
+            allow_usbip: true,
+        }
+    }
+}
+
+impl HardwareConfig {
+    pub fn allows(&self, k: Kind) -> bool {
+        self.allow.as_ref().is_none_or(|a| a.contains(&k))
+    }
+    pub fn allowed(&self) -> Vec<Kind> {
+        Kind::ALL.into_iter().filter(|k| self.allows(*k)).collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Interface {
+    pub number: u8,
+    pub class: String,
+    pub subclass: String,
+    pub protocol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<String>,
+    /// 接口下的设备文件名，例如 `ttyUSB0`、`video0`、`sda`、`card1`。
+    pub nodes: Vec<String>,
+    pub net: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Device {
+    pub id: String,
+    pub kind: Kind,
+    pub label: String,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial_tail: Option<String>,
+    #[serde(default)]
+    pub by_port: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<String>,
+    #[serde(default)]
+    pub interfaces: Vec<Interface>,
+    /// `free` 或 `host`（宿主在用）。
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Controller {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<u32>,
+    /// I²C 总线上内核已登记的地址。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub registered: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Catalog {
+    pub allow: Vec<Kind>,
+    pub allow_remote: bool,
+    pub allow_usbip: bool,
+    pub devices: Vec<Device>,
+    pub gpio: Vec<Controller>,
+    pub i2c: Vec<Controller>,
+}
+
+impl Catalog {
+    pub fn to_value(&self) -> Value {
+        serde_json::to_value(self).unwrap_or(Value::Null)
+    }
+}
+
+/// 不透明的硬件 ID：种类加依据的 SHA-256 前 16 个十六进制字符。
+pub fn hw_id(kind: &str, basis: &str) -> String {
+    let h = Sha256::digest(basis.as_bytes());
+    format!("{kind}-{}", &hex::encode(h)[..16])
+}
+
+/// 识别本机硬件。`sim` 为真时返回固定的模拟目录（模拟驱动和测试用）。
+pub fn catalog(cfg: &HardwareConfig, sim: bool) -> Catalog {
+    let (devices, gpio, i2c) = if sim {
+        simulated()
+    } else {
+        discover(Path::new("/"))
+    };
+    filter(cfg, devices, gpio, i2c)
+}
+
+fn filter(
+    cfg: &HardwareConfig,
+    devices: Vec<Device>,
+    gpio: Vec<Controller>,
+    i2c: Vec<Controller>,
+) -> Catalog {
+    Catalog {
+        allow: cfg.allowed(),
+        allow_remote: cfg.allow_remote,
+        allow_usbip: cfg.allow_usbip,
+        devices: devices.into_iter().filter(|d| cfg.allows(d.kind)).collect(),
+        gpio: if cfg.allows(Kind::Gpio) { gpio } else { vec![] },
+        i2c: if cfg.allows(Kind::I2c) { i2c } else { vec![] },
+    }
+}
+
+// ---- sysfs ----
+
+fn read(p: &Path) -> Option<String> {
+    let s = std::fs::read_to_string(p).ok()?;
+    let s: String = s
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    (!s.is_empty()).then_some(s)
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .map(|it| {
+            it.filter_map(|e| e.ok()?.file_name().into_string().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// 在接口目录下找设备文件名：`tty`、`net`、`video4linux`、`sound`、`block` 子目录里的条目。
+/// 不跟随符号链接，最多向下 5 层。
+fn find_nodes(dir: &Path, depth: u32, out: &mut Vec<(String, String)>) {
+    if depth > 5 {
+        return;
+    }
+    for name in names(dir) {
+        let p = dir.join(&name);
+        let Ok(m) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if !m.is_dir() {
+            continue;
+        }
+        if matches!(
+            name.as_str(),
+            "tty" | "net" | "video4linux" | "sound" | "block"
+        ) {
+            for n in names(&p) {
+                if std::fs::symlink_metadata(p.join(&n)).is_ok_and(|m| m.is_dir()) {
+                    out.push((name.clone(), n));
+                }
+            }
+            continue;
+        }
+        find_nodes(&p, depth + 1, out);
+    }
+}
+
+fn speed_name(mbps: Option<String>) -> Option<String> {
+    Some(
+        match mbps?.as_str() {
+            "1.5" => "low",
+            "12" => "full",
+            "480" => "high",
+            "5000" => "super",
+            "10000" | "20000" => "super_plus",
+            _ => return None,
+        }
+        .to_string(),
+    )
+}
+
+/// 网卡类接口：CDC 的 ECM（6）、EEM（0x0c）、NCM（0x0d）、MBIM（0x0e），无线控制器类的
+/// RNDIS（e0/01/03），以及宿主为它建了网卡的接口。
+pub fn is_net_class(class: &str, subclass: &str, protocol: &str) -> bool {
+    (class == "02" && matches!(subclass, "06" | "0c" | "0d" | "0e"))
+        || (class == "e0" && subclass == "01" && protocol == "03")
+        || (class == "ef" && subclass == "04" && protocol == "01")
+}
+
+fn label_for(ifaces: &[Interface], product: Option<&str>) -> String {
+    let has = |c: &str| ifaces.iter().any(|i| i.class == c);
+    let nodes = |p: &str| {
+        ifaces
+            .iter()
+            .any(|i| i.nodes.iter().any(|n| n.starts_with(p)))
+    };
+    if nodes("tty") {
+        "USB 串口".into()
+    } else if has("0e") || nodes("video") {
+        "USB 摄像头".into()
+    } else if has("08") {
+        "USB 存储".into()
+    } else if has("01") {
+        "USB 声卡".into()
+    } else if ifaces.iter().any(|i| i.net) {
+        "USB 网卡".into()
+    } else if has("03") {
+        "USB HID".into()
+    } else {
+        product.map_or("USB 设备".into(), |p| format!("USB · {p}"))
+    }
+}
+
+struct HostState {
+    default_route: Vec<String>,
+    mounted: Vec<String>,
+    swaps: Vec<String>,
+    console: Vec<String>,
+}
+
+fn host_state(root: &Path) -> HostState {
+    let route = std::fs::read_to_string(root.join("proc/net/route")).unwrap_or_default();
+    let mut default_route: Vec<String> = route
+        .lines()
+        .skip(1)
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            (f.len() > 2 && f[1] == "00000000").then(|| f[0].to_string())
+        })
+        .collect();
+    let r6 = std::fs::read_to_string(root.join("proc/net/ipv6_route")).unwrap_or_default();
+    for l in r6.lines() {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        if f.len() >= 10 && f[0] == "00000000000000000000000000000000" && f[1] == "00" {
+            default_route.push(f[9].to_string());
+        }
+    }
+    let mi = std::fs::read_to_string(root.join("proc/self/mountinfo")).unwrap_or_default();
+    let mounted = mi
+        .lines()
+        .filter_map(|l| l.split_whitespace().nth(2).map(str::to_string))
+        .collect();
+    let sw = std::fs::read_to_string(root.join("proc/swaps")).unwrap_or_default();
+    let swaps = sw
+        .lines()
+        .skip(1)
+        .filter_map(|l| l.split_whitespace().next())
+        .filter_map(|p| p.rsplit('/').next().map(str::to_string))
+        .collect();
+    let console = read(&root.join("sys/class/tty/console/active"))
+        .map(|s| s.split_whitespace().map(str::to_string).collect())
+        .unwrap_or_default();
+    HostState {
+        default_route,
+        mounted,
+        swaps,
+        console,
+    }
+}
+
+/// 块设备及其分区的主次设备号和名称。
+fn block_parts(root: &Path, name: &str) -> Vec<(String, String)> {
+    let base = root.join("sys/class/block").join(name);
+    let mut out = Vec::new();
+    if let Some(d) = read(&base.join("dev")) {
+        out.push((name.to_string(), d));
+    }
+    for n in names(&base) {
+        if n.starts_with(name)
+            && let Some(d) = read(&base.join(&n).join("dev"))
+        {
+            out.push((n, d));
+        }
+    }
+    out
+}
+
+fn host_reason(
+    root: &Path,
+    host: &HostState,
+    ifaces: &[Interface],
+    all: &[(String, String)],
+) -> Option<String> {
+    for (sub, n) in all {
+        match sub.as_str() {
+            "net" if host.default_route.contains(n) => return Some("承载宿主的默认路由".into()),
+            "block" => {
+                for (part, dev) in block_parts(root, n) {
+                    if host.mounted.contains(&dev) {
+                        return Some("已挂载".into());
+                    }
+                    if host.swaps.contains(&part) {
+                        return Some("用作交换分区".into());
+                    }
+                }
+            }
+            "tty" if host.console.contains(n) => return Some("系统控制台".into()),
+            _ => {}
+        }
+    }
+    let _ = ifaces;
+    None
+}
+
+/// 识别 sysfs 里的硬件。
+pub fn discover(root: &Path) -> (Vec<Device>, Vec<Controller>, Vec<Controller>) {
+    let host = host_state(root);
+    let usb_dir = root.join("sys/bus/usb/devices");
+    struct Raw {
+        busid: String,
+        vendor: String,
+        product: String,
+        serial: Option<String>,
+        name: Option<String>,
+        manufacturer: Option<String>,
+        speed: Option<String>,
+        ifaces: Vec<Interface>,
+        all: Vec<(String, String)>,
+    }
+    let mut raws = Vec::new();
+    for busid in names(&usb_dir) {
+        if busid.starts_with("usb") || busid.contains(':') {
+            continue;
+        }
+        let d = usb_dir.join(&busid);
+        if read(&d.join("bDeviceClass")).as_deref() == Some("09") {
+            continue;
+        }
+        let (Some(vendor), Some(product)) = (read(&d.join("idVendor")), read(&d.join("idProduct")))
+        else {
+            continue;
+        };
+        let mut ifaces = Vec::new();
+        let mut all = Vec::new();
+        for n in names(&d) {
+            if !n.starts_with(&format!("{busid}:")) {
+                continue;
+            }
+            let ip = d.join(&n);
+            let class = read(&ip.join("bInterfaceClass")).unwrap_or_default();
+            let subclass = read(&ip.join("bInterfaceSubClass")).unwrap_or_default();
+            let protocol = read(&ip.join("bInterfaceProtocol")).unwrap_or_default();
+            let number = read(&ip.join("bInterfaceNumber"))
+                .and_then(|s| u8::from_str_radix(&s, 16).ok())
+                .unwrap_or(0);
+            let driver = std::fs::read_link(ip.join("driver"))
+                .ok()
+                .and_then(|p| p.file_name()?.to_str().map(str::to_string));
+            let mut found = Vec::new();
+            find_nodes(&ip, 0, &mut found);
+            let net =
+                is_net_class(&class, &subclass, &protocol) || found.iter().any(|(s, _)| s == "net");
+            ifaces.push(Interface {
+                number,
+                class,
+                subclass,
+                protocol,
+                driver,
+                nodes: found.iter().map(|(_, n)| n.clone()).collect(),
+                net,
+            });
+            all.extend(found);
+        }
+        raws.push(Raw {
+            serial: read(&d.join("serial")),
+            name: read(&d.join("product")),
+            manufacturer: read(&d.join("manufacturer")),
+            speed: speed_name(read(&d.join("speed"))),
+            busid,
+            vendor,
+            product,
+            ifaces,
+            all,
+        });
+    }
+    let mut serial_count: HashMap<String, usize> = HashMap::new();
+    for r in &raws {
+        if let Some(s) = &r.serial {
+            *serial_count.entry(s.clone()).or_default() += 1;
+        }
+    }
+    let mut devices = Vec::new();
+    for r in raws {
+        let unique = r
+            .serial
+            .as_ref()
+            .is_some_and(|s| serial_count.get(s) == Some(&1));
+        let basis = if unique {
+            format!(
+                "usb:{}:{}:serial:{}",
+                r.vendor,
+                r.product,
+                r.serial.as_deref().unwrap_or("")
+            )
+        } else {
+            format!("usb:{}:{}:port:{}", r.vendor, r.product, r.busid)
+        };
+        let reason = host_reason(root, &host, &r.ifaces, &r.all);
+        let what = [r.manufacturer.as_deref(), r.name.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ");
+        devices.push(Device {
+            id: hw_id("usb", &basis),
+            kind: Kind::Usb,
+            label: label_for(&r.ifaces, r.name.as_deref()),
+            detail: if what.is_empty() {
+                format!("插口 {}", r.busid)
+            } else {
+                format!("插口 {} · {what}", r.busid)
+            },
+            vendor: Some(r.vendor),
+            product: Some(r.product),
+            serial_tail: r.serial.as_ref().map(|s| {
+                let c: Vec<char> = s.chars().collect();
+                c[c.len().saturating_sub(4)..].iter().collect()
+            }),
+            by_port: !unique,
+            speed: r.speed,
+            interfaces: r.ifaces,
+            state: if reason.is_some() { "host" } else { "free" }.into(),
+            reason,
+        });
+    }
+
+    // 板载串口：有 device 链接、不在 USB 下、type 不为 0。
+    let tty_dir = root.join("sys/class/tty");
+    for name in names(&tty_dir) {
+        let t = tty_dir.join(&name);
+        let Ok(dev) = std::fs::canonicalize(t.join("device")) else {
+            continue;
+        };
+        let rel = dev
+            .strip_prefix(root.join("sys"))
+            .map(Path::to_path_buf)
+            .unwrap_or(dev.clone());
+        let rel = rel.display().to_string();
+        if rel.contains("/usb") || read(&t.join("type")).is_none_or(|v| v == "0") {
+            continue;
+        }
+        let reason = host
+            .console
+            .contains(&name)
+            .then(|| "系统控制台".to_string());
+        devices.push(Device {
+            id: hw_id("serial", &format!("serial:{rel}:{name}")),
+            kind: Kind::Serial,
+            label: "板载串口".into(),
+            detail: name.clone(),
+            vendor: None,
+            product: None,
+            serial_tail: None,
+            by_port: false,
+            speed: None,
+            interfaces: vec![],
+            state: if reason.is_some() { "host" } else { "free" }.into(),
+            reason,
+        });
+    }
+
+    let gpio_dir = root.join("sys/bus/gpio/devices");
+    let gpio = names(&gpio_dir)
+        .into_iter()
+        .filter(|n| n.starts_with("gpiochip"))
+        .map(|n| {
+            let d = gpio_dir.join(&n);
+            let rel = std::fs::canonicalize(&d)
+                .ok()
+                .and_then(|p| p.strip_prefix(root.join("sys")).ok().map(Path::to_path_buf))
+                .unwrap_or_else(|| PathBuf::from(&n));
+            Controller {
+                id: hw_id("gpiochip", &format!("gpiochip:{}", rel.display())),
+                label: read(&d.join("label")).unwrap_or(n.clone()),
+                lines: read(&d.join("ngpio")).and_then(|s| s.parse().ok()),
+                registered: vec![],
+            }
+        })
+        .collect();
+
+    let i2c_dir = root.join("sys/bus/i2c/devices");
+    let all_i2c = names(&i2c_dir);
+    let i2c = all_i2c
+        .iter()
+        .filter_map(|n| n.strip_prefix("i2c-").map(|b| (n, b)))
+        .filter(|(_, b)| b.chars().all(|c| c.is_ascii_digit()))
+        .map(|(n, bus)| {
+            let d = i2c_dir.join(n);
+            let rel = std::fs::canonicalize(&d)
+                .ok()
+                .and_then(|p| p.strip_prefix(root.join("sys")).ok().map(Path::to_path_buf))
+                .unwrap_or_else(|| PathBuf::from(n));
+            let prefix = format!("{bus}-00");
+            Controller {
+                id: hw_id("i2cbus", &format!("i2c:{}", rel.display())),
+                label: read(&d.join("name")).unwrap_or(n.clone()),
+                lines: None,
+                registered: all_i2c
+                    .iter()
+                    .filter_map(|x| x.strip_prefix(&prefix))
+                    .filter_map(|a| u8::from_str_radix(a, 16).ok())
+                    .collect(),
+            }
+        })
+        .collect();
+    (devices, gpio, i2c)
+}
+
+/// 设备文件是否被宿主上的进程打开，返回进程名。只在启用和接通时调用。
+pub fn opened_by(root: &Path, nodes: &[String]) -> Option<String> {
+    if nodes.is_empty() {
+        return None;
+    }
+    let targets: Vec<PathBuf> = nodes.iter().map(|n| Path::new("/dev").join(n)).collect();
+    for pid in names(&root.join("proc")) {
+        if !pid.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let fd = root.join("proc").join(&pid).join("fd");
+        for f in names(&fd) {
+            if let Ok(t) = std::fs::read_link(fd.join(&f))
+                && targets.contains(&t)
+            {
+                return Some(
+                    read(&root.join("proc").join(&pid).join("comm")).unwrap_or(pid.clone()),
+                );
+            }
+        }
+    }
+    None
+}
+
+/// 启用前在硬件所在节点上的检查结果。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Checked {
+    pub kind: Kind,
+    pub label: String,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+/// 启用前的检查：重新识别，不依赖上次上报（24）。
+pub fn check(cfg: &HardwareConfig, sim: bool, key: &str, kind: Kind) -> Result<Checked, String> {
+    if !cfg.allows(kind) {
+        return Err("节点未开放".into());
+    }
+    if !kind.supported() {
+        return Err("本版本尚未支持".into());
+    }
+    let cat = catalog(cfg, sim);
+    let d = cat
+        .devices
+        .iter()
+        .find(|d| d.id == key && d.kind == kind)
+        .ok_or_else(|| "硬件已不在".to_string())?;
+    if let Some(r) = &d.reason {
+        return Err(r.clone());
+    }
+    if !sim {
+        let nodes: Vec<String> = d
+            .interfaces
+            .iter()
+            .flat_map(|i| i.nodes.iter().cloned())
+            .collect();
+        if let Some(p) = opened_by(Path::new("/"), &nodes) {
+            return Err(format!("已被 {p} 打开"));
+        }
+    }
+    Ok(Checked {
+        kind,
+        label: d.label.clone(),
+        detail: d.detail.clone(),
+        warning: d.by_port.then(|| {
+            "这台设备没有序列号，授权跟着插口走，同型号的设备互换插口时分辨不出".to_string()
+        }),
+    })
+}
+
+/// 模拟目录：模拟驱动和测试用，内容固定。
+pub fn simulated() -> (Vec<Device>, Vec<Controller>, Vec<Controller>) {
+    let serial_iface = |n: &str| Interface {
+        number: 0,
+        class: "ff".into(),
+        subclass: "00".into(),
+        protocol: "00".into(),
+        driver: Some("ftdi_sio".into()),
+        nodes: vec![n.into()],
+        net: false,
+    };
+    let usb = |basis: &str,
+               label: &str,
+               detail: &str,
+               serial: Option<&str>,
+               by_port: bool,
+               ifaces: Vec<Interface>,
+               reason: Option<&str>| Device {
+        id: hw_id("usb", basis),
+        kind: Kind::Usb,
+        label: label.into(),
+        detail: detail.into(),
+        vendor: Some("0403".into()),
+        product: Some("6001".into()),
+        serial_tail: serial.map(str::to_string),
+        by_port,
+        speed: Some("full".into()),
+        interfaces: ifaces,
+        state: if reason.is_some() { "host" } else { "free" }.into(),
+        reason: reason.map(str::to_string),
+    };
+    let devices = vec![
+        usb(
+            "usb:0403:6001:serial:SIM04F2A",
+            "USB 串口",
+            "插口 1-1 · FTDI FT232R",
+            Some("4F2A"),
+            false,
+            vec![serial_iface("ttyUSB0")],
+            None,
+        ),
+        usb(
+            "usb:0403:6001:port:1-2",
+            "USB 串口",
+            "插口 1-2 · FTDI FT232R",
+            None,
+            true,
+            vec![serial_iface("ttyUSB1")],
+            None,
+        ),
+        usb(
+            "usb:0403:6001:port:1-3",
+            "USB 串口",
+            "插口 1-3 · FTDI FT232R",
+            None,
+            true,
+            vec![serial_iface("ttyUSB2")],
+            None,
+        ),
+        Device {
+            vendor: Some("0bda".into()),
+            product: Some("8153".into()),
+            ..usb(
+                "usb:0bda:8153:serial:SIMNET01",
+                "USB 网卡",
+                "插口 1-4 · Realtek USB 10/100/1000 LAN",
+                Some("ET01"),
+                false,
+                vec![Interface {
+                    number: 0,
+                    class: "02".into(),
+                    subclass: "06".into(),
+                    protocol: "00".into(),
+                    driver: Some("cdc_ether".into()),
+                    nodes: vec!["eth1".into()],
+                    net: true,
+                }],
+                Some("承载宿主的默认路由"),
+            )
+        },
+        Device {
+            id: hw_id(
+                "serial",
+                "serial:devices/platform/serial8250/tty/ttyS0:ttyS0",
+            ),
+            kind: Kind::Serial,
+            label: "板载串口".into(),
+            detail: "ttyS0".into(),
+            vendor: None,
+            product: None,
+            serial_tail: None,
+            by_port: false,
+            speed: None,
+            interfaces: vec![],
+            state: "host".into(),
+            reason: Some("系统控制台".into()),
+        },
+    ];
+    let gpio = vec![Controller {
+        id: hw_id(
+            "gpiochip",
+            "gpiochip:devices/platform/soc/300b000.pinctrl/gpiochip0",
+        ),
+        label: "300b000.pinctrl".into(),
+        lines: Some(288),
+        registered: vec![],
+    }];
+    let i2c = vec![Controller {
+        id: hw_id("i2cbus", "i2c:devices/platform/soc/5002400.i2c/i2c-2"),
+        label: "mv64xxx_i2c adapter".into(),
+        lines: None,
+        registered: vec![0x34],
+    }];
+    (devices, gpio, i2c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn w(p: &Path, s: &str) {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, s).unwrap();
+    }
+
+    fn usb_dev(
+        root: &Path,
+        busid: &str,
+        vid: &str,
+        pid: &str,
+        serial: Option<&str>,
+        ifaces: &[(&str, &str, &str, &str, &str)],
+    ) {
+        let d = root.join("sys/bus/usb/devices").join(busid);
+        w(&d.join("idVendor"), vid);
+        w(&d.join("idProduct"), pid);
+        w(&d.join("bDeviceClass"), "00");
+        w(&d.join("speed"), "12");
+        w(&d.join("product"), "Test\u{7}Dev\n");
+        if let Some(s) = serial {
+            w(&d.join("serial"), s);
+        }
+        for (i, (class, sub, proto, kind, node)) in ifaces.iter().enumerate() {
+            let ip = d.join(format!("{busid}:1.{i}"));
+            w(&ip.join("bInterfaceNumber"), &format!("{i:02x}"));
+            w(&ip.join("bInterfaceClass"), class);
+            w(&ip.join("bInterfaceSubClass"), sub);
+            w(&ip.join("bInterfaceProtocol"), proto);
+            if !kind.is_empty() {
+                std::fs::create_dir_all(ip.join("x").join(kind).join(node)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn discovers_usb_with_ids_states_and_labels() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        usb_dev(
+            r,
+            "1-1",
+            "0403",
+            "6001",
+            Some("A1B2C3D4"),
+            &[("ff", "00", "00", "tty", "ttyUSB0")],
+        );
+        // 两台同型号、没有序列号。
+        usb_dev(
+            r,
+            "1-2",
+            "1a86",
+            "7523",
+            None,
+            &[("ff", "01", "02", "tty", "ttyUSB1")],
+        );
+        usb_dev(
+            r,
+            "1-3",
+            "1a86",
+            "7523",
+            None,
+            &[("ff", "01", "02", "tty", "ttyUSB2")],
+        );
+        // 网卡承载默认路由。
+        usb_dev(
+            r,
+            "2-1",
+            "0bda",
+            "8153",
+            Some("NET1"),
+            &[("02", "06", "00", "net", "eth1")],
+        );
+        // 已挂载的 U 盘。
+        usb_dev(
+            r,
+            "2-2",
+            "0781",
+            "5583",
+            Some("DISK"),
+            &[("08", "06", "50", "block", "sda")],
+        );
+        w(&r.join("sys/class/block/sda/dev"), "8:0");
+        w(&r.join("sys/class/block/sda/sda1/dev"), "8:1");
+        w(
+            &r.join("proc/self/mountinfo"),
+            "36 25 8:1 / /mnt rw - vfat /dev/sda1 rw\n",
+        );
+        w(
+            &r.join("proc/net/route"),
+            "Iface\tDestination\tGateway\neth1\t00000000\t0101A8C0\n",
+        );
+        // 集线器和根集线器不列出。
+        w(&r.join("sys/bus/usb/devices/1-4/bDeviceClass"), "09");
+        w(&r.join("sys/bus/usb/devices/1-4/idVendor"), "05e3");
+        w(&r.join("sys/bus/usb/devices/1-4/idProduct"), "0608");
+        w(&r.join("sys/bus/usb/devices/usb1/idVendor"), "1d6b");
+
+        let (devs, _, _) = discover(r);
+        assert_eq!(devs.len(), 5, "{devs:#?}");
+        let by = |p: &str| devs.iter().find(|d| d.detail.contains(p)).unwrap();
+        let a = by("1-1");
+        assert_eq!(a.label, "USB 串口");
+        assert_eq!(a.id, hw_id("usb", "usb:0403:6001:serial:A1B2C3D4"));
+        assert_eq!(a.serial_tail.as_deref(), Some("C3D4"));
+        assert!(!a.by_port);
+        assert_eq!(a.speed.as_deref(), Some("full"));
+        assert_eq!(a.state, "free");
+        assert!(a.detail.contains("TestDev"), "控制字符去掉：{}", a.detail);
+        let b = by("1-2");
+        assert!(b.by_port);
+        assert_ne!(b.id, by("1-3").id);
+        let net = by("2-1");
+        assert_eq!(net.label, "USB 网卡");
+        assert_eq!(net.reason.as_deref(), Some("承载宿主的默认路由"));
+        assert!(net.interfaces[0].net);
+        assert_eq!(by("2-2").reason.as_deref(), Some("已挂载"));
+    }
+
+    #[test]
+    fn duplicate_serials_fall_back_to_port() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        usb_dev(r, "1-1", "0403", "6001", Some("SAME"), &[]);
+        usb_dev(r, "1-2", "0403", "6001", Some("SAME"), &[]);
+        let (devs, _, _) = discover(r);
+        assert!(devs.iter().all(|d| d.by_port), "{devs:#?}");
+    }
+
+    #[test]
+    fn onboard_serial_gpio_and_i2c() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        let plat = r.join("sys/devices/platform/serial8250");
+        std::fs::create_dir_all(&plat).unwrap();
+        for (n, ty) in [("ttyS0", "4"), ("ttyS1", "0")] {
+            let tdir = r.join("sys/class/tty").join(n);
+            w(&tdir.join("type"), ty);
+            symlink(&plat, tdir.join("device")).unwrap();
+        }
+        w(&r.join("sys/class/tty/console/active"), "tty0 ttyS0");
+        w(&r.join("sys/bus/gpio/devices/gpiochip0/ngpio"), "288");
+        w(&r.join("sys/bus/gpio/devices/gpiochip0/label"), "pinctrl");
+        w(&r.join("sys/bus/i2c/devices/i2c-2/name"), "bus two");
+        std::fs::create_dir_all(r.join("sys/bus/i2c/devices/2-0034")).unwrap();
+        let (devs, gpio, i2c) = discover(r);
+        assert_eq!(devs.len(), 1, "unknown 类型不列出：{devs:#?}");
+        assert_eq!(devs[0].reason.as_deref(), Some("系统控制台"));
+        assert_eq!(gpio[0].lines, Some(288));
+        assert_eq!(gpio[0].label, "pinctrl");
+        assert_eq!(i2c[0].registered, vec![0x34]);
+    }
+
+    #[test]
+    fn owner_limits_and_checks() {
+        let cfg = HardwareConfig {
+            allow: Some(vec![Kind::Gpio]),
+            ..Default::default()
+        };
+        let c = catalog(&cfg, true);
+        assert_eq!(c.allow, vec![Kind::Gpio]);
+        assert!(c.devices.is_empty() && c.i2c.is_empty() && !c.gpio.is_empty());
+        let all = HardwareConfig::default();
+        let c = catalog(&all, true);
+        assert_eq!(c.allow.len(), 4);
+        let serial = &c.devices[0];
+        assert!(check(&all, true, &serial.id, Kind::Usb).is_ok());
+        assert_eq!(
+            check(&cfg, true, &serial.id, Kind::Usb).unwrap_err(),
+            "节点未开放"
+        );
+        assert_eq!(
+            check(&all, true, "usb-0000", Kind::Usb).unwrap_err(),
+            "硬件已不在"
+        );
+        let port = c.devices.iter().find(|d| d.by_port).unwrap();
+        assert!(
+            check(&all, true, &port.id, Kind::Usb)
+                .unwrap()
+                .warning
+                .is_some()
+        );
+        let net = c.devices.iter().find(|d| d.label == "USB 网卡").unwrap();
+        assert_eq!(
+            check(&all, true, &net.id, Kind::Usb).unwrap_err(),
+            "承载宿主的默认路由"
+        );
+        let tty = c.devices.iter().find(|d| d.kind == Kind::Serial).unwrap();
+        assert_eq!(
+            check(&all, true, &tty.id, Kind::Serial).unwrap_err(),
+            "本版本尚未支持"
+        );
+        let none = HardwareConfig {
+            allow: Some(vec![]),
+            ..Default::default()
+        };
+        assert!(catalog(&none, true).devices.is_empty());
+    }
+
+    #[test]
+    fn net_classes() {
+        assert!(is_net_class("02", "06", "00"));
+        assert!(is_net_class("02", "0d", "00"));
+        assert!(is_net_class("e0", "01", "03"));
+        assert!(!is_net_class("02", "02", "01"), "ACM 串口不算");
+        assert!(!is_net_class("ff", "00", "00"));
+    }
+
+    #[test]
+    fn opened_by_scans_proc() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        std::fs::create_dir_all(r.join("proc/42/fd")).unwrap();
+        w(&r.join("proc/42/comm"), "minicom");
+        symlink("/dev/ttyUSB0", r.join("proc/42/fd/3")).unwrap();
+        assert_eq!(
+            opened_by(r, &["ttyUSB0".into()]).as_deref(),
+            Some("minicom")
+        );
+        assert_eq!(opened_by(r, &["ttyUSB1".into()]), None);
+    }
+}
+
+/// 内核的插拔通知（`NETLINK_KOBJECT_UEVENT`），只关心 `usb`、`tty`、`gpio`、`i2c`。
+pub mod monitor {
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    use tokio::io::unix::AsyncFd;
+
+    pub struct Monitor {
+        fd: AsyncFd<OwnedFd>,
+    }
+
+    const SUBSYSTEMS: [&str; 4] = ["usb", "tty", "gpio", "i2c"];
+
+    /// 通知里是否有关心的子系统。
+    pub fn relevant(msg: &[u8]) -> bool {
+        msg.split(|b| *b == 0).any(|f| {
+            f.strip_prefix(b"SUBSYSTEM=")
+                .is_some_and(|s| SUBSYSTEMS.iter().any(|x| x.as_bytes() == s))
+        })
+    }
+
+    impl Monitor {
+        pub fn open() -> io::Result<Self> {
+            let raw = unsafe {
+                libc::socket(
+                    libc::AF_NETLINK,
+                    libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                    libc::NETLINK_KOBJECT_UEVENT,
+                )
+            };
+            if raw < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+            addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+            addr.nl_groups = 1;
+            let r = unsafe {
+                libc::bind(
+                    fd.as_raw_fd(),
+                    (&addr as *const libc::sockaddr_nl).cast(),
+                    std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+                )
+            };
+            if r < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY：`OwnedFd` 在 `AsyncFd` 存续期间不会被关闭或替换。
+            let fd = unsafe { AsyncFd::register(fd) }.map_err(|e| e.into_parts().1)?;
+            Ok(Self { fd })
+        }
+
+        fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = unsafe {
+                libc::recv(
+                    self.fd.get_ref().as_raw_fd(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    0,
+                )
+            };
+            if n < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(n as usize)
+            }
+        }
+
+        /// 等到一条关心的通知。套接字出错时返回假，调用方不再监听。
+        pub async fn next_change(&mut self) -> bool {
+            let mut buf = vec![0u8; 8192];
+            loop {
+                let Ok(mut g) = self.fd.readable().await else {
+                    return false;
+                };
+                match g.try_io(|_| self.recv(&mut buf)) {
+                    Ok(Ok(n)) if relevant(&buf[..n]) => return true,
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) if e.raw_os_error() == Some(libc::ENOBUFS) => return true,
+                    Ok(Err(_)) => return false,
+                    Err(_would_block) => {}
+                }
+            }
+        }
+
+        /// 丢掉已排队的通知。
+        pub fn drain(&mut self) {
+            let mut buf = vec![0u8; 8192];
+            while self.recv(&mut buf).is_ok() {}
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn filters_subsystems() {
+            assert!(super::relevant(
+                b"add@/devices/x\0ACTION=add\0SUBSYSTEM=usb\0"
+            ));
+            assert!(super::relevant(b"remove@/x\0SUBSYSTEM=tty\0"));
+            assert!(!super::relevant(b"add@/x\0SUBSYSTEM=block\0"));
+            assert!(!super::relevant(b"add@/x\0SUBSYSTEM=usbmisc\0"));
+        }
+    }
+}

@@ -70,10 +70,14 @@ pub fn load_runtime(path: &Path) -> Result<RuntimeConfig> {
         Err(e) => return Err(e).with_context(|| format!("无法读取配置文件 {}", path.display())),
     };
     let v: toml::Table = toml::from_str(&text).context("配置文件格式错误")?;
-    match v.get("runtime") {
-        None => Ok(RuntimeConfig::default()),
-        Some(r) => r.clone().try_into().context("配置文件的 [runtime] 有误"),
+    let mut rt: RuntimeConfig = match v.get("runtime") {
+        None => RuntimeConfig::default(),
+        Some(r) => r.clone().try_into().context("配置文件的 [runtime] 有误")?,
+    };
+    if let Some(h) = v.get("hardware") {
+        rt.hardware = h.clone().try_into().context("配置文件的 [hardware] 有误")?;
     }
+    Ok(rt)
 }
 
 pub struct NodeEnv {
@@ -271,6 +275,11 @@ pub async fn join(env: &NodeEnv, text: &str) -> Result<Binding> {
                 };
                 env.save_binding(&b)?;
                 println!("已加入 Main，节点 ID：{}", b.node_id);
+                // 24：默认开放全部硬件，所有者可在本机收紧。
+                println!(
+                    "加入即同意 Main 的管理员使用接在这台机器上的硬件（USB 设备、串口、I²C、GPIO）。\n\
+                     可在 /etc/agent-os/agent-os.toml 的 [hardware] 里收紧，改后重启节点服务生效。"
+                );
                 return Ok(b);
             }
             Ok((conn, other)) => {
@@ -422,8 +431,32 @@ async fn session(
     let mut inspection = std::pin::pin!(checks(&env.rt));
     let mut inspecting = false;
     let mut last = tokio::time::Instant::now();
+    // 插拔通知：500 毫秒内的变化合并成一次上报（24）。
+    let mut uevents = crate::hardware::monitor::Monitor::open().ok();
+    let mut hw_last = hardware_catalog(env).await;
     let result = loop {
         tokio::select! {
+            changed = async {
+                match uevents.as_mut() {
+                    Some(m) => m.next_change().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if !changed {
+                    uevents = None;
+                    continue;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                if let Some(m) = uevents.as_mut() {
+                    m.drain();
+                }
+                let now = hardware_catalog(env).await;
+                if now != hw_last && !inspecting {
+                    hw_last = now;
+                    inspection.set(checks(&env.rt));
+                    inspecting = true;
+                }
+            }
             _ = report.tick(), if !inspecting => {
                 inspection.set(checks(&env.rt));
                 inspecting = true;
@@ -712,6 +745,15 @@ fn executable(p: &Path) -> bool {
     std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
+/// 本机硬件的识别结果（24）。
+async fn hardware_catalog(env: &NodeEnv) -> serde_json::Value {
+    let cfg = env.rt.hardware.clone();
+    let sim = env.rt.driver == crate::config::Driver::Sim;
+    tokio::task::spawn_blocking(move || crate::hardware::catalog(&cfg, sim).to_value())
+        .await
+        .unwrap_or(serde_json::Value::Null)
+}
+
 async fn build_report(
     (mut checks, base_systems): (Vec<Check>, Vec<String>),
     exec: &super::serve::Executor,
@@ -732,6 +774,7 @@ async fn build_report(
         checks,
         instances: exec.report().await,
         relay: Some(env.mesh().report()),
+        hardware: Some(hardware_catalog(env).await),
     }
 }
 

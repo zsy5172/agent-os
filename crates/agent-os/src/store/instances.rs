@@ -507,6 +507,8 @@ impl Store {
                 [id],
             )?;
             tx.execute("DELETE FROM instance_routes WHERE instance_id=?1", [id])?;
+            // 硬件授权随归档收回（24）。
+            tx.execute("DELETE FROM hardware_grants WHERE instance_id=?1", [id])?;
             tx.execute(
                 "UPDATE instances SET archived=1, enabled=0, state='stopped', archived_at=?2,
                    updated_at=?2, can_manage=0, archived_routes=?3 WHERE id=?1",

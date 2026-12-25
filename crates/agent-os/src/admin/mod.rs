@@ -185,6 +185,19 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/nodes/{id}", get(nodes::get))
         .route("/nodes/{id}/revoke", post(nodes::revoke))
         .route(
+            "/nodes/{id}/hardware",
+            get(nodes::hardware).post(nodes::enable_hardware),
+        )
+        .route(
+            "/hardware/{hw}",
+            axum::routing::patch(nodes::update_hardware).delete(nodes::disable_hardware),
+        )
+        .route(
+            "/hardware/{hw}/grants/{instance}",
+            put(nodes::grant_hardware).delete(nodes::revoke_hardware),
+        )
+        .route("/instances/{id}/hardware", get(nodes::instance_hardware))
+        .route(
             "/node-invites",
             get(nodes::invites).post(nodes::create_invite),
         )

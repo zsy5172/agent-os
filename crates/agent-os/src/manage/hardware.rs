@@ -1,0 +1,439 @@
+//! 硬件的启用与授权（24，docs/implementation/hardware.md 第 1 批）。
+
+use std::time::{Duration, Instant};
+
+use axum::http::StatusCode;
+use serde_json::{Value, json};
+
+use super::{Actor, Control, forbidden};
+use crate::admin::{ApiError, ApiResult};
+use crate::hardware::{Catalog, Kind};
+use crate::store::{HardwareRow, NewHardware, StoreError};
+use crate::supervisor::nodes::LOCAL;
+
+/// 本机识别结果的缓存时间。
+const LOCAL_TTL: Duration = Duration::from_secs(5);
+
+fn unprocessable(code: &'static str, message: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, code, message)
+}
+
+fn invalid(message: impl Into<String>) -> ApiError {
+    unprocessable("invalid_request", message)
+}
+
+fn admin_only(actor: &Actor) -> ApiResult<()> {
+    if actor.is_agent() {
+        return Err(forbidden("admin_only", "只有网页管理员可以执行这个操作"));
+    }
+    Ok(())
+}
+
+/// 名称：小写字母、数字和连字符，1–32 个字符，不以连字符开头或结尾。
+pub fn valid_name(n: &str) -> bool {
+    (1..=32).contains(&n.len())
+        && n.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !n.starts_with('-')
+        && !n.ends_with('-')
+}
+
+/// 规范化启用参数，拒绝未知字段（24：不接受路径和设备号）。
+pub fn normalize_params(kind: Kind, p: &Value) -> ApiResult<Value> {
+    let empty = serde_json::Map::new();
+    let obj = match p {
+        Value::Null => &empty,
+        Value::Object(o) => o,
+        _ => return Err(invalid("params 必须是对象")),
+    };
+    match kind {
+        Kind::Usb => {
+            if let Some(k) = obj.keys().find(|k| *k != "allow_net") {
+                return Err(invalid(format!("USB 设备不接受参数 {k}")));
+            }
+            let allow_net = match obj.get("allow_net") {
+                None => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err(invalid("allow_net 必须是布尔值")),
+            };
+            Ok(json!({"allow_net": allow_net}))
+        }
+        _ => Err(unprocessable(
+            "hardware_unsupported",
+            "本版本尚未支持这类硬件",
+        )),
+    }
+}
+
+impl Control {
+    /// 节点的硬件目录：本机直接识别（缓存 5 秒），远端取最后一次上报。
+    pub fn hardware_catalog(&self, node: &str) -> Option<Catalog> {
+        if node == LOCAL {
+            let mut g = self
+                .local_hardware
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((at, c)) = g.as_ref()
+                && at.elapsed() < LOCAL_TTL
+            {
+                return Some(c.clone());
+            }
+            let cfg = self.config();
+            let sim = cfg.runtime.driver == crate::config::Driver::Sim;
+            let c = crate::hardware::catalog(&cfg.runtime.hardware, sim);
+            *g = Some((Instant::now(), c.clone()));
+            return Some(c);
+        }
+        let n = self.store.get_node(node).ok()?;
+        serde_json::from_value(n.report.get("hardware")?.clone()).ok()
+    }
+
+    fn hardware_view(&self, h: &HardwareRow) -> Value {
+        let holder = h.grant.as_ref().map(|g| {
+            let name = self
+                .store
+                .get_instance(&g.instance_id)
+                .map(|i| i.name)
+                .unwrap_or_default();
+            json!({"instance": g.instance_id, "name": name, "granted_by": g.granted_by,
+                   "granted_at": g.granted_at, "revoke_pending": g.revoke_pending})
+        });
+        json!({
+            "id": h.id, "node_id": h.node_id, "key": h.hw_key, "kind": h.kind, "name": h.name,
+            "params": h.params, "label": h.label, "detail": h.detail,
+            "enabled_at": h.enabled_at, "enabled_by": h.enabled_by, "grant": holder,
+        })
+    }
+
+    /// `GET /api/nodes/{id}/hardware`。
+    pub fn node_hardware(&self, actor: &Actor, node: &str) -> ApiResult<Value> {
+        self.authorize(actor)?;
+        let n = self.store.get_node(node)?;
+        let online = n.kind == "local" || self.online(node);
+        let catalog = self.hardware_catalog(node);
+        let enabled: Vec<HardwareRow> = self
+            .store
+            .list_hardware()?
+            .into_iter()
+            .filter(|h| h.node_id == node)
+            .collect();
+        let mut devices = Vec::new();
+        if let Some(c) = &catalog {
+            for d in &c.devices {
+                let mut v = serde_json::to_value(d).unwrap_or(Value::Null);
+                let row = enabled.iter().find(|h| h.hw_key == d.id);
+                v["supported"] = json!(d.kind.supported());
+                v["enabled"] = row.map_or(Value::Null, |h| self.hardware_view(h));
+                devices.push(v);
+            }
+        }
+        // 已启用但这次没有识别到的（拔出或节点离线）。
+        let missing: Vec<Value> = enabled
+            .iter()
+            .filter(|h| {
+                catalog
+                    .as_ref()
+                    .is_none_or(|c| !c.devices.iter().any(|d| d.id == h.hw_key))
+            })
+            .map(|h| self.hardware_view(h))
+            .collect();
+        Ok(json!({
+            "node_id": node,
+            "online": online,
+            "reported": catalog.is_some(),
+            "allow": catalog.as_ref().map(|c| json!(c.allow)),
+            "allow_remote": catalog.as_ref().map(|c| c.allow_remote),
+            "allow_usbip": catalog.as_ref().map(|c| c.allow_usbip),
+            "devices": devices,
+            "missing": missing,
+            "gpio": catalog.as_ref().map_or(json!([]), |c| json!(c.gpio)),
+            "i2c": catalog.as_ref().map_or(json!([]), |c| json!(c.i2c)),
+        }))
+    }
+
+    /// 在硬件所在节点上重新识别并检查。
+    async fn check_on_node(
+        &self,
+        node: &str,
+        key: &str,
+        kind: Kind,
+    ) -> ApiResult<crate::hardware::Checked> {
+        let refused = |r: String| unprocessable("hardware_refused", r);
+        if node == LOCAL {
+            let cfg = self.config();
+            let sim = cfg.runtime.driver == crate::config::Driver::Sim;
+            let (hw, key) = (cfg.runtime.hardware.clone(), key.to_string());
+            return tokio::task::spawn_blocking(move || {
+                crate::hardware::check(&hw, sim, &key, kind)
+            })
+            .await
+            .map_err(ApiError::internal)?
+            .map_err(refused);
+        }
+        let launcher = self
+            .node_hub()
+            .and_then(|h| h.launcher(node))
+            .ok_or_else(|| unprocessable("node_offline", format!("节点 {node} 未连接")))?;
+        let v = launcher
+            .hardware_check(key, kind)
+            .await
+            .map_err(|e| unprocessable("node_offline", e.to_string()))?;
+        if let Some(r) = v.get("refused").and_then(Value::as_str) {
+            return Err(refused(r.to_string()));
+        }
+        serde_json::from_value(v)
+            .map_err(|e| unprocessable("node_offline", format!("节点答复无效：{e}")))
+    }
+
+    /// `POST /api/nodes/{id}/hardware`：启用。
+    pub async fn enable_hardware(
+        &self,
+        actor: &Actor,
+        node: &str,
+        body: &Value,
+    ) -> ApiResult<Value> {
+        admin_only(actor)?;
+        let n = self.store.get_node(node)?;
+        if n.status != "active" {
+            return Err(unprocessable("node_offline", "节点已撤销或退出"));
+        }
+        let key = body["key"].as_str().ok_or_else(|| invalid("缺少 key"))?;
+        let name = body["name"].as_str().unwrap_or_default();
+        if !valid_name(name) {
+            return Err(invalid("名称只能含小写字母、数字和连字符，1–32 个字符")
+                .with(json!({"field": "name"})));
+        }
+        // 种类按节点的识别结果确定，再由节点核对。
+        let kind = self
+            .hardware_catalog(node)
+            .and_then(|c| c.devices.iter().find(|d| d.id == key).map(|d| d.kind))
+            .ok_or_else(|| unprocessable("hardware_refused", "硬件已不在"))?;
+        let params = normalize_params(kind, &body["params"])?;
+        let checked = self.check_on_node(node, key, kind).await?;
+        let row = self
+            .store
+            .insert_hardware(&NewHardware {
+                node_id: node,
+                hw_key: key,
+                kind: kind.as_str(),
+                name,
+                params: &params,
+                label: &checked.label,
+                detail: &checked.detail,
+                by: &actor.label(),
+            })
+            .map_err(|e| match e {
+                StoreError::Conflict(c) if c == "hardware_name_taken" => {
+                    ApiError::conflict("hardware_name_taken", "名称已被使用")
+                }
+                StoreError::Conflict(_) => ApiError::conflict("hardware_enabled", "这个硬件已启用"),
+                other => other.into(),
+            })?;
+        self.audit(
+            actor,
+            "hardware.enable",
+            None,
+            "success",
+            json!({"hardware": name, "node": node, "kind": kind.as_str()}),
+        );
+        let mut v = self.hardware_view(&row);
+        if let Some(w) = checked.warning {
+            v["warning"] = json!(w);
+        }
+        Ok(v)
+    }
+
+    /// `PATCH /api/hardware/{hw}`。
+    pub fn update_hardware(&self, actor: &Actor, hw: &str, body: &Value) -> ApiResult<Value> {
+        admin_only(actor)?;
+        let h = self.store.get_hardware(hw)?;
+        let kind = Kind::parse(&h.kind).ok_or_else(|| ApiError::internal("未知种类"))?;
+        let name = match body.get("name") {
+            None => h.name.clone(),
+            Some(v) => {
+                let n = v.as_str().unwrap_or_default();
+                if !valid_name(n) {
+                    return Err(invalid("名称只能含小写字母、数字和连字符，1–32 个字符")
+                        .with(json!({"field": "name"})));
+                }
+                n.to_string()
+            }
+        };
+        let params = match body.get("params") {
+            None => h.params.clone(),
+            Some(p) => normalize_params(kind, p)?,
+        };
+        self.store
+            .update_hardware(&h.id, &name, &params)
+            .map_err(|e| match e {
+                StoreError::Conflict(_) => {
+                    ApiError::conflict("hardware_name_taken", "名称已被使用")
+                }
+                other => other.into(),
+            })?;
+        self.audit(
+            actor,
+            "hardware.update",
+            None,
+            "success",
+            json!({"hardware": name, "previous": h.name, "node": h.node_id}),
+        );
+        Ok(self.hardware_view(&self.store.get_hardware(&h.id)?))
+    }
+
+    /// `DELETE /api/hardware/{hw}`：停用。
+    pub fn disable_hardware(&self, actor: &Actor, hw: &str) -> ApiResult<Value> {
+        admin_only(actor)?;
+        let h = self.store.get_hardware(hw)?;
+        match self.store.delete_hardware(&h.id) {
+            Ok(()) => {}
+            Err(StoreError::Conflict(inst)) => {
+                return Err(ApiError::conflict("hardware_granted", "先收回授权再停用")
+                    .with(json!({"instances": [inst]})));
+            }
+            Err(e) => return Err(e.into()),
+        }
+        self.audit(
+            actor,
+            "hardware.disable",
+            None,
+            "success",
+            json!({"hardware": h.name, "node": h.node_id}),
+        );
+        Ok(json!({"ok": true}))
+    }
+
+    fn hardware_event(&self, instance: &str, action: &str, name: &str) {
+        let payload = json!({"kind": "hardware", "action": action, "name": name});
+        if let Err(e) = self.store.record_system(instance, payload, true, false) {
+            tracing::warn!("记录硬件事件失败：{e}");
+        }
+    }
+
+    /// `PUT /api/hardware/{hw}/grants/{instance}`。
+    pub fn grant_hardware(&self, actor: &Actor, hw: &str, instance: &str) -> ApiResult<Value> {
+        self.authorize(actor)?;
+        let h = self.store.get_hardware(hw)?;
+        let inst = self.store.get_instance(instance)?;
+        if inst.archived {
+            return Err(unprocessable("instance_archived", "实例已归档"));
+        }
+        let iso = inst.runtime_applied.isolation;
+        if iso.is_gvisor() && inst.runtime_pending.isolation.is_gvisor() {
+            return Err(unprocessable(
+                "hardware_gvisor",
+                "gVisor 实例不能使用硬件，改为虚拟机或容器后才能授权",
+            ));
+        }
+        if inst.node_id != h.node_id
+            && self
+                .hardware_catalog(&h.node_id)
+                .is_some_and(|c| !c.allow_remote)
+        {
+            return Err(unprocessable(
+                "hardware_remote_closed",
+                "硬件所在节点不允许其他节点上的实例使用它",
+            ));
+        }
+        match self.store.grant_hardware(&h.id, instance, &actor.label()) {
+            Ok(true) => {
+                self.audit(
+                    actor,
+                    "hardware.grant",
+                    Some(instance),
+                    "success",
+                    json!({"hardware": h.name, "node": h.node_id}),
+                );
+                self.hardware_event(instance, "granted", &h.name);
+            }
+            Ok(false) => {}
+            Err(StoreError::Conflict(holder)) => {
+                let name = self
+                    .store
+                    .get_instance(&holder)
+                    .map(|i| i.name)
+                    .unwrap_or_default();
+                return Err(
+                    ApiError::conflict("hardware_in_use", format!("已授权给 {name}"))
+                        .with(json!({"holder": {"instance": holder, "name": name}})),
+                );
+            }
+            Err(e) => return Err(e.into()),
+        }
+        Ok(self.hardware_view(&self.store.get_hardware(&h.id)?))
+    }
+
+    /// `DELETE /api/hardware/{hw}/grants/{instance}`。
+    pub fn revoke_hardware(&self, actor: &Actor, hw: &str, instance: &str) -> ApiResult<Value> {
+        self.authorize(actor)?;
+        let h = self.store.get_hardware(hw)?;
+        if self.store.revoke_hardware(&h.id, instance)? {
+            self.audit(
+                actor,
+                "hardware.revoke",
+                Some(instance),
+                "success",
+                json!({"hardware": h.name, "node": h.node_id}),
+            );
+            self.hardware_event(instance, "revoked", &h.name);
+        } else {
+            return Err(ApiError::not_found());
+        }
+        Ok(self.hardware_view(&self.store.get_hardware(&h.id)?))
+    }
+
+    /// `GET /api/instances/{id}/hardware`：实例的授权，以及可授权的硬件。
+    pub fn instance_hardware(&self, actor: &Actor, instance: &str) -> ApiResult<Value> {
+        self.authorize(actor)?;
+        let inst = self.store.get_instance(instance)?;
+        let all = self.store.list_hardware()?;
+        let items: Vec<Value> = all.iter().map(|h| self.hardware_view(h)).collect();
+        Ok(json!({
+            "instance": inst.id,
+            "gvisor": inst.runtime_applied.isolation.is_gvisor()
+                && inst.runtime_pending.isolation.is_gvisor(),
+            "items": items,
+        }))
+    }
+
+    /// `agent admin hardware` 的列表。
+    pub fn hardware_list(&self, actor: &Actor) -> ApiResult<Value> {
+        self.authorize(actor)?;
+        let items: Vec<Value> = self
+            .store
+            .list_hardware()?
+            .iter()
+            .map(|h| self.hardware_view(h))
+            .collect();
+        Ok(json!({"items": items}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_and_params() {
+        for ok in ["meter", "a", "pump-1", "x2"] {
+            assert!(valid_name(ok), "{ok}");
+        }
+        for bad in ["", "-a", "a-", "Meter", "a_b", "a.b", &"a".repeat(33)] {
+            assert!(!valid_name(bad), "{bad}");
+        }
+        assert_eq!(
+            normalize_params(Kind::Usb, &Value::Null).unwrap(),
+            json!({"allow_net": false})
+        );
+        assert_eq!(
+            normalize_params(Kind::Usb, &json!({"allow_net": true})).unwrap(),
+            json!({"allow_net": true})
+        );
+        assert!(normalize_params(Kind::Usb, &json!({"path": "/dev/ttyUSB0"})).is_err());
+        assert!(normalize_params(Kind::Usb, &json!({"allow_net": "yes"})).is_err());
+        assert_eq!(
+            normalize_params(Kind::Gpio, &json!({})).unwrap_err().code,
+            "hardware_unsupported"
+        );
+    }
+}

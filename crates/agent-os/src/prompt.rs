@@ -32,6 +32,12 @@ pub const MANAGER_NOTE: &str = "你拥有这台 Agent OS 的管理权。用 agen
 批量修改前，先列出会受影响的实例。
 ";
 
+/// 有硬件授权时附加的说明（24），位置在管理说明之前。
+pub const HARDWARE_NOTE: &str =
+    "这台电脑接有外部硬件，都在 /dev/aos/ 下，文件名就是硬件名称。设备文件不在表示已拔出或断开。
+操作会立即作用于真实设备。结果未知时先查询状态，不要直接重发。
+";
+
 pub fn default_prompt() -> String {
     format!("{BASE_PROMPT}\n{MEMORY_NOTE}")
 }
@@ -40,12 +46,19 @@ pub fn default_prompt() -> String {
 /// 拥有管理权时在末尾附加管理说明（17）。
 pub fn system_prompt(inst: &Instance) -> String {
     let base = base_prompt(inst);
-    if !inst.can_manage {
+    if !inst.can_manage && !inst.has_hardware {
         return base;
     }
     let mut s = base.trim_end_matches('\n').to_string();
-    s.push_str("\n\n");
-    s.push_str(MANAGER_NOTE);
+    if inst.has_hardware {
+        s.push_str("\n\n");
+        s.push_str(HARDWARE_NOTE);
+        s = s.trim_end_matches('\n').to_string();
+    }
+    if inst.can_manage {
+        s.push_str("\n\n");
+        s.push_str(MANAGER_NOTE);
+    }
     s
 }
 

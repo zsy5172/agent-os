@@ -41,6 +41,8 @@ pub struct Executor {
     pub base_systems: Vec<String>,
     pub images_dir: PathBuf,
     pub launcher: Arc<dyn Launcher>,
+    /// `[hardware]` 和是否用模拟的硬件目录（24）。
+    hardware: (crate::hardware::HardwareConfig, bool),
     bound: Mutex<BTreeMap<String, Bound>>,
     locks: crate::memory::Locks,
 }
@@ -63,6 +65,7 @@ impl Executor {
             base_systems: rt.base_systems.clone(),
             images_dir: rt.images_dir.clone(),
             launcher,
+            hardware: (rt.hardware.clone(), rt.driver == crate::config::Driver::Sim),
             bound: Mutex::new(load_bindings(&rt.data_dir)?),
             locks: Default::default(),
         };
@@ -439,6 +442,20 @@ impl Executor {
                 workspace_id,
                 action,
             } => self.workspace(instance, workspace_id, action).await,
+            Req::HardwareCheck { key, kind } => {
+                let (cfg, sim) = self.hardware.clone();
+                match tokio::task::spawn_blocking(move || {
+                    crate::hardware::check(&cfg, sim, &key, kind)
+                })
+                .await
+                {
+                    Ok(Ok(c)) => ok(serde_json::to_value(c).unwrap_or(Value::Null)),
+                    Ok(Err(reason)) => ok(json!({"refused": reason})),
+                    Err(e) => Reply::Error(ErrorBody::Failed {
+                        message: e.to_string(),
+                    }),
+                }
+            }
             Req::Bridge { .. } | Req::Exec { .. } => invalid("流的用途不对"),
         }
     }

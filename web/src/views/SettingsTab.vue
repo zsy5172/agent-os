@@ -5,6 +5,7 @@ import { ApiError, errorText } from '@/api/client'
 import type { CodexAccount, ConfigRevision, InstanceDetail, NodeSummary, PromptPreview } from '@/api/types'
 import AppModal from '@/components/AppModal.vue'
 import InstanceForm from '@/components/InstanceForm.vue'
+import InstanceHardware from '@/components/InstanceHardware.vue'
 import { dateTime } from '@/lib/format'
 import { useInstanceContext } from '@/lib/instanceContext'
 import {
@@ -275,6 +276,8 @@ onBeforeUnmount(() => ctx.setDirty(false))
         {{ otherManager.name }} 已拥有管理权，先在它的设置页收回。
       </p>
     </section>
+
+    <InstanceHardware :instance="ctx.id.value" />
 
     <section class="card">
       <h2>配置修订</h2>

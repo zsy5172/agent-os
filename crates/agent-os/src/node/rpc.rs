@@ -69,6 +69,11 @@ pub enum Req {
         address: std::net::Ipv4Addr,
         port: u16,
     },
+    /// 启用硬件前在节点上重新识别并检查（24）。
+    HardwareCheck {
+        key: String,
+        kind: crate::hardware::Kind,
+    },
     /// Main 打开的流：连接本机实例的端口（第 5 批）。
     Connect {
         instance: String,
@@ -92,6 +97,7 @@ impl Req {
             Req::Workspace { .. } => "workspace",
             Req::Dial { .. } => "dial",
             Req::Connect { .. } => "connect",
+            Req::HardwareCheck { .. } => "hardware_check",
         }
     }
 }

@@ -11,7 +11,9 @@ use tokio::sync::broadcast;
 
 use crate::util::{now, random_id};
 
+mod hardware;
 mod instances;
+pub use hardware::{Grant, HardwareRow, NewHardware};
 mod jobs;
 mod memory;
 mod messages;
@@ -162,6 +164,8 @@ pub struct Instance {
     pub node_id: String,
     /// 固定地址（20）。联网实例第一次启动前分配，之后保留。
     pub address: Option<String>,
+    /// 有硬件授权（24），提示词附加硬件说明。读出时由授权表算出。
+    pub has_hardware: bool,
 }
 
 impl Instance {
@@ -679,7 +683,7 @@ pub(crate) fn insert_routes(tx: &Conn, id: &str, routes: &[String]) -> Result<()
     Ok(())
 }
 
-const INSTANCE_COLS: &str = "id, name, enabled, archived, state, epoch, decision, runtime_id, workspace_id, config_rev, prompt, backend, model_connection, model, auto_memory, runtime_applied, runtime_pending, last_error, created_at, updated_at, started_at, last_activity_at, archived_at, can_manage, description, codex_account, codex_prompt, main_session, node_id, address";
+const INSTANCE_COLS: &str = "id, name, enabled, archived, state, epoch, decision, runtime_id, workspace_id, config_rev, prompt, backend, model_connection, model, auto_memory, runtime_applied, runtime_pending, last_error, created_at, updated_at, started_at, last_activity_at, archived_at, can_manage, description, codex_account, codex_prompt, main_session, node_id, address, EXISTS (SELECT 1 FROM hardware_grants g WHERE g.instance_id = instances.id)";
 
 type InstanceRow = (Instance, String, String);
 
@@ -717,6 +721,7 @@ fn row_to_instance(r: &db::Row) -> db::Result<InstanceRow> {
             main_session: r.get(27)?,
             node_id: r.get(28)?,
             address: r.get(29)?,
+            has_hardware: r.get(30)?,
         },
         r.get::<String>(15)?,
         r.get::<String>(16)?,

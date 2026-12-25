@@ -65,7 +65,7 @@ GPIO 引脚和 I²C 地址的 ID 由节点在管理员添加时按同样规则�
 
 - 节点在会话的 `report` 里增加可选的 `hardware` 字段，见下表。旧版本节点没有这个字段，Main 显示“节点版本较旧，不支持硬件”。
 - 节点监听内核的插拔通知（`NETLINK_KOBJECT_UEVENT`，子系统 `usb`、`tty`、`gpio`、`i2c`），500 毫秒内的变化合并成一次重新识别，内容变了就立即发一次 `report`，另随 60 秒的周期上报。
-- 本机节点由 Main 调用同一个函数，结果缓存 5 秒，插拔通知到达时作废。模拟驱动（`driver = "sim"`）用固定的模拟目录，供测试使用：一个 USB 串口、一个没有序列号的同型号 USB 串口两台、一个 USB 网卡（承载默认路由）、一个系统控制台串口、一个 GPIO 控制器和一条 I²C 总线。
+- 本机节点由 Main 调用同一个函数，结果缓存 5 秒。模拟驱动（`driver = "sim"`）用固定的模拟目录，供测试使用：一个 USB 串口、一个没有序列号的同型号 USB 串口两台、一个 USB 网卡（承载默认路由）、一个系统控制台串口、一个 GPIO 控制器和一条 I²C 总线。
 
 ```json
 {
@@ -130,7 +130,7 @@ Main 只读取上报的结果。本机节点读 Main 自己的配置。`allow_re
 | `DELETE /api/hardware/{hw}` | 停用。有授权时返回 409 `hardware_granted`，列出实例 |
 | `PUT /api/hardware/{hw}/grants/{instance}` | 授权。已授权给别的实例返回 409 `hardware_in_use` 和占用者；gVisor 实例返回 422 `hardware_gvisor`；已归档 422 `instance_archived`；`allow_remote = false` 且跨节点时 422 `hardware_remote_closed` |
 | `DELETE /api/hardware/{hw}/grants/{instance}` | 收回 |
-| `GET /api/instances/{id}/hardware` | 实例的授权列表，供设置页使用 |
+| `GET /api/instances/{id}/hardware` | 全部已启用的硬件和它们的授权，以及实例是否为 gVisor，供设置页使用 |
 
 - **启用前的检查**。Main 让硬件所在节点重新识别并检查：本机直接调用，远端经 Main 打开的流发 `hardware_check {key, kind, params}`，节点答复规范化后的说明或拒绝原因。拒绝原因见“宿主在用”，另有 `硬件已不在`、`节点未开放`、`本版本尚未支持`。节点离线时返回 `node_offline`。
 - **按插口识别**。启用 `by_port` 的硬件时答复里带 `warning`：“这台设备没有序列号，授权跟着插口走，同型号的设备互换插口时分辨不出”。
@@ -143,16 +143,16 @@ Main 只读取上报的结果。本机节点读 Main 自己的配置。`allow_re
 - **系统事件**。授权和收回各写一条系统事件 `{"kind": "hardware", "action": "granted" | "revoked", "name": 名称}`，不唤醒模型，渲染为 `[hardware meter granted: /dev/aos/meter]` 或 `[hardware meter revoked]`。
 - **提示词**。实例有授权时，系统提示词末尾附加 24 号的说明，位置在管理说明之前。Codex 后端的开发者说明同样附加。
 - **配置修订**。授权不进配置修订，恢复旧修订不改变授权。
-- **归档**。归档实例时收回它的全部授权，每个写一条审计（操作者同归档）。
+- **归档**。归档实例时在同一事务里收回它的全部授权，记在归档那条审计里，不另写。
 - **停用的实例**保持授权。
 
 ### 管理 Agent
 
-`agent admin hardware [--json]` 列出已启用的硬件、节点、授权和状态。`agent admin hardware grant HW ID` 和 `agent admin hardware revoke HW ID` 与页面效果相同，`HW` 是硬件名称。启用、停用和修改参数不提供，以 77 退出。审计的操作者为 `agent:<实例 ID>`。
+`agent admin hardware [--json]` 列出已启用的硬件、节点和授权。`agent admin hardware grant HW ID` 和 `agent admin hardware revoke HW ID` 与页面效果相同，`HW` 是硬件名称或 ID。启用、停用和修改参数不提供，以 77 退出。审计的操作者为 `agent:<实例 ID>`。
 
 ## 管理页（第 1 批）
 
-- **节点页**。每个节点下增加“硬件”，点开后列出识别结果：名称、硬件说明、状态（未启用、已启用、使用中、已拔出、宿主在用、节点未开放、本版本尚未支持）、授权给哪个实例，以及“启用”“设置”“停用”。USB 设备点开列出接口。启用对话框填名称；带网卡接口的 USB 设备另有“允许网卡（只对虚拟机有效，实例会多出不受网络规则约束的出口）”。
+- **节点页**。每个节点的操作里增加“硬件”，打开对话框列出识别结果：名称、硬件说明、状态（未启用、已启用、已授权、已拔出、节点离线、宿主在用、本版本尚未支持）、授权给哪个实例，以及“启用”“停用”。点硬件说明列出 USB 设备的接口。已启用但这次没有识别到的硬件另列在后面。改名和改参数先只在接口里提供。启用对话框填名称；带网卡接口的 USB 设备另有“允许网卡（只对虚拟机有效，实例会多出不受网络规则约束的出口）”。
 - **实例设置页**。增加“硬件”一节，按节点列出已启用的硬件，勾选即授权，取消即收回。已被其他实例占用的显示占用者，不能勾选。gVisor 实例显示“改为虚拟机或容器后才能使用硬件”。
 
 ## USB 整台传递（第 2 批）
@@ -195,3 +195,4 @@ Main 只读取上报的结果。本机节点读 Main 自己的配置。`allow_re
 
 | 批次 | 提交 | 结果 |
 | --- | --- | --- |
+| 1 | （本批提交） | 识别（`hardware.rs`：sysfs 读 USB、板载串口、GPIO 控制器和 I²C 总线，硬件 ID，宿主在用的原因，模拟目录）、插拔监听和上报、`[hardware]` 配置、迁移 14、启用与授权的接口和节点上的检查（`hardware_check`）、系统事件和提示词、`agent admin hardware`、节点页的硬件对话框和实例设置的“硬件”、`node join` 的提示。`cargo test -p agent-os` 在 SQLite 和 PostgreSQL 16 上各 412 项通过（新增 A108/A109 四项和远端节点一项），clippy 无警告；前端类型检查、64 个单元测试和构建通过。真机的 sysfs 识别只在单元测试里用模拟的目录树验证过，没有在开发板上跑过 |

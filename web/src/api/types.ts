@@ -585,3 +585,83 @@ export interface AuditEntry {
   session: string | null
   detail: Record<string, unknown> | null
 }
+
+// ---- 硬件（24）----
+
+export type HardwareKind = 'usb' | 'serial' | 'i2c' | 'gpio'
+
+export interface HardwareGrant {
+  instance: string
+  name: string
+  granted_by: string
+  granted_at: string
+  revoke_pending: boolean
+}
+
+export interface HardwareEnabled {
+  id: string
+  node_id: string
+  key: string
+  kind: HardwareKind
+  name: string
+  params: Record<string, unknown>
+  label: string
+  detail: string
+  enabled_at: string
+  enabled_by: string
+  grant: HardwareGrant | null
+  warning?: string
+}
+
+export interface HardwareInterface {
+  number: number
+  class: string
+  subclass: string
+  protocol: string
+  driver?: string
+  nodes: string[]
+  net: boolean
+}
+
+export interface HardwareDevice {
+  id: string
+  kind: HardwareKind
+  label: string
+  detail: string
+  vendor?: string
+  product?: string
+  serial_tail?: string
+  by_port: boolean
+  speed?: string
+  interfaces: HardwareInterface[]
+  state: 'free' | 'host'
+  reason?: string
+  supported: boolean
+  enabled: HardwareEnabled | null
+}
+
+export interface HardwareController {
+  id: string
+  label: string
+  lines?: number
+  registered?: number[]
+}
+
+export interface NodeHardware {
+  node_id: string
+  online: boolean
+  reported: boolean
+  allow: HardwareKind[] | null
+  allow_remote: boolean | null
+  allow_usbip: boolean | null
+  devices: HardwareDevice[]
+  missing: HardwareEnabled[]
+  gpio: HardwareController[]
+  i2c: HardwareController[]
+}
+
+export interface InstanceHardware {
+  instance: string
+  gvisor: boolean
+  items: HardwareEnabled[]
+}

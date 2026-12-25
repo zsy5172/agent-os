@@ -65,6 +65,24 @@ impl RemoteLauncher {
     }
 }
 
+impl RemoteLauncher {
+    /// 启用硬件前让节点重新识别并检查（24）。答复为检查结果，或 `{"refused": 原因}`。
+    pub async fn hardware_check(
+        &self,
+        key: &str,
+        kind: crate::hardware::Kind,
+    ) -> Result<Value, DriverError> {
+        self.call(
+            Req::HardwareCheck {
+                key: key.to_string(),
+                kind,
+            },
+            CALL_TIMEOUT,
+        )
+        .await
+    }
+}
+
 fn launched(v: &Value) -> Launched {
     Launched {
         lan_address: v["lan_address"].as_str().map(str::to_string),

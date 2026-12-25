@@ -4,6 +4,7 @@ import { api } from '@/api'
 import { errorText } from '@/api/client'
 import type { NodeEndpoints, NodeInvite, NodeInviteText, NodeSummary } from '@/api/types'
 import AppModal from '@/components/AppModal.vue'
+import NodeHardware from '@/components/NodeHardware.vue'
 import { dateTime } from '@/lib/format'
 import { endpointsProblem, inviteStatusText, problemText, relayLines, splitEndpoints } from '@/lib/nodes'
 import { availableLine, unavailableLines } from '@/lib/isolation'
@@ -15,6 +16,7 @@ const invites = ref<NodeInvite[]>([])
 const endpoints = ref<NodeEndpoints | null>(null)
 const error = ref<string | null>(null)
 const busy = ref<string | null>(null)
+const hardwareNode = ref<NodeSummary | null>(null)
 let timer: ReturnType<typeof setInterval> | null = null
 
 async function load() {
@@ -240,6 +242,9 @@ function failedChecks(n: NodeSummary): string {
             <td data-label="地址同步">{{ n.kind === 'local' ? '—' : n.endpoints_synced ? '已同步' : '未同步' }}</td>
             <td data-label="最后上报" class="small">{{ n.last_seen_at ? dateTime(n.last_seen_at) : '—' }}</td>
             <td data-label="操作" class="ops">
+              <button v-if="n.status === 'active'" type="button" class="btn small" @click="hardwareNode = n">
+                硬件
+              </button>
               <button
                 v-if="n.kind === 'remote' && n.status === 'active'"
                 type="button"
@@ -267,6 +272,10 @@ function failedChecks(n: NodeSummary): string {
         <button type="button" class="btn" @click="copyInvite">复制邀请</button>
         <button type="button" class="btn primary" @click="closeInvite">关闭</button>
       </template>
+    </AppModal>
+
+    <AppModal :open="!!hardwareNode" :title="`硬件 · ${hardwareNode?.name ?? ''}`" wide @close="hardwareNode = null">
+      <NodeHardware v-if="hardwareNode" :node="hardwareNode.id" />
     </AppModal>
 
     <AppModal :open="!!revokeTarget" title="撤销节点" @close="revokeTarget = null">

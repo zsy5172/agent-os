@@ -521,6 +521,40 @@ CREATE INDEX admin_push_ready ON admin_push_queue (state, due_at);
     r#"
 ALTER TABLE instances RENAME COLUMN runsc_id TO runtime_id;
 "#,
+    // 14：硬件、授权和 USB/IP 来源（24）。
+    r#"
+CREATE TABLE hardware (
+  id TEXT PRIMARY KEY,
+  node_id TEXT NOT NULL,
+  hw_key TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  name TEXT NOT NULL UNIQUE,
+  params TEXT NOT NULL,
+  label TEXT NOT NULL,
+  detail TEXT NOT NULL,
+  enabled_at TEXT NOT NULL,
+  enabled_by TEXT NOT NULL,
+  UNIQUE (node_id, hw_key)
+);
+CREATE TABLE hardware_grants (
+  hardware_id TEXT PRIMARY KEY REFERENCES hardware(id) ON DELETE CASCADE,
+  instance_id TEXT NOT NULL,
+  granted_by TEXT NOT NULL,
+  granted_at TEXT NOT NULL,
+  revoke_pending INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX hardware_grants_instance ON hardware_grants (instance_id);
+CREATE TABLE usbip_sources (
+  id TEXT PRIMARY KEY,
+  node_id TEXT NOT NULL,
+  host TEXT NOT NULL,
+  port INTEGER NOT NULL,
+  busid TEXT NOT NULL,
+  vendor TEXT NOT NULL,
+  product TEXT NOT NULL,
+  added_at TEXT NOT NULL
+);
+"#,
 ];
 
 pub const POSTGRES: &[&str] = &[
@@ -1015,5 +1049,39 @@ CREATE INDEX admin_push_ready ON admin_push_queue (state, due_at);
     // 13：沙箱 ID 改为与运行方式无关的 runtime_id（25）。
     r#"
 ALTER TABLE instances RENAME COLUMN runsc_id TO runtime_id;
+"#,
+    // 14：硬件、授权和 USB/IP 来源（24）。
+    r#"
+CREATE TABLE hardware (
+  id TEXT COLLATE "C" PRIMARY KEY,
+  node_id TEXT COLLATE "C" NOT NULL,
+  hw_key TEXT COLLATE "C" NOT NULL,
+  kind TEXT COLLATE "C" NOT NULL,
+  name TEXT COLLATE "C" NOT NULL UNIQUE,
+  params TEXT COLLATE "C" NOT NULL,
+  label TEXT COLLATE "C" NOT NULL,
+  detail TEXT COLLATE "C" NOT NULL,
+  enabled_at TEXT COLLATE "C" NOT NULL,
+  enabled_by TEXT COLLATE "C" NOT NULL,
+  UNIQUE (node_id, hw_key)
+);
+CREATE TABLE hardware_grants (
+  hardware_id TEXT COLLATE "C" PRIMARY KEY REFERENCES hardware(id) ON DELETE CASCADE,
+  instance_id TEXT COLLATE "C" NOT NULL,
+  granted_by TEXT COLLATE "C" NOT NULL,
+  granted_at TEXT COLLATE "C" NOT NULL,
+  revoke_pending INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX hardware_grants_instance ON hardware_grants (instance_id);
+CREATE TABLE usbip_sources (
+  id TEXT COLLATE "C" PRIMARY KEY,
+  node_id TEXT COLLATE "C" NOT NULL,
+  host TEXT COLLATE "C" NOT NULL,
+  port INTEGER NOT NULL,
+  busid TEXT COLLATE "C" NOT NULL,
+  vendor TEXT COLLATE "C" NOT NULL,
+  product TEXT COLLATE "C" NOT NULL,
+  added_at TEXT COLLATE "C" NOT NULL
+);
 "#,
 ];
