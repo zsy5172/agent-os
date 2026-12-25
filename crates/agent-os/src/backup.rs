@@ -719,8 +719,19 @@ impl PrivateMode for std::fs::DirBuilder {
 
 // ---- 实例操作锁 ----
 
+/// 持有中的操作锁，释放时主动解锁。只关闭文件不够：别的线程正在启动子进程时，子进程在执行
+/// 新程序之前仍带着这个文件，锁会晚一会儿才放，别人就误以为正在备份。
+#[derive(Debug)]
+pub struct OpsLock(File);
+
+impl Drop for OpsLock {
+    fn drop(&mut self) {
+        let _ = rustix::fs::flock(&self.0, rustix::fs::FlockOperation::Unlock);
+    }
+}
+
 /// 实例目录下的操作锁。备份、恢复和启动实例互斥（自定）。
-pub fn lock_instance(inst_dir: &Path) -> Result<File> {
+pub fn lock_instance(inst_dir: &Path) -> Result<OpsLock> {
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode_private()
@@ -734,7 +745,7 @@ pub fn lock_instance(inst_dir: &Path) -> Result<File> {
         .open(inst_dir.join("ops.lock"))?;
     rustix::fs::flock(&f, rustix::fs::FlockOperation::NonBlockingLockExclusive)
         .map_err(|_| anyhow::anyhow!("实例正在备份或恢复"))?;
-    Ok(f)
+    Ok(OpsLock(f))
 }
 
 // ---- 命令 ----
@@ -794,7 +805,7 @@ struct Ctx {
     dir: PathBuf,
     /// 实例的运行方式。节点上没有启动过时为空。
     isolation: Option<Isolation>,
-    _lock: File,
+    _lock: OpsLock,
 }
 
 fn context(config: &Path, instance: &str) -> Result<Ctx> {
@@ -1017,5 +1028,22 @@ mod sparse_tests {
         write_archive(&ws, &id, &[(Part::Workspace, disk)]).unwrap();
         let m = read_manifest(&ws).unwrap();
         assert_eq!((m.format, m.system_format), (FORMAT, None));
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    /// 子进程还带着锁文件时，放掉的锁也能马上再拿。
+    #[test]
+    fn a_released_lock_is_free_even_if_a_child_still_has_the_file() {
+        let t = tempfile::tempdir().unwrap();
+        let held = lock_instance(t.path()).unwrap();
+        assert!(lock_instance(t.path()).is_err());
+        let child = held.0.try_clone().unwrap();
+        drop(held);
+        lock_instance(t.path()).unwrap();
+        drop(child);
     }
 }

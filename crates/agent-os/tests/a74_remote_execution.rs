@@ -119,6 +119,14 @@ async fn node_view(c: &Client, id: &str) -> Value {
 }
 
 async fn create_on(c: &Client, nid: &str) -> String {
+    // 上线后还要等 Main 分配网段、节点确认，才能创建实例。
+    eventually(|| async {
+        let nodes = c.get("/api/nodes").await.body;
+        nodes["items"]
+            .as_array()
+            .is_some_and(|v| v.iter().any(|n| n["id"] == nid && n["available"] == true))
+    })
+    .await;
     let v = c
         .create(
             "远端",
