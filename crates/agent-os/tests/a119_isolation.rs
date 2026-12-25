@@ -131,3 +131,51 @@ async fn a119_admin_cli_isolation() {
         .await;
     assert_eq!(r.code, 2, "{r:?}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a119_gvisor_instances_get_a_migration_hint() {
+    // 先只开放 gVisor 建一个旧式实例，再去掉限制重启，节点有了虚拟机和容器。
+    let mut h = Harness::with(Opts {
+        runtime_extra: "isolation = [\"gvisor\"]".into(),
+        ..Default::default()
+    })
+    .await;
+    let c = h.admin().await;
+    let v = c.create("旧式", json!({})).await;
+    let id = v["id"].as_str().unwrap().to_string();
+    assert_eq!(v["isolation"], "gvisor", "{v}");
+    assert_eq!(v["gvisor_hint"], false, "节点只有 gVisor 时不提示");
+    drop(c);
+    h.opts_text = h.opts_text.replace("isolation = [\"gvisor\"]", "");
+    let h = h.restart().await;
+    let c = h.admin().await;
+
+    let d = c.get(&format!("/api/instances/{id}")).await.body;
+    assert_eq!(d["gvisor_hint"], true, "{d}");
+    let list = c.get("/api/instances").await.body;
+    let item = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == id.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(item["gvisor_hint"], true, "{item}");
+    assert_eq!(item["isolation"], "gvisor");
+    let node = c.get("/api/nodes/local").await.body;
+    assert_eq!(node["gvisor_instances"], 1, "{node}");
+
+    // 改为容器后进入待应用，不再提示；节点计数在重建前仍算它。
+    let r = c
+        .patch(
+            &id,
+            d["config_rev"].as_i64().unwrap(),
+            json!({"runtime": {"isolation": "container"}}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let d = c.get(&format!("/api/instances/{id}")).await.body;
+    assert_eq!(d["gvisor_hint"], false, "{d}");
+    let node = c.get("/api/nodes/local").await.body;
+    assert_eq!(node["gvisor_instances"], 1);
+}

@@ -157,6 +157,19 @@ impl Control {
         })
     }
 
+    /// 迁移提示（25）：仍在用 gVisor、还没改成别的方式，且所在节点已有虚拟机或容器可用。
+    fn gvisor_hint(&self, i: &Instance) -> bool {
+        if i.archived
+            || !i.runtime_applied.isolation.is_gvisor()
+            || !i.runtime_pending.isolation.is_gvisor()
+        {
+            return false;
+        }
+        let c = self.isolation_choices(&i.node_id);
+        c.available.contains(&store::Isolation::Kvm)
+            || c.available.contains(&store::Isolation::Container)
+    }
+
     pub fn summary(&self, i: &Instance) -> ApiResult<Value> {
         let op = self.store.current_operation(&i.id)?;
         Ok(json!({
@@ -174,6 +187,8 @@ impl Control {
             "last_error": i.last_error,
             "operation": op,
             "pending_runtime": i.runtime_applied != i.runtime_pending,
+            "isolation": i.runtime_applied.isolation,
+            "gvisor_hint": self.gvisor_hint(i),
         }))
     }
 
@@ -194,7 +209,6 @@ impl Control {
             "main_session": i.main_session,
             "console_route": store::CONSOLE,
             "runtime": i.runtime_applied,
-            "isolation": i.runtime_applied.isolation,
             "runtime_pending": i.runtime_pending,
             "runtime_diff": runtime_diff(i),
             "created_at": i.created_at,

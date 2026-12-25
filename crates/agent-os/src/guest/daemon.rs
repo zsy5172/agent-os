@@ -141,11 +141,10 @@ pub async fn run(args: DaemonArgs) -> std::io::Result<()> {
     let cli = listen(&args.run_dir.join("cli.sock"))?;
     // 虚拟机里经 vsock 接宿主（25）：内核命令行带实例 ID 且有 /dev/vsock 才监听，宿主上
     // 的进程驱动和容器都不会满足。端口被占用时出错退出，unit 随即关机。
-    let in_vm = super::vsock::from_cmdline(
-        &std::fs::read_to_string("/proc/cmdline").unwrap_or_default(),
-    )
-    .0
-    .is_some();
+    let in_vm =
+        super::vsock::from_cmdline(&std::fs::read_to_string("/proc/cmdline").unwrap_or_default())
+            .0
+            .is_some();
     let vsock = if in_vm && Path::new("/dev/vsock").exists() {
         Some((
             super::vsock::VsockListener::bind(super::vsock::PORT_BRIDGE)?,

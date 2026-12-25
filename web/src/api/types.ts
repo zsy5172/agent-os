@@ -99,6 +99,10 @@ export interface InstanceSummary {
   last_error: string | null
   operation: Operation | null
   pending_runtime: boolean
+  /** 已应用的运行方式（25）。 */
+  isolation?: Isolation
+  /** 仍用 gVisor 且所在节点已有虚拟机或容器可用（25 的迁移提示）。 */
+  gvisor_hint?: boolean
   /** 所属执行节点（18），创建后不变。 */
   node_id: string
   /** 固定地址（20）。联网实例第一次启动前分配。 */
@@ -202,6 +206,8 @@ export interface NodeSummary {
   isolation: IsolationChoices
   /** 本机节点不支持虚拟机时为真，页面一直提示（25）。 */
   kvm_hint: boolean
+  /** 仍用 gVisor 的实例数（25）。 */
+  gvisor_instances?: number
   relay: RelayState | null
   instances: number
   last_seen_at: string | null

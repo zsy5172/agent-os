@@ -230,6 +230,7 @@ function failedChecks(n: NodeSummary): string {
               <div v-if="failedChecks(n)" class="small error">检查未通过：{{ failedChecks(n) }}</div>
               <div v-if="n.isolation" class="small">运行方式{{ availableLine(n.isolation) }}</div>
               <div v-for="line in unavailableLines(n.isolation)" :key="line" class="small muted">{{ line }}</div>
+              <div v-if="n.gvisor_instances" class="small warn">仍用 gVisor 的实例：{{ n.gvisor_instances }} 个，可在各实例设置里改为虚拟机或容器</div>
               <div v-if="n.kvm_hint" class="small warn">
                 Main 所在机器不支持虚拟机。模型密钥和各节点身份都在这台机器上，建议换一台支持 KVM 的机器，或关闭本机执行、把实例放到其他节点。
               </div>

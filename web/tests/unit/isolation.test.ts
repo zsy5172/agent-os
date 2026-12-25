@@ -22,3 +22,11 @@ describe('isolation text', () => {
     expect(selectable(c, 'gvisor', false)).toEqual(['container'])
   })
 })
+
+describe('gVisor 迁移提示', () => {
+  it('说明改在哪里、何时生效', async () => {
+    const { GVISOR_HINT } = await import('@/lib/isolation')
+    expect(GVISOR_HINT).toContain('设置')
+    expect(GVISOR_HINT).toContain('重建后生效')
+  })
+})

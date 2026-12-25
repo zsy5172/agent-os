@@ -239,6 +239,16 @@ impl Control {
             "base_systems": self.node_images(n),
             "relay": self.relay_view(n),
             "instances": count,
+            // 25：仍用 gVisor 的实例数（不含已归档）。
+            "gvisor_instances": self
+                .store
+                .list_instances(false)
+                .map(|l| {
+                    l.iter()
+                        .filter(|i| i.node_id == n.id && i.runtime_applied.isolation.is_gvisor())
+                        .count()
+                })
+                .unwrap_or(0),
             "last_seen_at": n.last_seen_at,
             "created_at": n.created_at,
             "revoked_at": n.revoked_at,

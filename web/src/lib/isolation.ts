@@ -14,6 +14,9 @@ export const ISOLATION_HINTS: Record<Isolation, string> = {
   gvisor: '迁移期间保留，之后的版本移除',
 }
 
+/** 迁移提示（25）。 */
+export const GVISOR_HINT = '仍在使用 gVisor，可在设置里改为虚拟机或容器，重建后生效'
+
 export function isolationLabel(i: string | null | undefined): string {
   if (!i) return ISOLATION_LABELS.gvisor
   return ISOLATION_LABELS[i as Isolation] ?? i

@@ -8,7 +8,7 @@ import { bytes, dateTime, duration } from '@/lib/format'
 import { useInstanceContext } from '@/lib/instanceContext'
 import { BOOT_REASONS, OPERATION_LABELS, isRunning } from '@/lib/states'
 import { usageNote, usageValue } from '@/lib/workspaceUsage'
-import { isolationLabel } from '@/lib/isolation'
+import { GVISOR_HINT, isolationLabel } from '@/lib/isolation'
 
 const ctx = useInstanceContext()
 const d = computed(() => ctx.detail.value)
@@ -107,6 +107,7 @@ function diffValue(field: string, v: unknown): string {
       <strong>{{ d.state === 'paused' ? '已暂停派发' : '错误' }}</strong>
       {{ d.last_error }}
     </p>
+    <p v-if="d.gvisor_hint" class="banner">{{ GVISOR_HINT }}</p>
     <p v-if="d.runtime_diff.length" class="banner">
       运行设置有待应用的修改，重建系统后生效：
       <span v-for="x in d.runtime_diff" :key="x.field">

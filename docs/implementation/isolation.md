@@ -161,6 +161,7 @@ disk_gib = 16
 
 - 实例列表和概览页对 `gvisor` 实例显示“仍在使用 gVisor，可在设置里改为虚拟机或容器，重建后生效”，前提是它所在的节点已有 `kvm` 或 `container` 可用。
 - 节点详情列出仍用 `gvisor` 的实例数。
+- 接口：实例概要加 `isolation`（已应用的方式）和 `gvisor_hint`（已应用和待应用都是 `gvisor`、未归档、所在节点有 `kvm` 或 `container` 可用时为真）；节点加 `gvisor_instances`（未归档、已应用 `gvisor` 的实例数，改了待应用设置但还没重建的仍算）。侧栏实例列表在提示为真时显示黄色的 `gVisor` 标签，悬停显示上面的文字；概览页显示同样的横幅；节点页显示实例数。
 
 ## 自定的默认值
 
@@ -189,3 +190,4 @@ disk_gib = 16
 | 4 | 待写 | |
 | 2 | 1dce3b4 | runc 容器启动器：编号段槽位、三处映射挂载、cgroup 委托（v2 与混合挂载）、Docker 默认 seccomp、设备全拒、遮蔽与只读路径、inotify 检查、联网实例只读绑定 `/sys`；节点检查加映射挂载探测；容器记为已实现。真实测试在云端一台 cgroup 混合挂载、内核 6.18 的机器上以 root 运行，Debian 软件源在这里访问不了，改用按 `build-rootfs.sh` 同样步骤做的 Ubuntu 24.04 系统归档：两个实例（一个离线、一个联网）都开机到 systemd 无失败服务，编号段不重叠，写内核参数、自建设备节点、`unshare` 和联网实例改地址都被拒绝，宿主设备不可见，实例写的文件在宿主上属于 root，停止、再启动和用量正常，停止后不留挂载。没测到的：在不支持映射挂载的文件系统上拒绝启动（只有检查项和启动器的出错路径），纯 cgroup v2 宿主上的委托，Debian 13 系统归档。`cargo test -p agent-os` 在 SQLite 和 PostgreSQL 16 上各 387 项通过，clippy 无警告 |
 | 3 | 6a91b83 | 虚拟机启动器 `supervisor/vm.rs`：系统盘、三个 `virtiofsd`、低权限的 Cloud Hypervisor、cgroup、tap 转发、vsock 的 bridge 与执行、停止、核对、接回和用量；实例内 daemon 的 vsock 监听和从内核命令行读身份（`guest/vsock.rs`）；`[runtime.vm]` 配置、`isolation:kvm` 检查补全、虚拟机记为已实现；备份的系统盘和空洞写回；`scripts/build-vm.sh`。云端没有 KVM、Cloud Hypervisor 和 Debian 软件源，只做了单元测试（命令行、握手、分帧、断开结束程序、只收宿主连接、HTTP 解析、空洞写回）；`build-vm.sh` 只查过语法。真实开机、低权限运行能否打开 `/dev/kvm`、`virtiofsd` 在用户命名空间里的运行、tap 转发、接回都没有验证，要在有 KVM 的 Debian 13 机器上跑。`cargo test -p agent-os` 在 SQLite 和 PostgreSQL 16 上各 398 项通过，clippy 无警告 |
+| 4 | （本批提交） | 迁移提示：实例概要的 `isolation`、`gvisor_hint`，节点的 `gvisor_instances`，侧栏标签、概览横幅和节点页的实例数。`cargo test -p agent-os` 在 SQLite 和 PostgreSQL 16 上各 399 项通过，clippy 无警告；前端类型检查、60 个单元测试和构建通过。gVisor 的启动器按 25 号留到以后的版本再删 |
