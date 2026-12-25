@@ -27,8 +27,8 @@ pub struct NodeRouter {
 }
 
 /// 从 `aos-<实例 ID>-e<代次>` 解出实例 ID。
-pub fn instance_of(runsc_id: &str) -> Option<&str> {
-    let rest = runsc_id.strip_prefix("aos-")?;
+pub fn instance_of(runtime_id: &str) -> Option<&str> {
+    let rest = runtime_id.strip_prefix("aos-")?;
     let (inst, epoch) = rest.rsplit_once("-e")?;
     (!inst.is_empty() && !epoch.is_empty() && epoch.bytes().all(|b| b.is_ascii_digit()))
         .then_some(inst)
@@ -50,11 +50,11 @@ impl NodeRouter {
     }
 
     /// 关闭实例代次满足 `pred` 的跨节点流。
-    fn close_flows(&self, runsc_id: &str, pred: impl Fn(i64, i64) -> bool) {
-        let (Some(r), Some(inst)) = (self.relay.get(), instance_of(runsc_id)) else {
+    fn close_flows(&self, runtime_id: &str, pred: impl Fn(i64, i64) -> bool) {
+        let (Some(r), Some(inst)) = (self.relay.get(), instance_of(runtime_id)) else {
             return;
         };
-        if let Some(e) = crate::node::rpc::runsc_epoch(inst, runsc_id) {
+        if let Some(e) = crate::node::rpc::runtime_epoch(inst, runtime_id) {
             r.close(inst, |flow| pred(flow, e));
         }
     }
@@ -126,8 +126,9 @@ impl NodeRouter {
         self.node(&node)
     }
 
-    fn for_runsc(&self, runsc_id: &str) -> Result<Arc<dyn Launcher>, String> {
-        let inst = instance_of(runsc_id).ok_or_else(|| format!("无法识别的沙箱 ID {runsc_id}"))?;
+    fn for_runsc(&self, runtime_id: &str) -> Result<Arc<dyn Launcher>, String> {
+        let inst =
+            instance_of(runtime_id).ok_or_else(|| format!("无法识别的沙箱 ID {runtime_id}"))?;
         self.for_instance(inst)
     }
 }
@@ -155,58 +156,60 @@ impl Launcher for NodeRouter {
             .for_instance(&req.instance)
             .map_err(DriverError::Unavailable)?;
         // 新的一代：旧代的流关闭。
-        self.close_flows(&req.runsc_id, |flow, new| flow != new);
+        self.close_flows(&req.runtime_id, |flow, new| flow != new);
         l.launch(req).await
     }
 
-    async fn bridge(&self, instance: &str, runsc_id: &str) -> Result<BridgeIo, DriverError> {
+    async fn bridge(&self, instance: &str, runtime_id: &str) -> Result<BridgeIo, DriverError> {
         let l = self
             .for_instance(instance)
             .map_err(DriverError::Unavailable)?;
-        l.bridge(instance, runsc_id).await
+        l.bridge(instance, runtime_id).await
     }
 
     async fn exec(
         &self,
         instance: &str,
-        runsc_id: &str,
+        runtime_id: &str,
         argv: &[String],
     ) -> Result<ExecIo, DriverError> {
         let l = self
             .for_instance(instance)
             .map_err(DriverError::Unavailable)?;
-        l.exec(instance, runsc_id, argv).await
+        l.exec(instance, runtime_id, argv).await
     }
 
-    async fn state(&self, runsc_id: &str) -> SandboxState {
-        match self.for_runsc(runsc_id) {
-            Ok(l) => l.state(runsc_id).await,
+    async fn state(&self, runtime_id: &str) -> SandboxState {
+        match self.for_runsc(runtime_id) {
+            Ok(l) => l.state(runtime_id).await,
             Err(_) => SandboxState::Unknown,
         }
     }
 
-    async fn kill(&self, runsc_id: &str, force: bool) -> Result<(), DriverError> {
-        self.close_flows(runsc_id, |flow, e| flow == e);
-        let l = self.for_runsc(runsc_id).map_err(DriverError::Unavailable)?;
-        l.kill(runsc_id, force).await
+    async fn kill(&self, runtime_id: &str, force: bool) -> Result<(), DriverError> {
+        self.close_flows(runtime_id, |flow, e| flow == e);
+        let l = self
+            .for_runsc(runtime_id)
+            .map_err(DriverError::Unavailable)?;
+        l.kill(runtime_id, force).await
     }
 
-    async fn destroy(&self, instance: &str, runsc_id: &str) {
-        self.close_flows(runsc_id, |flow, e| flow == e);
+    async fn destroy(&self, instance: &str, runtime_id: &str) {
+        self.close_flows(runtime_id, |flow, e| flow == e);
         match self.for_instance(instance) {
-            Ok(l) => l.destroy(instance, runsc_id).await,
-            Err(e) => tracing::warn!(instance, runsc_id, "无法清理沙箱：{e}"),
+            Ok(l) => l.destroy(instance, runtime_id).await,
+            Err(e) => tracing::warn!(instance, runtime_id, "无法清理沙箱：{e}"),
         }
     }
 
-    async fn stats(&self, runsc_id: &str) -> Option<Stats> {
-        self.for_runsc(runsc_id).ok()?.stats(runsc_id).await
+    async fn stats(&self, runtime_id: &str) -> Option<Stats> {
+        self.for_runsc(runtime_id).ok()?.stats(runtime_id).await
     }
 
-    async fn adopt(&self, instance: &str, runsc_id: &str) -> Option<Launched> {
+    async fn adopt(&self, instance: &str, runtime_id: &str) -> Option<Launched> {
         self.for_instance(instance)
             .ok()?
-            .adopt(instance, runsc_id)
+            .adopt(instance, runtime_id)
             .await
     }
 
@@ -220,7 +223,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_runsc_id() {
+    fn parses_runtime_id() {
         assert_eq!(instance_of("aos-inst-abc-e12"), Some("inst-abc"));
         assert_eq!(instance_of("aos-inst-a-e1-e3"), Some("inst-a-e1"));
         assert_eq!(instance_of("aos-inst-abc-e"), None);

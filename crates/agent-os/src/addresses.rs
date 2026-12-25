@@ -308,6 +308,7 @@ mod tests {
                     memory_mb: 512,
                     pids: 256,
                     network: Network::Lan,
+                    isolation: Default::default(),
                 },
                 codex_account: None,
                 codex_prompt: String::new(),

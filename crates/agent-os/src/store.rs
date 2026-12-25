@@ -74,6 +74,45 @@ pub struct RuntimeSettings {
     pub memory_mb: u64,
     pub pids: u64,
     pub network: Network,
+    /// 运行方式（25）。旧记录没有这一项，按 `gvisor` 处理；为 `gvisor` 时不写出，
+    /// 旧版本节点照常能解析启动请求。
+    #[serde(default, skip_serializing_if = "Isolation::is_gvisor")]
+    pub isolation: Isolation,
+}
+
+/// 实例的运行方式（25，isolation.md）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum Isolation {
+    Kvm,
+    Container,
+    #[default]
+    Gvisor,
+}
+
+impl Isolation {
+    pub const ALL: [Isolation; 3] = [Isolation::Kvm, Isolation::Container, Isolation::Gvisor];
+
+    pub fn is_gvisor(&self) -> bool {
+        *self == Isolation::Gvisor
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Isolation::Kvm => "kvm",
+            Isolation::Container => "container",
+            Isolation::Gvisor => "gvisor",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|i| i.as_str() == s)
+    }
+
+    /// 节点检查项的名称。
+    pub fn check_name(&self) -> String {
+        format!("isolation:{}", self.as_str())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,7 +131,7 @@ pub struct Instance {
     pub state: String,
     pub epoch: i64,
     pub decision: i64,
-    pub runsc_id: Option<String>,
+    pub runtime_id: Option<String>,
     pub workspace_id: String,
     pub config_rev: i64,
     pub prompt: String,
@@ -640,7 +679,7 @@ pub(crate) fn insert_routes(tx: &Conn, id: &str, routes: &[String]) -> Result<()
     Ok(())
 }
 
-const INSTANCE_COLS: &str = "id, name, enabled, archived, state, epoch, decision, runsc_id, workspace_id, config_rev, prompt, backend, model_connection, model, auto_memory, runtime_applied, runtime_pending, last_error, created_at, updated_at, started_at, last_activity_at, archived_at, can_manage, description, codex_account, codex_prompt, main_session, node_id, address";
+const INSTANCE_COLS: &str = "id, name, enabled, archived, state, epoch, decision, runtime_id, workspace_id, config_rev, prompt, backend, model_connection, model, auto_memory, runtime_applied, runtime_pending, last_error, created_at, updated_at, started_at, last_activity_at, archived_at, can_manage, description, codex_account, codex_prompt, main_session, node_id, address";
 
 type InstanceRow = (Instance, String, String);
 
@@ -654,7 +693,7 @@ fn row_to_instance(r: &db::Row) -> db::Result<InstanceRow> {
             state: r.get(4)?,
             epoch: r.get(5)?,
             decision: r.get(6)?,
-            runsc_id: r.get(7)?,
+            runtime_id: r.get(7)?,
             workspace_id: r.get(8)?,
             config_rev: r.get(9)?,
             prompt: r.get(10)?,
@@ -719,6 +758,7 @@ fn placeholder_runtime() -> RuntimeSettings {
         memory_mb: 0,
         pids: 0,
         network: Network::Offline,
+        isolation: Default::default(),
     }
 }
 

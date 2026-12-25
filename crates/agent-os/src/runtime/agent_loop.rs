@@ -498,7 +498,7 @@ impl AgentLoop {
         let Ok(st) = self.store.loop_state(&self.id) else {
             return Some(Retry::BACKOFF);
         };
-        let Some(runsc_id) = st.runsc_id.clone() else {
+        let Some(runtime_id) = st.runtime_id.clone() else {
             tracing::info!(instance = %self.id, "没有运行中的沙箱，脚本不执行");
             return None;
         };
@@ -508,7 +508,7 @@ impl AgentLoop {
             &Dispatch {
                 epoch: self.epoch,
                 decision,
-                runsc_id: &runsc_id,
+                runtime_id: &runtime_id,
                 body: &body,
                 command: &command,
                 generation: &generation,

@@ -5,6 +5,7 @@ import type { CodexAccount, Meta, NodeSummary } from '@/api/types'
 import CodeEditor from '@/components/CodeEditor.vue'
 import { utf8Length } from '@/lib/format'
 import { ROUTE_NAME, parseRoutes, type InstanceFormState } from '@/lib/instanceForm'
+import { ISOLATION_HINTS, isolationLabel, selectable, unavailableLines } from '@/lib/isolation'
 
 const props = defineProps<{
   meta: Meta
@@ -42,9 +43,15 @@ const baseSystems = computed(() => {
   return props.editing && !list.includes(current) ? [current, ...list] : list
 })
 
+/** 运行方式（25）：新建时为所选节点可用的方式，设置页另加实例当前的方式。 */
+const isolations = computed(() => selectable(node.value?.isolation, form.value.runtime.isolation, !!props.editing))
+const isolationNotes = computed(() => unavailableLines(node.value?.isolation))
+
 function onNode() {
   const list = baseSystems.value
   if (list.length && !list.includes(form.value.runtime.base_system)) form.value.runtime.base_system = list[0]!
+  const first = node.value?.isolation.available[0]
+  if (!props.editing && first) form.value.runtime.isolation = first
 }
 
 const limits = computed(() => props.meta.limits)
@@ -74,7 +81,7 @@ const valid = computed(
     descChars.value <= limits.value.description_chars &&
     (form.value.backend !== 'codex' || form.value.codex_account !== ''),
 )
-defineExpose({ valid })
+defineExpose({ valid, onNode })
 </script>
 
 <template>
@@ -223,6 +230,17 @@ defineExpose({ valid })
           <input v-else id="f-node" :value="node ? `${node.name}（${node.id}）` : form.node_id" type="text" disabled />
           <span class="hint">{{ editing ? '所属节点创建后不能修改。' : '实例的系统和工作区都在所选节点上。' }}</span>
           <span v-if="err('node_id')" class="error">{{ err('node_id') }}</span>
+        </div>
+        <div class="field">
+          <label for="f-iso">运行方式</label>
+          <select id="f-iso" v-model="form.runtime.isolation" :disabled="!isolations.length">
+            <option v-for="i in isolations" :key="i" :value="i">{{ isolationLabel(i) }}</option>
+          </select>
+          <span v-if="form.runtime.isolation" class="hint">
+            {{ ISOLATION_HINTS[form.runtime.isolation] }}{{ editing ? '。改运行方式要重建系统，工作区、会话和授权保留。' : '' }}
+          </span>
+          <span v-for="line in isolationNotes" :key="line" class="hint">{{ line }}</span>
+          <span v-if="err('runtime.isolation')" class="error">{{ err('runtime.isolation') }}</span>
         </div>
         <div class="field">
           <label for="f-base">基础系统</label>

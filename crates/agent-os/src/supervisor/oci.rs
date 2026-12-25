@@ -28,7 +28,7 @@ pub const TOOLS_MOUNT: &str = "/opt/agent-os";
 pub struct OciParams<'a> {
     pub instance: &'a str,
     pub epoch: i64,
-    pub runsc_id: &'a str,
+    pub runtime_id: &'a str,
     pub system: &'a Path,
     pub workspace: &'a Path,
     pub tools_dir: &'a Path,
@@ -116,7 +116,7 @@ pub fn config(p: &OciParams<'_>) -> Value {
                 {"type": "mount"},
                 network,
             ],
-            "cgroupsPath": format!("/agent-os/{}", p.runsc_id),
+            "cgroupsPath": format!("/agent-os/{}", p.runtime_id),
             "resources": {
                 "cpu": {"quota": quota, "period": period},
                 "memory": {"limit": (p.memory_mb as i64) * 1024 * 1024},
@@ -135,7 +135,7 @@ mod tests {
         let v = config(&OciParams {
             instance: "i1",
             epoch: 3,
-            runsc_id: "aos-i1-e3",
+            runtime_id: "aos-i1-e3",
             system: Path::new("/d/instances/i1/system"),
             workspace: Path::new("/d/workspaces/w"),
             tools_dir: Path::new("/opt/agent-os"),

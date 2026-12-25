@@ -40,12 +40,13 @@ pub const ADMIN_HELP: &str = "agent admin：管理其他实例（17）
   node info NODE_ID                       节点详情和所属实例
   node invite                             发起节点邀请，由网页管理员在 24 小时内领取
   create --name N [--connection C] [--model M] [--description T]
-         [--node NODE_ID] [--prompt-file PATH] [--start]
-                                          新建实例，默认在本机节点
+         [--node NODE_ID] [--isolation kvm|container] [--prompt-file PATH] [--start]
+                                          新建实例，默认在本机节点，运行方式默认为节点
+                                          支持的最强隔离
   config get ID
   config set ID --rev N [--name N] [--description T] [--connection C] [--model M]
          [--auto-memory on|off] [--cpu N] [--memory-mb N] [--pids N]
-         [--network lan|offline] [--base-system NAME]
+         [--network lan|offline] [--base-system NAME] [--isolation kvm|container]
   prompt get ID
   prompt set ID --rev N < FILE
   prompt preview ID                       下一次请求的系统提示词与记忆快照
@@ -571,6 +572,7 @@ const DETAIL_KEYS: &[&str] = &[
     "enabled",
     "can_manage",
     "node_id",
+    "isolation",
     "config_rev",
     "backend",
     "codex_account",
@@ -721,6 +723,7 @@ fn create(ctl: &Control, actor: &Actor, a: &Args, stdin: &[u8]) -> R {
         "--backend",
         "--account",
         "--node",
+        "--isolation",
     ])?;
     if a.pos.len() != 1 {
         return Err(usage("create 不接受位置参数"));
@@ -759,7 +762,10 @@ fn create(ctl: &Control, actor: &Actor, a: &Args, stdin: &[u8]) -> R {
         prompt,
         auto_memory: None,
         routes: None,
-        runtime: None,
+        runtime: isolation_arg(a)?.map(|isolation| RuntimeInput {
+            isolation: Some(isolation),
+            ..Default::default()
+        }),
         codex_account: a.get("--account").map(str::to_string),
         codex_prompt,
         start: a.has("--start").then_some(true),
@@ -773,6 +779,16 @@ fn create(ctl: &Control, actor: &Actor, a: &Args, stdin: &[u8]) -> R {
         }
         t
     }))
+}
+
+/// `--isolation kvm|container`（25）。gVisor 只在迁移期间保留，不能新选。
+fn isolation_arg(a: &Args) -> Result<Option<crate::store::Isolation>, CallReply> {
+    match a.get("--isolation") {
+        None => Ok(None),
+        Some("kvm") => Ok(Some(crate::store::Isolation::Kvm)),
+        Some("container") => Ok(Some(crate::store::Isolation::Container)),
+        Some(_) => Err(usage("--isolation 只能是 kvm 或 container")),
+    }
 }
 
 fn config_get(ctl: &Control, actor: &Actor, a: &Args, id: &str) -> R {
@@ -812,6 +828,7 @@ fn config_set(ctl: &Control, actor: &Actor, a: &Args, id: &str) -> R {
         "--pids",
         "--network",
         "--base-system",
+        "--isolation",
     ])?;
     let Some(rev) = a.int("--rev")? else {
         return Err(usage(
@@ -851,6 +868,9 @@ fn config_set(ctl: &Control, actor: &Actor, a: &Args, id: &str) -> R {
     }
     if let Some(v) = a.get("--base-system") {
         rt.insert("base_system".into(), json!(v));
+    }
+    if let Some(i) = isolation_arg(a)? {
+        rt.insert("isolation".into(), json!(i));
     }
     let runtime = if rt.is_empty() {
         None

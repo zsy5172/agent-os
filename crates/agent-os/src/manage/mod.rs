@@ -41,6 +41,8 @@ pub struct Control {
     node_hub: OnceLock<Arc<crate::node::hub::NodeHub>>,
     /// 即时消息入口的状态与变更通知（22）。
     pub im: Arc<crate::im::Shared>,
+    /// 本机节点运行方式检查的缓存（25），60 秒内复用。
+    local_isolation: std::sync::Mutex<Option<(std::time::Instant, Vec<serde_json::Value>)>>,
 }
 
 impl Control {
@@ -54,6 +56,7 @@ impl Control {
             nodes: OnceLock::new(),
             node_hub: OnceLock::new(),
             im: Arc::default(),
+            local_isolation: Default::default(),
         })
     }
 

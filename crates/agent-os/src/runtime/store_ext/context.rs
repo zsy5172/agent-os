@@ -6,7 +6,7 @@ impl Store {
     pub fn loop_state(&self, id: &str) -> Result<LoopState> {
         self.conn()
             .query_row(
-                "SELECT epoch, decision, state, enabled, runsc_id, delivered_seq, window_start,
+                "SELECT epoch, decision, state, enabled, runtime_id, delivered_seq, window_start,
                    window_snapshot, window_summary, rounds, compact_warn
                  FROM instances WHERE id=?1",
                 [id],
@@ -16,7 +16,7 @@ impl Store {
                         decision: r.get(1)?,
                         state: r.get(2)?,
                         enabled: r.get(3)?,
-                        runsc_id: r.get(4)?,
+                        runtime_id: r.get(4)?,
                         delivered_seq: r.get(5)?,
                         window_start: r.get(6)?,
                         window_snapshot: r.get(7)?,

@@ -239,9 +239,9 @@ impl Lifecycle {
     }
 
     /// 停止并清理现场的一个沙箱。停不掉时实例进入 `error`，操作失败。
-    async fn reap_site(&self, inst: &Instance, runsc_id: &str) -> Result<(), OpError> {
-        if let Err(e) = self.sup.reap(&inst.id, runsc_id).await {
-            let msg = format!("现场的沙箱 {runsc_id} 无法停止：{e}");
+    async fn reap_site(&self, inst: &Instance, runtime_id: &str) -> Result<(), OpError> {
+        if let Err(e) = self.sup.reap(&inst.id, runtime_id).await {
+            let msg = format!("现场的沙箱 {runtime_id} 无法停止：{e}");
             self.store.set_state(&inst.id, "error", Some(&msg))?;
             return Err(OpError::Failed(msg));
         }
@@ -254,11 +254,11 @@ impl Lifecycle {
     async fn end_newer(&self, inst: &Instance) -> Result<(), OpError> {
         let mut newer = self.on_site(inst);
         newer.retain(|(e, _)| *e > inst.epoch);
-        if let Some((epoch, runsc_id)) = newer.last() {
-            self.store.record_newer(&inst.id, *epoch, runsc_id)?;
+        if let Some((epoch, runtime_id)) = newer.last() {
+            self.store.record_newer(&inst.id, *epoch, runtime_id)?;
         }
-        for (_, runsc_id) in &newer {
-            self.reap_site(inst, runsc_id).await?;
+        for (_, runtime_id) in &newer {
+            self.reap_site(inst, runtime_id).await?;
         }
         Ok(())
     }
@@ -318,12 +318,12 @@ impl Lifecycle {
         };
         // 现场还在的其他代先停止并清理，不让两代同时写同一个工作区（18）。节点离线时在这里
         // 失败，不占用新代次，节点回来后仍能接回原来的沙箱。
-        for (e, runsc_id) in self.on_site(inst) {
+        for (e, runtime_id) in self.on_site(inst) {
             if Some(e) != reuse {
-                self.reap_site(inst, &runsc_id).await?;
+                self.reap_site(inst, &runtime_id).await?;
             }
         }
-        let (epoch, runsc_id) = match reuse {
+        let (epoch, runtime_id) = match reuse {
             Some(e) => self.store.begin_boot_at(&inst.id, e)?,
             None => self.store.begin_boot_after(&inst.id, floor)?,
         };
@@ -331,7 +331,7 @@ impl Lifecycle {
             address,
             instance: inst.id.clone(),
             epoch,
-            runsc_id,
+            runtime_id,
             workspace_id: inst.workspace_id.clone(),
             workspace: self.store.workspace_path(&inst.workspace_id),
             runtime: inst.runtime_applied.clone(),
@@ -439,7 +439,7 @@ impl Lifecycle {
             };
             // 目标代次已分配（状态为 starting）：先看它是不是已经在运行。
             let target = (inst.state == "starting" && inst.epoch > 0).then_some(inst.epoch);
-            if let (Some(_), Some(rid)) = (target, inst.runsc_id.as_deref()) {
+            if let (Some(_), Some(rid)) = (target, inst.runtime_id.as_deref()) {
                 match self.sup.adopt(&inst.id, inst.epoch, rid).await {
                     Ok(true) => {
                         self.store.set_state(&inst.id, "waiting", None)?;
@@ -451,7 +451,7 @@ impl Lifecycle {
                     _ => {}
                 }
             }
-            if let Some(rid) = inst.runsc_id.as_deref()
+            if let Some(rid) = inst.runtime_id.as_deref()
                 && inst.epoch > 0
             {
                 self.sup
@@ -520,7 +520,7 @@ impl Lifecycle {
     /// 核对一个实例（服务启动和节点会话建立时）。
     async fn reconcile_one(self: &Arc<Self>, inst: &crate::store::Instance) -> anyhow::Result<()> {
         if inst.enabled {
-            if let Some(rid) = inst.runsc_id.as_deref()
+            if let Some(rid) = inst.runtime_id.as_deref()
                 && inst.epoch > 0
             {
                 match self.sup.adopt(&inst.id, inst.epoch, rid).await {
@@ -558,7 +558,7 @@ impl Lifecycle {
         } else {
             // 停用的实例：停机可能在保存意图之后、沙箱停止之前中断，旧沙箱仍在
             // 运行，再次启动时会有两代访问同一工作区。先核对并清理。
-            if let Some(rid) = inst.runsc_id.as_deref()
+            if let Some(rid) = inst.runtime_id.as_deref()
                 && inst.epoch > 0
                 && let Err(e) = self.sup.reap(&inst.id, rid).await
             {
@@ -718,43 +718,43 @@ mod tests {
             cmd.arg("-c").arg("cat \"$0\"; exec sleep 60").arg(path);
             BridgeIo::spawn(cmd)
         }
-        async fn state(&self, runsc_id: &str) -> SandboxState {
+        async fn state(&self, runtime_id: &str) -> SandboxState {
             let gate = self.state_gate.lock().unwrap().clone();
             if let Some((id, gate)) = gate
-                && id == runsc_id
+                && id == runtime_id
             {
                 gate.acquire().await.unwrap().forget();
             }
             self.sandboxes
                 .lock()
                 .unwrap()
-                .get(runsc_id)
+                .get(runtime_id)
                 .copied()
                 .unwrap_or(SandboxState::Missing)
         }
-        async fn kill(&self, runsc_id: &str, _force: bool) -> Result<(), DriverError> {
-            if let Some(s) = self.sandboxes.lock().unwrap().get_mut(runsc_id) {
+        async fn kill(&self, runtime_id: &str, _force: bool) -> Result<(), DriverError> {
+            if let Some(s) = self.sandboxes.lock().unwrap().get_mut(runtime_id) {
                 *s = SandboxState::Stopped;
             }
             Ok(())
         }
-        async fn destroy(&self, instance: &str, runsc_id: &str) {
-            self.sandboxes.lock().unwrap().remove(runsc_id);
+        async fn destroy(&self, instance: &str, runtime_id: &str) {
+            self.sandboxes.lock().unwrap().remove(runtime_id);
             if let Some(d) = self.data_dir.lock().unwrap().as_ref() {
-                let _ = std::fs::remove_dir_all(bundle(d, instance, runsc_id));
+                let _ = std::fs::remove_dir_all(bundle(d, instance, runtime_id));
             }
         }
-        async fn stats(&self, _runsc_id: &str) -> Option<Stats> {
+        async fn stats(&self, _runtime_id: &str) -> Option<Stats> {
             None
         }
     }
 
-    fn bundle(data_dir: &std::path::Path, instance: &str, runsc_id: &str) -> std::path::PathBuf {
+    fn bundle(data_dir: &std::path::Path, instance: &str, runtime_id: &str) -> std::path::PathBuf {
         data_dir
             .join("instances")
             .join(instance)
             .join("bundles")
-            .join(runsc_id)
+            .join(runtime_id)
     }
 
     /// 数据库回退后的本机现场：第 `epoch` 代的沙箱仍在运行，数据库里没有它。
@@ -826,7 +826,7 @@ mod tests {
             .sandboxes
             .lock()
             .unwrap()
-            .insert(fx.runsc_id.clone(), SandboxState::Running);
+            .insert(fx.runtime_id.clone(), SandboxState::Running);
         let (tx, _rx) = mpsc::unbounded_channel();
         let sup = SandboxSupervisor::new(
             fx.store.clone(),
@@ -838,7 +838,7 @@ mod tests {
         let lc = Lifecycle::new(fx.store.clone(), sup, Duration::from_secs(5));
         lc.reconcile().await.unwrap();
         assert_eq!(
-            launcher.state(&fx.runsc_id).await,
+            launcher.state(&fx.runtime_id).await,
             SandboxState::Missing,
             "old sandbox of a disabled instance left running"
         );
@@ -935,7 +935,7 @@ mod tests {
         fx.store.set_state(&fx.id, "resetting", None).unwrap();
         let launcher = Arc::new(FakeLauncher::default());
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
-        *launcher.state_gate.lock().unwrap() = Some((fx.runsc_id.clone(), gate.clone()));
+        *launcher.state_gate.lock().unwrap() = Some((fx.runtime_id.clone(), gate.clone()));
         let (tx, _rx) = mpsc::unbounded_channel();
         let sup = SandboxSupervisor::new(
             fx.store.clone(),
@@ -984,7 +984,7 @@ mod tests {
             .sandboxes
             .lock()
             .unwrap()
-            .insert(fx.runsc_id.clone(), SandboxState::Running);
+            .insert(fx.runtime_id.clone(), SandboxState::Running);
         let refuse = Msg::HelloErr {
             reason: "没有共同的协议版本".into(),
             min: 9,
@@ -1058,7 +1058,7 @@ mod tests {
             .sandboxes
             .lock()
             .unwrap()
-            .insert(fx.runsc_id.clone(), SandboxState::Running);
+            .insert(fx.runtime_id.clone(), SandboxState::Running);
         let bad = Msg::HelloOk {
             version: crate::protocol::VERSION_MAX + 1,
             epoch: fx.epoch,

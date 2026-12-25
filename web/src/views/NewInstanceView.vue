@@ -50,6 +50,11 @@ onMounted(async () => {
         form.value.runtime.base_system = first.base_systems[0]!
       }
     }
+    // 运行方式默认用所选节点隔离最强的一种（25）。
+    const chosen = nodes.value.find((n) => n.id === form.value?.node_id)
+    if (form.value && chosen?.isolation?.available.length) {
+      form.value.runtime.isolation = chosen.isolation.available[0]
+    }
   } catch (e) {
     error.value = errorText(e)
   }
@@ -71,7 +76,11 @@ async function submit() {
     await store.refresh()
     await router.push({ name: 'conversation', params: { id: d.id } })
   } catch (e) {
-    if (e instanceof ApiError && e.code === 'invalid_field' && typeof e.body.field === 'string') {
+    if (
+      e instanceof ApiError &&
+      (e.code === 'invalid_field' || e.code === 'isolation_unavailable') &&
+      typeof e.body.field === 'string'
+    ) {
       fieldErrors.value = { [e.body.field]: e.message }
       error.value = '有字段没有通过检查，见下方标红处。'
     } else if (e instanceof ApiError && e.code.startsWith('node_')) {

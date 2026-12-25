@@ -54,7 +54,7 @@ pub enum Msg {
     Hello {
         instance: String,
         epoch: i64,
-        runsc_id: String,
+        runtime_id: String,
         conn: u64,
         min: u32,
         max: u32,

@@ -351,13 +351,13 @@ impl Store {
                     r.get(0)
                 })?;
             let epoch = epoch.max(floor) + 1;
-            let runsc_id = format!("aos-{id}-e{epoch}");
+            let runtime_id = format!("aos-{id}-e{epoch}");
             tx.execute(
-                "UPDATE instances SET epoch=?2, runsc_id=?3, state='starting', updated_at=?4 WHERE id=?1",
-                params![id, epoch, runsc_id, now()],
+                "UPDATE instances SET epoch=?2, runtime_id=?3, state='starting', updated_at=?4 WHERE id=?1",
+                params![id, epoch, runtime_id, now()],
             )?;
             tx.commit()?;
-            (epoch, runsc_id)
+            (epoch, runtime_id)
         };
         self.notify(Notice::State {
             instance: id.into(),
@@ -366,10 +366,10 @@ impl Store {
     }
 
     /// 现场有比记录新的沙箱而管理员要停掉它时，把记录改为那一代（18）。代次只增不减。
-    pub fn record_newer(&self, id: &str, epoch: i64, runsc_id: &str) -> Result<()> {
+    pub fn record_newer(&self, id: &str, epoch: i64, runtime_id: &str) -> Result<()> {
         self.conn().execute(
-            "UPDATE instances SET epoch=?2, runsc_id=?3, updated_at=?4 WHERE id=?1 AND epoch<?2",
-            params![id, epoch, runsc_id, now()],
+            "UPDATE instances SET epoch=?2, runtime_id=?3, updated_at=?4 WHERE id=?1 AND epoch<?2",
+            params![id, epoch, runtime_id, now()],
         )?;
         Ok(())
     }
@@ -386,11 +386,11 @@ impl Store {
 
     /// 沿用已分配的目标代次再启动（重建中断后继续，14）。代次已经变了时返回冲突。
     pub fn begin_boot_at(&self, id: &str, epoch: i64) -> Result<(i64, String)> {
-        let runsc_id = format!("aos-{id}-e{epoch}");
+        let runtime_id = format!("aos-{id}-e{epoch}");
         let n = self.conn().execute(
-            "UPDATE instances SET runsc_id=?3, state='starting', updated_at=?4
+            "UPDATE instances SET runtime_id=?3, state='starting', updated_at=?4
              WHERE id=?1 AND epoch=?2",
-            params![id, epoch, runsc_id, now()],
+            params![id, epoch, runtime_id, now()],
         )?;
         if n != 1 {
             return Err(StoreError::Conflict(format!(
@@ -400,7 +400,7 @@ impl Store {
         self.notify(Notice::State {
             instance: id.into(),
         });
-        Ok((epoch, runsc_id))
+        Ok((epoch, runtime_id))
     }
 
     /// 新一代就绪：同一事务写入就绪状态与 `system.booted` 事件，见 04 与 14。

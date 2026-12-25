@@ -23,8 +23,8 @@ use crate::runtime::host_api::Api;
 use crate::runtime::{Manager, Settings};
 use crate::store::Store;
 use crate::supervisor::launcher::Launcher;
+use crate::supervisor::multi::MultiLauncher;
 use crate::supervisor::nodes::NodeRouter;
-use crate::supervisor::runsc::RunscLauncher;
 use crate::supervisor::{SandboxSupervisor, SimSupervisor, Supervisor};
 use crate::tls::{self, SelfSigned};
 
@@ -75,7 +75,7 @@ pub fn open_runtime(cfg: &Config) -> Result<Runtime> {
         Driver::Runsc => Sandbox::Real(
             cfg.nodes
                 .local
-                .then(|| Arc::new(RunscLauncher::new(&cfg.runtime)) as Arc<dyn Launcher>),
+                .then(|| Arc::new(MultiLauncher::for_config(&cfg.runtime)) as Arc<dyn Launcher>),
         ),
         Driver::Sim => Sandbox::Sim,
     };

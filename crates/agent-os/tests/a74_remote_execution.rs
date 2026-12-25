@@ -424,7 +424,7 @@ async fn a78_newer_generation_on_node_pauses_and_forged_requests_rejected() {
     let req = agent_os::supervisor::StartRequest {
         instance: id.clone(),
         epoch: 1,
-        runsc_id: format!("aos-{id}-e1"),
+        runtime_id: format!("aos-{id}-e1"),
         workspace_id: "ws-aaaaaaaaaaaa".into(),
         workspace: "/etc".into(),
         address: None,
@@ -446,7 +446,7 @@ async fn a78_newer_generation_on_node_pauses_and_forged_requests_rejected() {
         .store
         .conn()
         .execute(
-            "UPDATE instances SET epoch=0, runsc_id=NULL, enabled=1 WHERE id=?1",
+            "UPDATE instances SET epoch=0, runtime_id=NULL, enabled=1 WHERE id=?1",
             [&id],
         )
         .unwrap();
@@ -564,7 +564,7 @@ async fn a78_newer_running_sandbox_is_ended_by_stop_and_start() {
             .store
             .conn()
             .execute(
-                "UPDATE instances SET epoch=1, runsc_id='aos-' || id || '-e1' WHERE id=?1",
+                "UPDATE instances SET epoch=1, runtime_id='aos-' || id || '-e1' WHERE id=?1",
                 [&id],
             )
             .unwrap();

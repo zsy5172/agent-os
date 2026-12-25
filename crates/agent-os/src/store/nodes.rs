@@ -10,7 +10,7 @@ fn running_of(instance: &str, item: &Value) -> Vec<(i64, String)> {
         .flatten()
         .filter_map(|r| {
             let r = r.as_str()?;
-            Some((crate::node::rpc::runsc_epoch(instance, r)?, r.to_string()))
+            Some((crate::node::rpc::runtime_epoch(instance, r)?, r.to_string()))
         })
         .collect();
     v.sort();

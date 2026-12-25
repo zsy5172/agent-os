@@ -187,11 +187,11 @@ impl Executor {
     }
 
     /// 实例和沙箱 ID 一致且与绑定相符，返回代次。
-    fn check_sandbox(&self, instance: &str, runsc_id: &str) -> Result<i64, String> {
+    fn check_sandbox(&self, instance: &str, runtime_id: &str) -> Result<i64, String> {
         if !rpc::valid_id("inst-", instance) {
             return Err("实例 ID 无效".into());
         }
-        let epoch = rpc::runsc_epoch(instance, runsc_id).ok_or("沙箱 ID 与实例不符")?;
+        let epoch = rpc::runtime_epoch(instance, runtime_id).ok_or("沙箱 ID 与实例不符")?;
         self.check_bound(instance)?;
         Ok(epoch)
     }
@@ -209,12 +209,15 @@ impl Executor {
             };
         let op = req.op();
         match req {
-            Req::Bridge { instance, runsc_id } => {
-                if let Err(e) = self.check_sandbox(&instance, &runsc_id) {
+            Req::Bridge {
+                instance,
+                runtime_id,
+            } => {
+                if let Err(e) = self.check_sandbox(&instance, &runtime_id) {
                     let _ = rpc::write_json(&mut s, &invalid(&e)).await;
                     return;
                 }
-                if self.launcher.state(&runsc_id).await != SandboxState::Running {
+                if self.launcher.state(&runtime_id).await != SandboxState::Running {
                     let _ = rpc::write_json(
                         &mut s,
                         &Reply::driver(DriverError::Unavailable("沙箱没有运行".into())),
@@ -222,7 +225,7 @@ impl Executor {
                     .await;
                     return;
                 }
-                match self.launcher.bridge(&instance, &runsc_id).await {
+                match self.launcher.bridge(&instance, &runtime_id).await {
                     Ok(io) => {
                         if rpc::write_json(&mut s, &ok(Value::Null)).await.is_ok() {
                             procstream::serve(s, io.child, io.stdin, io.stdout, None).await;
@@ -235,11 +238,11 @@ impl Executor {
             }
             Req::Exec {
                 instance,
-                runsc_id,
+                runtime_id,
                 purpose,
             } => {
                 let argv = match self
-                    .check_sandbox(&instance, &runsc_id)
+                    .check_sandbox(&instance, &runtime_id)
                     .and_then(|_| purpose.argv())
                 {
                     Ok(a) => a,
@@ -248,7 +251,7 @@ impl Executor {
                         return;
                     }
                 };
-                if self.launcher.state(&runsc_id).await != SandboxState::Running {
+                if self.launcher.state(&runtime_id).await != SandboxState::Running {
                     let _ = rpc::write_json(
                         &mut s,
                         &Reply::driver(DriverError::Unavailable("沙箱没有运行".into())),
@@ -256,7 +259,7 @@ impl Executor {
                     .await;
                     return;
                 }
-                match self.launcher.exec(&instance, &runsc_id, &argv).await {
+                match self.launcher.exec(&instance, &runtime_id, &argv).await {
                     Ok(io) => {
                         if rpc::write_json(&mut s, &ok(Value::Null)).await.is_ok() {
                             procstream::serve(s, io.child, io.stdin, io.stdout, Some(io.stderr))
@@ -310,7 +313,7 @@ impl Executor {
             Req::Launch {
                 instance,
                 epoch,
-                runsc_id,
+                runtime_id,
                 workspace_id,
                 runtime,
                 reset_system,
@@ -324,7 +327,7 @@ impl Executor {
                 if !rpc::valid_id("inst-", &instance) || !rpc::valid_id("ws-", &workspace_id) {
                     return invalid("实例或工作区 ID 无效");
                 }
-                if rpc::runsc_epoch(&instance, &runsc_id) != Some(epoch) {
+                if rpc::runtime_epoch(&instance, &runtime_id) != Some(epoch) {
                     return invalid("沙箱 ID 与实例或代次不符");
                 }
                 if let Err(e) = self.check_runtime(&runtime) {
@@ -346,7 +349,7 @@ impl Executor {
                 let req = StartRequest {
                     instance,
                     epoch,
-                    runsc_id,
+                    runtime_id,
                     workspace_id,
                     workspace: ws,
                     address,
@@ -358,15 +361,15 @@ impl Executor {
                     Err(e) => Reply::driver(e),
                 }
             }
-            Req::State { runsc_id } => {
-                let Some(inst) = crate::supervisor::nodes::instance_of(&runsc_id) else {
+            Req::State { runtime_id } => {
+                let Some(inst) = crate::supervisor::nodes::instance_of(&runtime_id) else {
                     return invalid("沙箱 ID 无效");
                 };
-                if self.check_sandbox(inst, &runsc_id).is_err() {
+                if self.check_sandbox(inst, &runtime_id).is_err() {
                     // 节点上没有这个实例：沙箱也不会存在。
                     return ok(json!({"state": "missing"}));
                 }
-                let st = match self.launcher.state(&runsc_id).await {
+                let st = match self.launcher.state(&runtime_id).await {
                     SandboxState::Running => "running",
                     SandboxState::Stopped => "stopped",
                     SandboxState::Missing => "missing",
@@ -374,24 +377,27 @@ impl Executor {
                 };
                 ok(json!({"state": st}))
             }
-            Req::Kill { runsc_id, force } => {
-                let Some(inst) = crate::supervisor::nodes::instance_of(&runsc_id) else {
+            Req::Kill { runtime_id, force } => {
+                let Some(inst) = crate::supervisor::nodes::instance_of(&runtime_id) else {
                     return invalid("沙箱 ID 无效");
                 };
-                let epoch = match self.check_sandbox(inst, &runsc_id) {
+                let epoch = match self.check_sandbox(inst, &runtime_id) {
                     Ok(e) => e,
                     Err(e) => return invalid(&e),
                 };
                 if self.check_bound(inst).is_ok_and(|b| b.max_epoch == epoch) {
                     self.close_flows(inst);
                 }
-                match self.launcher.kill(&runsc_id, force).await {
+                match self.launcher.kill(&runtime_id, force).await {
                     Ok(()) => ok(Value::Null),
                     Err(e) => Reply::driver(e),
                 }
             }
-            Req::Destroy { instance, runsc_id } => {
-                let epoch = match self.check_sandbox(&instance, &runsc_id) {
+            Req::Destroy {
+                instance,
+                runtime_id,
+            } => {
+                let epoch = match self.check_sandbox(&instance, &runtime_id) {
                     Ok(e) => e,
                     Err(e) => return invalid(&e),
                 };
@@ -401,26 +407,29 @@ impl Executor {
                 {
                     self.close_flows(&instance);
                 }
-                self.launcher.destroy(&instance, &runsc_id).await;
+                self.launcher.destroy(&instance, &runtime_id).await;
                 ok(Value::Null)
             }
-            Req::Stats { runsc_id } => {
-                let Some(inst) = crate::supervisor::nodes::instance_of(&runsc_id) else {
+            Req::Stats { runtime_id } => {
+                let Some(inst) = crate::supervisor::nodes::instance_of(&runtime_id) else {
                     return invalid("沙箱 ID 无效");
                 };
-                if let Err(e) = self.check_sandbox(inst, &runsc_id) {
+                if let Err(e) = self.check_sandbox(inst, &runtime_id) {
                     return invalid(&e);
                 }
-                ok(serde_json::to_value(self.launcher.stats(&runsc_id).await)
+                ok(serde_json::to_value(self.launcher.stats(&runtime_id).await)
                     .unwrap_or(Value::Null))
             }
-            Req::Adopt { instance, runsc_id } => {
-                let epoch = match self.check_sandbox(&instance, &runsc_id) {
+            Req::Adopt {
+                instance,
+                runtime_id,
+            } => {
+                let epoch = match self.check_sandbox(&instance, &runtime_id) {
                     Ok(e) => e,
                     Err(e) => return invalid(&e),
                 };
                 let _ = epoch;
-                match self.launcher.adopt(&instance, &runsc_id).await {
+                match self.launcher.adopt(&instance, &runtime_id).await {
                     Some(l) => ok(json!({"lan_address": l.lan_address, "tools": l.tools})),
                     None => ok(Value::Null),
                 }

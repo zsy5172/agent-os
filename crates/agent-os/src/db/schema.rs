@@ -517,6 +517,10 @@ CREATE TABLE admin_push_queue (
 );
 CREATE INDEX admin_push_ready ON admin_push_queue (state, due_at);
 "#,
+    // 13：沙箱 ID 改为与运行方式无关的 runtime_id（25）。
+    r#"
+ALTER TABLE instances RENAME COLUMN runsc_id TO runtime_id;
+"#,
 ];
 
 pub const POSTGRES: &[&str] = &[
@@ -1007,5 +1011,9 @@ CREATE TABLE admin_push_queue (
  PRIMARY KEY (device_id, event_key)
 );
 CREATE INDEX admin_push_ready ON admin_push_queue (state, due_at);
+"#,
+    // 13：沙箱 ID 改为与运行方式无关的 runtime_id（25）。
+    r#"
+ALTER TABLE instances RENAME COLUMN runsc_id TO runtime_id;
 "#,
 ];

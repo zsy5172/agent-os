@@ -41,7 +41,7 @@ const MAX_CALLS: usize = 64;
 pub struct Link {
     pub instance: String,
     pub epoch: i64,
-    pub runsc_id: String,
+    pub runtime_id: String,
     /// 启动或接回时启动器报告的信息（网络地址、工具版本）。
     pub launched: super::launcher::Launched,
     store: Arc<Store>,
@@ -62,14 +62,14 @@ impl Link {
     pub fn new(
         instance: &str,
         epoch: i64,
-        runsc_id: &str,
+        runtime_id: &str,
         launched: super::launcher::Launched,
         store: Arc<Store>,
     ) -> Arc<Self> {
         Arc::new(Self {
             instance: instance.into(),
             epoch,
-            runsc_id: runsc_id.into(),
+            runtime_id: runtime_id.into(),
             launched,
             store,
             out: Mutex::new(None),
@@ -282,7 +282,7 @@ pub async fn run(
             break;
         }
         conn_no += 1;
-        match launcher.bridge(&link.instance, &link.runsc_id).await {
+        match launcher.bridge(&link.instance, &link.runtime_id).await {
             Ok(io) => {
                 let handshook = session(&link, io, conn_no, &store, &api).await;
                 if handshook {
@@ -295,7 +295,7 @@ pub async fn run(
         if link.stopping.load(Ordering::SeqCst) {
             break;
         }
-        if launcher.state(&link.runsc_id).await.is_gone() {
+        if launcher.state(&link.runtime_id).await.is_gone() {
             tracing::warn!(instance = %link.instance, epoch = link.epoch, "沙箱已停止");
             link.mark_dead();
             let _ = events.send(SupEvent::Exited {
@@ -327,7 +327,7 @@ async fn session(
     let hello = Frame::new(Msg::Hello {
         instance: link.instance.clone(),
         epoch: link.epoch,
-        runsc_id: link.runsc_id.clone(),
+        runtime_id: link.runtime_id.clone(),
         conn: conn_no,
         min: VERSION_MIN,
         max: VERSION_MAX,
@@ -673,7 +673,7 @@ mod tests {
                 &crate::runtime::store_ext::Dispatch {
                     epoch: fx.epoch,
                     decision,
-                    runsc_id: &fx.runsc_id,
+                    runtime_id: &fx.runtime_id,
                     body: "echo hi\n",
                     command: "echo hi",
                     generation: &generation,
@@ -889,7 +889,7 @@ mod tests {
         Link::new(
             &fx.id,
             fx.epoch,
-            &fx.runsc_id,
+            &fx.runtime_id,
             Default::default(),
             fx.store.clone(),
         )

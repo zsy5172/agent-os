@@ -137,27 +137,27 @@ pub trait Launcher: Send + Sync {
     /// 准备目录、网络与 bundle 并启动沙箱，返回后仍需等待 daemon 握手。
     async fn launch(&self, req: &StartRequest) -> Result<Launched, DriverError>;
     /// 打开一条到 daemon 的 bridge。
-    async fn bridge(&self, instance: &str, runsc_id: &str) -> Result<BridgeIo, DriverError>;
+    async fn bridge(&self, instance: &str, runtime_id: &str) -> Result<BridgeIo, DriverError>;
     /// 在实例内以 root 启动一个进程，工作目录 `/workspace`，连着它的标准流（13）。
     async fn exec(
         &self,
         instance: &str,
-        runsc_id: &str,
+        runtime_id: &str,
         argv: &[String],
     ) -> Result<ExecIo, DriverError> {
-        let _ = (instance, runsc_id, argv);
+        let _ = (instance, runtime_id, argv);
         Err(DriverError::Unavailable("启动器不支持在实例内执行".into()))
     }
-    async fn state(&self, runsc_id: &str) -> SandboxState;
+    async fn state(&self, runtime_id: &str) -> SandboxState;
     /// 请求正常关机或强制终止沙箱。
-    async fn kill(&self, runsc_id: &str, force: bool) -> Result<(), DriverError>;
+    async fn kill(&self, runtime_id: &str, force: bool) -> Result<(), DriverError>;
     /// 删除已停止的沙箱并清理本代网络。
-    async fn destroy(&self, instance: &str, runsc_id: &str);
-    async fn stats(&self, runsc_id: &str) -> Option<Stats>;
+    async fn destroy(&self, instance: &str, runtime_id: &str);
+    async fn stats(&self, runtime_id: &str) -> Option<Stats>;
     /// 服务重启后接回仍在运行的沙箱时，取回它的网络地址等信息。
-    async fn adopt(&self, instance: &str, runsc_id: &str) -> Option<Launched> {
+    async fn adopt(&self, instance: &str, runtime_id: &str) -> Option<Launched> {
         let _ = instance;
-        (self.state(runsc_id).await == SandboxState::Running).then(Launched::default)
+        (self.state(runtime_id).await == SandboxState::Running).then(Launched::default)
     }
 }
 
@@ -190,9 +190,9 @@ impl ProcessLauncher {
         self.children.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn pid(&self, runsc_id: &str) -> Option<i32> {
+    fn pid(&self, runtime_id: &str) -> Option<i32> {
         let mut g = self.lock();
-        let child = g.get_mut(runsc_id)?;
+        let child = g.get_mut(runtime_id)?;
         match child.try_wait() {
             Ok(None) => child.id().map(|p| p as i32),
             _ => None,
@@ -241,16 +241,16 @@ impl Launcher for ProcessLauncher {
         let child = cmd
             .spawn()
             .map_err(|e| DriverError::Failed(format!("无法启动 daemon：{e}")))?;
-        self.lock().insert(req.runsc_id.clone(), child);
+        self.lock().insert(req.runtime_id.clone(), child);
         self.workspaces
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(req.runsc_id.clone(), req.workspace.clone());
+            .insert(req.runtime_id.clone(), req.workspace.clone());
         Ok(Launched::default())
     }
 
-    async fn bridge(&self, instance: &str, runsc_id: &str) -> Result<BridgeIo, DriverError> {
-        let epoch = runsc_id.rsplit("-e").next().unwrap_or("0");
+    async fn bridge(&self, instance: &str, runtime_id: &str) -> Result<BridgeIo, DriverError> {
+        let epoch = runtime_id.rsplit("-e").next().unwrap_or("0");
         let mut cmd = Command::new(&self.agent);
         cmd.arg("bridge").env(
             crate::guest::RUN_DIR_ENV,
@@ -262,10 +262,10 @@ impl Launcher for ProcessLauncher {
     async fn exec(
         &self,
         _instance: &str,
-        runsc_id: &str,
+        runtime_id: &str,
         argv: &[String],
     ) -> Result<ExecIo, DriverError> {
-        if self.state(runsc_id).await != SandboxState::Running {
+        if self.state(runtime_id).await != SandboxState::Running {
             return Err(DriverError::Unavailable("沙箱没有运行".into()));
         }
         let Some((prog, args)) = argv.split_first() else {
@@ -275,7 +275,7 @@ impl Launcher for ProcessLauncher {
             .workspaces
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(runsc_id)
+            .get(runtime_id)
             .cloned();
         let mut cmd = Command::new(prog);
         cmd.args(args);
@@ -285,9 +285,9 @@ impl Launcher for ProcessLauncher {
         ExecIo::spawn(cmd)
     }
 
-    async fn state(&self, runsc_id: &str) -> SandboxState {
+    async fn state(&self, runtime_id: &str) -> SandboxState {
         let mut g = self.lock();
-        match g.get_mut(runsc_id) {
+        match g.get_mut(runtime_id) {
             None => SandboxState::Missing,
             Some(c) => match c.try_wait() {
                 Ok(None) => SandboxState::Running,
@@ -296,8 +296,8 @@ impl Launcher for ProcessLauncher {
         }
     }
 
-    async fn kill(&self, runsc_id: &str, force: bool) -> Result<(), DriverError> {
-        if let Some(pid) = self.pid(runsc_id) {
+    async fn kill(&self, runtime_id: &str, force: bool) -> Result<(), DriverError> {
+        if let Some(pid) = self.pid(runtime_id) {
             let sig = if force {
                 rustix::process::Signal::KILL
             } else {
@@ -310,20 +310,20 @@ impl Launcher for ProcessLauncher {
         Ok(())
     }
 
-    async fn destroy(&self, _instance: &str, runsc_id: &str) {
-        let child = self.lock().remove(runsc_id);
+    async fn destroy(&self, _instance: &str, runtime_id: &str) {
+        let child = self.lock().remove(runtime_id);
         if let Some(mut c) = child {
             let _ = c.start_kill();
             let _ = tokio::time::timeout(Duration::from_secs(5), c.wait()).await;
         }
     }
 
-    async fn stats(&self, _runsc_id: &str) -> Option<Stats> {
+    async fn stats(&self, _runtime_id: &str) -> Option<Stats> {
         None
     }
 
     /// 同一个启动器里仍在运行的 daemon 可以接回（远端节点重连时，18）。
-    async fn adopt(&self, _instance: &str, runsc_id: &str) -> Option<Launched> {
-        (self.state(runsc_id).await == SandboxState::Running).then(Launched::default)
+    async fn adopt(&self, _instance: &str, runtime_id: &str) -> Option<Launched> {
+        (self.state(runtime_id).await == SandboxState::Running).then(Launched::default)
     }
 }

@@ -8,6 +8,7 @@ import { bytes, dateTime, duration } from '@/lib/format'
 import { useInstanceContext } from '@/lib/instanceContext'
 import { BOOT_REASONS, OPERATION_LABELS, isRunning } from '@/lib/states'
 import { usageNote, usageValue } from '@/lib/workspaceUsage'
+import { isolationLabel } from '@/lib/isolation'
 
 const ctx = useInstanceContext()
 const d = computed(() => ctx.detail.value)
@@ -92,6 +93,11 @@ const FIELD: Record<string, string> = {
   memory_mb: '内存（MB）',
   pids: '进程上限',
   network: '网络',
+  isolation: '运行方式',
+}
+
+function diffValue(field: string, v: unknown): string {
+  return field === 'isolation' ? isolationLabel(v as string) : String(v)
 }
 </script>
 
@@ -104,7 +110,7 @@ const FIELD: Record<string, string> = {
     <p v-if="d.runtime_diff.length" class="banner">
       运行设置有待应用的修改，重建系统后生效：
       <span v-for="x in d.runtime_diff" :key="x.field">
-        {{ FIELD[x.field] ?? x.field }} {{ x.applied }} → {{ x.pending }}；
+        {{ FIELD[x.field] ?? x.field }} {{ diffValue(x.field, x.applied) }} → {{ diffValue(x.field, x.pending) }}；
       </span>
     </p>
 
@@ -161,6 +167,7 @@ const FIELD: Record<string, string> = {
         <dt>消息入口</dt><dd>console<template v-for="r in d.routes" :key="r">、{{ r }}</template></dd>
         <dt>所属节点</dt><dd class="mono">{{ d.node_id }}</dd>
         <dt>固定地址</dt><dd class="mono">{{ d.address ?? '—' }}</dd>
+        <dt>运行方式</dt><dd>{{ isolationLabel(d.isolation) }}</dd>
         <dt>基础系统</dt><dd>{{ d.runtime.base_system }} · 网络 {{ d.runtime.network }}</dd>
         <dt>配置修订</dt><dd>{{ d.config_rev }}</dd>
         <dt>创建时间</dt><dd>{{ dateTime(d.created_at) }}</dd>

@@ -55,9 +55,19 @@ impl Control {
         if !self.node_hub.get().is_some_and(|h| h.has_reported(&n.id)) {
             return "node_offline：节点还没有上报检查结果".into();
         }
-        let missing: Vec<String> = checks_of(n)
+        // 运行方式的检查只决定可选的方式（25）；有虚拟机或容器可用时不再需要 runsc。
+        let checks = checks_of(n);
+        let modern = crate::supervisor::isolation::choices(&checks)
+            .available
+            .iter()
+            .any(|i| !i.is_gvisor());
+        let missing: Vec<String> = checks
             .iter()
             .filter(|c| c.get("ok") == Some(&Value::Bool(false)))
+            .filter(|c| {
+                let name = c.get("name").and_then(Value::as_str).unwrap_or("");
+                !name.starts_with("isolation:") && !(modern && name == "runsc")
+            })
             .filter_map(|c| c.get("name").and_then(Value::as_str).map(str::to_string))
             .collect();
         if !missing.is_empty() {
@@ -71,6 +81,44 @@ impl Control {
             );
         }
         String::new()
+    }
+
+    /// 本机节点的运行方式检查（25），60 秒内复用上次结果。模拟驱动按三种都支持。
+    pub(crate) fn local_isolation_checks(&self) -> Vec<Value> {
+        let mut g = self
+            .local_isolation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((at, v)) = g.as_ref()
+            && at.elapsed() < std::time::Duration::from_secs(60)
+        {
+            return v.clone();
+        }
+        let cfg = self.config();
+        let checks = if cfg.runtime.driver == crate::config::Driver::Sim {
+            crate::supervisor::isolation::simulated(&cfg.runtime)
+        } else {
+            crate::supervisor::isolation::checks(&cfg.runtime)
+        };
+        let v: Vec<Value> = checks
+            .into_iter()
+            .filter_map(|c| serde_json::to_value(c).ok())
+            .collect();
+        *g = Some((std::time::Instant::now(), v.clone()));
+        v
+    }
+
+    /// 节点的可用运行方式（25）。旧版本节点只有 `gvisor`。
+    pub fn isolation_choices(&self, node: &str) -> crate::supervisor::isolation::Choices {
+        let checks = if node == LOCAL {
+            self.local_isolation_checks()
+        } else {
+            self.store
+                .get_node(node)
+                .map(|n| checks_of(&n))
+                .unwrap_or_default()
+        };
+        crate::supervisor::isolation::choices(&checks)
     }
 
     /// 节点当前是否可用，不可用时给出 `node_offline` 开头的原因。
@@ -157,6 +205,16 @@ impl Control {
         } else {
             (n.arch.clone(), n.version.clone())
         };
+        let mut checks = checks_of(n);
+        if n.kind == "local" {
+            checks.retain(|c| {
+                !c["name"]
+                    .as_str()
+                    .is_some_and(|x| x.starts_with("isolation:"))
+            });
+            checks.extend(self.local_isolation_checks());
+        }
+        let isolation = crate::supervisor::isolation::choices(&checks);
         let count = instances
             .iter()
             .filter(|(node, _, _, archived)| node == &n.id && !archived)
@@ -169,7 +227,11 @@ impl Control {
             "online": online,
             "endpoints_digest": digest,
             "endpoints_synced": synced,
-            "checks": checks_of(n),
+            "checks": checks,
+            "isolation": isolation,
+            // 25：Main 所在机器不支持虚拟机时一直提示。
+            "kvm_hint": n.kind == "local"
+                && !isolation.available.contains(&crate::store::Isolation::Kvm),
             "available": avail.is_ok(),
             "problem": avail.err(),
             "arch": arch,

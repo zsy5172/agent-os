@@ -83,8 +83,8 @@ impl Network {
             .with_context(|| format!("{} 内容无效", self.subnet_file.display()))
     }
 
-    pub fn netns_path(&self, runsc_id: &str) -> PathBuf {
-        self.netns_dir.join(runsc_id)
+    pub fn netns_path(&self, runtime_id: &str) -> PathBuf {
+        self.netns_dir.join(runtime_id)
     }
 
     fn cni_config(&self, ipam: Value) -> Value {
@@ -123,12 +123,18 @@ impl Network {
         }))
     }
 
-    async fn cni(&self, command: &str, runsc_id: &str, netns: &Path, ipam: Value) -> Result<Value> {
+    async fn cni(
+        &self,
+        command: &str,
+        runtime_id: &str,
+        netns: &Path,
+        ipam: Value,
+    ) -> Result<Value> {
         let plugin = self.cfg.cni_bin_dir.join("bridge");
         let mut child = Command::new(&plugin)
             .env_clear()
             .env("CNI_COMMAND", command)
-            .env("CNI_CONTAINERID", runsc_id)
+            .env("CNI_CONTAINERID", runtime_id)
             .env("CNI_NETNS", netns)
             .env("CNI_IFNAME", "eth0")
             .env("CNI_PATH", &self.cfg.cni_bin_dir)
@@ -176,16 +182,19 @@ impl Network {
     }
 
     /// 为本代建立命名空间并以固定地址接入网桥（20）。
-    pub async fn setup(&self, runsc_id: &str, address: &str) -> Result<NetInfo> {
+    pub async fn setup(&self, runtime_id: &str, address: &str) -> Result<NetInfo> {
         let net = self.subnet()?;
         let ipam = Self::static_ipam(&net, address)?;
         self.ensure_rules(&net).await?;
         std::fs::create_dir_all(&self.netns_dir)?;
         std::fs::create_dir_all(&self.ipam_dir)?;
-        let path = self.netns_path(runsc_id);
+        let path = self.netns_path(runtime_id);
         create_netns(&path)?;
-        let _ = std::fs::write(self.netns_dir.join(format!("{runsc_id}.address")), address);
-        match self.cni("ADD", runsc_id, &path, ipam).await {
+        let _ = std::fs::write(
+            self.netns_dir.join(format!("{runtime_id}.address")),
+            address,
+        );
+        match self.cni("ADD", runtime_id, &path, ipam).await {
             Ok(v) => {
                 let address = v["ips"][0]["address"]
                     .as_str()
@@ -203,13 +212,13 @@ impl Network {
     }
 
     /// 停止后释放地址并删除命名空间。
-    pub async fn teardown(&self, runsc_id: &str) {
-        let path = self.netns_path(runsc_id);
+    pub async fn teardown(&self, runtime_id: &str) {
+        let path = self.netns_path(runtime_id);
         if !path.exists() {
             return;
         }
         // DEL 用与 ADD 相同的配置；升级前用 host-local 建立的接口按旧配置删除。
-        let addr_file = self.netns_dir.join(format!("{runsc_id}.address"));
+        let addr_file = self.netns_dir.join(format!("{runtime_id}.address"));
         // 这一代的跨节点连接先关闭（20）。
         if let Ok(a) = std::fs::read_to_string(&addr_file)
             && let Ok(ip) = a.trim().parse()
@@ -229,7 +238,7 @@ impl Network {
                 "dataDir": self.ipam_dir,
             })
         });
-        if let Err(e) = self.cni("DEL", runsc_id, &path, ipam).await {
+        if let Err(e) = self.cni("DEL", runtime_id, &path, ipam).await {
             tracing::warn!("{e:#}");
         }
         remove_netns(&path);

@@ -27,7 +27,7 @@ pub struct LoopState {
     pub decision: i64,
     pub state: String,
     pub enabled: bool,
-    pub runsc_id: Option<String>,
+    pub runtime_id: Option<String>,
     pub delivered_seq: i64,
     pub window_start: i64,
     pub window_snapshot: Option<i64>,
@@ -68,7 +68,7 @@ pub struct ScheduleRow {
 pub struct Dispatch<'a> {
     pub epoch: i64,
     pub decision: i64,
-    pub runsc_id: &'a str,
+    pub runtime_id: &'a str,
     pub body: &'a str,
     /// 作业列表里显示的命令（脚本第一行）。
     pub command: &'a str,

@@ -63,8 +63,14 @@ impl SandboxSupervisor {
             .cloned()
     }
 
-    fn attach(&self, instance: &str, epoch: i64, runsc_id: &str, launched: Launched) -> Arc<Link> {
-        let link = Link::new(instance, epoch, runsc_id, launched, self.store.clone());
+    fn attach(
+        &self,
+        instance: &str,
+        epoch: i64,
+        runtime_id: &str,
+        launched: Launched,
+    ) -> Arc<Link> {
+        let link = Link::new(instance, epoch, runtime_id, launched, self.store.clone());
         let old = self
             .links
             .lock()
@@ -84,7 +90,7 @@ impl SandboxSupervisor {
         let (launcher, stats, l2) = (self.launcher.clone(), self.stats.clone(), link.clone());
         tokio::spawn(async move {
             while l2.is_alive() {
-                if let Some(mut s) = launcher.stats(&l2.runsc_id).await {
+                if let Some(mut s) = launcher.stats(&l2.runtime_id).await {
                     s.lan_address = l2.launched.lan_address.clone();
                     // 取样期间实例可能已停止或换代：持锁核对本连接仍有效再写，`detach`
                     // 先标记失效再删用量，不会留下旧代的数据。
@@ -111,10 +117,10 @@ impl SandboxSupervisor {
             .remove(instance);
     }
 
-    async fn wait_stopped(&self, runsc_id: &str, timeout: Duration) -> bool {
+    async fn wait_stopped(&self, runtime_id: &str, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         loop {
-            if self.launcher.state(runsc_id).await.is_gone() {
+            if self.launcher.state(runtime_id).await.is_gone() {
                 return true;
             }
             if Instant::now() >= deadline {
@@ -137,20 +143,20 @@ impl Supervisor for SandboxSupervisor {
         }
         if let Some(old) = self.link(&req.instance) {
             old.begin_stop();
-            let _ = self.launcher.kill(&old.runsc_id, true).await;
-            self.wait_stopped(&old.runsc_id, Duration::from_secs(10))
+            let _ = self.launcher.kill(&old.runtime_id, true).await;
+            self.wait_stopped(&old.runtime_id, Duration::from_secs(10))
                 .await;
-            self.launcher.destroy(&req.instance, &old.runsc_id).await;
+            self.launcher.destroy(&req.instance, &old.runtime_id).await;
             self.detach(&req.instance, &old);
         }
         let launched = self.launcher.launch(&req).await?;
-        let link = self.attach(&req.instance, req.epoch, &req.runsc_id, launched.clone());
+        let link = self.attach(&req.instance, req.epoch, &req.runtime_id, launched.clone());
         if !link.connected(self.ready_timeout).await {
             link.begin_stop();
-            let _ = self.launcher.kill(&req.runsc_id, true).await;
-            self.wait_stopped(&req.runsc_id, Duration::from_secs(10))
+            let _ = self.launcher.kill(&req.runtime_id, true).await;
+            self.wait_stopped(&req.runtime_id, Duration::from_secs(10))
                 .await;
-            self.launcher.destroy(&req.instance, &req.runsc_id).await;
+            self.launcher.destroy(&req.instance, &req.runtime_id).await;
             self.detach(&req.instance, &link);
             return Err(DriverError::Failed(
                 "agent.service 未就绪，请检查 systemd 镜像和工具版本".into(),
@@ -177,19 +183,19 @@ impl Supervisor for SandboxSupervisor {
             return Ok(());
         };
         link.begin_stop();
-        self.launcher.kill(&link.runsc_id, force).await?;
+        self.launcher.kill(&link.runtime_id, force).await?;
         let wait = if force {
             Duration::from_secs(10)
         } else {
             timeout
         };
-        if !self.wait_stopped(&link.runsc_id, wait).await {
+        if !self.wait_stopped(&link.runtime_id, wait).await {
             if !force {
                 return Err(DriverError::Timeout);
             }
             return Err(DriverError::Failed("强制停止后沙箱仍在运行".into()));
         }
-        self.launcher.destroy(instance, &link.runsc_id).await;
+        self.launcher.destroy(instance, &link.runtime_id).await;
         self.detach(instance, &link);
         Ok(())
     }
@@ -250,7 +256,7 @@ impl Supervisor for SandboxSupervisor {
         if link.epoch != epoch || !link.is_alive() {
             return Err(DriverError::Unavailable("实例已换代或已停止".into()));
         }
-        self.launcher.exec(instance, &link.runsc_id, argv).await
+        self.launcher.exec(instance, &link.runtime_id, argv).await
     }
 
     async fn dispatch(
@@ -275,12 +281,17 @@ impl Supervisor for SandboxSupervisor {
         link.query(job).await
     }
 
-    async fn adopt(&self, instance: &str, epoch: i64, runsc_id: &str) -> Result<bool, DriverError> {
+    async fn adopt(
+        &self,
+        instance: &str,
+        epoch: i64,
+        runtime_id: &str,
+    ) -> Result<bool, DriverError> {
         if let Some(problem) = self.launcher.problem_for(instance) {
             return Err(DriverError::Unavailable(problem));
         }
-        let Some(launched) = self.launcher.adopt(instance, runsc_id).await else {
-            match self.launcher.state(runsc_id).await {
+        let Some(launched) = self.launcher.adopt(instance, runtime_id).await else {
+            match self.launcher.state(runtime_id).await {
                 SandboxState::Running => {
                     return Err(DriverError::Failed("运行中的沙箱与本地记录不符".into()));
                 }
@@ -290,10 +301,10 @@ impl Supervisor for SandboxSupervisor {
                 }
                 SandboxState::Stopped | SandboxState::Missing => {}
             }
-            self.launcher.destroy(instance, runsc_id).await;
+            self.launcher.destroy(instance, runtime_id).await;
             return Ok(false);
         };
-        let link = self.attach(instance, epoch, runsc_id, launched);
+        let link = self.attach(instance, epoch, runtime_id, launched);
         if !link.connected(self.ready_timeout).await {
             // 业务服务可能仍在运行。保留连接任务和停机入口，避免并发启动第二个沙箱；
             // 实例暂停，连接任务之后握手成功时恢复（runtime.md 暂停）。
@@ -319,16 +330,16 @@ impl Supervisor for SandboxSupervisor {
         self.launcher.boot_id(instance)
     }
 
-    async fn reap(&self, instance: &str, runsc_id: &str) -> Result<(), DriverError> {
+    async fn reap(&self, instance: &str, runtime_id: &str) -> Result<(), DriverError> {
         if let Some(p) = self.launcher.problem_for(instance) {
             return Err(DriverError::Unavailable(p));
         }
-        match self.launcher.state(runsc_id).await {
+        match self.launcher.state(runtime_id).await {
             SandboxState::Missing => return Ok(()),
             SandboxState::Running => {
-                tracing::warn!(instance, runsc_id, "现场仍有不该运行的沙箱，强制停止");
-                self.launcher.kill(runsc_id, true).await?;
-                if !self.wait_stopped(runsc_id, Duration::from_secs(10)).await {
+                tracing::warn!(instance, runtime_id, "现场仍有不该运行的沙箱，强制停止");
+                self.launcher.kill(runtime_id, true).await?;
+                if !self.wait_stopped(runtime_id, Duration::from_secs(10)).await {
                     return Err(DriverError::Failed("强制停止后沙箱仍在运行".into()));
                 }
             }
@@ -337,7 +348,7 @@ impl Supervisor for SandboxSupervisor {
                 return Err(DriverError::Unavailable("node_offline：节点不可用".into()));
             }
         }
-        self.launcher.destroy(instance, runsc_id).await;
+        self.launcher.destroy(instance, runtime_id).await;
         Ok(())
     }
 }

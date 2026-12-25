@@ -14,37 +14,45 @@ pub enum Req {
     Launch {
         instance: String,
         epoch: i64,
-        runsc_id: String,
+        #[serde(rename = "runsc_id")]
+        runtime_id: String,
         workspace_id: String,
         runtime: RuntimeSettings,
         reset_system: bool,
         address: Option<String>,
     },
     State {
-        runsc_id: String,
+        #[serde(rename = "runsc_id")]
+        runtime_id: String,
     },
     Kill {
-        runsc_id: String,
+        #[serde(rename = "runsc_id")]
+        runtime_id: String,
         force: bool,
     },
     Destroy {
         instance: String,
-        runsc_id: String,
+        #[serde(rename = "runsc_id")]
+        runtime_id: String,
     },
     Stats {
-        runsc_id: String,
+        #[serde(rename = "runsc_id")]
+        runtime_id: String,
     },
     Adopt {
         instance: String,
-        runsc_id: String,
+        #[serde(rename = "runsc_id")]
+        runtime_id: String,
     },
     Bridge {
         instance: String,
-        runsc_id: String,
+        #[serde(rename = "runsc_id")]
+        runtime_id: String,
     },
     Exec {
         instance: String,
-        runsc_id: String,
+        #[serde(rename = "runsc_id")]
+        runtime_id: String,
         #[serde(flatten)]
         purpose: Purpose,
     },
@@ -216,8 +224,8 @@ pub fn valid_id(prefix: &str, s: &str) -> bool {
 }
 
 /// 校验 `aos-<instance>-e<epoch>`，返回代次。
-pub fn runsc_epoch(instance: &str, runsc_id: &str) -> Option<i64> {
-    let rest = runsc_id.strip_prefix("aos-")?.strip_prefix(instance)?;
+pub fn runtime_epoch(instance: &str, runtime_id: &str) -> Option<i64> {
+    let rest = runtime_id.strip_prefix("aos-")?.strip_prefix(instance)?;
     let e = rest.strip_prefix("-e")?;
     if e.is_empty() || !e.bytes().all(|b| b.is_ascii_digit()) || e.starts_with('0') {
         return None;
@@ -363,12 +371,15 @@ mod tests {
         assert!(valid_id("inst-", "inst-abcdefgh2345"));
         assert!(!valid_id("inst-", "inst-../etc/pass"));
         assert_eq!(
-            runsc_epoch("inst-abcdefgh2345", "aos-inst-abcdefgh2345-e7"),
+            runtime_epoch("inst-abcdefgh2345", "aos-inst-abcdefgh2345-e7"),
             Some(7)
         );
-        assert_eq!(runsc_epoch("inst-abcdefgh2345", "aos-inst-other-e7"), None);
         assert_eq!(
-            runsc_epoch("inst-abcdefgh2345", "aos-inst-abcdefgh2345-e07"),
+            runtime_epoch("inst-abcdefgh2345", "aos-inst-other-e7"),
+            None
+        );
+        assert_eq!(
+            runtime_epoch("inst-abcdefgh2345", "aos-inst-abcdefgh2345-e07"),
             None
         );
     }

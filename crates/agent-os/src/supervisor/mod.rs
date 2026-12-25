@@ -12,7 +12,9 @@ use crate::store::{Inbound, RuntimeSettings};
 
 pub mod cgroup;
 pub mod conn;
+pub mod isolation;
 pub mod launcher;
+pub mod multi;
 pub mod network;
 pub mod nodes;
 pub mod oci;
@@ -74,7 +76,7 @@ pub trait HostApi: Send + Sync {
 pub struct StartRequest {
     pub instance: String,
     pub epoch: i64,
-    pub runsc_id: String,
+    pub runtime_id: String,
     /// 工作区 ID。远端节点按它在本机拼出路径，不用 `workspace`（18）。
     pub workspace_id: String,
     pub workspace: PathBuf,
@@ -163,14 +165,19 @@ pub trait Supervisor: Send + Sync {
         Err(DriverError::Unavailable("驱动不支持查询".into()))
     }
     /// 区分接回成功、沙箱已停止和沙箱仍在但服务不可用。
-    async fn adopt(&self, instance: &str, epoch: i64, runsc_id: &str) -> Result<bool, DriverError> {
-        let _ = (instance, epoch, runsc_id);
+    async fn adopt(
+        &self,
+        instance: &str,
+        epoch: i64,
+        runtime_id: &str,
+    ) -> Result<bool, DriverError> {
+        let _ = (instance, epoch, runtime_id);
         Ok(false)
     }
     /// 清理不该运行的沙箱：停用实例残留的（停机途中服务退出），以及停止或启动时现场上
     /// 的其他代（18）。仍在运行就强制停止，已停止就删除，不存在时什么也不做。
-    async fn reap(&self, instance: &str, runsc_id: &str) -> Result<(), DriverError> {
-        let _ = (instance, runsc_id);
+    async fn reap(&self, instance: &str, runtime_id: &str) -> Result<(), DriverError> {
+        let _ = (instance, runtime_id);
         Ok(())
     }
     /// 在本代实例内以 root 启动一个进程（13：Codex 执行服务）。实例不在该代次运行时拒绝。

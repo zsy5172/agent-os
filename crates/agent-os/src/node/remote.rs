@@ -92,7 +92,7 @@ impl Launcher for RemoteLauncher {
                 Req::Launch {
                     instance: req.instance.clone(),
                     epoch: req.epoch,
-                    runsc_id: req.runsc_id.clone(),
+                    runtime_id: req.runtime_id.clone(),
                     workspace_id: req.workspace_id.clone(),
                     runtime: req.runtime.clone(),
                     reset_system: req.reset_system,
@@ -104,11 +104,11 @@ impl Launcher for RemoteLauncher {
         Ok(launched(&v))
     }
 
-    async fn bridge(&self, instance: &str, runsc_id: &str) -> Result<BridgeIo, DriverError> {
+    async fn bridge(&self, instance: &str, runtime_id: &str) -> Result<BridgeIo, DriverError> {
         let s = self
             .stream(Req::Bridge {
                 instance: instance.into(),
-                runsc_id: runsc_id.into(),
+                runtime_id: runtime_id.into(),
             })
             .await?;
         let io = procstream::split(s);
@@ -122,7 +122,7 @@ impl Launcher for RemoteLauncher {
     async fn exec(
         &self,
         instance: &str,
-        runsc_id: &str,
+        runtime_id: &str,
         argv: &[String],
     ) -> Result<ExecIo, DriverError> {
         let purpose = rpc::purpose_of(argv)
@@ -130,7 +130,7 @@ impl Launcher for RemoteLauncher {
         let s = self
             .stream(Req::Exec {
                 instance: instance.into(),
-                runsc_id: runsc_id.into(),
+                runtime_id: runtime_id.into(),
                 purpose,
             })
             .await?;
@@ -143,11 +143,11 @@ impl Launcher for RemoteLauncher {
         })
     }
 
-    async fn state(&self, runsc_id: &str) -> SandboxState {
+    async fn state(&self, runtime_id: &str) -> SandboxState {
         match self
             .call(
                 Req::State {
-                    runsc_id: runsc_id.into(),
+                    runtime_id: runtime_id.into(),
                 },
                 CALL_TIMEOUT,
             )
@@ -164,10 +164,10 @@ impl Launcher for RemoteLauncher {
         }
     }
 
-    async fn kill(&self, runsc_id: &str, force: bool) -> Result<(), DriverError> {
+    async fn kill(&self, runtime_id: &str, force: bool) -> Result<(), DriverError> {
         self.call(
             Req::Kill {
-                runsc_id: runsc_id.into(),
+                runtime_id: runtime_id.into(),
                 force,
             },
             CALL_TIMEOUT,
@@ -176,26 +176,26 @@ impl Launcher for RemoteLauncher {
         .map(|_| ())
     }
 
-    async fn destroy(&self, instance: &str, runsc_id: &str) {
+    async fn destroy(&self, instance: &str, runtime_id: &str) {
         if let Err(e) = self
             .call(
                 Req::Destroy {
                     instance: instance.into(),
-                    runsc_id: runsc_id.into(),
+                    runtime_id: runtime_id.into(),
                 },
                 CALL_TIMEOUT,
             )
             .await
         {
-            tracing::warn!(instance, runsc_id, "远端清理沙箱失败：{e}");
+            tracing::warn!(instance, runtime_id, "远端清理沙箱失败：{e}");
         }
     }
 
-    async fn stats(&self, runsc_id: &str) -> Option<Stats> {
+    async fn stats(&self, runtime_id: &str) -> Option<Stats> {
         let v = self
             .call(
                 Req::Stats {
-                    runsc_id: runsc_id.into(),
+                    runtime_id: runtime_id.into(),
                 },
                 CALL_TIMEOUT,
             )
@@ -214,12 +214,12 @@ impl Launcher for RemoteLauncher {
         })
     }
 
-    async fn adopt(&self, instance: &str, runsc_id: &str) -> Option<Launched> {
+    async fn adopt(&self, instance: &str, runtime_id: &str) -> Option<Launched> {
         let v = self
             .call(
                 Req::Adopt {
                     instance: instance.into(),
-                    runsc_id: runsc_id.into(),
+                    runtime_id: runtime_id.into(),
                 },
                 CALL_TIMEOUT,
             )

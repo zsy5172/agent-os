@@ -109,18 +109,23 @@ pub fn op_conflict(e: OpConflict) -> ApiError {
 }
 
 fn runtime_diff(i: &Instance) -> Vec<Value> {
-    let a = serde_json::to_value(&i.runtime_applied).unwrap_or_default();
-    let p = serde_json::to_value(&i.runtime_pending).unwrap_or_default();
-    let mut out = Vec::new();
-    if let (Value::Object(a), Value::Object(p)) = (a, p) {
-        for (k, av) in a {
-            let pv = p.get(&k).cloned().unwrap_or(Value::Null);
-            if av != pv {
-                out.push(json!({"field": k, "applied": av, "pending": pv}));
-            }
-        }
-    }
-    out
+    // 运行方式为 gvisor 时不写出，按字段逐一比较已应用和待应用两份（25）。
+    let field = |r: &crate::store::RuntimeSettings| -> Vec<(&'static str, Value)> {
+        vec![
+            ("base_system", json!(r.base_system)),
+            ("cpu", json!(r.cpu)),
+            ("memory_mb", json!(r.memory_mb)),
+            ("pids", json!(r.pids)),
+            ("network", json!(r.network)),
+            ("isolation", json!(r.isolation)),
+        ]
+    };
+    field(&i.runtime_applied)
+        .into_iter()
+        .zip(field(&i.runtime_pending))
+        .filter(|((_, a), (_, p))| a != p)
+        .map(|((k, a), (_, p))| json!({"field": k, "applied": a, "pending": p}))
+        .collect()
 }
 
 impl Control {
@@ -189,6 +194,7 @@ impl Control {
             "main_session": i.main_session,
             "console_route": store::CONSOLE,
             "runtime": i.runtime_applied,
+            "isolation": i.runtime_applied.isolation,
             "runtime_pending": i.runtime_pending,
             "runtime_diff": runtime_diff(i),
             "created_at": i.created_at,
@@ -312,8 +318,20 @@ impl Control {
         {
             base.base_system = first.clone();
         }
+        // 运行方式（25）：默认用节点可用方式中的第一项；节点一种都不开放时拒绝。
+        let choices = self.isolation_choices(&node_id);
+        let Some(first) = choices.available.first().copied() else {
+            return Err(ApiError::new(
+                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                "isolation_unavailable",
+                "所属节点没有开放任何运行方式",
+            )
+            .with(json!({"field": "runtime.isolation"})));
+        };
+        base.isolation = first;
         let runtime = validate::merge_runtime_on(
             &node_images,
+            &choices,
             base,
             req.runtime.clone().unwrap_or_default(),
         )?;
@@ -507,6 +525,7 @@ impl Control {
             let node = self.store.get_node(&cur.node_id)?;
             p.runtime = Some(validate::merge_runtime_on(
                 &self.node_images(&node),
+                &self.isolation_choices(&cur.node_id),
                 cur.runtime_pending.clone(),
                 r.clone(),
             )?);

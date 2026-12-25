@@ -104,8 +104,8 @@ impl RunscLauncher {
         self.data_dir.join("instances").join(instance)
     }
 
-    fn bundle_dir(&self, instance: &str, runsc_id: &str) -> PathBuf {
-        self.instance_dir(instance).join("bundles").join(runsc_id)
+    fn bundle_dir(&self, instance: &str, runtime_id: &str) -> PathBuf {
+        self.instance_dir(instance).join("bundles").join(runtime_id)
     }
 
     fn base(&self) -> Command {
@@ -148,16 +148,16 @@ impl RunscLauncher {
         Ok(())
     }
 
-    async fn state_json(&self, runsc_id: &str) -> Option<Value> {
-        let o = self.output(&["state", runsc_id]).await.ok()?;
+    async fn state_json(&self, runtime_id: &str) -> Option<Value> {
+        let o = self.output(&["state", runtime_id]).await.ok()?;
         if !o.status.success() {
             return None;
         }
         serde_json::from_slice(&o.stdout).ok()
     }
 
-    fn net_state_path(&self, instance: &str, runsc_id: &str) -> PathBuf {
-        self.bundle_dir(instance, runsc_id).join("net.json")
+    fn net_state_path(&self, instance: &str, runtime_id: &str) -> PathBuf {
+        self.bundle_dir(instance, runtime_id).join("net.json")
     }
 }
 
@@ -174,7 +174,7 @@ impl Launcher for RunscLauncher {
     async fn launch(&self, req: &StartRequest) -> Result<Launched, DriverError> {
         let inst_dir = self.instance_dir(&req.instance);
         let system = inst_dir.join("system");
-        let bundle = self.bundle_dir(&req.instance, &req.runsc_id);
+        let bundle = self.bundle_dir(&req.instance, &req.runtime_id);
         let logs = inst_dir.join("logs");
         for d in [&inst_dir, &logs, &bundle] {
             mkdir_private(d).map_err(fail)?;
@@ -215,7 +215,7 @@ impl Launcher for RunscLauncher {
             NetMode::Lan => Some(
                 self.network
                     .setup(
-                        &req.runsc_id,
+                        &req.runtime_id,
                         req.address
                             .as_deref()
                             .ok_or_else(|| fail("联网实例没有固定地址".to_string()))?,
@@ -232,7 +232,7 @@ impl Launcher for RunscLauncher {
             let cfg = oci::config(&OciParams {
                 instance: &req.instance,
                 epoch: req.epoch,
-                runsc_id: &req.runsc_id,
+                runtime_id: &req.runtime_id,
                 system: &system,
                 workspace: &req.workspace,
                 tools_dir: &pinned.dir,
@@ -252,14 +252,14 @@ impl Launcher for RunscLauncher {
             Ok(id) => id,
             Err(e) => {
                 if net.is_some() {
-                    self.network.teardown(&req.runsc_id).await;
+                    self.network.teardown(&req.runtime_id).await;
                 }
                 return Err(e);
             }
         };
         if let Some(n) = &net {
             let _ = std::fs::write(
-                self.net_state_path(&req.instance, &req.runsc_id),
+                self.net_state_path(&req.instance, &req.runtime_id),
                 serde_json::json!({"address": n.address}).to_string(),
             );
         }
@@ -286,7 +286,7 @@ impl Launcher for RunscLauncher {
             .arg("--detach")
             .arg("--bundle")
             .arg(&bundle)
-            .arg(&req.runsc_id)
+            .arg(&req.runtime_id)
             .stdout(log.try_clone().map_err(fail)?)
             .stderr(log)
             .status()
@@ -294,7 +294,7 @@ impl Launcher for RunscLauncher {
             .map_err(fail)?;
         if !status.success() {
             if net.is_some() {
-                self.network.teardown(&req.runsc_id).await;
+                self.network.teardown(&req.runtime_id).await;
             }
             let text = log_since(&log_path, start);
             let tail = String::from_utf8_lossy(&text);
@@ -314,10 +314,10 @@ impl Launcher for RunscLauncher {
         })
     }
 
-    async fn bridge(&self, _instance: &str, runsc_id: &str) -> Result<BridgeIo, DriverError> {
+    async fn bridge(&self, _instance: &str, runtime_id: &str) -> Result<BridgeIo, DriverError> {
         let mut c = self.base();
         c.arg("exec")
-            .arg(runsc_id)
+            .arg(runtime_id)
             .arg(format!("{TOOLS_MOUNT}/bin/agent"))
             .arg("bridge");
         BridgeIo::spawn(c)
@@ -326,7 +326,7 @@ impl Launcher for RunscLauncher {
     async fn exec(
         &self,
         _instance: &str,
-        runsc_id: &str,
+        runtime_id: &str,
         argv: &[String],
     ) -> Result<ExecIo, DriverError> {
         if argv.is_empty() {
@@ -336,13 +336,13 @@ impl Launcher for RunscLauncher {
         let mut c = self.base();
         c.arg("exec")
             .args(["--cwd", "/workspace"])
-            .arg(runsc_id)
+            .arg(runtime_id)
             .args(argv);
         ExecIo::spawn(c)
     }
 
-    async fn state(&self, runsc_id: &str) -> SandboxState {
-        match self.state_json(runsc_id).await {
+    async fn state(&self, runtime_id: &str) -> SandboxState {
+        match self.state_json(runtime_id).await {
             None => SandboxState::Missing,
             Some(v) => match v["status"].as_str() {
                 Some("running" | "created" | "paused") => SandboxState::Running,
@@ -351,18 +351,18 @@ impl Launcher for RunscLauncher {
         }
     }
 
-    async fn kill(&self, runsc_id: &str, force: bool) -> Result<(), DriverError> {
+    async fn kill(&self, runtime_id: &str, force: bool) -> Result<(), DriverError> {
         // systemd 把 TERM 解释为重新执行自身，runsc kill 又不接受实时信号
         // （SIGRTMIN+4 和编号 38 都报 unknown signal），所以正常停机在实例内
         // 执行关机命令（03）。
         if !force {
-            return self.poweroff(runsc_id).await;
+            return self.poweroff(runtime_id).await;
         }
         let o = self
-            .output(&["kill", runsc_id, "KILL"])
+            .output(&["kill", runtime_id, "KILL"])
             .await
             .map_err(fail)?;
-        if !o.status.success() && self.state(runsc_id).await == SandboxState::Running {
+        if !o.status.success() && self.state(runtime_id).await == SandboxState::Running {
             return Err(fail(format!(
                 "停止沙箱失败：{}",
                 String::from_utf8_lossy(&o.stderr).trim()
@@ -371,19 +371,19 @@ impl Launcher for RunscLauncher {
         Ok(())
     }
 
-    async fn destroy(&self, instance: &str, runsc_id: &str) {
-        let _ = self.output(&["delete", "--force", runsc_id]).await;
-        self.network.teardown(runsc_id).await;
+    async fn destroy(&self, instance: &str, runtime_id: &str) {
+        let _ = self.output(&["delete", "--force", runtime_id]).await;
+        self.network.teardown(runtime_id).await;
         self.cpu
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(runsc_id);
-        let _ = std::fs::remove_dir_all(self.bundle_dir(instance, runsc_id));
+            .remove(runtime_id);
+        let _ = std::fs::remove_dir_all(self.bundle_dir(instance, runtime_id));
         self.tools.gc();
     }
 
-    async fn stats(&self, runsc_id: &str) -> Option<Stats> {
-        let o = self.output(&["events", "--stats", runsc_id]).await.ok()?;
+    async fn stats(&self, runtime_id: &str) -> Option<Stats> {
+        let o = self.output(&["events", "--stats", runtime_id]).await.ok()?;
         if !o.status.success() {
             return None;
         }
@@ -393,7 +393,7 @@ impl Launcher for RunscLauncher {
         let now = Instant::now();
         let cpu_percent = total.and_then(|t| {
             let mut g = self.cpu.lock().unwrap_or_else(|e| e.into_inner());
-            let prev = g.insert(runsc_id.to_string(), (t, now));
+            let prev = g.insert(runtime_id.to_string(), (t, now));
             prev.map(|(pt, pi)| {
                 let dt = now.duration_since(pi).as_nanos().max(1) as f64;
                 (t.saturating_sub(pt) as f64 / dt * 100.0 * 10.0).round() / 10.0
@@ -407,23 +407,23 @@ impl Launcher for RunscLauncher {
         })
     }
 
-    async fn adopt(&self, instance: &str, runsc_id: &str) -> Option<Launched> {
-        let v = self.state_json(runsc_id).await?;
-        if !matches!(v["status"].as_str(), Some("running")) || v["id"] != runsc_id {
+    async fn adopt(&self, instance: &str, runtime_id: &str) -> Option<Launched> {
+        let v = self.state_json(runtime_id).await?;
+        if !matches!(v["status"].as_str(), Some("running")) || v["id"] != runtime_id {
             return None;
         }
-        let bundle = self.bundle_dir(instance, runsc_id);
+        let bundle = self.bundle_dir(instance, runtime_id);
         if v["bundle"].as_str().map(Path::new) != Some(bundle.as_path()) {
             return None;
         }
-        let address = std::fs::read_to_string(self.net_state_path(instance, runsc_id))
+        let address = std::fs::read_to_string(self.net_state_path(instance, runtime_id))
             .ok()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
             .and_then(|v| v["address"].as_str().map(str::to_string));
         if address.is_some()
             && let Err(e) = self.network.resume().await
         {
-            tracing::warn!("接回 {runsc_id} 时恢复网络失败：{e:#}");
+            tracing::warn!("接回 {runtime_id} 时恢复网络失败：{e:#}");
         }
         let tools = super::tools::mounted_tools(&bundle.join("config.json"))
             .and_then(|d| self.tools.id_of(&d));

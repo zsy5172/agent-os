@@ -95,8 +95,9 @@ impl NodeEnv {
     fn executor(&self) -> Result<Arc<super::serve::Executor>> {
         let launcher = match &self.launcher {
             Some(l) => l.clone(),
-            None => Arc::new(crate::supervisor::runsc::RunscLauncher::new(&self.rt))
-                as Arc<dyn crate::supervisor::launcher::Launcher>,
+            None => Arc::new(crate::supervisor::multi::MultiLauncher::for_config(
+                &self.rt,
+            )) as Arc<dyn crate::supervisor::launcher::Launcher>,
         };
         let exec = super::serve::Executor::new(&self.rt, launcher)?;
         let mesh = self.mesh();
@@ -665,6 +666,13 @@ pub async fn checks(rt: &RuntimeConfig) -> (Vec<Check>, Vec<String>) {
         Ok(()) => ok("data_dir", rt.data_dir.display().to_string()),
         Err(e) => fail("data_dir", format!("{}：{e}", rt.data_dir.display())),
     });
+    // 运行方式（25）。
+    let rt2 = rt.clone();
+    if let Ok(cs) =
+        tokio::task::spawn_blocking(move || crate::supervisor::isolation::checks(&rt2)).await
+    {
+        out.extend(cs);
+    }
     let mut bases = Vec::new();
     for name in &rt.base_systems {
         let archive = crate::supervisor::rootfs::archive_path(&rt.images_dir, name);

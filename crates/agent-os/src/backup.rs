@@ -702,7 +702,7 @@ fn context(config: &Path, instance: &str) -> Result<Ctx> {
     if bound.is_some()
         && agent::running(&rt)?
             .iter()
-            .any(|id| rpc::runsc_epoch(instance, id).is_some())
+            .any(|id| rpc::runtime_epoch(instance, id).is_some())
     {
         bail!("请先在 Main 上停止实例 {instance}");
     }

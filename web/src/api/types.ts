@@ -23,12 +23,22 @@ export interface SessionInfo {
   idle_timeout_minutes?: number
 }
 
+export type Isolation = 'kvm' | 'container' | 'gvisor'
+
 export interface RuntimeSettings {
   base_system: string
   cpu: number
   memory_mb: number
   pids: number
   network: string
+  /** 运行方式（25）。为 gVisor 时接口不写出。 */
+  isolation?: Isolation
+}
+
+export interface IsolationChoices {
+  /** 新建可选的方式，第一项为默认值。 */
+  available: Isolation[]
+  unavailable: { isolation: Isolation; reason: string }[]
 }
 
 export interface ModelConnection {
@@ -126,6 +136,8 @@ export interface Stats {
 }
 
 export interface InstanceDetail extends InstanceSummary {
+  /** 已应用的运行方式（25）。 */
+  isolation: Isolation
   archived_at: string | null
   auto_memory: boolean
   backend: string
@@ -186,6 +198,10 @@ export interface NodeSummary {
   arch: string | null
   version: string | null
   base_systems: string[]
+  /** 运行方式（25）。 */
+  isolation: IsolationChoices
+  /** 本机节点不支持虚拟机时为真，页面一直提示（25）。 */
+  kvm_hint: boolean
   relay: RelayState | null
   instances: number
   last_seen_at: string | null

@@ -172,7 +172,7 @@ impl Relay {
         if !tgt.enabled
             || tgt.archived
             || tgt.epoch <= 0
-            || tgt.runsc_id.is_none()
+            || tgt.runtime_id.is_none()
             || tgt.runtime_applied.network != Network::Lan
         {
             return Err("目标实例没有运行".into());
@@ -343,8 +343,8 @@ impl Owners for LocalOwners {
         {
             return None;
         }
-        let rid = i.runsc_id?;
-        if rpc::runsc_epoch(&i.id, &rid) != Some(i.epoch) || !self.running(&rid).await {
+        let rid = i.runtime_id?;
+        if rpc::runtime_epoch(&i.id, &rid) != Some(i.epoch) || !self.running(&rid).await {
             return None;
         }
         Some((i.id, i.epoch))

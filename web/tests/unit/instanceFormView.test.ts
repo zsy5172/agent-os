@@ -53,7 +53,12 @@ describe('InstanceForm 浏览器校验', () => {
   })
 })
 
-const node = (id: string, available: boolean, base_systems: string[]): NodeSummary => ({
+const node = (
+  id: string,
+  available: boolean,
+  base_systems: string[],
+  isolation: NodeSummary['isolation'] = { available: ['gvisor'], unavailable: [] },
+): NodeSummary => ({
   id,
   name: id === 'local' ? '本机' : id,
   kind: id === 'local' ? 'local' : 'remote',
@@ -67,6 +72,8 @@ const node = (id: string, available: boolean, base_systems: string[]): NodeSumma
   arch: 'x86_64',
   version: '0',
   base_systems,
+  isolation,
+  kvm_hint: false,
   relay: null,
   instances: 0,
   last_seen_at: null,
@@ -84,6 +91,23 @@ describe('InstanceForm 所属节点', () => {
     await sel.setValue('n1')
     expect(form.node_id).toBe('n1')
     expect(form.runtime.base_system).toBe('ubuntu-24.04')
+    w.unmount()
+  })
+
+  it('运行方式按所选节点列出，换节点后默认选隔离最强的一种', async () => {
+    const form = reactive({ ...emptyForm(meta), name: 'x' })
+    const nodes = [
+      node('local', true, ['debian-13'], { available: ['kvm', 'container'], unavailable: [] }),
+      node('n1', true, ['debian-13'], {
+        available: ['container'],
+        unavailable: [{ isolation: 'kvm', reason: '没有 /dev/kvm' }],
+      }),
+    ]
+    const w = mount(InstanceForm, { props: { meta, accounts: [], nodes, modelValue: form } })
+    expect(w.get('#f-iso').findAll('option').map((o) => o.attributes('value'))).toEqual(['kvm', 'container'])
+    await w.get('#f-node').setValue('n1')
+    expect(form.runtime.isolation).toBe('container')
+    expect(w.text()).toContain('虚拟机：没有 /dev/kvm')
     w.unmount()
   })
 

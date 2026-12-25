@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::ApiError;
 use crate::config::Config;
-use crate::store::{CONSOLE, Network, RuntimeSettings};
+use crate::store::{CONSOLE, Isolation, Network, RuntimeSettings};
 
 pub const MAX_PROMPT: usize = 64 * 1024;
 pub const MAX_ROUTES: usize = 16;
@@ -20,6 +20,7 @@ pub struct RuntimeInput {
     pub memory_mb: Option<u64>,
     pub pids: Option<u64>,
     pub network: Option<Network>,
+    pub isolation: Option<Isolation>,
 }
 
 pub fn default_runtime(cfg: &Config) -> RuntimeSettings {
@@ -34,6 +35,7 @@ pub fn default_runtime(cfg: &Config) -> RuntimeSettings {
         memory_mb: 4096,
         pids: 4096,
         network: Network::Lan,
+        isolation: Isolation::default(),
     }
 }
 
@@ -41,18 +43,36 @@ fn invalid(field: &str, msg: impl Into<String>) -> ApiError {
     ApiError::bad_request("invalid_field", msg).with(serde_json::json!({ "field": field }))
 }
 
-/// 基础系统须在所属节点公布的列表中（18）。
+/// 基础系统须在所属节点公布的列表中（18）。改了运行方式时，新值须在节点可用的
+/// 方式中（25），否则返回 422 `isolation_unavailable`。
 pub fn merge_runtime_on(
     base_systems: &[String],
+    choices: &crate::supervisor::isolation::Choices,
     base: RuntimeSettings,
     input: RuntimeInput,
 ) -> Result<RuntimeSettings, ApiError> {
+    if let Some(i) = input.isolation
+        && i != base.isolation
+        && !choices.available.contains(&i)
+    {
+        return Err(ApiError::new(
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "isolation_unavailable",
+            format!(
+                "所属节点不能用{}运行实例：{}",
+                crate::supervisor::multi::label(i),
+                choices.reason(i)
+            ),
+        )
+        .with(serde_json::json!({"field": "runtime.isolation", "isolation": i, "reason": choices.reason(i)})));
+    }
     let r = RuntimeSettings {
         base_system: input.base_system.unwrap_or(base.base_system),
         cpu: input.cpu.unwrap_or(base.cpu),
         memory_mb: input.memory_mb.unwrap_or(base.memory_mb),
         pids: input.pids.unwrap_or(base.pids),
         network: input.network.unwrap_or(base.network),
+        isolation: input.isolation.unwrap_or(base.isolation),
     };
     if !base_systems.contains(&r.base_system) {
         return Err(invalid(

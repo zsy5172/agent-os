@@ -16,9 +16,9 @@ impl Store {
                 "UPDATE instances SET next_job=next_job+1,
                    rounds=CASE WHEN ?5 THEN 1 ELSE rounds+1 END,
                    delivered_seq=CASE WHEN delivered_seq > ?6 THEN delivered_seq ELSE ?6 END
-                 WHERE id=?1 AND epoch=?2 AND decision=?3 AND runsc_id=?4
+                 WHERE id=?1 AND epoch=?2 AND decision=?3 AND runtime_id=?4
                    AND enabled=1 AND state IN ('waiting','thinking','executing')",
-                params![id, d.epoch, d.decision, d.runsc_id, d.had_wake, d.upto],
+                params![id, d.epoch, d.decision, d.runtime_id, d.had_wake, d.upto],
             )?;
             if n == 0 {
                 return Ok(None);

@@ -455,6 +455,7 @@ pub async fn run_case(case: &Case) -> anyhow::Result<Value> {
             memory_mb: 512,
             pids: 256,
             network: Network::Offline,
+            isolation: Default::default(),
         },
         codex_account: None,
         codex_prompt: String::new(),

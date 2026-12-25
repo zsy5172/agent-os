@@ -6,6 +6,7 @@ import type { NodeEndpoints, NodeInvite, NodeInviteText, NodeSummary } from '@/a
 import AppModal from '@/components/AppModal.vue'
 import { dateTime } from '@/lib/format'
 import { endpointsProblem, inviteStatusText, problemText, relayLines, splitEndpoints } from '@/lib/nodes'
+import { availableLine, unavailableLines } from '@/lib/isolation'
 
 // 节点页（19）：Main 地址、添加节点、邀请、节点。邀请文本只在对话框里显示一次，不写进本地存储或地址栏。
 
@@ -139,8 +140,9 @@ async function revokeNode() {
 
 const STATUS: Record<string, string> = { active: '正常', revoked: '已撤销', left: '已退出' }
 function failedChecks(n: NodeSummary): string {
+  // 运行方式的检查另起一行显示（25）。
   return n.checks
-    .filter((c) => !c.ok)
+    .filter((c) => !c.ok && !c.name.startsWith('isolation:'))
     .map((c) => c.name)
     .join('、')
 }
@@ -226,6 +228,11 @@ function failedChecks(n: NodeSummary): string {
               <span class="tag" :class="n.available ? 'green' : 'yellow'">{{ n.available ? '可用' : '不可用' }}</span>
               <div v-if="n.problem" class="small">{{ problemText(n.problem) }}</div>
               <div v-if="failedChecks(n)" class="small error">检查未通过：{{ failedChecks(n) }}</div>
+              <div v-if="n.isolation" class="small">运行方式{{ availableLine(n.isolation) }}</div>
+              <div v-for="line in unavailableLines(n.isolation)" :key="line" class="small muted">{{ line }}</div>
+              <div v-if="n.kvm_hint" class="small warn">
+                Main 所在机器不支持虚拟机。模型密钥和各节点身份都在这台机器上，建议换一台支持 KVM 的机器，或关闭本机执行、把实例放到其他节点。
+              </div>
               <div v-for="line in relayLines(n.relay)" :key="line" class="small muted">{{ line }}</div>
             </td>
             <td data-label="架构 / 版本" class="small">{{ n.arch ?? '—' }} / {{ n.version ?? '—' }}</td>
@@ -299,5 +306,12 @@ textarea {
 }
 .error {
   color: var(--danger);
+}
+.warn {
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  border-radius: 4px;
+  padding: 4px 6px;
+  margin-top: 4px;
 }
 </style>

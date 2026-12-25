@@ -15,7 +15,7 @@ pub struct Fixture {
     pub store: Arc<Store>,
     pub id: String,
     pub epoch: i64,
-    pub runsc_id: String,
+    pub runtime_id: String,
     pub dir: tempfile::TempDir,
 }
 
@@ -67,13 +67,14 @@ pub fn fixture() -> Fixture {
                 memory_mb: 512,
                 pids: 256,
                 network: Network::Offline,
+                isolation: Default::default(),
             },
             codex_account: None,
             codex_prompt: String::new(),
             node_id: "local".into(),
         })
         .unwrap();
-    let (epoch, runsc_id) = store.begin_boot(&inst.id).unwrap();
+    let (epoch, runtime_id) = store.begin_boot(&inst.id).unwrap();
     store
         .finish_boot(&inst.id, epoch, json!({"reason": "first_start"}))
         .unwrap();
@@ -81,7 +82,7 @@ pub fn fixture() -> Fixture {
         store,
         id: inst.id,
         epoch,
-        runsc_id,
+        runtime_id,
         dir,
     }
 }
@@ -140,6 +141,7 @@ impl Fixture {
                     memory_mb: 512,
                     pids: 256,
                     network: Network::Offline,
+                    isolation: Default::default(),
                 },
                 codex_account: None,
                 codex_prompt: String::new(),
@@ -352,4 +354,16 @@ pub async fn fake_model(dir: &std::path::Path) -> (FakeModel, ModelConnection) {
         max_request_attachment_bytes: None,
     };
     (f, conn)
+}
+
+/// 测试用的运行设置。
+pub fn runtime() -> RuntimeSettings {
+    RuntimeSettings {
+        base_system: "debian-13".into(),
+        cpu: 1.0,
+        memory_mb: 512,
+        pids: 256,
+        network: Network::Offline,
+        isolation: Default::default(),
+    }
 }

@@ -405,6 +405,12 @@ pub struct RuntimeConfig {
     pub sim_echo: bool,
     #[serde(default = "default_runsc")]
     pub runsc: PathBuf,
+    /// 容器用的 runc（25）。
+    #[serde(default = "default_runc")]
+    pub runc: PathBuf,
+    /// 本机开放的运行方式（25）。不写时为本机支持的全部方式。
+    #[serde(default)]
+    pub isolation: Option<Vec<crate::store::Isolation>>,
     /// 工具目录：`bin/agent` 与 `bin/bash`，只读挂到实例的 `/opt/agent-os`。
     #[serde(default = "default_tools_dir")]
     pub tools_dir: PathBuf,
@@ -450,6 +456,9 @@ impl Default for NetworkConfig {
 fn default_runsc() -> PathBuf {
     PathBuf::from("/usr/local/bin/runsc")
 }
+fn default_runc() -> PathBuf {
+    PathBuf::from("/usr/bin/runc")
+}
 fn default_tools_dir() -> PathBuf {
     PathBuf::from("/opt/agent-os")
 }
@@ -485,6 +494,8 @@ impl Default for RuntimeConfig {
             stop_timeout_secs: default_stop_timeout(),
             sim_echo: false,
             runsc: default_runsc(),
+            runc: default_runc(),
+            isolation: None,
             tools_dir: default_tools_dir(),
             images_dir: default_images_dir(),
             foreground_timeout_secs: default_foreground_timeout(),
