@@ -129,6 +129,9 @@ pub struct Device {
     pub state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// 序列号重复时：按序列号算出的那个 ID（原来可能按它启用过）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -485,6 +488,12 @@ pub fn discover(root: &Path) -> (Vec<Device>, Vec<Controller>, Vec<Controller>) 
             format!("usb:{}:{}:port:{}", r.vendor, r.product, r.busid)
         };
         let reason = host_reason(root, &host, &r.ifaces, &r.all);
+        // 序列号重复：记下按序列号的 ID，原来按它启用的行显示为已停用。
+        let replaces = r
+            .serial
+            .as_ref()
+            .filter(|_| !unique)
+            .map(|s| hw_id("usb", &format!("usb:{}:{}:serial:{s}", r.vendor, r.product)));
         let what = [r.manufacturer.as_deref(), r.name.as_deref()]
             .into_iter()
             .flatten()
@@ -508,6 +517,7 @@ pub fn discover(root: &Path) -> (Vec<Device>, Vec<Controller>, Vec<Controller>) 
             by_port: !unique,
             speed: r.speed,
             busid: Some(r.busid.clone()),
+            replaces,
             interfaces: r.ifaces,
             state: if reason.is_some() { "host" } else { "free" }.into(),
             reason,
@@ -544,6 +554,7 @@ pub fn discover(root: &Path) -> (Vec<Device>, Vec<Controller>, Vec<Controller>) 
             by_port: false,
             speed: None,
             busid: None,
+            replaces: None,
             interfaces: vec![],
             state: if reason.is_some() { "host" } else { "free" }.into(),
             reason,
@@ -842,6 +853,7 @@ pub fn simulated() -> (Vec<Device>, Vec<Controller>, Vec<Controller>) {
         by_port,
         speed: Some("full".into()),
         busid: None,
+        replaces: None,
         interfaces: ifaces,
         state: if reason.is_some() { "host" } else { "free" }.into(),
         reason: reason.map(str::to_string),
@@ -931,6 +943,7 @@ pub fn simulated() -> (Vec<Device>, Vec<Controller>, Vec<Controller>) {
             by_port: false,
             speed: None,
             busid: None,
+            replaces: None,
             interfaces: vec![],
             state: "host".into(),
             reason: Some("系统控制台".into()),
@@ -949,6 +962,7 @@ pub fn simulated() -> (Vec<Device>, Vec<Controller>, Vec<Controller>) {
             by_port: false,
             speed: None,
             busid: None,
+            replaces: None,
             interfaces: vec![],
             state: "free".into(),
             reason: None,
@@ -1012,6 +1026,30 @@ mod tests {
             if !kind.is_empty() {
                 std::fs::create_dir_all(ip.join("x").join(kind).join(node)).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn duplicate_serials_fall_back_to_port_and_name_the_old_id() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        for bus in ["1-1", "1-2"] {
+            usb_dev(
+                r,
+                bus,
+                "0403",
+                "6001",
+                Some("DUP1"),
+                &[("ff", "00", "00", "tty", &format!("tty{bus}"))],
+            );
+        }
+        let (devs, _, _) = discover(r);
+        let old = hw_id("usb", "usb:0403:6001:serial:DUP1");
+        assert_eq!(devs.len(), 2);
+        for d in &devs {
+            assert!(d.by_port);
+            assert_ne!(d.id, old);
+            assert_eq!(d.replaces.as_deref(), Some(old.as_str()));
         }
     }
 

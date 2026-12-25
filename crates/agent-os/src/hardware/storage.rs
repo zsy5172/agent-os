@@ -82,12 +82,36 @@ pub fn options(fs: &str, host_base: u64) -> String {
     o
 }
 
-/// 提高单次传输的上限，失败时保持默认。
-pub fn raise_max_sectors(disk: &str) {
-    let p = Path::new("/sys/block")
-        .join(disk)
-        .join("device/max_sectors");
-    let _ = std::fs::write(p, MAX_SECTORS);
+/// 提高单次传输的上限，失败时保持默认。之后每 2 秒读一次 `ioerr_cnt`，比提高时多了就
+/// 把上限写回原来的值，只退一次；盘断开时停止。`sys` 为 sysfs 的位置（测试用）。
+pub fn raise_max_sectors(sys: &Path, disk: &str, every: std::time::Duration) {
+    let dev = sys.join("block").join(disk).join("device");
+    let Ok(orig) = std::fs::read_to_string(dev.join("max_sectors")) else {
+        return;
+    };
+    let orig = orig.trim().to_string();
+    if std::fs::write(dev.join("max_sectors"), MAX_SECTORS).is_err() {
+        return;
+    }
+    let errors = |d: &Path| -> Option<u64> {
+        let s = std::fs::read_to_string(d.join("ioerr_cnt")).ok()?;
+        let s = s.trim();
+        u64::from_str_radix(s.trim_start_matches("0x"), 16).ok()
+    };
+    let start = errors(&dev).unwrap_or(0);
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(every);
+            let Some(n) = errors(&dev) else {
+                return;
+            };
+            if n > start {
+                let _ = std::fs::write(dev.join("max_sectors"), &orig);
+                tracing::warn!("U 盘读写出错，单次传输退回 {orig} 个扇区");
+                return;
+            }
+        }
+    });
 }
 
 /// 挂到宿主上的目录。
@@ -159,6 +183,36 @@ pub fn forget(runtime_id: &str, name: &str) -> Option<Media> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn max_sectors_falls_back_after_errors() {
+        let t = tempfile::tempdir().unwrap();
+        let dev = t.path().join("block/sda/device");
+        std::fs::create_dir_all(&dev).unwrap();
+        std::fs::write(dev.join("max_sectors"), "240\n").unwrap();
+        std::fs::write(dev.join("ioerr_cnt"), "0x2\n").unwrap();
+        raise_max_sectors(t.path(), "sda", std::time::Duration::from_millis(20));
+        assert_eq!(
+            std::fs::read_to_string(dev.join("max_sectors")).unwrap(),
+            MAX_SECTORS
+        );
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert_eq!(
+            std::fs::read_to_string(dev.join("max_sectors")).unwrap(),
+            MAX_SECTORS
+        );
+        std::fs::write(dev.join("ioerr_cnt"), "0x3\n").unwrap();
+        let t0 = std::time::Instant::now();
+        while std::fs::read_to_string(dev.join("max_sectors")).unwrap() != "240"
+            && t0.elapsed() < std::time::Duration::from_secs(2)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            std::fs::read_to_string(dev.join("max_sectors")).unwrap(),
+            "240"
+        );
+    }
 
     #[test]
     fn disks_partitions_and_options() {

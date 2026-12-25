@@ -209,7 +209,12 @@ impl Control {
             .filter(|h| added_kind(h))
             .map(|h| self.hardware_view(h))
             .collect();
-        // 已启用但这次没有识别到的（拔出或节点离线）。
+        // 已启用但这次没有识别到的（拔出或节点离线）；序列号重复的另标出来。
+        let replaced = |key: &str| {
+            catalog
+                .as_ref()
+                .is_some_and(|c| c.devices.iter().any(|d| d.replaces.as_deref() == Some(key)))
+        };
         let missing: Vec<Value> = enabled
             .iter()
             .filter(|h| !added_kind(h))
@@ -219,7 +224,13 @@ impl Control {
                     .as_ref()
                     .is_none_or(|c| !c.devices.iter().any(|d| d.id == h.hw_key))
             })
-            .map(|h| self.hardware_view(h))
+            .map(|h| {
+                let mut v = self.hardware_view(h);
+                if replaced(&h.hw_key) {
+                    v["conflict"] = json!(true);
+                }
+                v
+            })
             .collect();
         Ok(json!({
             "node_id": node,

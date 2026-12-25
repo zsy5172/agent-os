@@ -230,6 +230,14 @@ where
         .await
         .map_err(io::Error::other)??;
     let links = dev_names(&req.name, &att.nodes);
+    // U 盘：实例一侧提高单次传输，出错后退回（24 第 4 批）。
+    for disk in crate::hardware::storage::disks(&att.nodes) {
+        crate::hardware::storage::raise_max_sectors(
+            Path::new("/sys"),
+            &disk,
+            std::time::Duration::from_secs(2),
+        );
+    }
     let _ = std::fs::create_dir_all("/dev/aos");
     for (n, target) in &links {
         let p = Path::new("/dev/aos").join(n);

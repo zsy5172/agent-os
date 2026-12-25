@@ -291,7 +291,7 @@ async function disable(h: HardwareEnabled) {
             <tr v-for="h in data.missing" :key="h.id">
               <td data-label="名称">{{ h.name }}</td>
               <td data-label="硬件">{{ h.label }} · {{ h.detail }}</td>
-              <td data-label="状态">{{ data.online ? '已拔出' : '节点离线' }}</td>
+              <td data-label="状态">{{ h.conflict ? '序列号重复，已停用' : data.online ? '已拔出' : '节点离线' }}</td>
               <td data-label="授权给">{{ grantText(h) }}</td>
               <td data-label="操作" class="ops">
                 <button v-if="!h.grant" type="button" class="btn small" :disabled="busy" @click="disable(h)">停用</button>

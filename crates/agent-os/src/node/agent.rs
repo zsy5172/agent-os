@@ -365,7 +365,11 @@ pub async fn serve(env: &NodeEnv) -> Result<()> {
                     backoff = Duration::from_secs(1);
                     match session(env, &exec, conn).await {
                         Ok(()) => tracing::warn!("与 Main 的连接中断，重新连接"),
-                        Err(r) => return Err(r.into()),
+                        Err(r) => {
+                            // 节点被撤销或已退出：GPIO 输出先置为安全值（24）。
+                            crate::hardware::gpio::make_all_safe();
+                            return Err(r.into());
+                        }
                     }
                     break;
                 }
@@ -373,7 +377,10 @@ pub async fn serve(env: &NodeEnv) -> Result<()> {
                     conn.mux.close().await;
                     tracing::warn!("{ep}：Main 答复了 {}", other.kind());
                 }
-                Err(DialError::Rejected(r)) => return Err(r.into()),
+                Err(DialError::Rejected(r)) => {
+                    crate::hardware::gpio::make_all_safe();
+                    return Err(r.into());
+                }
                 Err(DialError::Retry(e)) => tracing::warn!("{e}"),
             }
         }

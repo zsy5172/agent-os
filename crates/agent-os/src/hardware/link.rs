@@ -445,7 +445,11 @@ impl Endpoint {
         }
         let d = disk.to_string();
         let vol = tokio::task::spawn_blocking(move || {
-            super::storage::raise_max_sectors(&d);
+            super::storage::raise_max_sectors(
+                Path::new("/sys"),
+                &d,
+                std::time::Duration::from_secs(2),
+            );
             // 分区可能比整盘晚出现。
             let t = std::time::Instant::now();
             loop {

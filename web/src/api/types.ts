@@ -614,6 +614,8 @@ export interface HardwareEnabled {
   connected?: boolean
   /** U 盘已弹出，这一代不再接通（第 4 批）。 */
   ejected?: boolean
+  /** 序列号重复：原来按序列号启用的行已停用。 */
+  conflict?: boolean
   warning?: string
 }
 

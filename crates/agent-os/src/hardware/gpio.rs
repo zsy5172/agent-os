@@ -606,6 +606,22 @@ mod tests {
     }
 
     #[test]
+    fn make_all_safe_covers_held_lines() {
+        let line = Arc::new(FakeLine::default());
+        let l2 = line.clone();
+        let mut p = out_params(10);
+        p.safe = 1;
+        let h = hold("gpio-test-all-safe", &p, move || {
+            Ok(l2.clone() as Arc<dyn Line>)
+        })
+        .unwrap();
+        h.set(0).unwrap();
+        make_all_safe();
+        assert_eq!(*line.value.lock().unwrap(), 1);
+        assert_eq!(h.ops().last().unwrap().op, "safe");
+    }
+
+    #[test]
     fn activity_keeps_last_thousand() {
         let h = Hold::new(out_params(10), Arc::new(FakeLine::default()));
         for i in 0..1005u32 {
