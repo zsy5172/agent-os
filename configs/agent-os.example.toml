@@ -3,7 +3,8 @@
 
 [runtime]
 data_dir = "/var/lib/agent-os"
-# runsc：生产用 gVisor 驱动，见 docs/implementation/runtime.md。
+# runsc：运行真实实例，按节点选用虚拟机、容器或（迁移期间的）gVisor，
+#        见 docs/implementation/runtime.md 和 isolation.md。
 # sim：进程内模拟，用于开发和前端联调，不运行模型循环。
 driver = "sim"
 # 仅 sim：收到管理端消息后自动回复，便于看到完整的会话。
@@ -17,6 +18,19 @@ stop_timeout_secs = 30
 # images_dir = "/var/lib/agent-os/images" # scripts/build-rootfs.sh 的输出
 # foreground_timeout_secs = 120
 # message_grace_secs = 10
+
+# 本机提供的运行方式（25）。不写时为本机支持的全部，按 kvm、container、gvisor 排列。
+# isolation = ["kvm", "container"]
+# runc = "/usr/bin/runc"
+
+# 虚拟机（25）。文件由 scripts/build-vm.sh 生成，取值为默认值。
+# [runtime.vm]
+# cloud_hypervisor = "/usr/lib/agent-os/vm/cloud-hypervisor"
+# virtiofsd = "/usr/lib/agent-os/vm/virtiofsd"
+# kernel = "/usr/lib/agent-os/vm/vmlinux"      # ARM64 为 Image
+# initrd = "/usr/lib/agent-os/vm/initrd.img"
+# modules = "/usr/lib/agent-os/vm/modules"
+# disk_gib = 16
 
 # [runtime.network]
 # bridge = "aos0"
@@ -32,6 +46,12 @@ stop_timeout_secs = 30
 # local = true
 # 每个节点从这个私网地址池分到一个 /24（20）。
 # address_pool = "10.90.0.0/16"
+
+# 本机硬件（24）。不写时开放全部种类；空数组表示全部不开放。改后重启服务生效。
+# [hardware]
+# allow = ["usb", "serial", "i2c", "gpio"]
+# allow_remote = true    # 其他节点上的实例能否使用本机硬件
+# allow_usbip = true     # 能否在本机添加 USB/IP 来源
 
 [[model_connections]]
 name = "example"

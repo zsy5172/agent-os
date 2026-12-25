@@ -2,7 +2,7 @@
 
 [项目首页](../README.md) · [技术文档索引](proposals/README.md) · [文档贡献指南](CONTRIBUTING.md)
 
-下面的交互说明目标体验。已有原型的范围见[实验记录](implementation/gvisor-systrap.md)和[管理端后端实现记录](implementation/admin-backend.md)。
+下面的交互说明目标体验。已实现的范围和限制见[提案索引](proposals/README.md)末尾列出的各份实现记录，例如[运行方式](implementation/isolation.md)、[硬件](implementation/hardware.md)和[管理端后端](implementation/admin-backend.md)。
 
 ## 管理员看到什么？
 
@@ -18,11 +18,11 @@
 
 ## 能接上真实硬件吗？
 
-按[硬件提案](proposals/24-hardware-devices.md)，把 USB 设备、传感器或继电器接到任一节点上，在管理页启用，再勾选哪个实例可以使用。实例不必和硬件在同一台机器上，里面看到的是标准设备，GPIO 也一样，用法与普通电脑相同。这要求实例改用[虚拟机或容器](proposals/25-instance-isolation.md)运行。两项功能已实现，见 [isolation](implementation/isolation.md) 和 [hardware](implementation/hardware.md)；虚拟机的启动和真实硬件的传递还要在 KVM 机器和开发板上验证。
+按[硬件提案](proposals/24-hardware-devices.md)，把 USB 设备、传感器或继电器接到任一节点上，在管理页启用，再勾选哪个实例可以使用。实例不必和硬件在同一台机器上，里面看到的是 `/dev/aos/<名称>` 下的标准设备，用法与普通电脑相同：串口用 pyserial，I²C 用现成工具，GPIO 用 `gpioset -c /dev/aos/pump 0=1`，U 盘在 `/media/<名称>`。这要求实例改用[虚拟机或容器](proposals/25-instance-isolation.md)运行。两项功能已实现，见 [isolation](implementation/isolation.md) 和 [hardware](implementation/hardware.md)；虚拟机的启动和真实硬件的传递还要在 KVM 机器和开发板上验证。
 
 ## Agent 看到什么？
 
-一台带 Bash 的 Linux 电脑。新消息像一封终端来信，独立于正在执行的程序。Agent 可以在程序运行时打开另一个 Shell，检查进度并用 `agent reply` 回复你。没有新事件时无需调用模型。
+一台带 Bash 的 Linux 电脑：支持 KVM 的机器上是一台虚拟机，有自己的内核；没有 KVM 时是一个容器，与宿主共用内核。两种方式里的用法相同。新消息像一封终端来信，独立于正在执行的程序。Agent 可以在程序运行时打开另一个 Shell，检查进度并用 `agent reply` 回复你。没有新事件时无需调用模型。
 
 每个 Agent 只有自己的 `/workspace`。它可以安装工具、运行后台作业、设置提醒，必要时用 `agent reset` 重置自己的系统。创建和管理其他实例属于管理员的工作。管理员也可以把这件事交给一个 Agent：在管理页给它开启管理权，它就能用 `agent admin` 新建、配置和照看其他实例，见[管理 Agent](proposals/17-main-agent.md)。
 
