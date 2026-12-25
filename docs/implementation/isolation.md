@@ -194,7 +194,7 @@ disk_gib = 16
 | 2 | 1dce3b4 | runc 容器启动器：编号段槽位、三处映射挂载、cgroup 委托（v2 与混合挂载）、Docker 默认 seccomp、设备全拒、遮蔽与只读路径、inotify 检查、联网实例只读绑定 `/sys`；节点检查加映射挂载探测；容器记为已实现。真实测试在云端一台 cgroup 混合挂载、内核 6.18 的机器上以 root 运行，Debian 软件源在这里访问不了，改用按 `build-rootfs.sh` 同样步骤做的 Ubuntu 24.04 系统归档：两个实例（一个离线、一个联网）都开机到 systemd 无失败服务，编号段不重叠，写内核参数、自建设备节点、`unshare` 和联网实例改地址都被拒绝，宿主设备不可见，实例写的文件在宿主上属于 root，停止、再启动和用量正常，停止后不留挂载。没测到的：在不支持映射挂载的文件系统上拒绝启动（只有检查项和启动器的出错路径），纯 cgroup v2 宿主上的委托，Debian 13 系统归档。`cargo test -p agent-os` 在 SQLite 和 PostgreSQL 16 上各 387 项通过，clippy 无警告 |
 | 3 | 6a91b83 | 虚拟机启动器 `supervisor/vm.rs`：系统盘、三个 `virtiofsd`、低权限的 Cloud Hypervisor、cgroup、tap 转发、vsock 的 bridge 与执行、停止、核对、接回和用量；实例内 daemon 的 vsock 监听和从内核命令行读身份（`guest/vsock.rs`）；`[runtime.vm]` 配置、`isolation:kvm` 检查补全、虚拟机记为已实现；备份的系统盘和空洞写回；`scripts/build-vm.sh`。云端没有 KVM、Cloud Hypervisor 和 Debian 软件源，只做了单元测试（命令行、握手、分帧、断开结束程序、只收宿主连接、HTTP 解析、空洞写回）；`build-vm.sh` 只查过语法。真实开机、低权限运行能否打开 `/dev/kvm`、`virtiofsd` 在用户命名空间里的运行、tap 转发、接回都没有验证，要在有 KVM 的 Debian 13 机器上跑。`cargo test -p agent-os` 在 SQLite 和 PostgreSQL 16 上各 398 项通过，clippy 无警告 |
 | 4 | 0f7a027 | 迁移提示：实例概要的 `isolation`、`gvisor_hint`，节点的 `gvisor_instances`，侧栏标签、概览横幅和节点页的实例数。`cargo test -p agent-os` 在 SQLite 和 PostgreSQL 16 上各 399 项通过，clippy 无警告；前端类型检查、60 个单元测试和构建通过。gVisor 的启动器按 25 号留到以后的版本再删 |
-| 真机修正 | 见[真机验证记录](#真机验证记录) | 2026-12-25 在有 KVM 的 Debian 13 上首次开机，修正 `build-vm.sh`、系统镜像、虚拟机和容器启动器，补上 `tests/a121_vm.rs`，CI 增加真实的容器和虚拟机测试 |
+| 真机修正 | 14add3c、d6c7c9f、db8c979、23a5997 | 在有 KVM 的 Debian 13 上首次开机，修正 `build-vm.sh`、系统镜像、虚拟机和容器启动器，统一沙箱枚举，备份记录系统格式，补上 `tests/a121_vm.rs`。CI 增加真实的沙箱测试：x86_64 测容器和虚拟机，ARM64 测容器。结果见[真机验证记录](#真机验证记录) |
 
 ## 真机验证记录
 
@@ -231,4 +231,6 @@ disk_gib = 16
 | gVisor | 镜像加入 `udev` 和 `kmod` 后 `a45_runsc` 两项仍通过 |
 | 节点维护 | 没有安装 runsc 的节点上，运行中的虚拟机和容器都拒绝备份；`node leave --stop` 4 秒内正常关闭两者，之后可以备份 |
 
-没有验证：ARM64 上的虚拟机、虚拟机里的真实 USB 设备、宿主重启后的恢复，以及长时间运行。
+GitHub 托管的 runner（Ubuntu 24.04）上，x86_64 的容器和虚拟机、ARM64 的容器都通过同样的测试，ARM64 的虚拟机文件能构建。
+
+没有验证：ARM64 上的虚拟机、虚拟机里的真实 USB 设备、宿主重启后的恢复，以及长时间运行。`release.yml` 增加的步骤与 CI 用同样的脚本，发布流程本身还没有运行过。
