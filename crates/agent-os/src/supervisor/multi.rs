@@ -37,7 +37,8 @@ impl MultiLauncher {
     /// 生产配置：本机检查通过的方式各建一个启动器。
     pub fn for_config(rt: &crate::config::RuntimeConfig) -> Self {
         let gvisor = Arc::new(super::runsc::RunscLauncher::new(rt)) as Arc<dyn Launcher>;
-        Self::new(&rt.data_dir, Some(gvisor), None, None)
+        let container = Arc::new(super::runc::RuncLauncher::new(rt)) as Arc<dyn Launcher>;
+        Self::new(&rt.data_dir, Some(gvisor), Some(container), None)
     }
 
     fn slot(&self, i: Isolation) -> Option<&Arc<dyn Launcher>> {

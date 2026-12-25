@@ -288,7 +288,7 @@ impl Harness {
             // 按配置选驱动：`runsc` 用真实启动器（a45），否则是模拟驱动。
             let launcher = match cfg.runtime.driver {
                 agent_os::config::Driver::Runsc => Some(Arc::new(
-                    agent_os::supervisor::runsc::RunscLauncher::new(&cfg.runtime),
+                    agent_os::supervisor::multi::MultiLauncher::for_config(&cfg.runtime),
                 )
                     as Arc<dyn agent_os::supervisor::launcher::Launcher>),
                 agent_os::config::Driver::Sim => None,

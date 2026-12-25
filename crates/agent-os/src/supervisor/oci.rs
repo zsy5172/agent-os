@@ -126,6 +126,141 @@ pub fn config(p: &OciParams<'_>) -> Value {
     })
 }
 
+/// Docker 的默认 seccomp 规则，取自 moby/profiles 提交 8c7b0d2 的 `seccomp/default.json`
+/// （Apache-2.0）。启动时按本实例的能力集和架构换成 OCI 格式（25）。
+const SECCOMP_DEFAULT: &str = include_str!("seccomp-default.json");
+
+fn docker_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => other,
+    }
+}
+
+/// 按能力集和架构筛选 Docker 默认规则，得到 OCI 的 `linux.seccomp`。
+pub fn seccomp(caps: &[&str]) -> Value {
+    let d: Value = serde_json::from_str(SECCOMP_DEFAULT).expect("内置 seccomp 规则");
+    let arch = docker_arch();
+    let scmp = match arch {
+        "amd64" => "SCMP_ARCH_X86_64",
+        "arm64" => "SCMP_ARCH_AARCH64",
+        _ => "",
+    };
+    let has = |list: &Value, x: &str| list.as_array().is_some_and(|a| a.iter().any(|v| v == x));
+    let all_caps = |list: &Value| {
+        list.as_array().is_some_and(|a| {
+            a.iter()
+                .all(|c| c.as_str().is_some_and(|c| caps.contains(&c)))
+        })
+    };
+    let keep = |s: &Value| {
+        let (inc, exc) = (&s["includes"], &s["excludes"]);
+        if !inc["caps"].is_null() && !all_caps(&inc["caps"]) {
+            return false;
+        }
+        if !inc["arches"].is_null() && !has(&inc["arches"], arch) {
+            return false;
+        }
+        if !exc["caps"].is_null() && all_caps(&exc["caps"]) {
+            return false;
+        }
+        if !exc["arches"].is_null() && has(&exc["arches"], arch) {
+            return false;
+        }
+        true
+    };
+    let architectures: Vec<Value> = d["archMap"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| m["architecture"] == scmp)
+        .flat_map(|m| {
+            std::iter::once(m["architecture"].clone()).chain(
+                m["subArchitectures"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default(),
+            )
+        })
+        .collect();
+    let syscalls: Vec<Value> = d["syscalls"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| keep(s))
+        .map(|s| {
+            let mut o = serde_json::Map::new();
+            for k in ["names", "action", "args", "errnoRet"] {
+                if !s[k].is_null() {
+                    o.insert(k.into(), s[k].clone());
+                }
+            }
+            Value::Object(o)
+        })
+        .collect();
+    json!({
+        "defaultAction": d["defaultAction"],
+        "defaultErrnoRet": d["defaultErrnoRet"],
+        "architectures": architectures,
+        "syscalls": syscalls,
+    })
+}
+
+/// runc 容器的模板（25）：在 runsc 模板上加用户命名空间、编号映射、seccomp、设备规则，
+/// 以及与 runc 默认相同的遮蔽和只读路径。`p` 里的系统目录、工作区和工具目录是已经建好
+/// 的映射挂载点。
+pub fn container(p: &OciParams<'_>, host_base: u64, size: u64, tools_version_dir: &Path) -> Value {
+    let mut v = config(p);
+    let map = json!([{"containerID": 0, "hostID": host_base, "size": size}]);
+    let l = &mut v["linux"];
+    if let Some(ns) = l["namespaces"].as_array_mut() {
+        ns.push(json!({"type": "user"}));
+    }
+    l["uidMappings"] = map.clone();
+    l["gidMappings"] = map;
+    l["seccomp"] = seccomp(CAPABILITIES);
+    l["resources"]["devices"] = json!([{"allow": false, "access": "rwm"}]);
+    l["maskedPaths"] = json!([
+        "/proc/acpi",
+        "/proc/asound",
+        "/proc/kcore",
+        "/proc/keys",
+        "/proc/latency_stats",
+        "/proc/timer_list",
+        "/proc/timer_stats",
+        "/proc/sched_debug",
+        "/proc/scsi",
+        "/sys/firmware",
+        "/sys/devices/virtual/powercap"
+    ]);
+    l["readonlyPaths"] = json!([
+        "/proc/bus",
+        "/proc/fs",
+        "/proc/irq",
+        "/proc/sys",
+        "/proc/sysrq-trigger"
+    ]);
+    // 联网实例加入宿主建立的网络命名空间，它不属于实例的用户命名空间，内核不许在里面
+    // 新挂 sysfs；改为递归只读绑定宿主的 /sys（与 runc 无特权模式相同）。
+    if p.netns.is_some()
+        && let Some(m) = v["mounts"]
+            .as_array_mut()
+            .and_then(|ms| ms.iter_mut().find(|m| m["destination"] == "/sys"))
+    {
+        *m = json!({"destination": "/sys", "type": "bind", "source": "/sys",
+                    "options": ["rbind", "nosuid", "noexec", "nodev", "rro"]});
+    }
+    v["annotations"] = json!({ super::tools::TOOLS_ANNOTATION: tools_version_dir });
+    // 用户命名空间里不能把文件数上限提到节点服务自身的硬上限以上。
+    let hard = rustix::process::getrlimit(rustix::process::Resource::Nofile)
+        .maximum
+        .unwrap_or(65536)
+        .min(65536);
+    v["process"]["rlimits"] = json!([{"type": "RLIMIT_NOFILE", "hard": hard, "soft": hard}]);
+    v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,5 +328,76 @@ mod tests {
                 .any(|o| o == "size=65536k")
         );
         assert_eq!(v["hostname"], "device");
+    }
+
+    #[test]
+    fn container_adds_userns_seccomp_and_devices() {
+        let v = container(
+            &OciParams {
+                instance: "i1",
+                epoch: 1,
+                runtime_id: "aos-i1-e1",
+                system: Path::new("/run/agent-os/mnt/aos-i1-e1/rootfs"),
+                workspace: Path::new("/run/agent-os/mnt/aos-i1-e1/workspace"),
+                tools_dir: Path::new("/run/agent-os/mnt/aos-i1-e1/tools"),
+                cpu: 1.0,
+                memory_mb: 512,
+                pids: 256,
+                netns: None,
+            },
+            1_073_807_360,
+            65_536,
+            Path::new("/opt/tools/versions/abc"),
+        );
+        let l = &v["linux"];
+        assert!(
+            l["namespaces"]
+                .as_array()
+                .unwrap()
+                .contains(&json!({"type": "user"}))
+        );
+        assert_eq!(l["uidMappings"][0]["hostID"], 1_073_807_360u64);
+        assert_eq!(l["gidMappings"][0]["size"], 65_536);
+        assert_eq!(
+            l["resources"]["devices"],
+            json!([{"allow": false, "access": "rwm"}])
+        );
+        assert!(
+            l["maskedPaths"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("/proc/kcore"))
+        );
+        assert_eq!(l["seccomp"]["defaultAction"], "SCMP_ACT_ERRNO");
+        assert_eq!(
+            v["annotations"]["io.agent-os.tools"],
+            "/opt/tools/versions/abc"
+        );
+        assert_eq!(v["process"]["rlimits"][0]["type"], "RLIMIT_NOFILE");
+    }
+
+    #[test]
+    fn seccomp_follows_capabilities() {
+        let names = |v: &Value| -> Vec<String> {
+            v["syscalls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|r| r["names"].as_array().unwrap().clone())
+                .map(|n| n.as_str().unwrap().to_string())
+                .collect()
+        };
+        let base = names(&seccomp(&[]));
+        assert!(base.contains(&"read".to_string()));
+        assert!(
+            !base.contains(&"mount".to_string()),
+            "没有 CAP_SYS_ADMIN 不放行 mount"
+        );
+        assert!(!base.contains(&"init_module".to_string()));
+        let admin = names(&seccomp(&["CAP_SYS_ADMIN"]));
+        assert!(admin.contains(&"mount".to_string()));
+        let ours = seccomp(CAPABILITIES);
+        assert!(!names(&ours).contains(&"init_module".to_string()));
+        assert!(!ours["architectures"].as_array().unwrap().is_empty());
     }
 }

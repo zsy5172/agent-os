@@ -1,0 +1,231 @@
+//! 容器的用户命名空间编号段与映射挂载（25，isolation.md 的“用户命名空间”）。
+//!
+//! 每个实例独占一段 65536 个编号，宿主上的起点为 `BASE + 槽位 × SIZE`，槽位记在
+//! `instances/<id>/idmap`。系统目录、工作区和工具目录用映射挂载交给容器，宿主上的
+//! 文件属主不变。
+
+use std::ffi::CString;
+use std::io;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
+
+/// 编号段起点。
+pub const BASE: u64 = 1_073_741_824;
+/// 每个实例的编号数。
+pub const SIZE: u64 = 65_536;
+/// 槽位上限：编号不超过 32 位无符号数的范围。
+const MAX_SLOTS: u64 = (u32::MAX as u64 - BASE) / SIZE;
+
+/// 实例编号段在宿主上的起点。
+pub fn host_base(slot: u64) -> u64 {
+    BASE + slot * SIZE
+}
+
+fn read_slot(dir: &Path) -> Option<u64> {
+    std::fs::read_to_string(dir.join("idmap"))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .filter(|s| *s < MAX_SLOTS)
+}
+
+/// 实例的槽位。没有时在锁内扫描本机全部实例目录，取最小的空闲槽位并记下。
+pub fn slot(data_dir: &Path, instance: &str) -> io::Result<u64> {
+    let instances = data_dir.join("instances");
+    let dir = instances.join(instance);
+    if let Some(s) = read_slot(&dir) {
+        return Ok(s);
+    }
+    std::fs::create_dir_all(&instances)?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(instances.join(".idmap.lock"))?;
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive)?;
+    if let Some(s) = read_slot(&dir) {
+        return Ok(s);
+    }
+    let mut used = std::collections::BTreeSet::new();
+    for e in std::fs::read_dir(&instances)?.flatten() {
+        if e.file_name().to_str() == Some(instance) {
+            continue;
+        }
+        if let Some(s) = read_slot(&e.path()) {
+            used.insert(s);
+        }
+    }
+    let free = (0..MAX_SLOTS)
+        .find(|s| !used.contains(s))
+        .ok_or_else(|| io::Error::other("用户命名空间编号段已用完"))?;
+    std::fs::create_dir_all(&dir)?;
+    let tmp = dir.join(".idmap.tmp");
+    std::fs::write(&tmp, free.to_string())?;
+    std::fs::rename(&tmp, dir.join("idmap"))?;
+    Ok(free)
+}
+
+/// 建一个映射为 `0 → base`、长度 `SIZE` 的用户命名空间，返回它的描述符。用一个短暂的
+/// 子进程承载命名空间，打开 `/proc/<pid>/ns/user` 后结束它。
+pub fn userns(base: u64) -> io::Result<OwnedFd> {
+    use std::os::unix::process::CommandExt;
+    let mut cmd = std::process::Command::new("/bin/sleep");
+    cmd.arg("30")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // SAFETY: unshare 是异步信号安全的系统调用，pre_exec 里不分配内存。
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::unshare(libc::CLONE_NEWUSER) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn()?;
+    let res = (|| -> io::Result<OwnedFd> {
+        let pid = child.id();
+        let map = format!("0 {base} {SIZE}\n");
+        std::fs::write(format!("/proc/{pid}/uid_map"), &map)?;
+        std::fs::write(format!("/proc/{pid}/gid_map"), &map)?;
+        let f = std::fs::File::open(format!("/proc/{pid}/ns/user"))?;
+        Ok(OwnedFd::from(f))
+    })();
+    let _ = child.kill();
+    let _ = child.wait();
+    res
+}
+
+#[repr(C)]
+struct MountAttr {
+    attr_set: u64,
+    attr_clr: u64,
+    propagation: u64,
+    userns_fd: u64,
+}
+
+const MOUNT_ATTR_RDONLY: u64 = 0x0000_0001;
+const MOUNT_ATTR_NOSUID: u64 = 0x0000_0002;
+const MOUNT_ATTR_NODEV: u64 = 0x0000_0004;
+const MOUNT_ATTR_IDMAP: u64 = 0x0010_0000;
+
+fn cstr(p: &Path) -> io::Result<CString> {
+    use std::os::unix::ffi::OsStrExt;
+    CString::new(p.as_os_str().as_bytes()).map_err(io::Error::other)
+}
+
+/// 把 `src` 克隆成带映射的挂载，放到 `dst`（须是已存在的空目录）。
+pub fn bind(
+    src: &Path,
+    dst: &Path,
+    userns: BorrowedFd<'_>,
+    readonly: bool,
+    nosuid_nodev: bool,
+) -> io::Result<()> {
+    let s = cstr(src)?;
+    let d = cstr(dst)?;
+    // SAFETY: 以下均为按手册传参的系统调用，返回值都检查。
+    unsafe {
+        let fd = libc::syscall(
+            libc::SYS_open_tree,
+            libc::AT_FDCWD,
+            s.as_ptr(),
+            (libc::OPEN_TREE_CLONE | libc::OPEN_TREE_CLOEXEC) as libc::c_uint,
+        );
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let tree = OwnedFd::from_raw_fd(fd as i32);
+        let mut set = MOUNT_ATTR_IDMAP;
+        if readonly {
+            set |= MOUNT_ATTR_RDONLY;
+        }
+        if nosuid_nodev {
+            set |= MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV;
+        }
+        let attr = MountAttr {
+            attr_set: set,
+            attr_clr: 0,
+            propagation: 0,
+            userns_fd: userns.as_raw_fd() as u64,
+        };
+        let empty = c"";
+        if libc::syscall(
+            libc::SYS_mount_setattr,
+            tree.as_raw_fd(),
+            empty.as_ptr(),
+            libc::AT_EMPTY_PATH as libc::c_uint,
+            &attr as *const MountAttr,
+            std::mem::size_of::<MountAttr>(),
+        ) != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if libc::syscall(
+            libc::SYS_move_mount,
+            tree.as_raw_fd(),
+            empty.as_ptr(),
+            libc::AT_FDCWD,
+            d.as_ptr(),
+            0x0000_0004 as libc::c_uint, // MOVE_MOUNT_F_EMPTY_PATH
+        ) != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// 卸载 `dst` 上的挂载（分离方式，正在使用也会立即从目录树移除）。没有挂载时不报错。
+pub fn unmount(dst: &Path) -> io::Result<()> {
+    let d = cstr(dst)?;
+    // SAFETY: 按手册传参。
+    let r = unsafe { libc::umount2(d.as_ptr(), libc::MNT_DETACH | libc::UMOUNT_NOFOLLOW) };
+    if r != 0 {
+        let e = io::Error::last_os_error();
+        if matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOENT)) {
+            return Ok(());
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// 本机能否在 `dir` 所在的文件系统上建立映射挂载。用于 `isolation:container` 检查。
+pub fn probe(dir: &Path) -> Result<(), String> {
+    let base = dir.join(format!(".idmap-probe-{}", std::process::id()));
+    let (src, dst) = (base.join("src"), base.join("dst"));
+    let res = (|| -> io::Result<()> {
+        std::fs::create_dir_all(&src)?;
+        std::fs::create_dir_all(&dst)?;
+        let ns = userns(host_base(0))?;
+        bind(&src, &dst, ns.as_fd(), true, true)?;
+        unmount(&dst)
+    })();
+    let _ = std::fs::remove_dir_all(&base);
+    res.map_err(|e| format!("内核或文件系统不支持映射挂载：{e}"))
+}
+
+/// 容器挂载点所在目录：`/run/agent-os/mnt/<runtime_id>`。映射后的 root 要能逐级进入，
+/// 所以不放在 `0700` 的数据目录里。
+pub fn mount_dir(run_dir: &Path, runtime_id: &str) -> PathBuf {
+    run_dir.join("mnt").join(runtime_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slots_are_distinct_and_stable() {
+        let d = tempfile::tempdir().unwrap();
+        let a = slot(d.path(), "inst-a").unwrap();
+        let b = slot(d.path(), "inst-b").unwrap();
+        assert_ne!(a, b);
+        assert_eq!(slot(d.path(), "inst-a").unwrap(), a);
+        std::fs::remove_dir_all(d.path().join("instances/inst-a")).unwrap();
+        let c = slot(d.path(), "inst-c").unwrap();
+        assert_eq!(c, a, "删除的实例释放槽位");
+        assert_eq!(host_base(1) - host_base(0), SIZE);
+    }
+}

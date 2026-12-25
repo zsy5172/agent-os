@@ -116,9 +116,16 @@ fn copy_tree(base: &Path, entries: &[(PathBuf, Entry)], dest: &Path) -> Result<(
     Ok(())
 }
 
-/// bundle 的 `config.json` 中 `/opt/agent-os` 挂载的来源。
+/// 容器 bundle 里记录工具版本目录的注解键（25）。
+pub const TOOLS_ANNOTATION: &str = "io.agent-os.tools";
+
+/// bundle 的 `config.json` 中 `/opt/agent-os` 挂载的来源；容器取注解里的版本目录。
 pub fn mounted_tools(config: &Path) -> Option<PathBuf> {
     let v: serde_json::Value = serde_json::from_slice(&std::fs::read(config).ok()?).ok()?;
+    // 容器的挂载来源是映射挂载点，工具版本目录写在注解里（25）。
+    if let Some(dir) = v["annotations"][TOOLS_ANNOTATION].as_str() {
+        return Some(PathBuf::from(dir));
+    }
     v["mounts"]
         .as_array()?
         .iter()

@@ -14,7 +14,7 @@ use crate::node::wire::Check;
 use crate::store::Isolation;
 
 /// 本版本已实现启动器的方式。尚未实现的方式检查结果记为不通过。
-pub const IMPLEMENTED: &[Isolation] = &[Isolation::Gvisor];
+pub const IMPLEMENTED: &[Isolation] = &[Isolation::Container, Isolation::Gvisor];
 
 /// 节点所有者没有开放时的原因。
 pub const NOT_ALLOWED: &str = "节点所有者没有开放";
@@ -103,9 +103,14 @@ fn container_probe(rt: &RuntimeConfig) -> Result<String, String> {
     if max == 0 {
         return Err("内核没有开放用户命名空间".into());
     }
-    if !Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
+    // cgroup v2；混合挂载时要有 v2 层和 name=systemd 层，容器的 systemd 才能拿到委托。
+    let v2 = Path::new("/sys/fs/cgroup/cgroup.controllers").exists();
+    let hybrid = Path::new("/sys/fs/cgroup/unified/cgroup.controllers").exists()
+        && Path::new("/sys/fs/cgroup/systemd").is_dir();
+    if !v2 && !hybrid {
         return Err("没有 cgroup v2".into());
     }
+    super::idmap::probe(&rt.data_dir)?;
     Ok(v)
 }
 

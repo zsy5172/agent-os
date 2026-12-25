@@ -1,0 +1,581 @@
+//! runc 容器启动器（25，isolation.md 的“容器”）。所有调用都用参数数组，全局参数固定为
+//! `--root <data_dir>/runc`。实例用独立的用户命名空间编号段，系统目录、工作区和工具
+//! 目录以映射挂载交给容器。
+
+use std::collections::HashMap;
+use std::os::fd::AsFd;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use serde_json::Value;
+use tokio::process::Command;
+
+use super::idmap;
+use super::launcher::{BridgeIo, ExecIo, Launched, Launcher, SandboxState};
+use super::network::Network;
+use super::oci::{self, OciParams, TOOLS_MOUNT};
+use super::rootfs;
+use super::tools::ToolStore;
+use super::{DriverError, StartRequest, Stats};
+use crate::config::RuntimeConfig;
+use crate::store::Network as NetMode;
+
+/// inotify 限额的下限（isolation.md 的“启动前检查”）。
+pub const MIN_INOTIFY_INSTANCES: u64 = 128;
+pub const MIN_INOTIFY_WATCHES: u64 = 8192;
+
+pub struct RuncLauncher {
+    runc: PathBuf,
+    tools_dir: PathBuf,
+    images_dir: PathBuf,
+    data_dir: PathBuf,
+    /// 映射挂载点的上级目录，默认 `/run/agent-os`。
+    run_dir: PathBuf,
+    /// cgroup 文件系统的根，默认 `/sys/fs/cgroup`。
+    cgroup_root: PathBuf,
+    network: Network,
+    tools: ToolStore,
+    problem: Option<String>,
+    cpu: Mutex<HashMap<String, (u64, Instant)>>,
+}
+
+fn fail(e: impl std::fmt::Display) -> DriverError {
+    DriverError::Failed(e.to_string())
+}
+
+fn mkdir_private(p: &Path) -> std::io::Result<()> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(p)
+}
+
+fn executable(p: &Path) -> bool {
+    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+fn read_u64(p: &str) -> Option<u64> {
+    std::fs::read_to_string(p).ok()?.trim().parse().ok()
+}
+
+/// 启动前检查 inotify 限额。不足时给出原因和处理命令，不修改宿主设置。
+pub fn inotify_problem(instances: Option<u64>, watches: Option<u64>) -> Option<String> {
+    let mut out = Vec::new();
+    if let Some(n) = instances
+        && n < MIN_INOTIFY_INSTANCES
+    {
+        out.push(format!(
+            "fs.inotify.max_user_instances 为 {n}，至少需要 {MIN_INOTIFY_INSTANCES}，可执行 sysctl -w fs.inotify.max_user_instances={MIN_INOTIFY_INSTANCES}"
+        ));
+    }
+    if let Some(n) = watches
+        && n < MIN_INOTIFY_WATCHES
+    {
+        out.push(format!(
+            "fs.inotify.max_user_watches 为 {n}，至少需要 {MIN_INOTIFY_WATCHES}，可执行 sysctl -w fs.inotify.max_user_watches={MIN_INOTIFY_WATCHES}"
+        ));
+    }
+    (!out.is_empty()).then(|| out.join("；"))
+}
+
+impl RuncLauncher {
+    pub fn new(cfg: &RuntimeConfig) -> Self {
+        Self::with_dirs(cfg, Path::new("/run/agent-os"), Path::new("/sys/fs/cgroup"))
+    }
+
+    pub fn with_dirs(cfg: &RuntimeConfig, run_dir: &Path, cgroup_root: &Path) -> Self {
+        let mut me = Self {
+            runc: cfg.runc.clone(),
+            tools_dir: cfg.tools_dir.clone(),
+            images_dir: cfg.images_dir.clone(),
+            data_dir: cfg.data_dir.clone(),
+            run_dir: run_dir.to_path_buf(),
+            cgroup_root: cgroup_root.to_path_buf(),
+            network: Network::new(&cfg.network, &cfg.data_dir),
+            tools: ToolStore::new(&cfg.tools_dir, &cfg.data_dir),
+            problem: None,
+            cpu: Mutex::new(HashMap::new()),
+        };
+        me.problem = me.check();
+        me
+    }
+
+    fn check(&self) -> Option<String> {
+        match std::process::Command::new(&self.runc)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .output()
+        {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => {
+                return Some(format!(
+                    "runc 无法读取版本：{}",
+                    String::from_utf8_lossy(&o.stderr).trim()
+                ));
+            }
+            Err(e) => return Some(format!("无法执行 runc（{}）：{e}", self.runc.display())),
+        }
+        for tool in ["bin/agent", "bin/bash"] {
+            let p = self.tools_dir.join(tool);
+            if !executable(&p) {
+                return Some(format!("工具目录缺少可执行的 {}", p.display()));
+            }
+        }
+        if let Err(e) = mkdir_private(&self.data_dir.join("runc")) {
+            return Some(format!("无法创建 runc 状态目录：{e}"));
+        }
+        None
+    }
+
+    fn instance_dir(&self, instance: &str) -> PathBuf {
+        self.data_dir.join("instances").join(instance)
+    }
+
+    fn bundle_dir(&self, instance: &str, runtime_id: &str) -> PathBuf {
+        self.instance_dir(instance).join("bundles").join(runtime_id)
+    }
+
+    fn mount_dir(&self, runtime_id: &str) -> PathBuf {
+        idmap::mount_dir(&self.run_dir, runtime_id)
+    }
+
+    fn base(&self) -> Command {
+        let mut c = Command::new(&self.runc);
+        c.arg("--root")
+            .arg(self.data_dir.join("runc"))
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        c
+    }
+
+    async fn output(&self, args: &[&str]) -> std::io::Result<std::process::Output> {
+        self.base()
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .await
+    }
+
+    async fn poweroff(&self, id: &str) -> Result<(), DriverError> {
+        let mut cmd = self.base();
+        cmd.args(["exec", id, "/usr/bin/systemctl", "--no-block", "poweroff"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let status = tokio::time::timeout(Duration::from_secs(5), cmd.status())
+            .await
+            .map_err(|_| DriverError::Timeout)?
+            .map_err(fail)?;
+        if !status.success() && self.state(id).await == SandboxState::Running {
+            return Err(fail(format!("实例内关机命令失败：{status}")));
+        }
+        Ok(())
+    }
+
+    async fn state_json(&self, runtime_id: &str) -> Option<Value> {
+        let o = self.output(&["state", runtime_id]).await.ok()?;
+        if !o.status.success() {
+            return None;
+        }
+        serde_json::from_slice(&o.stdout).ok()
+    }
+
+    fn net_state_path(&self, instance: &str, runtime_id: &str) -> PathBuf {
+        self.bundle_dir(instance, runtime_id).join("net.json")
+    }
+
+    /// 建立三处映射挂载：`rootfs`、`workspace`、`tools`。挂载点目录 `0711`，映射后的
+    /// root 只能逐级进入，看不到其他实例的挂载点名字。
+    fn mount_all(
+        &self,
+        runtime_id: &str,
+        host_base: u64,
+        system: &Path,
+        workspace: &Path,
+        tools: &Path,
+    ) -> std::io::Result<PathBuf> {
+        let dir = self.mount_dir(runtime_id);
+        for d in [self.run_dir.clone(), self.run_dir.join("mnt"), dir.clone()] {
+            std::fs::DirBuilder::new().recursive(true).create(&d)?;
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o711))?;
+        }
+        self.unmount_all(runtime_id);
+        let ns = idmap::userns(host_base)?;
+        for (name, src, ro, nosuid) in [
+            ("rootfs", system, false, false),
+            ("workspace", workspace, false, true),
+            ("tools", tools, true, true),
+        ] {
+            let dst = dir.join(name);
+            std::fs::DirBuilder::new().recursive(true).create(&dst)?;
+            idmap::bind(src, &dst, ns.as_fd(), ro, nosuid)?;
+        }
+        Ok(dir)
+    }
+
+    fn unmount_all(&self, runtime_id: &str) {
+        let dir = self.mount_dir(runtime_id);
+        for name in ["rootfs", "workspace", "tools"] {
+            if let Err(e) = idmap::unmount(&dir.join(name)) {
+                tracing::warn!(runtime_id, "卸载 {name} 失败：{e}");
+            }
+        }
+    }
+
+    /// 把容器的 cgroup 交给映射后的 root，systemd 才能建立自己的子 cgroup（25）。
+    /// cgroup v2 交出目录和三个委托文件；混合模式另交出 `name=systemd` 层。
+    fn delegate_cgroup(&self, runtime_id: &str, host_base: u64) -> std::io::Result<()> {
+        let rel = Path::new("agent-os").join(runtime_id);
+        let v2 = self.cgroup_root.join("cgroup.controllers").exists();
+        let dirs: Vec<PathBuf> = if v2 {
+            vec![self.cgroup_root.join(&rel)]
+        } else {
+            ["systemd", "unified"]
+                .iter()
+                .map(|h| self.cgroup_root.join(h).join(&rel))
+                .filter(|p| p.is_dir())
+                .collect()
+        };
+        if dirs.is_empty() {
+            return Err(std::io::Error::other("找不到容器的 cgroup 目录"));
+        }
+        let id = Some(rustix::fs::Uid::from_raw(host_base as u32));
+        let gid = Some(rustix::fs::Gid::from_raw(host_base as u32));
+        for d in dirs {
+            rustix::fs::chown(&d, id, gid)?;
+            for f in [
+                "cgroup.procs",
+                "cgroup.subtree_control",
+                "cgroup.threads",
+                "tasks",
+            ] {
+                let p = d.join(f);
+                if p.exists() {
+                    rustix::fs::chown(&p, id, gid)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn run(&self, args: &[&std::ffi::OsStr], log: &Path) -> Result<(), DriverError> {
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log)
+            .map_err(fail)?;
+        let start = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let status = self
+            .base()
+            .args(args)
+            .stdout(f.try_clone().map_err(fail)?)
+            .stderr(f)
+            .status()
+            .await
+            .map_err(fail)?;
+        if status.success() {
+            return Ok(());
+        }
+        let text = super::runsc::log_since(log, start);
+        let tail = String::from_utf8_lossy(&text);
+        Err(fail(format!(
+            "runc {} 失败：{}",
+            args.first()
+                .map(|a| a.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            tail.lines()
+                .rfind(|l| !l.trim().is_empty())
+                .unwrap_or("")
+                .trim()
+        )))
+    }
+
+    async fn cleanup_failed(&self, runtime_id: &str, net: bool) {
+        let _ = self.output(&["delete", "--force", runtime_id]).await;
+        if net {
+            self.network.teardown(runtime_id).await;
+        }
+        self.unmount_all(runtime_id);
+    }
+}
+
+#[async_trait]
+impl Launcher for RuncLauncher {
+    fn name(&self) -> &'static str {
+        "runc"
+    }
+
+    fn problem(&self) -> Option<String> {
+        self.problem.clone()
+    }
+
+    async fn launch(&self, req: &StartRequest) -> Result<Launched, DriverError> {
+        if let Some(p) = inotify_problem(
+            read_u64("/proc/sys/fs/inotify/max_user_instances"),
+            read_u64("/proc/sys/fs/inotify/max_user_watches"),
+        ) {
+            return Err(fail(p));
+        }
+        let inst_dir = self.instance_dir(&req.instance);
+        let system = inst_dir.join("system");
+        let bundle = self.bundle_dir(&req.instance, &req.runtime_id);
+        let logs = inst_dir.join("logs");
+        for d in [&inst_dir, &logs, &bundle] {
+            mkdir_private(d).map_err(fail)?;
+        }
+        let _ops = crate::backup::lock_instance(&inst_dir).map_err(|e| fail(format!("{e:#}")))?;
+        if let Some(m) = rootfs::read_marker(&inst_dir)
+            && m.epoch > req.epoch
+        {
+            return Err(DriverError::Failed(format!(
+                "系统目录标识的代次 {} 高于本次目标代次 {}，现场不明，请确认后再启动或重建",
+                m.epoch, req.epoch
+            )));
+        }
+        if req.reset_system || rootfs::missing(&system) {
+            let (images, name, dir, sys, epoch) = (
+                self.images_dir.clone(),
+                req.runtime.base_system.clone(),
+                inst_dir.clone(),
+                system.clone(),
+                req.epoch,
+            );
+            tokio::task::spawn_blocking(move || rootfs::prepare(&images, &name, &dir, &sys, epoch))
+                .await
+                .map_err(fail)?
+                .map_err(|e| DriverError::Failed(format!("{e:#}")))?;
+        }
+        if !req.workspace.exists() {
+            mkdir_private(&req.workspace).map_err(fail)?;
+        }
+        rootfs::check_dir(&system, "系统目录").map_err(|e| fail(format!("{e:#}")))?;
+        rootfs::check_dir(&req.workspace, "工作区").map_err(|e| fail(format!("{e:#}")))?;
+        rootfs::prepare_etc(&system).map_err(|e| fail(format!("{e:#}")))?;
+
+        let slot = idmap::slot(&self.data_dir, &req.instance).map_err(fail)?;
+        let host_base = idmap::host_base(slot);
+        let net = match req.runtime.network {
+            NetMode::Lan => Some(
+                self.network
+                    .setup(
+                        &req.runtime_id,
+                        req.address
+                            .as_deref()
+                            .ok_or_else(|| fail("联网实例没有固定地址".to_string()))?,
+                    )
+                    .await
+                    .map_err(|e| fail(format!("实例网络初始化失败：{e:#}")))?,
+            ),
+            NetMode::Offline => None,
+        };
+        let prepared = (|| -> Result<String, DriverError> {
+            let pinned = self.tools.pin().map_err(|e| fail(format!("{e:#}")))?;
+            let mnt = self
+                .mount_all(
+                    &req.runtime_id,
+                    host_base,
+                    &system,
+                    &req.workspace,
+                    &pinned.dir,
+                )
+                .map_err(|e| fail(format!("无法建立映射挂载：{e}")))?;
+            let cfg = oci::container(
+                &OciParams {
+                    instance: &req.instance,
+                    epoch: req.epoch,
+                    runtime_id: &req.runtime_id,
+                    system: &mnt.join("rootfs"),
+                    workspace: &mnt.join("workspace"),
+                    tools_dir: &mnt.join("tools"),
+                    cpu: req.runtime.cpu,
+                    memory_mb: req.runtime.memory_mb,
+                    pids: req.runtime.pids,
+                    netns: net.as_ref().map(|n| n.netns.as_path()),
+                },
+                host_base,
+                idmap::SIZE,
+                &pinned.dir,
+            );
+            std::fs::write(
+                bundle.join("config.json"),
+                serde_json::to_vec_pretty(&cfg).map_err(fail)?,
+            )
+            .map_err(fail)?;
+            Ok(pinned.id.clone())
+        })();
+        let tools = match prepared {
+            Ok(id) => id,
+            Err(e) => {
+                self.cleanup_failed(&req.runtime_id, net.is_some()).await;
+                return Err(e);
+            }
+        };
+        if let Some(n) = &net {
+            let _ = std::fs::write(
+                self.net_state_path(&req.instance, &req.runtime_id),
+                serde_json::json!({"address": n.address}).to_string(),
+            );
+        }
+        let log = logs.join("runc.log");
+        let id = std::ffi::OsStr::new(&req.runtime_id);
+        let steps = async {
+            self.run(
+                &[
+                    "create".as_ref(),
+                    "--bundle".as_ref(),
+                    bundle.as_os_str(),
+                    id,
+                ],
+                &log,
+            )
+            .await?;
+            self.delegate_cgroup(&req.runtime_id, host_base)
+                .map_err(|e| fail(format!("无法把 cgroup 交给容器：{e}")))?;
+            self.run(&["start".as_ref(), id], &log).await
+        };
+        if let Err(e) = steps.await {
+            self.cleanup_failed(&req.runtime_id, net.is_some()).await;
+            return Err(e);
+        }
+        Ok(Launched {
+            lan_address: net.and_then(|n| n.address),
+            tools: Some(tools),
+        })
+    }
+
+    async fn bridge(&self, _instance: &str, runtime_id: &str) -> Result<BridgeIo, DriverError> {
+        let mut c = self.base();
+        c.arg("exec")
+            .arg(runtime_id)
+            .arg(format!("{TOOLS_MOUNT}/bin/agent"))
+            .arg("bridge");
+        BridgeIo::spawn(c)
+    }
+
+    async fn exec(
+        &self,
+        _instance: &str,
+        runtime_id: &str,
+        argv: &[String],
+    ) -> Result<ExecIo, DriverError> {
+        if argv.is_empty() {
+            return Err(DriverError::Failed("命令为空".into()));
+        }
+        let mut c = self.base();
+        c.arg("exec")
+            .args(["--cwd", "/workspace"])
+            .arg(runtime_id)
+            .args(argv);
+        ExecIo::spawn(c)
+    }
+
+    async fn state(&self, runtime_id: &str) -> SandboxState {
+        match self.state_json(runtime_id).await {
+            None => SandboxState::Missing,
+            Some(v) => match v["status"].as_str() {
+                Some("running" | "created" | "paused") => SandboxState::Running,
+                _ => SandboxState::Stopped,
+            },
+        }
+    }
+
+    async fn kill(&self, runtime_id: &str, force: bool) -> Result<(), DriverError> {
+        if !force {
+            return self.poweroff(runtime_id).await;
+        }
+        let o = self
+            .output(&["kill", runtime_id, "KILL"])
+            .await
+            .map_err(fail)?;
+        if !o.status.success() && self.state(runtime_id).await == SandboxState::Running {
+            return Err(fail(format!(
+                "停止容器失败：{}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn destroy(&self, instance: &str, runtime_id: &str) {
+        let _ = self.output(&["delete", "--force", runtime_id]).await;
+        self.network.teardown(runtime_id).await;
+        self.unmount_all(runtime_id);
+        let _ = std::fs::remove_dir_all(self.mount_dir(runtime_id));
+        self.cpu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(runtime_id);
+        let _ = std::fs::remove_dir_all(self.bundle_dir(instance, runtime_id));
+        self.tools.gc();
+    }
+
+    async fn stats(&self, runtime_id: &str) -> Option<Stats> {
+        let o = self.output(&["events", "--stats", runtime_id]).await.ok()?;
+        if !o.status.success() {
+            return None;
+        }
+        let v: Value = serde_json::from_slice(&o.stdout).ok()?;
+        let d = &v["data"];
+        let total = d["cpu"]["usage"]["total"].as_u64();
+        let now = Instant::now();
+        let cpu_percent = total.and_then(|t| {
+            let mut g = self.cpu.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = g.insert(runtime_id.to_string(), (t, now));
+            prev.map(|(pt, pi)| {
+                let dt = now.duration_since(pi).as_nanos().max(1) as f64;
+                (t.saturating_sub(pt) as f64 / dt * 100.0 * 10.0).round() / 10.0
+            })
+        });
+        Some(Stats {
+            cpu_percent,
+            memory_bytes: d["memory"]["usage"]["usage"].as_u64(),
+            pids: d["pids"]["current"].as_u64(),
+            ..Default::default()
+        })
+    }
+
+    async fn adopt(&self, instance: &str, runtime_id: &str) -> Option<Launched> {
+        let v = self.state_json(runtime_id).await?;
+        if !matches!(v["status"].as_str(), Some("running")) || v["id"] != runtime_id {
+            return None;
+        }
+        let bundle = self.bundle_dir(instance, runtime_id);
+        if v["bundle"].as_str().map(Path::new) != Some(bundle.as_path()) {
+            return None;
+        }
+        let address = std::fs::read_to_string(self.net_state_path(instance, runtime_id))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v["address"].as_str().map(str::to_string));
+        if address.is_some()
+            && let Err(e) = self.network.resume().await
+        {
+            tracing::warn!("接回 {runtime_id} 时恢复网络失败：{e:#}");
+        }
+        let tools = super::tools::mounted_tools(&bundle.join("config.json"))
+            .and_then(|d| self.tools.id_of(&d));
+        Some(Launched {
+            lan_address: address,
+            tools,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inotify_limits_report_values_and_commands() {
+        assert!(inotify_problem(Some(128), Some(8192)).is_none());
+        assert!(inotify_problem(None, None).is_none());
+        let p = inotify_problem(Some(64), Some(8192)).unwrap();
+        assert!(p.contains("为 64") && p.contains("sysctl -w fs.inotify.max_user_instances=128"));
+        let p = inotify_problem(Some(64), Some(100)).unwrap();
+        assert!(p.contains("max_user_watches=8192"), "{p}");
+    }
+}

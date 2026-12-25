@@ -12,6 +12,7 @@ use crate::store::{Inbound, RuntimeSettings};
 
 pub mod cgroup;
 pub mod conn;
+pub mod idmap;
 pub mod isolation;
 pub mod launcher;
 pub mod multi;
@@ -19,6 +20,7 @@ pub mod network;
 pub mod nodes;
 pub mod oci;
 pub mod rootfs;
+pub mod runc;
 pub mod runsc;
 mod sandbox;
 mod sim;

@@ -19,6 +19,7 @@ fn node_env(dir: &Path) -> NodeEnv {
     let mut rt = agent_os::config::RuntimeConfig {
         data_dir: dir.to_path_buf(),
         runsc: dir.join("no-runsc"),
+        runc: dir.join("no-runc"),
         tools_dir: dir.join("tools"),
         images_dir: dir.join("images"),
         base_systems: vec!["debian-13".into()],

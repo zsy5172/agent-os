@@ -34,7 +34,7 @@ status_reviewed: 2026-12-25
 | 检查 | 通过条件 | 不通过时的原因示例 |
 | --- | --- | --- |
 | `isolation:kvm` | 能以读写方式打开 `/dev/kvm`；ARM64 上 `/proc/interrupts` 或设备树表明中断控制器是 GICv3；`[runtime.vm]` 配置的 Cloud Hypervisor、`virtiofsd`、内核和初始内存盘都存在且可执行或可读 | `没有 /dev/kvm`、`中断控制器是 GICv2，Cloud Hypervisor 需要 GICv3`、`找不到 /usr/lib/agent-os/vm/cloud-hypervisor` |
-| `isolation:container` | `runc --version` 成功；`/proc/sys/user/max_user_namespaces` 大于 0；cgroup v2；内核支持映射挂载（在数据目录所在的文件系统上实际建一次映射挂载） | `内核不支持映射挂载`、`没有 cgroup v2` |
+| `isolation:container` | `runc --version` 成功；`/proc/sys/user/max_user_namespaces` 大于 0；cgroup v2（或混合挂载里同时有 v2 层和 `name=systemd` 层）；内核支持映射挂载（在数据目录所在的文件系统上实际建一次映射挂载） | `内核不支持映射挂载`、`没有 cgroup v2` |
 | `isolation:gvisor` | 现有的 runsc 检查 | 现有文字 |
 
 - **所有者限制**。`/etc/agent-os/agent-os.toml` 的 `[runtime] isolation = ["kvm", "container"]` 限制本机可用的方式，不写时为本机支持的全部方式。被限制的方式检查结果记为不通过，原因为 `节点所有者没有开放`。
@@ -78,21 +78,23 @@ status_reviewed: 2026-12-25
 ### 用户命名空间
 
 - **编号段**。每个实例独占一段 65536 个编号，宿主上的起点为 `1073741824 + 槽位 × 65536`。槽位由节点分配，记在 `instances/<id>/idmap`：在锁内扫描本机全部实例目录，取最小的空闲槽位。实例目录删除时槽位释放。不同实例的编号段因此不重叠（A122）。
-- **映射挂载**。系统目录、工作区和工具版本目录都用映射挂载，宿主上的文件属主不变：实例里的 root 写出的文件在宿主上仍属于 root。根目录由节点建立：用 `open_tree` 克隆系统目录，`mount_setattr` 加上实例的映射，再 `move_mount` 到 bundle 的 `rootfs`；工作区和工具目录交给 runc，在挂载项里写 `uidMappings` 和 `gidMappings`。建立映射挂载失败时启动失败，不退回到没有映射的容器。
-- **cgroup**。容器的 cgroup 为 `/agent-os/<runtime_id>`，资源上限与 runsc 相同。`runc create` 之后、`runc start` 之前，节点把这个目录和其中的 `cgroup.procs`、`cgroup.subtree_control`、`cgroup.threads` 交给映射后的 root，systemd 才能建立自己的子 cgroup（25）。
+- **映射挂载**。系统目录、工作区和工具版本目录都用映射挂载，宿主上的文件属主不变：实例里的 root 写出的文件在宿主上仍属于 root。三处都由节点建立：用 `open_tree` 克隆源目录，`mount_setattr` 加上实例的映射，再 `move_mount` 到 `/run/agent-os/mnt/<runtime_id>/` 下的 `rootfs`、`workspace`、`tools`。工作区加 `nosuid,nodev`，工具目录再加只读。挂载点放在 `/run/agent-os` 而不放在数据目录里，是因为映射后的 root 要能逐级进入挂载点的每一层上级目录，而数据目录是 `0700`；`/run/agent-os`、`mnt` 和每个 `<runtime_id>` 目录为 `0711`，只能进入，列不出其他实例。`config.json` 里的根目录、工作区和工具目录都指向这三个挂载点。建立映射挂载失败时启动失败，不退回到没有映射的容器。停止或启动失败时卸载三处并删除目录。
+- **工具版本**。挂载点不再带工具版本号，节点把本代钉住的工具版本目录写进 `config.json` 的注解 `io.agent-os.tools`，接回时从注解读出版本。
+- **cgroup**。容器的 cgroup 为 `/agent-os/<runtime_id>`，资源上限与 runsc 相同。`runc create` 之后、`runc start` 之前，节点把这个目录和其中的 `cgroup.procs`、`cgroup.subtree_control`、`cgroup.threads` 交给映射后的 root，systemd 才能建立自己的子 cgroup（25）。宿主是 cgroup v1 与 v2 的混合挂载时，交出 `systemd/agent-os/<runtime_id>` 和 `unified/agent-os/<runtime_id>` 两层，v1 层另交出 `tasks`。
+- **文件数上限**。用户命名空间里不能把上限提到节点服务自身的硬上限以上，`RLIMIT_NOFILE` 设为节点服务的硬上限，最多 65536。
 - **命名空间**。pid、ipc、uts、mount、network、cgroup、user。联网实例的 network 指向本代的命名空间文件，由宿主建立，实例里的 root 不能改它的地址和路由。
 
 ### 权限与设备
 
 - 能力集与 runsc 相同，Docker 默认能力去掉 `CAP_NET_RAW`，共 13 项，都只在实例自己的用户命名空间里有效。
-- seccomp 使用随程序发布的规则，内容取自 Docker 的默认规则（Apache-2.0，文件头注明来源和版本），默认拒绝，返回 `EPERM`。加载内核模块、`kexec`、`bpf` 等因此被拒绝。
-- 设备规则先拒绝全部，再放行 OCI 默认的 `/dev/null`、`/dev/zero`、`/dev/full`、`/dev/random`、`/dev/urandom`、`/dev/tty`、`/dev/ptmx` 和 `/dev/pts`。授权硬件的设备文件由 24 号的实现加入。
-- `/sys` 只读，`/proc` 下的 `sys`、`sysrq-trigger`、`irq`、`bus` 只读，`kcore`、`keys`、`timer_list` 等用空文件遮住，与 runc 的默认做法相同。
+- seccomp 使用随程序发布的规则，内容取自 Docker 的默认规则（moby/profiles 提交 8c7b0d2 的 `seccomp/default.json`，Apache-2.0，来源写在 `oci.rs` 的注释里），按上面 13 项能力和本机架构筛选后写进 `config.json`，默认拒绝，返回 `EPERM`。加载内核模块、`kexec`、`bpf`、`mount`、`unshare` 等因此被拒绝。实例的 systemd 在挂载被拒时照常启动，不需要 `CAP_SYS_ADMIN`。
+- 设备规则先拒绝全部，再由 runc 放行它默认的 `/dev/null`、`/dev/zero`、`/dev/full`、`/dev/random`、`/dev/urandom`、`/dev/tty`、`/dev/ptmx` 和 `/dev/pts`。授权硬件的设备文件由 24 号的实现加入。
+- `/sys` 只读：离线实例挂实例自己的 sysfs；联网实例加入宿主建立的网络命名空间，内核不许在里面新挂 sysfs，改为递归只读绑定宿主的 `/sys`（与 runc 无特权模式相同），实例看到的内容与宿主上的普通用户相同，写不进去。`/proc` 下的 `sys`、`sysrq-trigger`、`irq`、`bus` 只读，`kcore`、`keys`、`timer_list` 等用空文件遮住，与 runc 的默认做法相同。
 
 ### 启动前检查
 
 - `/proc/sys/fs/inotify/max_user_instances` 小于 128 或 `max_user_watches` 小于 8192 时启动失败，原因写明当前值和处理命令，例如 `sysctl -w fs.inotify.max_user_instances=128`。节点不自行修改宿主设置。每个实例的 root 在宿主上是不同的用户，限额按用户计算，实例之间互不占用。
-- 系统目录、工作区、bundle 的上级目录都要能被映射后的 root 进入。数据目录的模式不变，节点只把 `instances/<id>` 和 bundle 目录的组设为映射后的 root 组并加上 `g+x`。
+- 映射后的 root 只经过 `/run/agent-os/mnt/<runtime_id>` 访问系统目录、工作区和工具，数据目录的模式不变。
 
 ### 网络
 
@@ -167,7 +169,7 @@ disk_gib = 16
 ## 测试计划
 
 - 批 1：迁移后旧实例为 `gvisor`；节点检查和所有者限制；新建时的默认值、可用方式和 422；修改运行方式进入待应用、重建后生效；`agent admin create --isolation`；组合启动器按 `isolation` 文件分派；旧版本节点只算 `gvisor`。
-- 批 2：用真实的 Debian 13 系统归档跑容器，覆盖 A120 中可在一台机器上完成的部分，以及 A122：宿主上的编号、两个实例编号段不重叠、加载模块和写内核参数被拒、打不开未授权设备、看不到其他实例、映射挂载不支持时拒绝启动、inotify 限额不足时的报告。
+- 批 2：用真实的系统归档跑容器（`tests/a122_container.rs`，设置 `AGENT_OS_TEST_RUNC` 时运行），覆盖 A120 中可在一台机器上完成的部分，以及 A122：宿主上的编号、两个实例编号段不重叠、加载模块和写内核参数被拒、打不开未授权设备、看不到其他实例、映射挂载不支持时拒绝启动、inotify 限额不足时的报告。
 - 批 3：命令行参数、vsock `CONNECT` 握手、执行流的分帧、daemon 拒绝非宿主连接和端口被占用时退出，用模拟的套接字测试。真实开机、接回和 A121 其余部分要在有 KVM 的机器上运行。
 - 批 4：迁移提示的显示条件。
 
@@ -179,3 +181,4 @@ disk_gib = 16
 | 2 | 待写 | |
 | 3 | 待写 | |
 | 4 | 待写 | |
+| 2 | （本批提交） | runc 容器启动器：编号段槽位、三处映射挂载、cgroup 委托（v2 与混合挂载）、Docker 默认 seccomp、设备全拒、遮蔽与只读路径、inotify 检查、联网实例只读绑定 `/sys`；节点检查加映射挂载探测；容器记为已实现。真实测试在云端一台 cgroup 混合挂载、内核 6.18 的机器上以 root 运行，Debian 软件源在这里访问不了，改用按 `build-rootfs.sh` 同样步骤做的 Ubuntu 24.04 系统归档：两个实例（一个离线、一个联网）都开机到 systemd 无失败服务，编号段不重叠，写内核参数、自建设备节点、`unshare` 和联网实例改地址都被拒绝，宿主设备不可见，实例写的文件在宿主上属于 root，停止、再启动和用量正常，停止后不留挂载。没测到的：在不支持映射挂载的文件系统上拒绝启动（只有检查项和启动器的出错路径），纯 cgroup v2 宿主上的委托，Debian 13 系统归档。`cargo test -p agent-os` 在 SQLite 和 PostgreSQL 16 上各 387 项通过，clippy 无警告 |

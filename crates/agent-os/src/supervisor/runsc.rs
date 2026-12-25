@@ -437,7 +437,7 @@ impl Launcher for RunscLauncher {
 }
 
 /// 日志文件从 `start` 开始的本次输出，最多读 64 KiB（日志一直追加，不整个读进内存）。
-fn log_since(path: &Path, start: u64) -> Vec<u8> {
+pub(crate) fn log_since(path: &Path, start: u64) -> Vec<u8> {
     use std::io::{Read, Seek, SeekFrom};
     const CAP: u64 = 64 * 1024;
     let Ok(mut f) = std::fs::File::open(path) else {
