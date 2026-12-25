@@ -2,6 +2,7 @@
 //! 宿主访问边界和出网地址转换用本项目自己的 iptables 链实现，不改动其他规则。
 
 use std::collections::BTreeSet;
+use std::os::fd::BorrowedFd;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -181,15 +182,21 @@ impl Network {
         Ok(())
     }
 
-    /// 为本代建立命名空间并以固定地址接入网桥（20）。
-    pub async fn setup(&self, runtime_id: &str, address: &str) -> Result<NetInfo> {
+    /// 为本代建立命名空间并以固定地址接入网桥（20）。`userns` 为容器的用户命名空间，
+    /// 网络命名空间建在里面；其他运行方式为空。
+    pub async fn setup(
+        &self,
+        runtime_id: &str,
+        address: &str,
+        userns: Option<BorrowedFd<'_>>,
+    ) -> Result<NetInfo> {
         let net = self.subnet()?;
         let ipam = Self::static_ipam(&net, address)?;
         self.ensure_rules(&net).await?;
         std::fs::create_dir_all(&self.netns_dir)?;
         std::fs::create_dir_all(&self.ipam_dir)?;
         let path = self.netns_path(runtime_id);
-        create_netns(&path)?;
+        create_netns(&path, userns)?;
         let _ = std::fs::write(
             self.netns_dir.join(format!("{runtime_id}.address")),
             address,
@@ -429,13 +436,21 @@ async fn remove_legacy_masq() {
     );
 }
 
-/// 在新线程里 `unshare(CLONE_NEWNET)`，把该线程的网络命名空间绑定挂载到 `path`。
-fn create_netns(path: &Path) -> Result<()> {
+/// 建一个网络命名空间，绑定挂载到 `path`。没有指定用户命名空间时在新线程里
+/// `unshare(CLONE_NEWNET)`。
+fn create_netns(path: &Path, userns: Option<BorrowedFd<'_>>) -> Result<()> {
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)
         .with_context(|| format!("无法创建 {}", path.display()))?;
+    if let Some(ns) = userns {
+        return super::idmap::netns_in(ns, path)
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(path);
+            })
+            .context("在用户命名空间里建立网络命名空间");
+    }
     let p = path.to_path_buf();
     let res = std::thread::spawn(move || -> Result<()> {
         // SAFETY: 只取消共享网络命名空间，不影响文件表、内存或凭据；

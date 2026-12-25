@@ -85,6 +85,21 @@ impl MultiLauncher {
     }
 }
 
+/// 本机三种运行方式里仍在运行的沙箱，与 `Launcher::running` 相同。离线命令不建启动器：
+/// 建启动器会顺带清理工具版本，可能与正在运行的服务冲突。
+pub fn running(rt: &crate::config::RuntimeConfig) -> std::io::Result<Vec<String>> {
+    let mut v = super::oci::list_running(&rt.runsc, &rt.data_dir.join("runsc"))?;
+    v.extend(super::oci::list_running(
+        &rt.runc,
+        &rt.data_dir.join("runc"),
+    )?);
+    v.extend(super::vm::running_vms(
+        Path::new(super::vm::RUN_DIR),
+        &rt.data_dir,
+    )?);
+    Ok(v)
+}
+
 fn unavailable(i: Isolation) -> DriverError {
     DriverError::Failed(format!("本机不能用{}运行实例", label(i)))
 }
@@ -139,6 +154,14 @@ impl Launcher for MultiLauncher {
         argv: &[String],
     ) -> Result<ExecIo, DriverError> {
         self.of(runtime_id)?.exec(instance, runtime_id, argv).await
+    }
+
+    fn running(&self) -> Result<Vec<String>, DriverError> {
+        let mut out = Vec::new();
+        for l in Isolation::ALL.into_iter().filter_map(|i| self.slot(i)) {
+            out.extend(l.running()?);
+        }
+        Ok(out)
     }
 
     async fn state(&self, runtime_id: &str) -> SandboxState {
@@ -243,6 +266,9 @@ mod tests {
         async fn bridge(&self, _: &str, _: &str) -> Result<BridgeIo, DriverError> {
             Err(DriverError::Unavailable("probe".into()))
         }
+        fn running(&self) -> Result<Vec<String>, DriverError> {
+            Ok(vec![format!("aos-inst-{}-e1", self.0)])
+        }
         async fn state(&self, id: &str) -> SandboxState {
             self.1.lock().unwrap().push(format!("state {id}"));
             SandboxState::Running
@@ -288,6 +314,7 @@ mod tests {
             ["launch aos-inst-a-e2", "state aos-inst-a-e2"]
         );
         assert_eq!(*g.1.lock().unwrap(), ["state aos-inst-a-e1"]);
+        assert_eq!(m.running().unwrap(), ["aos-inst-c-e1", "aos-inst-g-e1"]);
         let e = m.launch(&req(Isolation::Kvm, 3)).await.unwrap_err();
         assert!(e.to_string().contains("虚拟机"), "{e}");
         assert!(

@@ -25,6 +25,54 @@ pub const CAPABILITIES: &[&str] = &[
 
 pub const TOOLS_MOUNT: &str = "/opt/agent-os";
 
+/// 用 `runsc list` 或 `runc list` 列出没有停止的沙箱，两者的参数和输出格式相同。状态目录
+/// 里没有本项目的沙箱时不要求程序存在，节点可以只装其中一种。
+pub fn list_running(bin: &Path, root: &Path) -> std::io::Result<Vec<String>> {
+    #[derive(serde::Deserialize)]
+    struct Container {
+        id: String,
+        status: String,
+    }
+    let recorded = match std::fs::read_dir(root) {
+        Ok(d) => d
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("aos-")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+    if !recorded {
+        return Ok(Vec::new());
+    }
+    let fail = |e: String| {
+        std::io::Error::other(format!(
+            "{} 里有沙箱记录，但无法用 {} 核对：{e}",
+            root.display(),
+            bin.display()
+        ))
+    };
+    let out = std::process::Command::new(bin)
+        .arg("--root")
+        .arg(root)
+        .args(["list", "--format=json"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| fail(e.to_string()))?;
+    if !out.status.success() {
+        return Err(fail(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ));
+    }
+    // 空列表可能编码为 null。
+    let list: Option<Vec<Container>> =
+        serde_json::from_slice(&out.stdout).map_err(|e| fail(e.to_string()))?;
+    Ok(list
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|c| c.status != "stopped")
+        .map(|c| c.id)
+        .collect())
+}
+
 pub struct OciParams<'a> {
     pub instance: &'a str,
     pub epoch: i64,
@@ -228,18 +276,15 @@ pub fn char_major(name: &str) -> Option<u32> {
         })
 }
 
-/// runc 容器的模板（25）：在 runsc 模板上加用户命名空间、编号映射、seccomp、设备规则，
-/// 以及与 runc 默认相同的遮蔽和只读路径。`p` 里的系统目录、工作区和工具目录是已经建好
-/// 的映射挂载点。
-pub fn container(p: &OciParams<'_>, host_base: u64, size: u64, tools_version_dir: &Path) -> Value {
+/// runc 容器的模板（25）：在 runsc 模板上加用户命名空间、seccomp、设备规则，以及与 runc
+/// 默认相同的遮蔽和只读路径。`userns` 是节点建好的用户命名空间，编号映射已经写好，runc
+/// 不接受同时再给映射。`p` 里的系统目录、工作区和工具目录是已经建好的映射挂载点。
+pub fn container(p: &OciParams<'_>, userns: &Path, tools_version_dir: &Path) -> Value {
     let mut v = config(p);
-    let map = json!([{"containerID": 0, "hostID": host_base, "size": size}]);
     let l = &mut v["linux"];
     if let Some(ns) = l["namespaces"].as_array_mut() {
-        ns.push(json!({"type": "user"}));
+        ns.push(json!({"type": "user", "path": userns}));
     }
-    l["uidMappings"] = map.clone();
-    l["gidMappings"] = map;
     l["seccomp"] = seccomp(CAPABILITIES);
     let mut devices = vec![json!({"allow": false, "access": "rwm"})];
     // 授权的 USB 设备由节点挂进 /dev/aos（24）：放行这几类字符设备的主设备号。
@@ -361,6 +406,31 @@ mod tests {
     }
 
     #[test]
+    fn running_list_needs_the_program_only_when_there_are_records() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("runc");
+        let missing = d.path().join("no-such-runc");
+        assert!(list_running(&missing, &root).unwrap().is_empty());
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("null-netns"), "").unwrap();
+        assert!(list_running(&missing, &root).unwrap().is_empty());
+
+        std::fs::create_dir(root.join("aos-inst-a-e2")).unwrap();
+        let e = list_running(&missing, &root).unwrap_err().to_string();
+        assert!(e.contains("无法用") && e.contains("no-such-runc"), "{e}");
+
+        let bin = d.path().join("runc-stub");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\necho '[{\"id\":\"aos-inst-a-e2\",\"status\":\"running\"},{\"id\":\"aos-inst-b-e1\",\"status\":\"stopped\"}]'\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(list_running(&bin, &root).unwrap(), ["aos-inst-a-e2"]);
+    }
+
+    #[test]
     fn container_adds_userns_seccomp_and_devices() {
         let v = container(
             &OciParams {
@@ -375,8 +445,7 @@ mod tests {
                 pids: 256,
                 netns: None,
             },
-            1_073_807_360,
-            65_536,
+            Path::new("/proc/100/fd/9"),
             Path::new("/opt/tools/versions/abc"),
         );
         let l = &v["linux"];
@@ -384,10 +453,9 @@ mod tests {
             l["namespaces"]
                 .as_array()
                 .unwrap()
-                .contains(&json!({"type": "user"}))
+                .contains(&json!({"type": "user", "path": "/proc/100/fd/9"}))
         );
-        assert_eq!(l["uidMappings"][0]["hostID"], 1_073_807_360u64);
-        assert_eq!(l["gidMappings"][0]["size"], 65_536);
+        assert!(l["uidMappings"].is_null() && l["gidMappings"].is_null());
         assert_eq!(
             l["resources"]["devices"][0],
             json!({"allow": false, "access": "rwm"})

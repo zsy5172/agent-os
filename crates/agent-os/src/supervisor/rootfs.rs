@@ -244,6 +244,25 @@ pub fn install(images_dir: &Path, name: &str, system: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 虚拟机的系统盘，相对实例目录（25）。
+pub const DISK_IMAGE: &str = "disk/system.img";
+
+/// 不重建就启动时核对系统的格式。实例目录里只有另一种格式的系统，说明换了运行方式却没有
+/// 重建成功，或恢复了另一种运行方式的备份，不能当成还没有系统而从归档新建。
+pub fn check_format(inst_dir: &Path, vm: bool) -> Result<()> {
+    let image = inst_dir.join(DISK_IMAGE).exists();
+    let dir = !missing(&inst_dir.join("system"));
+    match (vm, image, dir) {
+        (true, false, true) => bail!(
+            "实例目录里只有容器或 gVisor 用的系统目录，没有虚拟机的系统盘。请重建系统，或先恢复虚拟机的备份"
+        ),
+        (false, true, false) => {
+            bail!("实例目录里只有虚拟机的系统盘，没有系统目录。请重建系统，或把运行方式改回虚拟机")
+        }
+        _ => Ok(()),
+    }
+}
+
 /// 系统目录是否需要从归档建立。
 pub fn missing(system: &Path) -> bool {
     match fs::read_dir(system) {
@@ -342,6 +361,20 @@ mod tests {
         );
         assert!(archive_path(&d, "../x").is_err());
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_system_in_the_other_format_is_not_ignored() {
+        let d = tempfile::tempdir().unwrap();
+        let ok = |vm| check_format(d.path(), vm).is_ok();
+        assert!(ok(true) && ok(false), "还没有系统时照常新建");
+        fs::create_dir_all(d.path().join("system/etc")).unwrap();
+        assert!(!ok(true) && ok(false));
+        fs::create_dir_all(d.path().join("disk")).unwrap();
+        fs::write(d.path().join(DISK_IMAGE), "").unwrap();
+        assert!(ok(true) && ok(false));
+        fs::remove_dir_all(d.path().join("system")).unwrap();
+        assert!(ok(true) && !ok(false));
     }
 
     #[test]

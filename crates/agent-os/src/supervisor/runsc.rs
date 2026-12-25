@@ -191,6 +191,13 @@ impl Launcher for RunscLauncher {
                 m.epoch, req.epoch
             )));
         }
+        if req.reset_system {
+            // 从虚拟机改过来时，旧的系统盘随重建删除（25）。
+            let _ = std::fs::remove_dir_all(inst_dir.join("disk"));
+        } else {
+            rootfs::check_format(&inst_dir, false)
+                .map_err(|e| DriverError::Failed(format!("{e:#}")))?;
+        }
         if req.reset_system || rootfs::missing(&system) {
             let (images, name, dir, sys, epoch) = (
                 self.images_dir.clone(),
@@ -219,6 +226,7 @@ impl Launcher for RunscLauncher {
                         req.address
                             .as_deref()
                             .ok_or_else(|| fail("联网实例没有固定地址".to_string()))?,
+                        None,
                     )
                     .await
                     .map_err(|e| fail(format!("实例网络初始化失败：{e:#}")))?,
@@ -339,6 +347,11 @@ impl Launcher for RunscLauncher {
             .arg(runtime_id)
             .args(argv);
         ExecIo::spawn(c)
+    }
+
+    fn running(&self) -> Result<Vec<String>, DriverError> {
+        oci::list_running(&self.runsc, &self.data_dir.join("runsc"))
+            .map_err(|e| DriverError::Failed(e.to_string()))
     }
 
     async fn state(&self, runtime_id: &str) -> SandboxState {

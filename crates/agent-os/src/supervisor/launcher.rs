@@ -149,6 +149,14 @@ pub trait Launcher: Send + Sync {
         Err(DriverError::Unavailable("启动器不支持在实例内执行".into()))
     }
     async fn state(&self, runtime_id: &str) -> SandboxState;
+    /// 本机仍在运行的沙箱，供离线维护核对，不依赖 Main 记录的状态。查不了时报错，不当成
+    /// 没有在运行。会运行外部命令并等待。
+    fn running(&self) -> Result<Vec<String>, DriverError> {
+        Err(DriverError::Unavailable(format!(
+            "{} 不支持列出运行中的沙箱",
+            self.name()
+        )))
+    }
     /// 请求正常关机或强制终止沙箱。
     async fn kill(&self, runtime_id: &str, force: bool) -> Result<(), DriverError>;
     /// 删除已停止的沙箱并清理本代网络。

@@ -20,6 +20,11 @@ fn node_env(dir: &Path) -> NodeEnv {
         data_dir: dir.to_path_buf(),
         runsc: dir.join("no-runsc"),
         runc: dir.join("no-runc"),
+        // 有 KVM 的机器上也要报告“节点缺少”。
+        vm: agent_os::config::VmConfig {
+            cloud_hypervisor: dir.join("no-cloud-hypervisor"),
+            ..Default::default()
+        },
         tools_dir: dir.join("tools"),
         images_dir: dir.join("images"),
         base_systems: vec!["debian-13".into()],

@@ -13,10 +13,15 @@ use serde::{Deserialize, Serialize};
 use tar::{EntryType, Header};
 
 use crate::safefs::{self, Item};
+use crate::store::Isolation;
+use crate::supervisor::rootfs;
 use crate::util::{now, random_token};
 
 pub const MANIFEST: &str = "agent-os-backup.json";
 pub const FORMAT: u32 = 1;
+/// 系统部分是虚拟机系统盘的备份（25）。单独编号，不认识系统盘的旧版本会拒绝，不会把它
+/// 恢复到错误的位置。
+pub const FORMAT_IMAGE: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Part {
@@ -41,6 +46,45 @@ impl Part {
     }
 }
 
+/// 系统部分的格式（25）：虚拟机是一个 ext4 系统盘，容器和 gVisor 是解开的目录。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SystemFormat {
+    Directory,
+    Ext4Image,
+}
+
+impl SystemFormat {
+    pub fn of(i: Isolation) -> Self {
+        match i {
+            Isolation::Kvm => SystemFormat::Ext4Image,
+            Isolation::Container | Isolation::Gvisor => SystemFormat::Directory,
+        }
+    }
+
+    /// 系统部分在实例目录里的位置。
+    pub fn dir(self, inst_dir: &Path) -> PathBuf {
+        inst_dir.join(match self {
+            SystemFormat::Directory => "system",
+            SystemFormat::Ext4Image => "disk",
+        })
+    }
+
+    fn exists(self, inst_dir: &Path) -> bool {
+        match self {
+            SystemFormat::Directory => !rootfs::missing(&inst_dir.join("system")),
+            SystemFormat::Ext4Image => inst_dir.join(rootfs::DISK_IMAGE).exists(),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            SystemFormat::Directory => "容器和 gVisor 用的系统目录",
+            SystemFormat::Ext4Image => "虚拟机的系统盘",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Skipped {
     pub path: String,
@@ -56,6 +100,12 @@ pub struct Manifest {
     pub name: String,
     pub workspace_id: String,
     pub parts: Vec<String>,
+    /// 备份时实例的运行方式。节点没有记录时为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<Isolation>,
+    /// 系统部分的格式。没有系统部分时为空；有系统部分而没写的是旧备份，为目录。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_format: Option<SystemFormat>,
     #[serde(default)]
     pub skipped: Vec<Skipped>,
 }
@@ -73,6 +123,9 @@ pub struct Identity<'a> {
     pub instance: &'a str,
     pub name: &'a str,
     pub workspace_id: &'a str,
+    pub isolation: Option<Isolation>,
+    /// 系统部分的格式，备份含系统部分时使用。
+    pub system_format: SystemFormat,
 }
 
 fn is_root() -> bool {
@@ -211,14 +264,23 @@ pub fn write_archive(out: &Path, id: &Identity, parts: &[(Part, PathBuf)]) -> Re
     for (part, dir) in parts {
         prescan(*part, dir, &mut sum.skipped)?;
     }
+    let system_format = parts
+        .iter()
+        .any(|(p, _)| *p == Part::System)
+        .then_some(id.system_format);
     let manifest = Manifest {
-        format: FORMAT,
+        format: match system_format {
+            Some(SystemFormat::Ext4Image) => FORMAT_IMAGE,
+            _ => FORMAT,
+        },
         agent_os: crate::node::version().into(),
         created_at: now(),
         instance: id.instance.into(),
         name: id.name.into(),
         workspace_id: id.workspace_id.into(),
         parts: sum.parts.clone(),
+        isolation: id.isolation,
+        system_format,
         skipped: sum.skipped.clone(),
     };
     let dir = match out.parent() {
@@ -302,7 +364,7 @@ fn take_manifest<R: Read>(entry: Option<io::Result<tar::Entry<'_, R>>>) -> Resul
     let mut buf = Vec::new();
     (&mut e).take(1 << 20).read_to_end(&mut buf)?;
     let m: Manifest = serde_json::from_slice(&buf).context("清单格式不对")?;
-    if m.format != FORMAT {
+    if !matches!(m.format, FORMAT | FORMAT_IMAGE) {
         bail!("不支持的备份格式 {}", m.format);
     }
     Ok(m)
@@ -657,7 +719,7 @@ impl PrivateMode for std::fs::DirBuilder {
 
 // ---- 实例操作锁 ----
 
-/// 实例目录下的操作锁。备份、恢复和 runsc 启动互斥（自定）。
+/// 实例目录下的操作锁。备份、恢复和启动实例互斥（自定）。
 pub fn lock_instance(inst_dir: &Path) -> Result<File> {
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -693,13 +755,34 @@ pub fn check_idle(inst: &crate::store::Instance) -> Result<()> {
     Ok(())
 }
 
-/// 系统部分的目录：虚拟机实例为放系统盘的 `disk`，其余为 `system`（25）。
-pub fn system_part(inst_dir: &Path) -> PathBuf {
-    let disk = inst_dir.join("disk");
-    if disk.join("system.img").exists() && !inst_dir.join("system").exists() {
-        disk
-    } else {
-        inst_dir.join("system")
+/// 实例目录里现有系统的格式。两种都有时取运行方式对应的一种。
+fn current_format(inst_dir: &Path, isolation: Option<Isolation>) -> Option<SystemFormat> {
+    let wanted = isolation.map(SystemFormat::of);
+    wanted.filter(|f| f.exists(inst_dir)).or_else(|| {
+        [SystemFormat::Ext4Image, SystemFormat::Directory]
+            .into_iter()
+            .find(|f| f.exists(inst_dir))
+    })
+}
+
+/// 恢复系统部分前核对格式：以实例的运行方式为准，节点没有记录运行方式时以实例目录里现有
+/// 的系统为准，两者都没有（例如在新机器上恢复）时按备份的格式写入。
+fn check_target(
+    instance: &str,
+    inst_dir: &Path,
+    isolation: Option<Isolation>,
+    from: SystemFormat,
+) -> Result<()> {
+    let want = isolation
+        .map(SystemFormat::of)
+        .or_else(|| current_format(inst_dir, None));
+    match want {
+        Some(w) if w != from => bail!(
+            "备份里是{}，实例 {instance} 用的是{}，不能恢复系统部分。可以加 --only workspace 只恢复工作区，或先把实例的运行方式改成与备份一致并重建系统",
+            from.label(),
+            w.label()
+        ),
+        _ => Ok(()),
     }
 }
 
@@ -708,12 +791,15 @@ struct Ctx {
     name: String,
     workspace_id: String,
     workspace: PathBuf,
-    system: PathBuf,
+    dir: PathBuf,
+    /// 实例的运行方式。节点上没有启动过时为空。
+    isolation: Option<Isolation>,
     _lock: File,
 }
 
 fn context(config: &Path, instance: &str) -> Result<Ctx> {
     use crate::node::{agent, rpc, serve};
+    use crate::supervisor::multi;
     let rt = agent::load_runtime(config)?;
     let data = &rt.data_dir;
     let mut bindings = serve::load_bindings(data)?;
@@ -721,12 +807,12 @@ fn context(config: &Path, instance: &str) -> Result<Ctx> {
     if bound.is_none() && (!bindings.is_empty() || data.join("node/binding.json").exists()) {
         bail!("节点上找不到实例 {instance}");
     }
-    let (name, workspace_id) = if let Some(b) = &bound {
+    let (name, workspace_id, isolation) = if let Some(b) = &bound {
         if !rpc::valid_id("inst-", instance) || !rpc::valid_id("ws-", &b.workspace_id) {
             bail!("节点实例绑定无效");
         }
         // 实例的显示名只在 Main 上，节点的备份清单以实例 ID 标识。
-        (instance.to_owned(), b.workspace_id.clone())
+        (instance.to_owned(), b.workspace_id.clone(), b.isolation)
     } else {
         let cfg = crate::config::Config::load(config)?;
         let conn = crate::db::open(&cfg.database.target(data)?)?;
@@ -738,24 +824,29 @@ fn context(config: &Path, instance: &str) -> Result<Ctx> {
             bail!("请在实例所属的执行节点 {} 上运行该命令", inst.node_id);
         }
         check_idle(&inst)?;
-        (inst.name, inst.workspace_id)
+        (
+            inst.name,
+            inst.workspace_id,
+            Some(inst.runtime_applied.isolation),
+        )
     };
     let dir = data.join("instances").join(instance);
     let lock = lock_instance(&dir)?;
-    // 与 launch 持同一把锁，先锁再查询，避免检查结束后又开机。
-    if bound.is_some()
-        && agent::running(&rt)?
-            .iter()
-            .any(|id| rpc::runtime_epoch(instance, id).is_some())
+    // 与 launch 持同一把锁，先锁再查询，避免检查结束后又开机。本机实例也要查：停止超时后
+    // 状态为 `error`，沙箱可能还在运行。
+    if multi::running(&rt)?
+        .iter()
+        .any(|id| rpc::runtime_epoch(instance, id).is_some())
     {
-        bail!("请先在 Main 上停止实例 {instance}");
+        bail!("实例 {instance} 的沙箱仍在运行，请先在 Main 的管理页停止，停不下来时用强制停止");
     }
     Ok(Ctx {
         id: instance.to_owned(),
         name,
         workspace: data.join("workspaces").join(&workspace_id),
         workspace_id,
-        system: system_part(&dir),
+        dir,
+        isolation,
         _lock: lock,
     })
 }
@@ -780,6 +871,10 @@ fn print_summary(file: &Path, sum: &Summary) -> Result<()> {
 /// `agent-os backup`。
 pub fn run_backup(config: &Path, instance: &str, out: &Path, only: Option<Part>) -> Result<()> {
     let c = context(config, instance)?;
+    let format = current_format(&c.dir, c.isolation)
+        .or(c.isolation.map(SystemFormat::of))
+        .unwrap_or(SystemFormat::Directory);
+    let system = format.dir(&c.dir);
     let mut parts = Vec::new();
     for p in [Part::Workspace, Part::System] {
         if only.is_some_and(|o| o != p) {
@@ -787,7 +882,7 @@ pub fn run_backup(config: &Path, instance: &str, out: &Path, only: Option<Part>)
         }
         let dir = match p {
             Part::Workspace => &c.workspace,
-            Part::System => &c.system,
+            Part::System => &system,
         };
         if std::fs::symlink_metadata(dir).is_err() {
             if only.is_some() {
@@ -804,6 +899,8 @@ pub fn run_backup(config: &Path, instance: &str, out: &Path, only: Option<Part>)
             instance: &c.id,
             name: &c.name,
             workspace_id: &c.workspace_id,
+            isolation: c.isolation,
+            system_format: format,
         },
         &parts,
     )?;
@@ -821,10 +918,14 @@ pub fn run_restore(config: &Path, instance: &str, from: &Path, only: Option<Part
             c.workspace_id
         );
     }
+    let format = m.system_format.unwrap_or(SystemFormat::Directory);
+    if only != Some(Part::Workspace) && m.parts.iter().any(|p| p == Part::System.name()) {
+        check_target(&c.id, &c.dir, c.isolation, format)?;
+    }
     let parts: Vec<Part> = only.into_iter().collect();
     let sum = restore(from, &c.id, &parts, &|p| match p {
         Part::Workspace => c.workspace.clone(),
-        Part::System => c.system.clone(),
+        Part::System => format.dir(&c.dir),
     })?;
     print_summary(from, &sum)
 }
@@ -860,11 +961,61 @@ mod sparse_tests {
     }
 
     #[test]
-    fn system_part_follows_layout() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(system_part(dir.path()), dir.path().join("system"));
-        std::fs::create_dir(dir.path().join("disk")).unwrap();
-        std::fs::write(dir.path().join("disk/system.img"), b"").unwrap();
-        assert_eq!(system_part(dir.path()), dir.path().join("disk"));
+    fn system_format_follows_the_instance_then_the_layout() {
+        use SystemFormat::*;
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let check = |i, f| check_target("inst-a", dir, i, f).is_ok();
+        // 全新的机器：以运行方式为准，节点没有记录时按备份的格式。
+        assert_eq!(current_format(dir, Some(Isolation::Kvm)), None);
+        assert!(check(Some(Isolation::Kvm), Ext4Image));
+        assert!(!check(Some(Isolation::Kvm), Directory));
+        assert!(!check(Some(Isolation::Container), Ext4Image));
+        assert!(check(Some(Isolation::Gvisor), Directory));
+        assert!(check(None, Ext4Image) && check(None, Directory));
+        // 节点没有记录运行方式，但实例目录里已有系统。
+        std::fs::create_dir_all(dir.join("system/etc")).unwrap();
+        assert_eq!(current_format(dir, None), Some(Directory));
+        assert!(check(None, Directory) && !check(None, Ext4Image));
+        // 两种都有时取运行方式对应的一种。
+        std::fs::create_dir(dir.join("disk")).unwrap();
+        std::fs::write(dir.join("disk/system.img"), b"").unwrap();
+        assert_eq!(
+            current_format(dir, Some(Isolation::Container)),
+            Some(Directory)
+        );
+        assert_eq!(current_format(dir, Some(Isolation::Kvm)), Some(Ext4Image));
+        assert_eq!(Ext4Image.dir(dir), dir.join("disk"));
+    }
+
+    #[test]
+    fn manifest_records_the_system_format() {
+        let d = tempfile::tempdir().unwrap();
+        let disk = d.path().join("disk");
+        std::fs::create_dir(&disk).unwrap();
+        std::fs::write(disk.join("system.img"), b"image").unwrap();
+        let id = Identity {
+            instance: "inst-a",
+            name: "a",
+            workspace_id: "ws-a",
+            isolation: Some(Isolation::Kvm),
+            system_format: SystemFormat::Ext4Image,
+        };
+        let full = d.path().join("full.tar");
+        write_archive(&full, &id, &[(Part::System, disk.clone())]).unwrap();
+        let m = read_manifest(&full).unwrap();
+        assert_eq!(m.format, FORMAT_IMAGE, "旧版本据此拒绝");
+        assert_eq!(m.isolation, Some(Isolation::Kvm));
+        assert_eq!(m.system_format, Some(SystemFormat::Ext4Image));
+        let text = serde_json::to_string(&m).unwrap();
+        assert!(
+            text.contains(r#""isolation":"kvm","system_format":"ext4-image""#),
+            "{text}"
+        );
+        // 只有工作区时不写系统格式，旧版本照常能恢复。
+        let ws = d.path().join("ws.tar");
+        write_archive(&ws, &id, &[(Part::Workspace, disk)]).unwrap();
+        let m = read_manifest(&ws).unwrap();
+        assert_eq!((m.format, m.system_format), (FORMAT, None));
     }
 }

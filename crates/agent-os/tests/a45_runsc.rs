@@ -49,7 +49,7 @@ async fn harness_with(
         sim_echo: false,
         base_systems: r#"["debian-13"]"#,
         runtime_extra: format!(
-            "runsc = \"{}\"\ntools_dir = \"{}\"\nimages_dir = \"{}\"\n\n[runtime.network]\nbridge = \"{bridge}\"\nsubnet = \"{network_subnet}\"\n",
+            "isolation = [\"gvisor\"]\nrunsc = \"{}\"\ntools_dir = \"{}\"\nimages_dir = \"{}\"\n\n[runtime.network]\nbridge = \"{bridge}\"\nsubnet = \"{network_subnet}\"\n",
             e.runsc,
             tools.display(),
             e.dir.join("images").display(),

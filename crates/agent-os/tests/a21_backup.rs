@@ -81,7 +81,10 @@ async fn fixture() -> Fixture {
     install_provider();
     let h = Harness::start().await;
     let c = h.admin().await;
-    let v = c.create("backup", json!({})).await;
+    // 样本是解开的系统目录，对应容器。
+    let v = c
+        .create("backup", json!({"runtime": {"isolation": "container"}}))
+        .await;
     let id = v["id"].as_str().unwrap().to_string();
     let cfg = h.dir.path().join("agent-os.toml");
     std::fs::write(&cfg, &h.opts_text).unwrap();
@@ -435,6 +438,72 @@ async fn a21_restore_rejects_escaping_entries() {
     );
     assert!(!r.status.success());
     assert!(String::from_utf8_lossy(&r.stderr).contains("inst-other"));
+}
+
+/// 虚拟机的系统盘按清单恢复：目标机器上还没有系统盘时也写到 `disk`，不要求先启动一次；
+/// 实例的运行方式与备份不符时拒绝，现场不变。
+#[tokio::test]
+async fn a21_vm_disk_restores_by_the_manifest() {
+    install_provider();
+    let h = Harness::start().await;
+    let c = h.admin().await;
+    let v = c
+        .create("vm", json!({"runtime": {"isolation": "kvm"}}))
+        .await;
+    let id = v["id"].as_str().unwrap().to_string();
+    let cfg = h.dir.path().join("agent-os.toml");
+    std::fs::write(&cfg, &h.opts_text).unwrap();
+    let dir = h.dir.path().join("instances").join(&id);
+    let img = dir.join("disk/system.img");
+    std::fs::create_dir_all(img.parent().unwrap()).unwrap();
+    std::fs::write(&img, b"synthetic disk").unwrap();
+    std::fs::write(h.workspace(&id).join("notes.txt"), b"keep me").unwrap();
+    let out = h.dir.path().join("vm.tar");
+    let (id, out) = (id.as_str(), out.to_str().unwrap());
+    ok(&cli(&cfg, &["backup", "--instance", id, "--out", out]));
+
+    // 换了机器：实例目录是空的。
+    std::fs::remove_dir_all(&dir).unwrap();
+    ok(&cli(&cfg, &["restore", "--instance", id, "--from", out]));
+    assert_eq!(std::fs::read(&img).unwrap(), b"synthetic disk");
+    assert!(!dir.join("system").exists());
+
+    // 实例改成了容器：不恢复系统部分，工作区仍可单独恢复。
+    let inst = c.get(&format!("/api/instances/{id}")).await.body;
+    let r = c
+        .patch(
+            id,
+            inst["config_rev"].as_i64().unwrap(),
+            json!({"runtime": {"isolation": "container"}}),
+        )
+        .await;
+    assert_eq!(r.status, reqwest::StatusCode::OK, "{}", r.text);
+    h.state.store.apply_pending_runtime(id).unwrap();
+    let r = cli(&cfg, &["restore", "--instance", id, "--from", out]);
+    assert!(!r.status.success());
+    let e = String::from_utf8_lossy(&r.stderr);
+    assert!(
+        e.contains("虚拟机的系统盘") && e.contains("--only workspace"),
+        "{e}"
+    );
+    assert_eq!(std::fs::read(&img).unwrap(), b"synthetic disk");
+    std::fs::write(h.workspace(id).join("notes.txt"), b"changed").unwrap();
+    ok(&cli(
+        &cfg,
+        &[
+            "restore",
+            "--instance",
+            id,
+            "--from",
+            out,
+            "--only",
+            "workspace",
+        ],
+    ));
+    assert_eq!(
+        std::fs::read(h.workspace(id).join("notes.txt")).unwrap(),
+        b"keep me"
+    );
 }
 
 #[tokio::test]

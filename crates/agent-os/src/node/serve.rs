@@ -26,6 +26,9 @@ pub struct Bound {
     /// 最近一次启动请求带的固定地址（20，第 5 批：截获时认来源，连接时核对目标）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<std::net::Ipv4Addr>,
+    /// 最近一次启动请求的运行方式（25），离线备份和恢复用来核对系统的格式。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<crate::store::Isolation>,
 }
 
 pub(crate) fn load_bindings(dir: &Path) -> anyhow::Result<BTreeMap<String, Bound>> {
@@ -121,6 +124,7 @@ impl Executor {
             workspace_id: ws.to_string(),
             max_epoch: 0,
             address: None,
+            isolation: None,
         });
         if let Some(e) = epoch {
             entry.max_epoch = entry.max_epoch.max(e);
@@ -132,22 +136,24 @@ impl Executor {
         Ok(fresh)
     }
 
-    /// 记下实例的固定地址（启动请求成功校验后）。
-    fn set_address(
+    /// 记下实例的固定地址和运行方式（启动请求成功校验后）。
+    fn set_launch(
         &self,
         instance: &str,
         address: Option<std::net::Ipv4Addr>,
+        isolation: crate::store::Isolation,
     ) -> Result<(), String> {
         let mut g = self.bound.lock().unwrap();
         let Some(b) = g.get(instance) else {
             return Err("节点上没有这个实例".into());
         };
-        if b.address == address {
+        if b.address == address && b.isolation == Some(isolation) {
             return Ok(());
         }
         let mut next = g.clone();
         if let Some(b) = next.get_mut(instance) {
             b.address = address;
+            b.isolation = Some(isolation);
         }
         self.save(&next)?;
         *g = next;
@@ -468,7 +474,7 @@ impl Executor {
                 }
                 // 新的一代：旧代的跨节点连接关闭。
                 self.close_flows(&instance);
-                if let Err(e) = self.set_address(&instance, addr) {
+                if let Err(e) = self.set_launch(&instance, addr, runtime.isolation) {
                     return Reply::driver(DriverError::Failed(e));
                 }
                 // 缺失的工作区只在第一次绑定时创建，不把丢失的工作区当作空目录（18）。

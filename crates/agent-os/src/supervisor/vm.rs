@@ -5,7 +5,7 @@
 //! 含这段映射的用户命名空间里以 root 运行，两者都不带宿主上的能力。宿主经 Cloud
 //! Hypervisor 的 vsock 套接字连实例：端口 1024 为 bridge，1025 为执行。
 //!
-//! 本文件在没有 KVM 的机器上只做了单元测试，真实开机要在有 KVM 的机器上验证。
+//! 单元测试不需要 KVM。真实开机见 `tests/a121_vm.rs`。
 
 use std::collections::HashMap;
 use std::io::{self, Read as _};
@@ -36,6 +36,8 @@ use crate::guest::vsock::{
 };
 use crate::store::Network as NetMode;
 
+/// 套接字、进程记录和映射挂载点的上级目录。
+pub const RUN_DIR: &str = "/run/agent-os";
 /// 虚拟机进程组额外的内存（自定）。
 const VMM_OVERHEAD_MB: u64 = 256;
 /// 虚拟机进程组的进程数上限。
@@ -54,13 +56,14 @@ pub fn vmm_uid(host_base: u64) -> u32 {
     (host_base + idmap::SIZE - 1) as u32
 }
 
-/// 内核命令行（isolation.md 的“内核命令行”）。联网实例另加 `ip=`。
+/// 内核命令行（isolation.md 的“内核命令行”）。联网实例另加 `ip=`。`panic=1` 让内核崩溃
+/// 后重启，配合 `--guest-reset-action exit-vmm` 结束本代，不会原地空转。模块目录由初始
+/// 内存盘挂载，不在这里。
 pub fn cmdline(instance: &str, epoch: i64, ip: Option<&IpConf>) -> String {
     let mut s = format!(
-        "console=hvc0 root=/dev/vda rw net.ifnames=0 agent_os.instance={instance} agent_os.epoch={epoch} \
+        "console=hvc0 root=/dev/vda rw panic=1 net.ifnames=0 agent_os.instance={instance} agent_os.epoch={epoch} \
          systemd.mount-extra=workspace:/workspace:virtiofs \
-         systemd.mount-extra=tools:/opt/agent-os:virtiofs:ro \
-         systemd.mount-extra=modules:/lib/modules:virtiofs:ro"
+         systemd.mount-extra=tools:/opt/agent-os:virtiofs:ro"
     );
     if let Some(ip) = ip {
         s.push_str(&format!(
@@ -102,7 +105,8 @@ pub fn ch_args(a: &VmArgs<'_>) -> Vec<String> {
         "--cmdline".into(),
         a.cmdline.to_string(),
         "--disk".into(),
-        format!("path={}", s(a.disk)),
+        // 格式必须写明：靠文件头识别时，实例可以把盘头改成带后端文件的 qcow2 去读宿主文件。
+        format!("path={},image_type=raw", s(a.disk)),
     ];
     for (tag, _) in SHARES {
         v.push("--fs".into());
@@ -134,6 +138,9 @@ pub fn ch_args(a: &VmArgs<'_>) -> Vec<String> {
         "--landlock".into(),
         "--api-socket".into(),
         format!("path={}", s(&a.sock_dir.join("api.sock"))),
+        // 实例里重启时结束本代，由宿主换代。原地重启会连不上已经退出的 virtiofsd。
+        "--guest-reset-action".into(),
+        "exit-vmm".into(),
         "--serial".into(),
         "off".into(),
         "--console".into(),
@@ -344,11 +351,39 @@ pub async fn api(sock: &Path, method: &str, path: &str) -> io::Result<(u16, Vec<
         .as_bytes(),
     )
     .await?;
-    let mut buf = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut buf))
+    // Cloud Hypervisor 不理会 `Connection: close`，应答后连接一直开着，按长度判断收完。
+    let read = async {
+        let mut buf = Vec::new();
+        while !http_complete(&buf) {
+            if s.read_buf(&mut buf).await? == 0 {
+                break;
+            }
+        }
+        Ok::<_, io::Error>(buf)
+    };
+    let buf = tokio::time::timeout(Duration::from_secs(5), read)
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "API 无响应"))??;
     parse_http(&buf)
+}
+
+/// 响应是否已经收完：头部完整，正文达到 `Content-Length`；没有写长度时按没有正文处理。
+fn http_complete(buf: &[u8]) -> bool {
+    let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let len = std::str::from_utf8(&buf[..end])
+        .ok()
+        .and_then(content_length)
+        .unwrap_or(0);
+    buf.len() - (end + 4) >= len
+}
+
+fn content_length(head: &str) -> Option<usize> {
+    head.split("\r\n")
+        .filter_map(|l| l.split_once(':'))
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, v)| v.trim().parse().ok())
 }
 
 /// 解析 HTTP/1.1 响应：状态码和 `Content-Length` 指定的正文。
@@ -359,18 +394,14 @@ pub fn parse_http(buf: &[u8]) -> io::Result<(u16, Vec<u8>)> {
         .position(|w| w == b"\r\n\r\n")
         .ok_or_else(bad)?;
     let head = std::str::from_utf8(&buf[..end]).map_err(|_| bad())?;
-    let mut lines = head.split("\r\n");
-    let code: u16 = lines
+    let code: u16 = head
+        .split("\r\n")
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|c| c.parse().ok())
         .ok_or_else(bad)?;
-    let len = lines
-        .filter_map(|l| l.split_once(':'))
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, v)| v.trim().parse::<usize>().ok());
     let body = &buf[end + 4..];
-    let body = match len {
+    let body = match content_length(head) {
         Some(n) if n <= body.len() => &body[..n],
         _ => body,
     };
@@ -502,6 +533,40 @@ pub struct VmLauncher {
     cpu: Mutex<HashMap<String, (u64, Instant)>>,
 }
 
+/// 读进程记录：`<Cloud Hypervisor 进程号> <启动时间> [virtiofsd 进程号…]`。
+fn read_pids(file: &Path) -> Option<(u32, u64, Vec<u32>)> {
+    let s = std::fs::read_to_string(file).ok()?;
+    let mut it = s.split_whitespace();
+    let pid = it.next()?.parse().ok()?;
+    let st = it.next()?.parse().ok()?;
+    Some((pid, st, it.filter_map(|p| p.parse().ok()).collect()))
+}
+
+/// 本机仍在运行的虚拟机。进程记录在共用的 `/run/agent-os` 里，只取实例目录在 `data_dir`
+/// 下的。
+pub fn running_vms(run_dir: &Path, data_dir: &Path) -> io::Result<Vec<String>> {
+    let dir = match std::fs::read_dir(run_dir.join("vm")) {
+        Ok(d) => d,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut out = Vec::new();
+    for e in dir {
+        let e = e?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(rid) = name.strip_suffix(".pid") else {
+            continue;
+        };
+        let ours = super::nodes::instance_of(rid)
+            .is_some_and(|i| data_dir.join("instances").join(i).is_dir());
+        if ours && read_pids(&e.path()).is_some_and(|(p, st, _)| start_time(p) == Some(st)) {
+            out.push(rid.to_string());
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
 fn mkdir_mode(p: &Path, mode: u32) -> io::Result<()> {
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -517,7 +582,7 @@ impl VmLauncher {
             tools_dir: cfg.tools_dir.clone(),
             images_dir: cfg.images_dir.clone(),
             data_dir: cfg.data_dir.clone(),
-            run_dir: PathBuf::from("/run/agent-os"),
+            run_dir: PathBuf::from(RUN_DIR),
             cgroup_root: PathBuf::from("/sys/fs/cgroup"),
             network: Network::new(&cfg.network, &cfg.data_dir),
             tools: ToolStore::new(&cfg.tools_dir, &cfg.data_dir),
@@ -552,13 +617,8 @@ impl VmLauncher {
         self.cgroup_root.join("agent-os").join(rid)
     }
 
-    /// 读进程记录：`<Cloud Hypervisor 进程号> <启动时间> [virtiofsd 进程号…]`。
     fn pids(&self, rid: &str) -> Option<(u32, u64, Vec<u32>)> {
-        let s = std::fs::read_to_string(self.pid_file(rid)).ok()?;
-        let mut it = s.split_whitespace();
-        let pid = it.next()?.parse().ok()?;
-        let st = it.next()?.parse().ok()?;
-        Some((pid, st, it.filter_map(|p| p.parse().ok()).collect()))
+        read_pids(&self.pid_file(rid))
     }
 
     /// Cloud Hypervisor 进程是否仍是记录里的那一个。
@@ -604,7 +664,6 @@ impl VmLauncher {
         for d in [self.run_dir.clone(), self.run_dir.join("mnt"), dir.clone()] {
             mkdir_mode(&d, 0o711)?;
         }
-        self.unmount_all(rid);
         for (tag, ro) in SHARES {
             let src = match tag {
                 "workspace" => workspace,
@@ -824,7 +883,7 @@ impl VmLauncher {
     }
 }
 
-/// 首次启动和重建时生成系统盘：解包到临时目录，`mkfs.ext4 -d` 生成稀疏镜像。
+/// 首次启动和重建时生成系统盘：解包到 `disk` 里的临时目录，`mkfs.ext4 -d` 生成稀疏镜像。
 fn build_disk(
     images_dir: &Path,
     disk_gib: u64,
@@ -833,8 +892,10 @@ fn build_disk(
     img: &Path,
 ) -> anyhow::Result<()> {
     use anyhow::Context;
-    let tmp = inst_dir.join("system");
-    let _ = std::fs::remove_dir_all(&tmp);
+    let tmp = img.with_file_name(".system");
+    if std::fs::symlink_metadata(&tmp).is_ok() {
+        crate::safefs::remove_tree(&tmp)?;
+    }
     rootfs::prepare(
         images_dir,
         &req.runtime.base_system,
@@ -842,6 +903,16 @@ fn build_disk(
         &tmp,
         req.epoch,
     )?;
+    // 没有 udev 时 networkd 一直等网卡初始化，没有 kmod 时加载不了硬件驱动，都不会报错。
+    for f in ["usr/lib/systemd/systemd-udevd", "usr/bin/kmod"] {
+        if !tmp.join(f).exists() {
+            crate::safefs::remove_tree(&tmp)?;
+            anyhow::bail!(
+                "基础系统 {} 缺少 {f}，不能用于虚拟机，请用 scripts/build-rootfs.sh 重新生成",
+                req.runtime.base_system
+            );
+        }
+    }
     rootfs::prepare_etc(&tmp)?;
     for d in ["workspace", "opt/agent-os", "lib/modules"] {
         std::fs::create_dir_all(tmp.join(d))?;
@@ -878,7 +949,12 @@ fn build_disk(
     }
     std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o600))?;
     std::fs::rename(&part, img)?;
-    std::fs::remove_dir_all(&tmp)?;
+    crate::safefs::remove_tree(&tmp)?;
+    // 从容器或 gVisor 改过来时，旧的系统目录随重建删除。
+    let old = inst_dir.join("system");
+    if std::fs::symlink_metadata(&old).is_ok() {
+        crate::safefs::remove_tree(&old)?;
+    }
     Ok(())
 }
 
@@ -922,7 +998,10 @@ impl Launcher for VmLauncher {
         }
         let disk_dir = inst_dir.join("disk");
         mkdir_mode(&disk_dir, 0o700).map_err(fail)?;
-        let img = disk_dir.join("system.img");
+        let img = inst_dir.join(rootfs::DISK_IMAGE);
+        if !req.reset_system {
+            rootfs::check_format(&inst_dir, true).map_err(|e| fail(format!("{e:#}")))?;
+        }
         if req.reset_system || !img.exists() {
             let (images, gib) = (self.images_dir.clone(), self.vm.disk_gib);
             let (req2, dir2, img2) = (req.clone(), inst_dir.clone(), img.clone());
@@ -947,6 +1026,7 @@ impl Launcher for VmLauncher {
                         req.address
                             .as_deref()
                             .ok_or_else(|| fail("联网实例没有固定地址"))?,
+                        None,
                     )
                     .await
                     .map_err(|e| fail(format!("实例网络初始化失败：{e:#}")))?,
@@ -1000,6 +1080,10 @@ impl Launcher for VmLauncher {
             .await
             .map_err(|e| fail(format!("无法连接实例：{e}")))?;
         exec_io(s, argv).await.map_err(fail)
+    }
+
+    fn running(&self) -> Result<Vec<String>, DriverError> {
+        running_vms(&self.run_dir, &self.data_dir).map_err(fail)
     }
 
     async fn state(&self, runtime_id: &str) -> SandboxState {
@@ -1146,6 +1230,8 @@ impl VmLauncher {
         rustix::fs::chown(img, u, g).map_err(fail)?;
         mkdir_mode(&self.run_dir.join("vm"), 0o711).map_err(fail)?;
         let sock_dir = self.sock_dir(rid);
+        // 残留的挂载要在绑定系统盘之前卸载，否则会把刚绑定的系统盘一起卸掉。
+        self.unmount_all(rid);
         let _ = std::fs::remove_dir_all(&sock_dir);
         mkdir_mode(&sock_dir, 0o700).map_err(fail)?;
         rustix::fs::chown(&sock_dir, u, g).map_err(fail)?;
@@ -1282,6 +1368,7 @@ mod tests {
             }),
         );
         assert!(line.contains("agent_os.instance=inst-a agent_os.epoch=4"));
+        assert!(line.contains(" panic=1 "));
         assert!(line.contains("systemd.mount-extra=tools:/opt/agent-os:virtiofs:ro"));
         assert!(line.ends_with("ip=10.89.0.5::10.89.0.1:255.255.255.0::eth0:off"));
         let args = ch_args(&VmArgs {
@@ -1295,7 +1382,7 @@ mod tests {
         });
         let joined = args.join(" ");
         for want in [
-            "--disk path=/run/agent-os/vm/r/system.img",
+            "--disk path=/run/agent-os/vm/r/system.img,image_type=raw",
             "--fs tag=workspace,socket=/run/agent-os/vm/r/fs-workspace.sock",
             "--fs tag=modules,socket=/run/agent-os/vm/r/fs-modules.sock",
             "--vsock cid=3,socket=/run/agent-os/vm/r/vsock.sock",
@@ -1305,6 +1392,7 @@ mod tests {
             "--seccomp true",
             "--landlock",
             "--api-socket path=/run/agent-os/vm/r/api.sock",
+            "--guest-reset-action exit-vmm",
             "--serial off --console off",
         ] {
             assert!(joined.contains(want), "缺少 {want}：{joined}");
@@ -1358,6 +1446,30 @@ mod tests {
         assert!(parse_http(b"garbage").is_err());
     }
 
+    #[test]
+    fn running_vms_checks_the_process_and_the_data_dir() {
+        let d = tempfile::tempdir().unwrap();
+        let (run, data) = (d.path().join("run"), d.path().join("data"));
+        assert!(running_vms(&run, &data).unwrap().is_empty());
+        std::fs::create_dir_all(run.join("vm")).unwrap();
+        for i in ["inst-a", "inst-b"] {
+            std::fs::create_dir_all(data.join("instances").join(i)).unwrap();
+        }
+        let me = std::process::id();
+        let st = start_time(me).unwrap();
+        let rec = |rid: &str, st: u64| {
+            std::fs::write(
+                run.join("vm").join(format!("{rid}.pid")),
+                format!("{me} {st} 7"),
+            )
+            .unwrap()
+        };
+        rec("aos-inst-a-e3", st);
+        rec("aos-inst-b-e1", st + 1); // 进程号被别的进程用了
+        rec("aos-inst-c-e1", st); // 别的数据目录的实例
+        assert_eq!(running_vms(&run, &data).unwrap(), ["aos-inst-a-e3"]);
+    }
+
     /// 模拟 Cloud Hypervisor 的 vsock 套接字：处理 `CONNECT` 握手，再把连接交给实例端。
     async fn fake_hybrid_vsock(dir: &Path) -> PathBuf {
         let path = dir.join("vsock.sock");
@@ -1394,6 +1506,43 @@ mod tests {
             }
         });
         path
+    }
+
+    /// Cloud Hypervisor 应答后不关闭连接，读到完整的响应就要返回。
+    #[tokio::test]
+    async fn api_returns_while_the_connection_stays_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("api.sock");
+        let l = tokio::net::UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            for reply in [
+                "HTTP/1.1 200 \r\nConnection: keep-alive\r\nContent-Length: 19\r\n\r\n{\"state\":\"Running\"}",
+                "HTTP/1.1 204 \r\nConnection: keep-alive\r\n\r\n",
+            ] {
+                let (mut s, _) = l.accept().await.unwrap();
+                let (head, tail) = reply.split_at(reply.len() / 2);
+                s.write_all(head.as_bytes()).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                s.write_all(tail.as_bytes()).await.unwrap();
+                open.push(s);
+            }
+            std::future::pending::<()>().await;
+        });
+        let within = Duration::from_secs(2);
+        let (code, body) = tokio::time::timeout(within, api(&sock, "GET", "vm.info"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (code, body.as_slice()),
+            (200, &b"{\"state\":\"Running\"}"[..])
+        );
+        let (code, _) = tokio::time::timeout(within, api(&sock, "PUT", "vm.power-button"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(code, 204);
     }
 
     #[tokio::test]

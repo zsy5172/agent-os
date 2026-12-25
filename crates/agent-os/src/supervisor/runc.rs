@@ -3,7 +3,7 @@
 //! 目录以映射挂载交给容器。
 
 use std::collections::HashMap;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -193,7 +193,7 @@ impl RuncLauncher {
     fn mount_all(
         &self,
         runtime_id: &str,
-        host_base: u64,
+        ns: BorrowedFd<'_>,
         system: &Path,
         workspace: &Path,
         tools: &Path,
@@ -204,7 +204,6 @@ impl RuncLauncher {
             std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o711))?;
         }
         self.unmount_all(runtime_id);
-        let ns = idmap::userns(host_base)?;
         for (name, src, ro, nosuid) in [
             ("rootfs", system, false, false),
             ("workspace", workspace, false, true),
@@ -212,7 +211,7 @@ impl RuncLauncher {
         ] {
             let dst = dir.join(name);
             std::fs::DirBuilder::new().recursive(true).create(&dst)?;
-            idmap::bind(src, &dst, ns.as_fd(), ro, nosuid)?;
+            idmap::bind(src, &dst, ns, ro, nosuid)?;
         }
         Ok(dir)
     }
@@ -339,6 +338,8 @@ impl Launcher for RuncLauncher {
         if req.reset_system {
             // 从虚拟机改为容器时，旧的系统盘随重建删除（25）。
             let _ = std::fs::remove_dir_all(inst_dir.join("disk"));
+        } else {
+            rootfs::check_format(&inst_dir, false).map_err(|e| fail(format!("{e:#}")))?;
         }
         if req.reset_system || rootfs::missing(&system) {
             let (images, name, dir, sys, epoch) = (
@@ -362,6 +363,14 @@ impl Launcher for RuncLauncher {
 
         let slot = idmap::slot(&self.data_dir, &req.instance).map_err(fail)?;
         let host_base = idmap::host_base(slot);
+        // 用户命名空间由节点建立，runc 按路径加入，`create` 完成前描述符要一直开着。
+        let userns =
+            idmap::userns(host_base).map_err(|e| fail(format!("无法建立用户命名空间：{e}")))?;
+        let userns_path = PathBuf::from(format!(
+            "/proc/{}/fd/{}",
+            std::process::id(),
+            userns.as_raw_fd()
+        ));
         let net = match req.runtime.network {
             NetMode::Lan => Some(
                 self.network
@@ -370,6 +379,7 @@ impl Launcher for RuncLauncher {
                         req.address
                             .as_deref()
                             .ok_or_else(|| fail("联网实例没有固定地址".to_string()))?,
+                        Some(userns.as_fd()),
                     )
                     .await
                     .map_err(|e| fail(format!("实例网络初始化失败：{e:#}")))?,
@@ -381,7 +391,7 @@ impl Launcher for RuncLauncher {
             let mnt = self
                 .mount_all(
                     &req.runtime_id,
-                    host_base,
+                    userns.as_fd(),
                     &system,
                     &req.workspace,
                     &pinned.dir,
@@ -400,8 +410,7 @@ impl Launcher for RuncLauncher {
                     pids: req.runtime.pids,
                     netns: net.as_ref().map(|n| n.netns.as_path()),
                 },
-                host_base,
-                idmap::SIZE,
+                &userns_path,
                 &pinned.dir,
             );
             std::fs::write(
@@ -475,6 +484,11 @@ impl Launcher for RuncLauncher {
             .arg(runtime_id)
             .args(argv);
         ExecIo::spawn(c)
+    }
+
+    fn running(&self) -> Result<Vec<String>, DriverError> {
+        oci::list_running(&self.runc, &self.data_dir.join("runc"))
+            .map_err(|e| DriverError::Failed(e.to_string()))
     }
 
     async fn state(&self, runtime_id: &str) -> SandboxState {

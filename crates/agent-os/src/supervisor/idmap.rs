@@ -64,25 +64,78 @@ pub fn slot(data_dir: &Path, instance: &str) -> io::Result<u64> {
     Ok(free)
 }
 
-/// 建一个映射为 `0 → base`、长度 `SIZE` 的用户命名空间，返回它的描述符。用一个短暂的
-/// 子进程承载命名空间，打开 `/proc/<pid>/ns/user` 后结束它。
-pub fn userns(base: u64) -> io::Result<OwnedFd> {
+/// 短暂承载命名空间的子进程：`enter` 在 `exec` 之前运行，只能用异步信号安全的调用。
+fn holder(
+    enter: impl FnMut() -> io::Result<()> + Send + Sync + 'static,
+) -> io::Result<std::process::Child> {
     use std::os::unix::process::CommandExt;
     let mut cmd = std::process::Command::new("/bin/sleep");
     cmd.arg("30")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    // SAFETY: unshare 是异步信号安全的系统调用，pre_exec 里不分配内存。
+    // SAFETY: 由调用方保证 `enter` 不分配内存，只做系统调用。
     unsafe {
-        cmd.pre_exec(|| {
-            if libc::unshare(libc::CLONE_NEWUSER) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
+        cmd.pre_exec(enter);
     }
-    let mut child = cmd.spawn()?;
+    cmd.spawn()
+}
+
+/// 把有效用户换成 `uid`，能力保留。换有效用户会清空生效能力，从许可集里取回。
+fn become_owner(uid: u32) -> io::Result<()> {
+    #[repr(C)]
+    struct Header {
+        version: u32,
+        pid: i32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Data {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    let mut head = Header {
+        version: 0x2008_0522, // _LINUX_CAPABILITY_VERSION_3
+        pid: 0,
+    };
+    let mut data = [Data {
+        effective: 0,
+        permitted: 0,
+        inheritable: 0,
+    }; 2];
+    // SAFETY: 按手册传参的系统调用，结构与内核的 v3 布局一致。
+    unsafe {
+        if libc::setresuid(u32::MAX, uid, u32::MAX) != 0
+            || libc::syscall(libc::SYS_capget, &mut head, data.as_mut_ptr()) != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        for d in &mut data {
+            d.effective = d.permitted;
+        }
+        if libc::syscall(libc::SYS_capset, &mut head, data.as_ptr()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// 建一个映射为 `0 → base`、长度 `SIZE` 的用户命名空间，返回它的描述符。用一个短暂的
+/// 子进程承载命名空间，打开 `/proc/<pid>/ns/user` 后结束它。
+///
+/// 命名空间归实例的编号所有，不归 root：inotify 等限额除了记在实例自己的编号上，还逐级
+/// 记在命名空间的所有者上。归 root 时所有实例和宿主的 root 进程共用一份限额。
+pub fn userns(base: u64) -> io::Result<OwnedFd> {
+    let uid = u32::try_from(base).map_err(io::Error::other)?;
+    let mut child = holder(move || {
+        become_owner(uid)?;
+        // SAFETY: 异步信号安全的系统调用。
+        if unsafe { libc::unshare(libc::CLONE_NEWUSER) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    })?;
     let res = (|| -> io::Result<OwnedFd> {
         let pid = child.id();
         let map = format!("0 {base} {SIZE}\n");
@@ -94,6 +147,41 @@ pub fn userns(base: u64) -> io::Result<OwnedFd> {
     let _ = child.kill();
     let _ = child.wait();
     res
+}
+
+/// 在 `userns` 里建一个网络命名空间，绑定挂载到已存在的文件 `path`，环回网卡已启用。
+/// 先加入用户命名空间再加入网络命名空间的 runc（1.1）要求后者归前者所有。进入用户命名
+/// 空间要求单线程，所以在子进程里做。
+pub fn netns_in(userns: BorrowedFd<'_>, path: &Path) -> io::Result<()> {
+    let ns = userns.as_raw_fd();
+    let mut child = holder(move || {
+        // SAFETY: 异步信号安全的系统调用；`ns` 在父进程等待期间有效。
+        unsafe {
+            if libc::setns(ns, libc::CLONE_NEWUSER) != 0 || libc::unshare(libc::CLONE_NEWNET) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // 容器里没有 CAP_NET_ADMIN，环回网卡在这里启用。
+            let s = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+            if s < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut req: libc::ifreq = std::mem::zeroed();
+            req.ifr_name[0] = b'l' as libc::c_char;
+            req.ifr_name[1] = b'o' as libc::c_char;
+            req.ifr_ifru.ifru_flags = libc::IFF_UP as libc::c_short;
+            let r = libc::ioctl(s, libc::SIOCSIFFLAGS as _, &req);
+            let e = io::Error::last_os_error();
+            libc::close(s);
+            if r != 0 {
+                return Err(e);
+            }
+        }
+        Ok(())
+    })?;
+    let res = rustix::mount::mount_bind(format!("/proc/{}/ns/net", child.id()), path);
+    let _ = child.kill();
+    let _ = child.wait();
+    res.map_err(io::Error::from)
 }
 
 #[repr(C)]

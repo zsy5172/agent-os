@@ -45,6 +45,11 @@ fn node_env(dir: &Path, launcher: Arc<dyn agent_os::supervisor::launcher::Launch
         tools_dir: dir.join("tools"),
         images_dir: dir.join("images"),
         base_systems: vec!["remote-13".into()],
+        // 有 KVM 的机器上也按没有虚拟机运行，新建实例的默认方式不随测试机变化。
+        vm: agent_os::config::VmConfig {
+            cloud_hypervisor: dir.join("no-cloud-hypervisor"),
+            ..Default::default()
+        },
         ..Default::default()
     };
     rt.network.cni_bin_dir = dir.join("cni");
