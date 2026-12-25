@@ -85,12 +85,12 @@ status_reviewed: 2026-12-25
 - **工具版本**。挂载点不再带工具版本号，节点把本代钉住的工具版本目录写进 `config.json` 的注解 `io.agent-os.tools`，接回时从注解读出版本。
 - **cgroup**。容器的 cgroup 为 `/agent-os/<runtime_id>`，资源上限与 runsc 相同。`runc create` 之后、`runc start` 之前，节点把这个目录和其中的 `cgroup.procs`、`cgroup.subtree_control`、`cgroup.threads` 交给映射后的 root，systemd 才能建立自己的子 cgroup（25）。宿主是 cgroup v1 与 v2 的混合挂载时，交出 `systemd/agent-os/<runtime_id>` 和 `unified/agent-os/<runtime_id>` 两层，v1 层另交出 `tasks`。
 - **文件数上限**。用户命名空间里不能把上限提到节点服务自身的硬上限以上，`RLIMIT_NOFILE` 设为节点服务的硬上限，最多 65536。
-- **命名空间**。pid、ipc、uts、mount、network、cgroup、user。联网实例的 network 指向本代的命名空间文件，由宿主建立，实例里的 root 不能改它的地址和路由。
+- **命名空间**。pid、ipc、uts、mount、network、cgroup、user。联网实例的 network 指向本代的命名空间文件，由宿主建立。
 
 ### 权限与设备
 
-- 能力集与 runsc 相同，Docker 默认能力去掉 `CAP_NET_RAW`，共 13 项，都只在实例自己的用户命名空间里有效。
-- seccomp 使用随程序发布的规则，内容取自 Docker 的默认规则（moby/profiles 提交 8c7b0d2 的 `seccomp/default.json`，Apache-2.0，来源写在 `oci.rs` 的注释里），按上面 13 项能力和本机架构筛选后写进 `config.json`，默认拒绝，返回 `EPERM`。加载内核模块、`kexec`、`bpf`、`mount`、`unshare` 等因此被拒绝。实例的 systemd 在挂载被拒时照常启动，不需要 `CAP_SYS_ADMIN`。
+- 能力集为 Docker 的 14 项默认能力加 `CAP_NET_ADMIN`，共 15 项，都只在实例自己的用户命名空间里有效。`CAP_NET_ADMIN` 和 `CAP_NET_RAW` 用来配置授权给实例的 USB 网卡（见[硬件](hardware.md#网卡)），runsc 没有这两项。代价是实例能改自己在网桥上的地址，也能用到内核里更多的网络功能；前一点与虚拟机相同。
+- seccomp 使用随程序发布的规则，内容取自 Docker 的默认规则（moby/profiles 提交 8c7b0d2 的 `seccomp/default.json`，Apache-2.0，来源写在 `oci.rs` 的注释里），按上面 15 项能力和本机架构筛选后写进 `config.json`，默认拒绝，返回 `EPERM`。加载内核模块、`kexec`、`bpf`、`mount`、`unshare` 等因此被拒绝。实例的 systemd 在挂载被拒时照常启动，不需要 `CAP_SYS_ADMIN`。
 - 设备规则先拒绝全部，再由 runc 放行它默认的 `/dev/null`、`/dev/zero`、`/dev/full`、`/dev/random`、`/dev/urandom`、`/dev/tty`、`/dev/ptmx` 和 `/dev/pts`。另放行全部字符设备的读写，供授权的硬件使用：容器里建不了设备节点，能打开的只有节点放进 `/dev` 的（见[硬件](hardware.md#两端的内核接口)）。
 - `/sys` 只读：离线实例挂实例自己的 sysfs；联网实例加入宿主建立的网络命名空间，内核不许在里面新挂 sysfs，改为递归只读绑定宿主的 `/sys`（与 runc 无特权模式相同），实例看到的内容与宿主上的普通用户相同，写不进去。`/proc` 下的 `sys`、`sysrq-trigger`、`irq`、`bus` 只读，`kcore`、`keys`、`timer_list` 等用空文件遮住，与 runc 的默认做法相同。
 
@@ -101,7 +101,7 @@ status_reviewed: 2026-12-25
 
 ### 网络
 
-每代一个网络命名空间，CNI `bridge` 加 `static` 接入网桥，与 runsc 相同。不同的是这个命名空间建在实例的用户命名空间里，并由节点启用环回网卡：Debian 13 的 runc 1.1 先加入用户命名空间，归宿主所有的网络命名空间它加入不了。实例没有 `CAP_NET_ADMIN`，仍不能改自己的地址和路由。容器直接使用这个命名空间里的网卡，CNI `DEL` 能按网卡地址删除自己的规则。
+每代一个网络命名空间，CNI `bridge` 加 `static` 接入网桥，与 runsc 相同。不同的是这个命名空间建在实例的用户命名空间里，并由节点启用环回网卡：Debian 13 的 runc 1.1 先加入用户命名空间，归宿主所有的网络命名空间它加入不了。它归实例的用户命名空间所有，所以实例的 root 能配置里面的网卡。容器直接使用这个命名空间里的网卡，CNI `DEL` 能按网卡地址删除自己的规则。
 
 ## 虚拟机
 
