@@ -173,7 +173,7 @@ impl Network {
         if built.as_ref() == Some(net) {
             return Ok(());
         }
-        install_host_rules(net).await?;
+        install_host_rules(&self.cfg.bridge, net).await?;
         remove_legacy_masq().await;
         crate::relay::Mesh::for_dir(&self.data_dir)
             .enable(&self.cfg.bridge, *net)
@@ -253,11 +253,11 @@ impl Network {
     }
 }
 
-pub(crate) async fn install_host_rules(net: &IpNet) -> Result<()> {
+pub(crate) async fn install_host_rules(bridge: &str, net: &IpNet) -> Result<()> {
     for c in [relay_rules::FORWARD, relay_rules::INPUT] {
         relay_rules::ensure_chain("filter", c).await?;
     }
-    relay_rules::restore(&filter_payload(net)).await?;
+    relay_rules::restore(&filter_payload(bridge, net)).await?;
     relay_rules::restore(&nat_payload(net)).await?;
     relay_rules::ensure_jump("filter", "INPUT", "AOS-INPUT").await?;
     relay_rules::ensure_jump("filter", "FORWARD", "AOS-FORWARD").await?;
@@ -266,7 +266,12 @@ pub(crate) async fn install_host_rules(net: &IpNet) -> Result<()> {
 }
 
 /// 一次读出本项目的规则，防火墙重载后按需恢复。忽略计数器及其他服务的链。
-pub(crate) async fn rules_present(net: &IpNet, blocked: usize, intercept: usize) -> Result<bool> {
+pub(crate) async fn rules_present(
+    bridge: &str,
+    net: &IpNet,
+    blocked: usize,
+    intercept: usize,
+) -> Result<bool> {
     let out = Command::new("iptables-save").output().await?;
     if !out.status.success() {
         bail!(
@@ -275,7 +280,7 @@ pub(crate) async fn rules_present(net: &IpNet, blocked: usize, intercept: usize)
         );
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    let host = filter_payload(net) + &nat_payload(net);
+    let host = filter_payload(bridge, net) + &nat_payload(net);
     Ok(["INPUT", "FORWARD", "POSTROUTING"].iter().all(|p| {
         let prefix = format!("-A AOS-{p} ");
         text.contains(&format!("-A {p} -j AOS-{p}\n"))
@@ -317,8 +322,12 @@ async fn iptables_output(a: &[String]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// filter 表：宿主访问边界。来自实例的流量先经截获端的链（20）。
-fn filter_payload(net: &IpNet) -> String {
+/// filter 表：宿主访问边界和转发。来自实例的流量先经截获端的链（20）。
+///
+/// 宿主可能默认拒绝转发（装了 Docker 就是），所以实例互访、实例主动访问外面和外面的答复由
+/// 这里放行，不放行外面主动连进来。去往 Docker 网桥的不管，仍由 Docker 自己的规则决定：它的
+/// 容器没有公开的端口靠默认拒绝挡着。
+fn filter_payload(bridge: &str, net: &IpNet) -> String {
     format!(
         "*filter
 :AOS-INPUT - [0:0]
@@ -331,6 +340,11 @@ fn filter_payload(net: &IpNet) -> String {
 -A AOS-INPUT -s {net} -j DROP
 -A AOS-FORWARD -s {net} -j {forward}
 -A AOS-FORWARD -s {net} -d 169.254.0.0/16 -j DROP
+-A AOS-FORWARD -o {bridge} -d {net} -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+-A AOS-FORWARD -i {bridge} -o {bridge} -s {net} -j ACCEPT
+-A AOS-FORWARD -o docker0 -j RETURN
+-A AOS-FORWARD -o br-+ -j RETURN
+-A AOS-FORWARD -i {bridge} -s {net} -j ACCEPT
 COMMIT
 ",
         input = relay_rules::INPUT,
@@ -531,7 +545,7 @@ iptables-save",
         );
         let out = std::process::Command::new("unshare")
             .args(["-n", "sh", "-c", &script])
-            .env("F", filter_payload(&net))
+            .env("F", filter_payload("aos0", &net))
             .env("N", nat_payload(&net))
             .output()
             .unwrap();
@@ -545,5 +559,16 @@ iptables-save",
         assert_eq!(text.matches("-A AOS-INPUT").count(), 6, "{text}");
         assert_eq!(text.matches("-j AOS-RELAY-INPUT").count(), 1, "{text}");
         assert_eq!(text.matches("-j AOS-RELAY-FORWARD").count(), 1, "{text}");
+        // 先拒绝其他节点的子网和元数据地址，再放行；去往 Docker 网桥的在放行之前返回。
+        let forward: Vec<&str> = text
+            .lines()
+            .filter(|l| l.starts_with("-A AOS-FORWARD "))
+            .collect();
+        assert_eq!(forward.len(), 7, "{text}");
+        let at = |s: &str| forward.iter().position(|l| l.contains(s)).unwrap();
+        assert_eq!(at("-j AOS-RELAY-FORWARD"), 0, "{text}");
+        assert_eq!(at("-d 169.254.0.0/16"), 1, "{text}");
+        assert!(at("-o br-+ -j RETURN") < 6 && at("-o docker0 -j RETURN") < 6);
+        assert!(forward[6].contains("-i aos0") && forward[6].ends_with("-j ACCEPT"));
     }
 }

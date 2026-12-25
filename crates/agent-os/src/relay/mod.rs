@@ -337,13 +337,18 @@ impl Mesh {
     async fn repair_rules(self: &Arc<Self>) -> anyhow::Result<()> {
         use crate::supervisor::network::{install_host_rules, rules_present};
         let table = self.table();
-        let subnet = self.host.lock().unwrap().as_ref().unwrap().subnet;
-        if rules_present(&subnet, table.blocked().len(), table.intercept().len()).await?
+        let (bridge, subnet) = {
+            let g = self.host.lock().unwrap();
+            let h = g.as_ref().unwrap();
+            (h.bridge.clone(), h.subnet)
+        };
+        let (blocked, intercept) = (table.blocked().len(), table.intercept().len());
+        if rules_present(&bridge, &subnet, blocked, intercept).await?
             && self.problem.lock().unwrap().is_none()
         {
             return Ok(());
         }
-        install_host_rules(&subnet).await?;
+        install_host_rules(&bridge, &subnet).await?;
         self.apply().await
     }
 
