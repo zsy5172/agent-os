@@ -157,27 +157,46 @@ Main 只读取上报的结果。本机节点读 Main 自己的配置。`allow_re
 
 ## USB 整台传递（第 2 批）
 
+### 两端的内核接口
+
+USB/IP 的导入阶段（`OP_REQ_IMPORT`）不经过网络：A 和 B 各自直接操作本机内核，只需要 A 把设备的总线号、设备号和速度交给 B。之后两个内核之间的数据阶段（`USBIP_CMD_SUBMIT`、`USBIP_RET_SUBMIT`、`UNLINK`）经各自的一对 Unix 套接字进出，由节点和 Main 搬运。
+
+- **A 导出**。从本次识别结果找到硬件（按硬件 ID 找到当前的 `busid`），核对厂商号、产品号与启用时一致、设备文件没有被宿主打开。写原驱动的 `unbind`，`usbip-host` 的 `match_busid`（`add <busid>`）和 `bind`；`usbip_status` 为 1 后建一对 Unix 流套接字，把一端的描述符号写入 `/sys/bus/usb/devices/<busid>/usbip_sockfd`，另一端接到硬件流上。结束时写 `-1`，从 `usbip-host` 解绑、`match_busid` 写 `del <busid>`，再写 `/sys/bus/usb/drivers_probe` 让原驱动接回。`usbip-host` 模块由节点在第一次导出时 `modprobe`。
+- **B 是容器**。在宿主上 `modprobe vhci-hcd`，把虚拟控制器各根集线器的 `authorized_default` 和 `interface_authorized_default` 设为 0。从 `/sys/devices/platform/vhci_hcd.*/status*` 找一个空闲端口（高速及以下用 `hs` 集线器，超速用 `ss`），建一对套接字，写 `attach`（`<端口> <描述符> <总线号 << 16 | 设备号> <速度>`）。新设备出现在该端口后：厂商号或产品号与启用时不符就写 `detach` 断开；相符时写设备的 `authorized`，再逐个写允许接口的 `authorized`。不允许的接口：HID（类 3）、网卡类接口（见“识别”），以及无线控制器类（`e0`）。
+- **设备文件进容器**。等接口下出现设备文件（最多 5 秒），把宿主上这些设备文件的属主改为实例编号段的起点（容器里看到的 root），再用 `open_tree` 克隆成游离的挂载，进入容器 init 的挂载命名空间（`setns`），在 `/dev/aos/` 下建空文件并 `move_mount` 过去。一个设备只有一个设备文件时为 `/dev/aos/<名称>`，有多个时为 `/dev/aos/<名称>-<设备文件名>`。断开时在同一命名空间里卸载并删除这些文件。容器创建时设备规则放行 USB 串口（188）、ACM（166）、video4linux（81）、声卡（116）、USB 原始设备（189）和 USB 杂项（180）的主设备号；容器里的 root 在用户命名空间里不能自建设备节点，只能用节点挂进去的设备文件。
+- **B 是虚拟机**。经 vsock 端口 1026 交给实例内的 daemon：第一行为 JSON `{"name", "busnum", "devnum", "speed", "vendor", "product"}`，之后是数据阶段的字节。daemon 在虚拟机里 `modprobe vhci-hcd` 并做与容器相同的 `attach`，核对厂商号和产品号，设备文件出现后建符号链接 `/dev/aos/<名称>`（规则同上）。宿主内核不接触设备。daemon 只接受 CID 2 的连接。
+- **同一节点**。硬件和容器在同一节点时不经过 USB/IP：直接把原来的设备文件按上面的办法放进容器（同样改属主、同样的路径）。硬件和虚拟机在同一节点时，节点在本机把导出的套接字接到 vsock，不经过 Main。
+
+### 网卡接口的过滤
+
+虚拟机默认不传网卡接口，由 A 在导出的套接字和硬件流之间解析 USB/IP 报文：
+
+- 对 `GET_DESCRIPTOR(CONFIGURATION)` 的应答，删去网卡类接口（含其备用设置、端点和功能描述符，以及只包含它们的接口关联描述符），改写 `wTotalLength` 和 `bNumInterfaces`。
+- 发往被删接口端点的 `CMD_SUBMIT`、以这些接口号为接收方的控制请求（含 `SET_INTERFACE`），由 A 直接答复 `RET_SUBMIT`，状态 `-EPIPE`，不交给内核。
+- 设备重新枚举时按新的描述符重新计算。启用参数 `allow_net` 为真时不过滤。
+- 容器一侧不需要这一步，宿主按接口授权，网卡接口始终不授权。
+
 ### 硬件流
 
 沿用 [nodes](nodes.md) 的“Main 打开的流”：
 
 | 方向 | `op` | 字段 | 答复 |
 | --- | --- | --- | --- |
-| M→A | `hw_export` | `hardware`、`key`、`kind`、`params`、`grant`（实例、代次、实例所在节点） | `device`：USB/IP 的设备描述（总线号、设备号、速度、厂商号、产品号、配置和接口数） |
-| M→B | `hw_attach` | `instance`、`epoch`、`name`、`device`、`filter`（厂商号、产品号、`allow_net`） | 空 |
+| M→A | `hw_export` | `hardware`（Main 的硬件 ID）、`key`、`params`、`instance`、`epoch`、`target`（`vm`、`container`） | `device`：`busnum`、`devnum`、`speed`、`vendor`、`product` |
+| M→B | `hw_attach` | `instance`、`epoch`、`runtime_id`、`name`、`device`、`allow_net` | 空 |
+| M→节点 | `hw_local` | 同一节点：`key`、`params`、`instance`、`epoch`、`runtime_id`、`name` | 空，流保持打开，关闭即断开 |
 
-两边都答复成功后，Main 用 `copy_bidirectional` 搬运两条流，只传 USB/IP 的数据阶段（`USBIP_CMD_SUBMIT`、`USBIP_RET_SUBMIT`、`UNLINK`）。导入阶段（`OP_REQ_IMPORT` / `OP_REP_IMPORT`）由两端节点各自在本机与内核之间完成，不经过网络。任一端出错或关闭时，Main 关闭另一端。
+- 两边都答复成功后 Main 用 `copy_bidirectional` 搬运两条流；任一端出错或关闭时关闭另一端，两端节点各自断开并清理。
+- 节点在答复前核对：`hw_export` 的硬件在本次识别里、开放了这一类、跨节点时 `allow_remote` 为真；`hw_attach` 和 `hw_local` 的实例已绑定、代次和沙箱与本机记录一致、沙箱在运行、运行方式不是 gVisor。不符时答复 `invalid_request`。
+- 本机节点（Main 所在机器）一端由 Main 进程直接调用同样的函数。
 
-- **A 导出**。从本次识别结果找到硬件，检查与启用时一致、没有被宿主打开。解绑原驱动，写 `usbip-host` 的 `match_busid` 和 `bind`，建一对 Unix 套接字，把一端的描述符写入 `/sys/bus/usb/devices/<busid>/usbip_sockfd`，另一端接到流上。结束时写 `-1` 收回，重新探测原驱动。
-- **B 是容器**。在宿主上：虚拟 USB 控制器（`vhci_hcd`）的根集线器 `authorized_default` 和 `interface_authorized_default` 预先设为 0；按速度选空闲端口，用一对套接字写 `attach`；新设备出现后核对厂商号和产品号，逐个授权允许的接口（不授权 HID、CDC 的 ECM/NCM/EEM/MBIM/RNDIS、无线控制器类和 `allow_net` 无效时的一切网卡），等待设备文件，绑定挂到容器的 `/dev/aos/<名称>`（一个设备有多个串口时为 `/dev/aos/<名称>-<接口名>`，声卡等为目录）。容器创建时设备规则预先放行 USB 串口、ACM、video4linux、声卡和 USB 原始设备的主设备号，但容器里的 root 不能自建设备节点（用户命名空间），只能用节点挂进去的设备文件。
-- **B 是虚拟机**。经 vsock 端口 1026 交给实例内的 daemon，daemon 在虚拟机里完成同样的导入，宿主内核不接触设备。网卡接口的过滤在 A 完成：改写配置描述符删去网卡接口，拒绝发往它们端点的请求。
-- **同一节点**。容器直接使用原来的设备文件，不经过 USB/IP；虚拟机由节点在本机把导出接到 vsock，不经过 Main。
-- **固定路径**。容器由节点建立 `/dev/aos/` 下的设备文件；虚拟机由 daemon 按 udev 事件建立符号链接。
+### 接通与断开
 
-### 接通、断开与恢复
+Main 的接通器每 5 秒核对一次，授权、收回、实例换代、节点会话建立和上报到达时立即核对：
 
-- Main 在授权、实例进入运行、节点会话恢复、硬件重新插上时接通；收回、实例停止或换代、硬件拔出、任一节点断开时断开，设备文件随之消失。
-- 节点离线时收回授权：`revoke_pending = 1`，页面显示“节点恢复连接后生效”，节点重连后 Main 先下发收回再接通其他硬件。
+- 应该接通的：有授权、没有 `revoke_pending`；硬件在所在节点本次的识别结果里；两个节点都在线（同一节点只要求该节点在线）；实例在运行且有当前沙箱。
+- 已接通但不再满足条件的，关闭它的流。流断开后 10 秒内不重试同一硬件，避免设备反复失败时打满日志。
+- 节点离线时收回授权：硬件和实例在同一个离线节点上时，授权行记 `revoke_pending = 1`，页面显示“节点恢复连接后生效”；节点重连后 Main 先发 `hw_stop {key}` 让节点断开本机的连接，确认后删除授权行，再接通其他硬件。其他情况数据都经过 Main，收回时直接断开并删除授权行。
 - 重新接通后程序需要重新打开设备，断开期间的数据不补发。
 
 ## 第 3 至 5 批的方向
