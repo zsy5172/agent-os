@@ -307,6 +307,8 @@ fn write_etc(system: &Path, name: &str, content: &str) -> Result<()> {
         .mode(0o644)
         .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
         .open(&path)?;
+    // 新建时的权限受服务的 umask 影响，实例里的普通用户（例如 apt 的 _apt）也要能读。
+    f.set_permissions(fs::Permissions::from_mode(0o644))?;
     f.write_all(content.as_bytes())?;
     Ok(())
 }

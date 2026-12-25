@@ -79,6 +79,12 @@ pub fn options(fs: &str, host_base: u64) -> String {
     if owner_by_option(fs) {
         o.push_str(&format!(",uid={host_base},gid={host_base}"));
     }
+    // 文件名按 UTF-8 转换。有的内核对 FAT 默认用 iso8859-1，中文文件名会变成乱码。
+    match fs {
+        "vfat" => o.push_str(",utf8=1"),
+        "ntfs3" => o.push_str(",iocharset=utf8"),
+        _ => {}
+    }
     o
 }
 
@@ -226,8 +232,9 @@ mod tests {
         assert_eq!(options("ext4", 5), "nosuid,nodev,noexec");
         assert_eq!(
             options("vfat", 1_073_807_360),
-            "nosuid,nodev,noexec,uid=1073807360,gid=1073807360"
+            "nosuid,nodev,noexec,uid=1073807360,gid=1073807360,utf8=1"
         );
+        assert!(options("ntfs3", 5).ends_with(",iocharset=utf8"));
         remember(
             "r1",
             "disk",

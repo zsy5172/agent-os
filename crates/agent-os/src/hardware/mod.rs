@@ -99,7 +99,7 @@ pub struct Interface {
     pub protocol: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driver: Option<String>,
-    /// 接口下的设备文件名，例如 `ttyUSB0`、`video0`、`sda`、`card1`。
+    /// 接口下的设备文件名，例如 `ttyUSB0`、`video0`、`sda`、`pcmC1D0p`。
     pub nodes: Vec<String>,
     pub net: bool,
 }
@@ -247,9 +247,22 @@ pub(crate) fn find_nodes(dir: &Path, depth: u32, out: &mut Vec<(String, String)>
             "tty" | "net" | "video4linux" | "sound" | "block" | "i2c-dev"
         ) {
             for n in names(&p) {
-                if std::fs::symlink_metadata(p.join(&n)).is_ok_and(|m| m.is_dir()) {
-                    out.push((name.clone(), n));
+                if !std::fs::symlink_metadata(p.join(&n)).is_ok_and(|m| m.is_dir()) {
+                    continue;
                 }
+                // 声卡：`cardN` 不是设备文件，能打开的在它下面一层。
+                if name == "sound" && n.starts_with("card") {
+                    for d in names(&p.join(&n)) {
+                        if ["pcm", "control", "midi", "hw"]
+                            .iter()
+                            .any(|k| d.starts_with(k))
+                        {
+                            out.push((name.clone(), d));
+                        }
+                    }
+                    continue;
+                }
+                out.push((name.clone(), n));
             }
             continue;
         }
@@ -617,7 +630,7 @@ pub fn opened_by(root: &Path, nodes: &[String]) -> Option<String> {
     if nodes.is_empty() {
         return None;
     }
-    let targets: Vec<PathBuf> = nodes.iter().map(|n| Path::new("/dev").join(n)).collect();
+    let targets: Vec<PathBuf> = nodes.iter().filter_map(|n| link::dev_path(n)).collect();
     for pid in names(&root.join("proc")) {
         if !pid.chars().all(|c| c.is_ascii_digit()) {
             continue;
@@ -1242,6 +1255,13 @@ mod tests {
             Some("minicom")
         );
         assert_eq!(opened_by(r, &["ttyUSB1".into()]), None);
+        std::fs::create_dir_all(r.join("proc/43/fd")).unwrap();
+        w(&r.join("proc/43/comm"), "pulseaudio");
+        symlink("/dev/snd/controlC1", r.join("proc/43/fd/9")).unwrap();
+        assert_eq!(
+            opened_by(r, &["controlC1".into(), "pcmC1D0p".into()]).as_deref(),
+            Some("pulseaudio")
+        );
     }
 }
 

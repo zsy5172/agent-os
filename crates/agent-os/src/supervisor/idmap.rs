@@ -332,9 +332,11 @@ pub fn move_tree(tree: BorrowedFd<'_>, dst: &Path) -> io::Result<()> {
 }
 
 /// 在进程 `pid` 的挂载命名空间里运行 `f`：新开一个线程，先解除与其他线程共享的文件
-/// 系统属性，再进入命名空间，根目录和当前目录随之变为命名空间的根。
+/// 系统属性，再进入命名空间，根目录和当前目录随之变为命名空间的根。新建的文件归 `owner`
+/// （实例编号段的起点）：宿主的 root 不在实例的映射里，以它的身份建文件会得到 `EOVERFLOW`。
 pub fn in_mount_ns<T: Send + 'static>(
     pid: u32,
+    owner: u32,
     f: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
     let ns = std::fs::File::open(format!("/proc/{pid}/ns/mnt"))?;
@@ -346,6 +348,12 @@ pub fn in_mount_ns<T: Send + 'static>(
             }
             if libc::setns(ns.as_raw_fd(), libc::CLONE_NEWNS) != 0 {
                 return Err(io::Error::last_os_error());
+            }
+            // 只影响这个线程的文件访问，其余能力（挂载）不变。总是返回旧值，再读一次核对。
+            libc::setfsgid(owner);
+            libc::setfsuid(owner);
+            if libc::setfsuid(owner) as u32 != owner || libc::setfsgid(owner) as u32 != owner {
+                return Err(io::Error::other("无法换成实例的编号"));
             }
         }
         f()

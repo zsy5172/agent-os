@@ -108,6 +108,7 @@ pub fn endpoint(
     }
 }
 
+#[derive(Clone)]
 pub struct Endpoint {
     pub data_dir: PathBuf,
     pub host: Arc<dyn UsbHost>,
@@ -125,23 +126,89 @@ pub struct Exported {
     guard: Option<ReleaseGuard>,
     /// 节点模拟的设备：没有网卡接口，不经过过滤。
     emulated: bool,
+    /// 宿主上由驱动建了网卡的接口。
+    nets: Option<(u8, Vec<u8>)>,
 }
 
 struct ReleaseGuard {
     host: Arc<dyn UsbHost>,
     key: String,
+    turn: u64,
+}
+
+/// 每个硬件最近一次导出的序号。同一硬件断开后马上重新导出时，旧流可能后结束，它只能收回
+/// 自己那一次。导出和收回都在锁内进行。
+static EXPORTS: std::sync::Mutex<std::collections::BTreeMap<String, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+impl ReleaseGuard {
+    /// 导出并登记。会阻塞。
+    fn export(
+        host: Arc<dyn UsbHost>,
+        key: String,
+    ) -> std::io::Result<(DeviceInfo, StdStream, ReleaseGuard)> {
+        let mut turns = EXPORTS.lock().unwrap_or_else(|e| e.into_inner());
+        let turn = turns.get(&key).copied().unwrap_or(0) + 1;
+        turns.insert(key.clone(), turn);
+        // 导出中途失败也要收回，让原驱动接回。
+        let guard = ReleaseGuard { host, key, turn };
+        match guard.host.export(&guard.key) {
+            Ok((info, kernel)) => Ok((info, kernel, guard)),
+            Err(e) => {
+                drop(turns);
+                Err(e)
+            }
+        }
+    }
 }
 
 impl Drop for ReleaseGuard {
     fn drop(&mut self) {
-        self.host.release(&self.key);
+        let turns = EXPORTS.lock().unwrap_or_else(|e| e.into_inner());
+        if turns.get(&self.key) == Some(&self.turn) {
+            self.host.release(&self.key);
+        }
     }
 }
 
 /// 挂入的一端。结束时断开并删去设备文件。
 pub struct Attachment {
     stream: Option<UnixStream>,
-    _guard: AttachGuard,
+    guard: AttachGuard,
+    /// 容器：设备已交给内核，枚举和放入设备文件要在搬运数据的同时进行。
+    pending: Option<Box<Pending>>,
+}
+
+struct Pending {
+    ep: Endpoint,
+    name: String,
+    info: DeviceInfo,
+    port: u32,
+}
+
+impl Pending {
+    /// 等设备枚举完，把设备文件放进容器。
+    async fn finish(self, guard: &mut AttachGuard) -> Result<(), String> {
+        let Pending {
+            ep,
+            name,
+            info,
+            port,
+        } = self;
+        let host = ep.host.clone();
+        let nodes = tokio::task::spawn_blocking(move || host.settle(&info, port))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        let (instance, runtime_id) = (guard.instance.clone(), guard.runtime_id.clone());
+        ep.inject(&instance, &runtime_id, &dev_names(&name, &nodes), guard)
+            .await?;
+        if let Some(disk) = super::storage::disks(&nodes).first() {
+            ep.attach_media(&instance, &runtime_id, &name, disk, guard)
+                .await?;
+        }
+        Ok(())
+    }
 }
 
 pub struct AttachGuard {
@@ -271,6 +338,7 @@ impl Endpoint {
             kernel: Some(tokio_stream(kernel).map_err(|e| e.to_string())?),
             guard: None,
             emulated: false,
+            nets: None,
         })
     }
 
@@ -293,29 +361,28 @@ impl Endpoint {
         let emulated = kind != Kind::Usb;
         let (host, k) = (self.host.clone(), key.to_string());
         let (cfg, sim, n, p) = (self.cfg.clone(), self.sim, name.to_string(), params.clone());
-        let (info, kernel) = tokio::task::spawn_blocking(move || {
+        let (info, kernel, guard, nets) = tokio::task::spawn_blocking(move || {
             if emulated && !sim {
-                super::emul::open(&cfg, &k, &n, &p)
+                super::emul::open(&cfg, &k, &n, &p).map(|(i, s)| (i, s, None, None))
             } else {
-                host.export(&k)
+                let nets = host.net_interfaces(&k);
+                ReleaseGuard::export(host, k).map(|(i, s, g)| (i, s, Some(g), nets))
             }
         })
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
-        let guard = (!emulated || self.sim).then(|| ReleaseGuard {
-            host: self.host.clone(),
-            key: key.to_string(),
-        });
         Ok(Exported {
             info,
             kernel: Some(tokio_stream(kernel).map_err(|e| e.to_string())?),
             guard,
             emulated,
+            nets,
         })
     }
 
-    /// B：挂入。容器在宿主上挂入后放入设备文件；虚拟机交给实例内的 daemon。
+    /// B：挂入。容器交给宿主的内核，虚拟机交给实例内的 daemon。返回时设备还没有出现，
+    /// 要靠 [`Attachment::run`] 搬运数据才能枚举。
     pub async fn attach(
         &self,
         instance: &str,
@@ -346,7 +413,8 @@ impl Endpoint {
                     .map_err(|e| e.to_string())?;
                 Ok(Attachment {
                     stream: Some(ch),
-                    _guard: AttachGuard {
+                    pending: None,
+                    guard: AttachGuard {
                         host: self.host.clone(),
                         port: None,
                         launcher: None,
@@ -360,13 +428,13 @@ impl Endpoint {
             }
             Isolation::Container => {
                 let (host, i) = (self.host.clone(), info.clone());
-                let (att, kernel) = tokio::task::spawn_blocking(move || host.attach(&i))
+                let (port, kernel) = tokio::task::spawn_blocking(move || host.attach(&i))
                     .await
                     .map_err(|e| e.to_string())?
                     .map_err(|e| e.to_string())?;
-                let mut guard = AttachGuard {
+                let guard = AttachGuard {
                     host: self.host.clone(),
-                    port: Some(att.port),
+                    port: Some(port),
                     launcher: None,
                     instance: instance.into(),
                     runtime_id: runtime_id.into(),
@@ -374,15 +442,15 @@ impl Endpoint {
                     sim: false,
                     media: None,
                 };
-                let devs = dev_names(name, &att.nodes);
-                self.inject(instance, runtime_id, &devs, &mut guard).await?;
-                if let Some(disk) = super::storage::disks(&att.nodes).first() {
-                    self.attach_media(instance, runtime_id, name, disk, &mut guard)
-                        .await?;
-                }
                 Ok(Attachment {
                     stream: Some(tokio_stream(kernel).map_err(|e| e.to_string())?),
-                    _guard: guard,
+                    guard,
+                    pending: Some(Box::new(Pending {
+                        ep: self.clone(),
+                        name: name.to_string(),
+                        info: info.clone(),
+                        port,
+                    })),
                 })
             }
         }
@@ -412,12 +480,12 @@ impl Endpoint {
             return Ok(());
         }
         let l = self.launcher()?;
+        // 先记下再放：中途失败时已放进去的也要拆除。
+        guard.launcher = Some(l.clone());
+        guard.names = devs.iter().map(|(n, _)| n.clone()).collect();
         l.add_devices(instance, runtime_id, devs)
             .await
-            .map_err(|e| e.to_string())?;
-        guard.launcher = Some(l);
-        guard.names = devs.iter().map(|(n, _)| n.clone()).collect();
-        Ok(())
+            .map_err(|e| e.to_string())
     }
 
     /// U 盘进容器：提高单次传输，挂到宿主，再放进 `/media/<名称>`（第 4 批）。
@@ -556,7 +624,11 @@ impl Endpoint {
             }
             let ex = self.export_source(src, false).await?;
             let att = self.attach(instance, runtime_id, name, &ex.info).await?;
-            return Ok(LocalLink::Vm(ex, att, allow_net || iso != Isolation::Kvm));
+            return Ok(LocalLink::Vm(
+                Box::new(ex),
+                Box::new(att),
+                allow_net || iso != Isolation::Kvm,
+            ));
         }
         let iso = if self.sim {
             Isolation::Container
@@ -569,7 +641,7 @@ impl Endpoint {
             }
             let ex = self.export(key, false, name, params).await?;
             let att = self.attach(instance, runtime_id, name, &ex.info).await?;
-            return Ok(LocalLink::Vm(ex, att, true));
+            return Ok(LocalLink::Vm(Box::new(ex), Box::new(att), true));
         }
         match iso {
             Isolation::Gvisor => Err("gVisor 实例不能使用硬件".into()),
@@ -600,7 +672,7 @@ impl Endpoint {
             Isolation::Kvm => {
                 let ex = self.export(key, false, name, params).await?;
                 let att = self.attach(instance, runtime_id, name, &ex.info).await?;
-                Ok(LocalLink::Vm(ex, att, allow_net))
+                Ok(LocalLink::Vm(Box::new(ex), Box::new(att), allow_net))
             }
         }
     }
@@ -616,7 +688,12 @@ impl Exported {
             return;
         };
         if target == Target::Vm && !allow_net && !self.emulated {
-            let _ = usbip::proxy(kernel, peer, usbip::Filter::new(false)).await;
+            let _ = usbip::proxy(
+                kernel,
+                peer,
+                usbip::Filter::with_known(false, self.nets.take()),
+            )
+            .await;
         } else {
             let (mut k, mut p) = (kernel, peer);
             let _ = tokio::io::copy_bidirectional(&mut k, &mut p).await;
@@ -626,20 +703,38 @@ impl Exported {
 }
 
 impl Attachment {
+    /// 搬运数据直到任一端关闭。容器同时完成挂入，失败时关闭这条流，由接通器稍后重试。
     pub async fn run<S>(mut self, peer: S)
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        if let Some(mut s) = self.stream.take() {
-            let mut p = peer;
-            let _ = tokio::io::copy_bidirectional(&mut s, &mut p).await;
+        let Some(mut s) = self.stream.take() else {
+            return;
+        };
+        let mut p = peer;
+        let copy = tokio::io::copy_bidirectional(&mut s, &mut p);
+        let Some(pending) = self.pending.take() else {
+            let _ = copy.await;
+            return;
+        };
+        let name = pending.name.clone();
+        tokio::pin!(copy);
+        let done = tokio::select! {
+            _ = &mut copy => return,
+            r = pending.finish(&mut self.guard) => r,
+        };
+        match done {
+            Ok(()) => {
+                let _ = copy.await;
+            }
+            Err(e) => tracing::warn!(hardware = %name, "硬件挂入失败：{e}"),
         }
     }
 }
 
 pub enum LocalLink {
     Container(AttachGuard),
-    Vm(Exported, Attachment, bool),
+    Vm(Box<Exported>, Box<Attachment>, bool),
 }
 
 impl LocalLink {
@@ -683,6 +778,19 @@ impl LocalLink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 重新导出之后，旧的一次结束时不收回新的。
+    #[test]
+    fn a_late_release_does_not_undo_a_newer_export() {
+        let host = Arc::new(super::super::host::FakeHost::default());
+        let key = "usb-late-release-test".to_string();
+        let (_, _, old) = ReleaseGuard::export(host.clone(), key.clone()).unwrap();
+        let (_, _, new) = ReleaseGuard::export(host.clone(), key.clone()).unwrap();
+        drop(old);
+        assert_eq!(host.events().len(), 2, "{:?}", host.events());
+        drop(new);
+        assert_eq!(host.events()[2], format!("release {key}"));
+    }
 
     #[test]
     fn names_and_paths() {

@@ -58,6 +58,22 @@ fn executable(p: &Path) -> bool {
     std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
+/// 临时的设备节点。放进容器之后才能删名字，来源已删除的挂载移动不了；删了之后容器里的
+/// 挂载仍然可用。
+struct TempNode(PathBuf);
+
+impl Drop for TempNode {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// 声卡的设备文件在 `/dev/aos/<名称>/` 目录里，对应的 `/dev/snd/` 路径。
+fn sound_link(name: &str) -> Option<PathBuf> {
+    name.split_once('/')
+        .map(|(_, f)| Path::new("/dev/snd").join(f))
+}
+
 fn read_u64(p: &str) -> Option<u64> {
     std::fs::read_to_string(p).ok()?.trim().parse().ok()
 }
@@ -137,6 +153,49 @@ impl RuncLauncher {
 
     fn bundle_dir(&self, instance: &str, runtime_id: &str) -> PathBuf {
         self.instance_dir(instance).join("bundles").join(runtime_id)
+    }
+
+    /// 实例的 root 在宿主上的编号。
+    fn owner(&self, instance: &str) -> Result<u32, DriverError> {
+        let slot = idmap::slot(&self.data_dir, instance).map_err(fail)?;
+        u32::try_from(idmap::host_base(slot)).map_err(fail)
+    }
+
+    /// 按宿主上设备文件的设备号另建一个归实例 root 所有的节点，克隆成游离的挂载。不改宿主
+    /// 上原来的文件：改了属主要在收回时还原，udev 也随时可能改回去。
+    fn device_tree(
+        &self,
+        path: &Path,
+        uid: Option<rustix::fs::Uid>,
+        gid: Option<rustix::fs::Gid>,
+    ) -> std::io::Result<(std::os::fd::OwnedFd, TempNode)> {
+        use rustix::fs::{CWD, FileType, Mode, mknodat, stat};
+        let st = stat(path)?;
+        let ty = FileType::from_raw_mode(st.st_mode);
+        if ty != FileType::CharacterDevice && ty != FileType::BlockDevice {
+            return Err(std::io::Error::other("不是设备文件"));
+        }
+        // `/run` 带 nodev，另挂一个允许设备文件的 tmpfs，只有 root 能进。
+        static DEVFS: Mutex<()> = Mutex::new(());
+        let dir = self.run_dir.join("dev");
+        {
+            let _g = DEVFS.lock().unwrap_or_else(|e| e.into_inner());
+            if !dir.join(".ready").exists() {
+                mkdir_private(&dir)?;
+                rustix::mount::mount(
+                    "tmpfs",
+                    &dir,
+                    "tmpfs",
+                    rustix::mount::MountFlags::NOSUID | rustix::mount::MountFlags::NOEXEC,
+                    c"mode=0700,size=64k",
+                )?;
+                std::fs::write(dir.join(".ready"), "")?;
+            }
+        }
+        let tmp = TempNode(dir.join(crate::util::random_token(12)));
+        mknodat(CWD, &tmp.0, ty, Mode::from_raw_mode(0o600), st.st_rdev)?;
+        rustix::fs::chown(&tmp.0, uid, gid)?;
+        Ok((idmap::clone_tree(&tmp.0)?, tmp))
     }
 
     fn mount_dir(&self, runtime_id: &str) -> PathBuf {
@@ -569,25 +628,28 @@ impl Launcher for RuncLauncher {
         let pid = v["pid"]
             .as_u64()
             .ok_or_else(|| fail("读不到容器的进程号"))? as u32;
-        let base = idmap::host_base(idmap::slot(&self.data_dir, instance).map_err(fail)?);
-        let id = Some(rustix::fs::Uid::from_raw(base as u32));
-        let gid = Some(rustix::fs::Gid::from_raw(base as u32));
+        let owner = self.owner(instance)?;
+        let id = Some(rustix::fs::Uid::from_raw(owner));
+        let gid = Some(rustix::fs::Gid::from_raw(owner));
         let mut trees = Vec::new();
+        let mut nodes = Vec::new();
         for (name, path) in devices {
             if !super::super::hardware::link::valid_dev_path(name) {
                 return Err(fail(format!("设备文件名无效：{name}")));
             }
-            // 宿主上的设备文件归实例的 root，容器里才能打开。
-            rustix::fs::chown(path, id, gid).map_err(fail)?;
-            trees.push((name.clone(), idmap::clone_tree(path).map_err(fail)?));
+            let (tree, node) = self
+                .device_tree(path, id, gid)
+                .map_err(|e| fail(format!("无法准备设备文件 {}：{e}", path.display())))?;
+            trees.push((name.clone(), tree, path.starts_with("/dev/snd")));
+            nodes.push(node);
         }
         tokio::task::spawn_blocking(move || {
-            idmap::in_mount_ns(pid, move || {
+            idmap::in_mount_ns(pid, owner, move || {
                 std::fs::DirBuilder::new()
                     .recursive(true)
                     .mode(0o755)
                     .create("/dev/aos")?;
-                for (name, tree) in &trees {
+                for (name, tree, sound) in &trees {
                     let dst = Path::new("/dev/aos").join(name);
                     // 声卡的设备文件在以硬件名称命名的目录里。
                     if let Some(parent) = dst.parent() {
@@ -604,13 +666,24 @@ impl Launcher for RuncLauncher {
                         .mode(0o600)
                         .open(&dst)?;
                     idmap::move_tree(tree.as_fd(), &dst)?;
+                    // ALSA 只在 /dev/snd/ 下按文件名找声卡。
+                    if let (true, Some(link)) = (*sound, sound_link(name)) {
+                        std::fs::DirBuilder::new()
+                            .recursive(true)
+                            .mode(0o755)
+                            .create("/dev/snd")?;
+                        let _ = std::fs::remove_file(&link);
+                        std::os::unix::fs::symlink(&dst, &link)?;
+                    }
                 }
                 Ok(())
             })
         })
         .await
         .map_err(fail)?
-        .map_err(|e| fail(format!("无法把设备文件放进容器：{e}")))
+        .map_err(|e| fail(format!("无法把设备文件放进容器：{e}")))?;
+        drop(nodes);
+        Ok(())
     }
 
     async fn add_media(
@@ -631,16 +704,16 @@ impl Launcher for RuncLauncher {
         let pid = v["pid"]
             .as_u64()
             .ok_or_else(|| fail("读不到容器的进程号"))? as u32;
+        let owner = self.owner(instance)?;
         let tree = if idmap_on {
-            let base = idmap::host_base(idmap::slot(&self.data_dir, instance).map_err(fail)?);
-            let ns = idmap::userns(base).map_err(fail)?;
+            let ns = idmap::userns(owner.into()).map_err(fail)?;
             idmap::idmapped_tree(host, ns.as_fd()).map_err(fail)?
         } else {
             idmap::clone_tree(host).map_err(fail)?
         };
         let name = name.to_string();
         tokio::task::spawn_blocking(move || {
-            idmap::in_mount_ns(pid, move || {
+            idmap::in_mount_ns(pid, owner, move || {
                 let dst = Path::new("/media").join(&name);
                 std::fs::DirBuilder::new()
                     .recursive(true)
@@ -656,7 +729,7 @@ impl Launcher for RuncLauncher {
 
     async fn remove_media(
         &self,
-        _instance: &str,
+        instance: &str,
         runtime_id: &str,
         name: &str,
         lazy: bool,
@@ -672,8 +745,9 @@ impl Launcher for RuncLauncher {
             return Ok(());
         };
         let name = name.to_string();
+        let owner = self.owner(instance)?;
         let r = tokio::task::spawn_blocking(move || {
-            idmap::in_mount_ns(pid as u32, move || {
+            idmap::in_mount_ns(pid as u32, owner, move || {
                 let dst = Path::new("/media").join(&name);
                 let flags = if lazy {
                     rustix::mount::UnmountFlags::DETACH
@@ -700,7 +774,10 @@ impl Launcher for RuncLauncher {
         }
     }
 
-    async fn remove_devices(&self, _instance: &str, runtime_id: &str, names: &[String]) {
+    async fn remove_devices(&self, instance: &str, runtime_id: &str, names: &[String]) {
+        let Ok(owner) = self.owner(instance) else {
+            return;
+        };
         let Some(pid) = self
             .state_json(runtime_id)
             .await
@@ -714,9 +791,14 @@ impl Launcher for RuncLauncher {
             .cloned()
             .collect();
         let _ = tokio::task::spawn_blocking(move || {
-            idmap::in_mount_ns(pid as u32, move || {
+            idmap::in_mount_ns(pid as u32, owner, move || {
                 for n in &names {
                     let dst = Path::new("/dev/aos").join(n);
+                    if let Some(link) = sound_link(n)
+                        && std::fs::read_link(&link).is_ok_and(|t| t == dst)
+                    {
+                        let _ = std::fs::remove_file(&link);
+                    }
                     let _ = idmap::unmount(&dst);
                     let _ = std::fs::remove_file(&dst);
                     if n.contains('/')

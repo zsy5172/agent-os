@@ -226,12 +226,34 @@ where
     });
     let h = host.clone();
     let dev = req.device.clone();
-    let (att, kernel) = tokio::task::spawn_blocking(move || h.attach(&dev))
+    let (port, kernel) = tokio::task::spawn_blocking(move || h.attach(&dev))
         .await
         .map_err(io::Error::other)??;
-    let links = dev_names(&req.name, &att.nodes);
+    kernel.set_nonblocking(true)?;
+    let mut k = tokio::net::UnixStream::from_std(kernel)?;
+    let mut s = rd;
+    // 设备要靠这条流上的数据才能枚举，所以一边搬运一边等设备文件出现。
+    let copy = tokio::io::copy_bidirectional(&mut s, &mut k);
+    tokio::pin!(copy);
+    let h = host.clone();
+    let dev = req.device.clone();
+    let nodes = tokio::select! {
+        r = &mut copy => {
+            host.detach(port);
+            return r.map(|_| ());
+        }
+        r = tokio::task::spawn_blocking(move || h.settle(&dev, port)) => r.map_err(io::Error::other)?,
+    };
+    let nodes = match nodes {
+        Ok(n) => n,
+        Err(e) => {
+            host.detach(port);
+            return Err(e);
+        }
+    };
+    let links = dev_names(&req.name, &nodes);
     // U 盘：实例一侧提高单次传输，出错后退回（24 第 4 批）。
-    for disk in crate::hardware::storage::disks(&att.nodes) {
+    for disk in crate::hardware::storage::disks(&nodes) {
         crate::hardware::storage::raise_max_sectors(
             Path::new("/sys"),
             &disk,
@@ -247,10 +269,7 @@ where
         let _ = std::fs::remove_file(&p);
         let _ = std::os::unix::fs::symlink(target, &p);
     }
-    kernel.set_nonblocking(true)?;
-    let mut k = tokio::net::UnixStream::from_std(kernel)?;
-    let mut s = rd;
-    let _ = tokio::io::copy_bidirectional(&mut s, &mut k).await;
+    let _ = copy.await;
     for (n, _) in &links {
         let p = Path::new("/dev/aos").join(n);
         let _ = std::fs::remove_file(&p);
@@ -260,7 +279,7 @@ where
             let _ = std::fs::remove_dir(parent);
         }
     }
-    host.detach(att.port);
+    host.detach(port);
     Ok(())
 }
 
