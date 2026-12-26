@@ -1057,14 +1057,24 @@ impl Launcher for VmLauncher {
     }
 
     async fn bridge(&self, _instance: &str, runtime_id: &str) -> Result<BridgeIo, DriverError> {
-        let s = vsock_connect_retry(
-            &self.sock_dir(runtime_id).join("vsock.sock"),
-            PORT_BRIDGE,
-            Duration::from_secs(10),
-        )
-        .await
-        .map_err(|e| fail(format!("无法连接实例：{e}")))?;
-        Ok(bridge_io(s))
+        let sock = self.sock_dir(runtime_id).join("vsock.sock");
+        let connect = vsock_connect_retry(&sock, PORT_BRIDGE, Duration::from_secs(10));
+        tokio::pin!(connect);
+        // 重试是为了等实例里的服务起来；虚拟机进程已经退出时马上返回，好尽快恢复实例。
+        loop {
+            tokio::select! {
+                r = &mut connect => {
+                    return r
+                        .map(bridge_io)
+                        .map_err(|e| fail(format!("无法连接实例：{e}")));
+                }
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                    if self.vmm_alive(runtime_id).is_none() {
+                        return Err(fail("无法连接实例：虚拟机已退出"));
+                    }
+                }
+            }
+        }
     }
 
     async fn exec(

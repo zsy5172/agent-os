@@ -138,8 +138,8 @@ impl Store {
             .optional()?)
     }
 
-    /// 最近一条交给模型的用户来信还没有任何回复时，返回提醒的文字；同一条只返回一次。
-    /// 模型有时把答复打印到终端就去等待，用户看不到脚本的输出。
+    /// 最近一条交给模型、需要回复的来信还没有任何回复时，返回提醒的文字；同一条只返回
+    /// 一次。模型有时把答复打印到终端就去等待，对方看不到脚本的输出。
     pub fn remind_unanswered(&self, id: &str) -> Result<Option<String>> {
         let (seq, mid) = {
             let conn = self.conn();
@@ -153,10 +153,7 @@ impl Store {
                 .collect::<std::result::Result<_, _>>()?;
             let letter = rows.into_iter().find_map(|(seq, p)| {
                 let p: Value = serde_json::from_str(&p).ok()?;
-                let source = p["source"].as_str()?;
-                // 其他 Agent 对本实例消息的回复不需要再回复，它们交代的事要。
-                let answer = source == crate::store::AGENT && p["reply_ref"].is_string();
-                (!answer && !source.starts_with("system."))
+                crate::runtime::context::wants_reply(&p)
                     .then(|| Some((seq, p["message_id"].as_str()?.to_string())))?
             });
             let Some((seq, mid)) = letter else {

@@ -140,6 +140,13 @@ pub fn build(
     })
 }
 
+/// 这封来信需要回复：用户来信、其他 Agent 交代的事和提问。其他 Agent 的答复和进度、
+/// 系统来信不需要。
+pub fn wants_reply(payload: &serde_json::Value) -> bool {
+    let of = |k: &str| payload[k].as_str().unwrap_or("");
+    crate::manage::peers::auto_reply_allowed(of("source"), of("kind"))
+}
+
 /// 本段记录里尚未回复的来信：没有 `reply` 以它为回复对象。
 fn unanswered(rows: &[TimelineRow]) -> Vec<&TimelineRow> {
     let replied: HashSet<&str> = rows
@@ -150,6 +157,7 @@ fn unanswered(rows: &[TimelineRow]) -> Vec<&TimelineRow> {
     rows.iter()
         .filter(|r| {
             r.kind == "message.in"
+                && wants_reply(&r.payload)
                 && !replied.contains(r.payload["message_id"].as_str().unwrap_or(""))
         })
         .collect()
@@ -215,15 +223,35 @@ pub fn continued_summary_request(
     req
 }
 
-/// 从沿用对话的摘要回答里取出摘要；开头没有标记时返回 `None`。
+/// 从沿用对话的摘要回答里取出摘要；开头没有标记时返回 `None`。模型习惯写脚本，摘要
+/// 可能包在 `cat <<'EOF'` 里，或者每行前面都带 `#`。
 pub fn continued_summary(answer: &str) -> Option<String> {
-    let t = answer.trim().trim_start_matches(['#', '*', ' ']);
-    let rest = t.strip_prefix("摘要")?;
-    let rest = rest.trim_start_matches('*');
+    let mut lines: Vec<&str> = answer.trim().lines().collect();
+    while lines
+        .first()
+        .is_some_and(|l| l.starts_with("#!") || l.starts_with("```") || l.trim().is_empty())
+    {
+        lines.remove(0);
+    }
+    if let Some(end) = lines.first().and_then(|l| l.strip_prefix("cat <<")) {
+        let end = end.trim_matches(['-', ' ', '\'', '"']);
+        let n = lines[1..].iter().position(|l| l.trim() == end)?;
+        lines = lines[1..=n].to_vec();
+    }
+    let blank = |l: &str| l.trim().is_empty();
+    if lines.iter().all(|l| blank(l) || l.starts_with('#')) {
+        for l in &mut lines {
+            *l = l.trim_start_matches('#').trim_start();
+        }
+    }
+    let text = lines.join("\n");
+    let rest = text.trim().trim_start_matches(['#', '*', ' ']);
+    let rest = rest.strip_prefix("摘要")?.trim_start_matches('*');
     let body = rest
         .strip_prefix(['：', ':'])
         .or_else(|| rest.starts_with('\n').then_some(rest))?
         .trim_start_matches('*')
+        .trim_end_matches("```")
         .trim();
     (!body.is_empty()).then(|| body.to_string())
 }

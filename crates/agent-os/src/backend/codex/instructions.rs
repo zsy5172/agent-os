@@ -3,7 +3,7 @@
 
 use sha2::{Digest, Sha256};
 
-use crate::prompt::MANAGER_NOTE;
+use crate::prompt::manager_note;
 use crate::store::Instance;
 
 /// 主会话的环境说明（13 的“实例说明”）。
@@ -30,7 +30,7 @@ pub fn developer_instructions(inst: &Instance, role: &str) -> String {
     }
     if role == "main" && inst.can_manage {
         s.push('\n');
-        s.push_str(MANAGER_NOTE);
+        s.push_str(manager_note());
     }
     let extra = inst.codex_prompt.trim();
     if !extra.is_empty() {
