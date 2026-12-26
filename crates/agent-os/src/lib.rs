@@ -11,6 +11,7 @@ pub mod guest;
 pub mod hardware;
 pub mod im;
 pub mod lifecycle;
+pub mod machine;
 pub mod manage;
 pub mod memory;
 pub mod node;

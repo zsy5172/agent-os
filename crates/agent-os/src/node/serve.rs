@@ -607,6 +607,10 @@ impl Executor {
                 ok(Value::Null)
             }
             Req::HwActivity { key } => ok(crate::hardware::emul::activity(&key)),
+            Req::Machine {} => {
+                ok(serde_json::to_value(crate::machine::read(&self.data_dir))
+                    .unwrap_or(Value::Null))
+            }
             Req::UsbipProbe { source } => {
                 let (cfg, _) = self.hardware.clone();
                 if !cfg.allows(crate::hardware::Kind::Usb) || !cfg.allow_usbip {

@@ -36,13 +36,15 @@ pub const ADMIN_HELP: &str = "agent admin：管理其他实例（17）
   list                                    实例列表
   show ID                                 实例详情
   models                                  可引用的模型连接和模型名
-  nodes                                   执行节点列表
+  nodes                                   执行节点列表：处理器、负载、内存、磁盘、延迟和
+                                          运行中的实例占用的配额
   node info NODE_ID                       节点详情和所属实例
   node invite                             发起节点邀请，由网页管理员在 24 小时内领取
   create --name N [--connection C] [--model M] [--description T]
-         [--node NODE_ID] [--isolation kvm|container] [--prompt-file PATH] [--start]
-                                          新建实例，默认在本机节点，运行方式默认为节点
-                                          支持的最强隔离
+         [--node NODE_ID] [--isolation kvm|container] [--cpu N] [--memory-mb N]
+         [--network lan|offline] [--prompt-file PATH] [--start]
+                                          新建实例，默认在本机节点、2 个处理器、4096 MB
+                                          内存，运行方式默认为节点支持的最强隔离
   config get ID
   config set ID --rev N [--name N] [--description T] [--connection C] [--model M]
          [--auto-memory on|off] [--cpu N] [--memory-mb N] [--pids N]
@@ -65,6 +67,14 @@ pub const ADMIN_HELP: &str = "agent admin：管理其他实例（17）
   memory tidy ID
   audit [--before N]
   hardware                                列出已启用的硬件、所在节点和授权
+  hardware scan [NODE_ID]                 列出各节点上的全部硬件，含还没启用的；KEY 用于启用
+  hardware enable NODE_ID KEY --name N    启用 USB 设备或串口。N 是实例里的设备文件名，用
+                                          小写字母、数字和连字符
+  hardware enable NODE_ID --gpio CONTROLLER --line N --direction in|out --name N
+         [--active-low] [--bias as-is|pull-up|pull-down|disabled] [--safe 0|1]
+                                          启用一个 GPIO 引脚；--safe 是断开后输出的电平
+  hardware enable NODE_ID --i2c CONTROLLER --address 0x48 --name N
+  hardware disable HW                     停用，先收回授权
   hardware grant HW ID                    把硬件 HW 授权给实例 ID（可以是自己）
   hardware revoke HW ID                   收回
   peers resume ID ID                      恢复两个实例之间被暂停的消息
@@ -88,6 +98,7 @@ const SWITCHES: &[&str] = &[
     "--wait",
     "--create",
     "--prompt-stdin",
+    "--active-low",
 ];
 
 struct Args {
@@ -498,8 +509,8 @@ pub async fn admin(
         ["list"] => list(ctl, &actor, &a),
         ["show", id] => show(ctl, &actor, &a, id),
         ["models"] => models(ctl, &a),
-        ["nodes"] => nodes(ctl, &actor, &a),
-        ["node", "info", id] => node_info(ctl, &actor, &a, id),
+        ["nodes"] => nodes(ctl, &actor, &a).await,
+        ["node", "info", id] => node_info(ctl, &actor, &a, id).await,
         ["node", "invite"] => node_invite(ctl, &actor, &a).await,
         ["create"] => create(ctl, &actor, &a, stdin),
         ["config", "get", id] => config_get(ctl, &actor, &a, id),
@@ -526,14 +537,17 @@ pub async fn admin(
         ["hardware"] => hardware(ctl, &actor, &a),
         ["hardware", "grant", hw, id] => hardware_grant(ctl, &actor, &a, hw, id, true),
         ["hardware", "revoke", hw, id] => hardware_grant(ctl, &actor, &a, hw, id, false),
-        [
-            "hardware",
-            verb @ ("enable" | "disable" | "update" | "set"),
-            ..,
-        ] => {
+        ["hardware", "scan"] => hardware_scan(ctl, &actor, &a, None),
+        ["hardware", "scan", node] => hardware_scan(ctl, &actor, &a, Some(node)),
+        ["hardware", "enable", node] => hardware_enable(ctl, &actor, &a, node, None).await,
+        ["hardware", "enable", node, key] => {
+            hardware_enable(ctl, &actor, &a, node, Some(key)).await
+        }
+        ["hardware", "disable", hw] => hardware_disable(ctl, &actor, &a, hw),
+        ["hardware", verb @ ("update" | "set"), ..] => {
             return CallReply::err(
                 EXIT_FORBIDDEN,
-                format!("agent: 管理命令不能 {verb} 硬件，启用、停用和修改参数只能在管理页进行\n"),
+                format!("agent: 管理命令不能 {verb} 硬件，改名称或参数请先停用再启用\n"),
             );
         }
         ["peers", "resume", x, y] => resume(ctl, &actor, &a, x, y).await,
@@ -617,36 +631,93 @@ fn show(ctl: &Control, actor: &Actor, a: &Args, id: &str) -> R {
     }))
 }
 
+/// `已用/总量` 一类的两个数，按 GB 显示；没有数据时为 `-`。
+fn gb_pair(m: &Value, free: &str, total: &str) -> String {
+    match (m[free].as_f64(), m[total].as_f64()) {
+        (Some(f), Some(t)) => format!("{:.1}/{:.1} GB", f / 1024.0, t / 1024.0),
+        _ => "-".into(),
+    }
+}
+
+fn latency(n: &Value) -> String {
+    match n["latency_ms"].as_f64() {
+        Some(_) if n["kind"] == "local" => "本机".into(),
+        Some(ms) => format!("{ms} ms"),
+        None => "-".into(),
+    }
+}
+
+fn allocated(n: &Value) -> String {
+    let a = &n["allocated"];
+    match (a["cpu"].as_f64(), a["memory_mb"].as_f64()) {
+        (Some(c), Some(m)) if c > 0.0 => format!("{c} 核 {:.1} GB", m / 1024.0),
+        _ => "-".into(),
+    }
+}
+
+fn isolations(n: &Value) -> String {
+    let v: Vec<&str> = n["isolation"]["available"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if v.is_empty() {
+        "-".into()
+    } else {
+        v.join(",")
+    }
+}
+
 fn node_row(n: &Value) -> Vec<String> {
     let avail = if n["available"] == true {
         "是".to_string()
     } else {
         format!("否：{}", s(n, "problem"))
     };
+    let m = &n["machine"];
     vec![
         s(n, "id"),
         s(n, "name"),
-        s(n, "kind"),
-        s(n, "status"),
-        avail,
         s(n, "arch"),
+        isolations(n),
+        s(m, "cpus"),
+        s(m, "load"),
+        gb_pair(m, "memory_free_mb", "memory_mb"),
+        gb_pair(m, "disk_free_mb", "disk_mb"),
+        latency(n),
         n["instances"].to_string(),
+        allocated(n),
+        avail,
     ]
 }
 
-const NODE_HEAD: &[&str] = &["ID", "名称", "类型", "状态", "可用", "架构", "实例数"];
+const NODE_HEAD: &[&str] = &[
+    "ID",
+    "名称",
+    "架构",
+    "运行方式",
+    "处理器",
+    "负载",
+    "内存 空闲/共",
+    "磁盘 空闲/共",
+    "延迟",
+    "实例数",
+    "运行中占用",
+    "可用",
+];
 
-fn nodes(ctl: &Control, actor: &Actor, a: &Args) -> R {
+async fn nodes(ctl: &Control, actor: &Actor, a: &Args) -> R {
     a.only(&[])?;
-    let v = api(ctl.nodes(actor))?;
-    let items = v["items"].clone();
-    Ok(out(a.json(), &items, || {
-        let rows: Vec<Vec<String>> = items
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(node_row)
-            .collect();
+    let mut v = api(ctl.nodes(actor))?;
+    let items = match v["items"].take() {
+        Value::Array(l) => l,
+        _ => Vec::new(),
+    };
+    let items = api(ctl.with_machines(items).await)?;
+    let v = Value::Array(items.clone());
+    Ok(out(a.json(), &v, || {
+        let rows: Vec<Vec<String>> = items.iter().map(node_row).collect();
         table(NODE_HEAD, &rows)
     }))
 }
@@ -664,9 +735,12 @@ async fn node_invite(ctl: &Control, actor: &Actor, a: &Args) -> R {
     }))
 }
 
-fn node_info(ctl: &Control, actor: &Actor, a: &Args, id: &str) -> R {
+async fn node_info(ctl: &Control, actor: &Actor, a: &Args, id: &str) -> R {
     a.only(&[])?;
     let v = api(ctl.node(actor, id))?;
+    let v = api(ctl.with_machines(vec![v]).await)?
+        .pop()
+        .unwrap_or(Value::Null);
     Ok(out(a.json(), &v, || {
         let mut t = kv(
             &v,
@@ -685,6 +759,17 @@ fn node_info(ctl: &Control, actor: &Actor, a: &Args, id: &str) -> R {
                 "revoked_at",
             ],
         );
+        let m = &v["machine"];
+        t.push_str(&format!(
+            "运行方式: {}\n处理器: {}\n负载: {}\n内存 空闲/共: {}\n磁盘 空闲/共: {}\n延迟: {}\n运行中占用: {}\n",
+            isolations(&v),
+            s(m, "cpus"),
+            s(m, "load"),
+            gb_pair(m, "memory_free_mb", "memory_mb"),
+            gb_pair(m, "disk_free_mb", "disk_mb"),
+            latency(&v),
+            allocated(&v)
+        ));
         let rows: Vec<Vec<String>> = v["instance_list"]
             .as_array()
             .into_iter()
@@ -739,6 +824,11 @@ fn create(ctl: &Control, actor: &Actor, a: &Args, stdin: &[u8]) -> R {
         "--backend",
         "--account",
         "--node",
+        "--cpu",
+        "--memory-mb",
+        "--pids",
+        "--network",
+        "--base-system",
         "--isolation",
     ])?;
     if a.pos.len() != 1 {
@@ -778,10 +868,7 @@ fn create(ctl: &Control, actor: &Actor, a: &Args, stdin: &[u8]) -> R {
         prompt,
         auto_memory: None,
         routes: None,
-        runtime: isolation_arg(a)?.map(|isolation| RuntimeInput {
-            isolation: Some(isolation),
-            ..Default::default()
-        }),
+        runtime: runtime_arg(a)?,
         codex_account: a.get("--account").map(str::to_string),
         codex_prompt,
         start: a.has("--start").then_some(true),
@@ -805,6 +892,47 @@ fn isolation_arg(a: &Args) -> Result<Option<crate::store::Isolation>, CallReply>
         Some("container") => Ok(Some(crate::store::Isolation::Container)),
         Some(_) => Err(usage("--isolation 只能是 kvm 或 container")),
     }
+}
+
+/// `create` 和 `config set` 共用的运行设置参数。
+fn runtime_arg(a: &Args) -> Result<Option<RuntimeInput>, CallReply> {
+    let mut rt = serde_json::Map::new();
+    for (flag, field) in [
+        ("--cpu", "cpu"),
+        ("--memory-mb", "memory_mb"),
+        ("--pids", "pids"),
+    ] {
+        if let Some(v) = a.get(flag) {
+            let n: f64 = v.parse().map_err(|_| usage(&format!("{flag} 需要数字")))?;
+            let val = if field == "cpu" {
+                json!(n)
+            } else {
+                json!(n as u64)
+            };
+            if field != "cpu" && (n < 0.0 || n.fract() != 0.0) {
+                return Err(usage(&format!("{flag} 需要整数")));
+            }
+            rt.insert(field.into(), val);
+        }
+    }
+    if let Some(v) = a.get("--network") {
+        if !matches!(v, "lan" | "offline") {
+            return Err(usage("--network 只能是 lan 或 offline"));
+        }
+        rt.insert("network".into(), json!(v));
+    }
+    if let Some(v) = a.get("--base-system") {
+        rt.insert("base_system".into(), json!(v));
+    }
+    if let Some(i) = isolation_arg(a)? {
+        rt.insert("isolation".into(), json!(i));
+    }
+    if rt.is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_value(Value::Object(rt))
+        .map(Some)
+        .map_err(|e| usage(&e.to_string()))
 }
 
 fn config_get(ctl: &Control, actor: &Actor, a: &Args, id: &str) -> R {
@@ -857,45 +985,7 @@ fn config_set(ctl: &Control, actor: &Actor, a: &Args, id: &str) -> R {
         Some("off") => Some(false),
         Some(_) => return Err(usage("--auto-memory 只能是 on 或 off")),
     };
-    let mut rt = serde_json::Map::new();
-    for (flag, field) in [
-        ("--cpu", "cpu"),
-        ("--memory-mb", "memory_mb"),
-        ("--pids", "pids"),
-    ] {
-        if let Some(v) = a.get(flag) {
-            let n: f64 = v.parse().map_err(|_| usage(&format!("{flag} 需要数字")))?;
-            let val = if field == "cpu" {
-                json!(n)
-            } else {
-                json!(n as u64)
-            };
-            if field != "cpu" && (n < 0.0 || n.fract() != 0.0) {
-                return Err(usage(&format!("{flag} 需要整数")));
-            }
-            rt.insert(field.into(), val);
-        }
-    }
-    if let Some(v) = a.get("--network") {
-        if !matches!(v, "lan" | "offline") {
-            return Err(usage("--network 只能是 lan 或 offline"));
-        }
-        rt.insert("network".into(), json!(v));
-    }
-    if let Some(v) = a.get("--base-system") {
-        rt.insert("base_system".into(), json!(v));
-    }
-    if let Some(i) = isolation_arg(a)? {
-        rt.insert("isolation".into(), json!(i));
-    }
-    let runtime = if rt.is_empty() {
-        None
-    } else {
-        Some(
-            serde_json::from_value::<RuntimeInput>(Value::Object(rt))
-                .map_err(|e| usage(&e.to_string()))?,
-        )
-    };
+    let runtime = runtime_arg(a)?;
     let req = PatchReq {
         name: a.get("--name").map(str::to_string),
         description: a.get("--description").map(str::to_string),
@@ -1332,6 +1422,183 @@ fn hardware(ctl: &Control, actor: &Actor, a: &Args) -> R {
         }
         table(&["名称", "硬件", "节点", "授权给"], &rows)
     }))
+}
+
+/// 一个设备此刻能不能用：空闲、宿主在用，或已启用为某个名称。
+fn device_state(d: &Value) -> String {
+    let e = &d["enabled"];
+    if let Some(name) = e["name"].as_str() {
+        return match e["grant"]["name"].as_str() {
+            Some(i) => format!("已启用为 {name}，授权给 {i}"),
+            None => format!("已启用为 {name}，未授权"),
+        };
+    }
+    if d["supported"] == false {
+        return "不支持".into();
+    }
+    match d["reason"].as_str() {
+        Some(r) => format!("宿主在用：{r}"),
+        None if d["state"] == "host" => "宿主在用".into(),
+        None => "空闲".into(),
+    }
+}
+
+/// `agent admin hardware scan`：各节点识别到的全部硬件，含还没启用的。
+fn hardware_scan(ctl: &Control, actor: &Actor, a: &Args, node: Option<&str>) -> R {
+    a.only(&[])?;
+    let ids: Vec<(String, String)> = match node {
+        Some(n) => {
+            let v = api(ctl.node(actor, n))?;
+            vec![(n.to_string(), s(&v, "name"))]
+        }
+        None => api(ctl.nodes(actor))?["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|n| n["status"] == "active")
+            .map(|n| (s(n, "id"), s(n, "name")))
+            .collect(),
+    };
+    let mut all = Vec::new();
+    for (id, name) in ids {
+        let mut v = api(ctl.node_hardware(actor, &id))?;
+        v["node_name"] = json!(name);
+        all.push(v);
+    }
+    let v = Value::Array(all.clone());
+    Ok(out(a.json(), &v, || {
+        let mut t = String::new();
+        for n in &all {
+            t.push_str(&format!("节点 {} {}", s(n, "node_id"), s(n, "node_name")));
+            if n["online"] == false {
+                t.push_str("（离线，以下是最后一次上报的内容）");
+            }
+            t.push('\n');
+            let mut rows: Vec<Vec<String>> = Vec::new();
+            for d in n["devices"].as_array().into_iter().flatten() {
+                rows.push(vec![
+                    s(d, "id"),
+                    s(d, "kind"),
+                    s(d, "label"),
+                    s(d, "detail"),
+                    device_state(d),
+                ]);
+            }
+            for (list, note) in [("missing", "已拔出或识别不到"), ("added", "")] {
+                for h in n[list].as_array().into_iter().flatten() {
+                    let mut state = device_state(&json!({"enabled": h}));
+                    if !note.is_empty() {
+                        state = format!("{note}，{state}");
+                    }
+                    rows.push(vec![
+                        s(h, "key"),
+                        s(h, "kind"),
+                        s(h, "label"),
+                        s(h, "detail"),
+                        state,
+                    ]);
+                }
+            }
+            if rows.is_empty() {
+                t.push_str("没有识别到设备\n");
+            } else {
+                t.push_str(&table(&["KEY", "种类", "硬件", "说明", "状态"], &rows));
+            }
+            for (list, what) in [("gpio", "GPIO 控制器"), ("i2c", "I²C 总线")] {
+                let rows: Vec<Vec<String>> = n[list]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|c| vec![s(c, "id"), s(c, "label"), s(c, "lines")])
+                    .collect();
+                if !rows.is_empty() {
+                    t.push_str(&table(&[what, "名称", "引脚数"], &rows));
+                }
+            }
+            t.push('\n');
+        }
+        t
+    }))
+}
+
+/// 数字，可以写成 `0x48`。
+fn number(a: &Args, k: &str) -> Result<u64, CallReply> {
+    let v = a.get(k).ok_or_else(|| usage(&format!("需要 {k}")))?;
+    match v.strip_prefix("0x") {
+        Some(h) => u64::from_str_radix(h, 16).ok(),
+        None => v.parse().ok(),
+    }
+    .ok_or_else(|| usage(&format!("{k} 需要数字")))
+}
+
+async fn hardware_enable(
+    ctl: &Control,
+    actor: &Actor,
+    a: &Args,
+    node: &str,
+    key: Option<&str>,
+) -> R {
+    let Some(name) = a.get("--name") else {
+        return Err(usage("需要 --name"));
+    };
+    let body = match (key, a.get("--gpio"), a.get("--i2c")) {
+        (Some(key), None, None) => {
+            a.only(&["--name"])?;
+            json!({"key": key, "name": name})
+        }
+        (None, Some(c), None) => {
+            a.only(&[
+                "--name",
+                "--gpio",
+                "--line",
+                "--direction",
+                "--active-low",
+                "--bias",
+                "--safe",
+            ])?;
+            let Some(dir) = a.get("--direction") else {
+                return Err(usage("需要 --direction in 或 out"));
+            };
+            let mut p = json!({"direction": dir, "active_low": a.has("--active-low")});
+            if let Some(b) = a.get("--bias") {
+                p["bias"] = json!(b);
+            }
+            if a.has("--safe") {
+                p["safe"] = json!(number(a, "--safe")?);
+            }
+            json!({"kind": "gpio", "controller": c, "line": number(a, "--line")?,
+                   "name": name, "params": p})
+        }
+        (None, None, Some(c)) => {
+            a.only(&["--name", "--i2c", "--address"])?;
+            json!({"kind": "i2c", "controller": c, "address": number(a, "--address")?,
+                   "name": name})
+        }
+        _ => {
+            return Err(usage(
+                "需要 KEY、--gpio 或 --i2c 之一，见 agent admin hardware scan",
+            ));
+        }
+    };
+    let v = api(ctl.enable_hardware(actor, node, &body).await)?;
+    Ok(out(a.json(), &v, || {
+        let mut t = format!(
+            "已启用 {}（{}），用 agent admin hardware grant {} ID 授权给实例\n",
+            s(&v, "name"),
+            s(&v, "label"),
+            s(&v, "name")
+        );
+        if let Some(w) = v["warning"].as_str() {
+            t.push_str(&format!("注意：{}\n", escape(w)));
+        }
+        t
+    }))
+}
+
+fn hardware_disable(ctl: &Control, actor: &Actor, a: &Args, hw: &str) -> R {
+    a.only(&[])?;
+    let v = api(ctl.disable_hardware(actor, hw))?;
+    Ok(out(a.json(), &v, || format!("已停用 {hw}\n")))
 }
 
 fn hardware_grant(ctl: &Control, actor: &Actor, a: &Args, hw: &str, id: &str, grant: bool) -> R {

@@ -197,9 +197,12 @@ impl ChatRequest {
     }
 }
 
+/// 一次请求的用量。`input_tokens` 是整个提示词的 token 数，含命中缓存的部分；
+/// `cached_tokens` 是其中从提供方缓存读取的部分，提供方没有返回时为空。
 #[derive(Debug, Clone, Default)]
 pub struct Usage {
     pub input_tokens: Option<u64>,
+    pub cached_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
 }
 
@@ -617,8 +620,24 @@ fn openai_body(model: &str, req: &ChatRequest) -> Value {
     body
 }
 
+/// 在最后一条消息的最后一个内容块上放缓存标记。窗口内的记录只追加，下一次请求的
+/// 前缀与这次相同，所以这次写入的缓存下次能读到。
+fn mark_cached(messages: &mut [Value]) {
+    let Some(content) = messages.last_mut().map(|m| &mut m["content"]) else {
+        return;
+    };
+    if let Some(text) = content.as_str() {
+        *content = json!([{"type": "text", "text": text}]);
+    }
+    if let Some(block) = content.as_array_mut().and_then(|b| b.last_mut()) {
+        block["cache_control"] = json!({"type": "ephemeral"});
+    }
+}
+
+/// Anthropic 只缓存标记过的前缀，不标记就从不缓存。系统提示词（连同它前面的工具
+/// 定义）和对话末尾各放一个标记。
 fn anthropic_body(model: &str, req: &ChatRequest) -> Value {
-    let messages: Vec<Value> = req
+    let mut messages: Vec<Value> = req
         .messages
         .iter()
         .map(|m| match (m.role, call_of(req, m)) {
@@ -637,9 +656,14 @@ fn anthropic_body(model: &str, req: &ChatRequest) -> Value {
             (Role::Assistant, None) => json!({"role": "assistant", "content": m.text}),
         })
         .collect();
+    mark_cached(&mut messages);
     let mut body = json!({
         "model": model,
-        "system": req.system,
+        "system": [{
+            "type": "text",
+            "text": req.system,
+            "cache_control": {"type": "ephemeral"},
+        }],
         "messages": messages,
         "max_tokens": req.max_tokens,
     });
@@ -767,6 +791,7 @@ fn text_outcome(text: String, usage: Usage) -> Outcome {
 fn parse_openai(v: &Value, tool: bool) -> Outcome {
     let usage = Usage {
         input_tokens: v["usage"]["prompt_tokens"].as_u64(),
+        cached_tokens: v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64(),
         output_tokens: v["usage"]["completion_tokens"].as_u64(),
     };
     let choice = &v["choices"][0];
@@ -799,8 +824,15 @@ fn parse_openai(v: &Value, tool: bool) -> Outcome {
 }
 
 fn parse_anthropic(v: &Value, tool: bool) -> Outcome {
+    // 这里的 input_tokens 只算没命中缓存、也没写入缓存的部分，三项相加才是整个提示词。
+    let u = &v["usage"];
+    let read = u["cache_read_input_tokens"].as_u64();
+    let written = u["cache_creation_input_tokens"].as_u64();
     let usage = Usage {
-        input_tokens: v["usage"]["input_tokens"].as_u64(),
+        input_tokens: u["input_tokens"]
+            .as_u64()
+            .map(|n| n + read.unwrap_or(0) + written.unwrap_or(0)),
+        cached_tokens: read,
         output_tokens: v["usage"]["output_tokens"].as_u64(),
     };
     match v["stop_reason"].as_str() {
@@ -832,6 +864,7 @@ fn parse_anthropic(v: &Value, tool: bool) -> Outcome {
 fn parse_responses(v: &Value, tool: bool) -> Outcome {
     let usage = Usage {
         input_tokens: v["usage"]["input_tokens"].as_u64(),
+        cached_tokens: v["usage"]["input_tokens_details"]["cached_tokens"].as_u64(),
         output_tokens: v["usage"]["output_tokens"].as_u64(),
     };
     if v["status"] == "incomplete" {
@@ -1122,6 +1155,23 @@ mod tests {
     }
 
     /// 01：没有阶段字段时取唯一的 message 项，片段按顺序拼接，不用聚合字段。
+    /// 三种接口的缓存命中数；Anthropic 的 input_tokens 不含命中和写入的部分，要加回来。
+    #[test]
+    fn usage_reports_cached_tokens() {
+        let of = |o: Outcome| (o.usage.input_tokens, o.usage.cached_tokens);
+        let v = json!({"choices": [], "usage": {"prompt_tokens": 900, "completion_tokens": 5,
+            "prompt_tokens_details": {"cached_tokens": 768}}});
+        assert_eq!(of(parse_openai(&v, true)), (Some(900), Some(768)));
+        let v = json!({"output": [], "usage": {"input_tokens": 900, "output_tokens": 5,
+            "input_tokens_details": {"cached_tokens": 512}}});
+        assert_eq!(of(parse_responses(&v, true)), (Some(900), Some(512)));
+        let v = json!({"content": [], "usage": {"input_tokens": 20, "output_tokens": 5,
+            "cache_read_input_tokens": 700, "cache_creation_input_tokens": 180}});
+        assert_eq!(of(parse_anthropic(&v, true)), (Some(900), Some(700)));
+        let v = json!({"content": [], "usage": {"input_tokens": 20, "output_tokens": 5}});
+        assert_eq!(of(parse_anthropic(&v, true)), (Some(20), None));
+    }
+
     #[test]
     fn responses_without_phase() {
         let o = parse_responses(
@@ -1355,6 +1405,13 @@ mod tests {
         assert_eq!(m[2]["content"][0]["type"], "tool_result");
         assert_eq!(m[2]["content"][0]["tool_use_id"], "c1");
         assert_eq!(b["tool_choice"]["disable_parallel_tool_use"], true);
+        // 系统提示词和对话末尾各一个缓存标记，其他消息不带。
+        let mark = json!({"type": "ephemeral"});
+        assert_eq!(b["system"][0]["cache_control"], mark);
+        let last = m.as_array().unwrap().last().unwrap();
+        let blocks = last["content"].as_array().unwrap();
+        assert_eq!(blocks.last().unwrap()["cache_control"], mark);
+        assert_eq!(b.to_string().matches("cache_control").count(), 2);
 
         let b = responses_body("m", &replay_request(true));
         let i = &b["input"];

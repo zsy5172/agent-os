@@ -282,6 +282,48 @@ impl Control {
         Ok(v)
     }
 
+    /// 给节点加上机器资源、到它的延迟和运行中实例占用的配额（17）。远端逐台现查，
+    /// 同时进行；离线、超时或程序太旧的节点这几项为空。
+    pub async fn with_machines(&self, nodes: Vec<Value>) -> ApiResult<Vec<Value>> {
+        let running: Vec<_> = self
+            .store
+            .list_instances(false)?
+            .into_iter()
+            .filter(|i| i.is_up())
+            .collect();
+        let queries = nodes.into_iter().map(|mut n| {
+            let id = n["id"].as_str().unwrap_or_default().to_string();
+            let on = running.iter().filter(|i| i.node_id == id);
+            let (cpu, mem) = on.fold((0.0, 0), |(c, m), i| {
+                (c + i.runtime_applied.cpu, m + i.runtime_applied.memory_mb)
+            });
+            n["allocated"] = json!({"cpu": cpu, "memory_mb": mem});
+            async move {
+                let (machine, latency) = if id == LOCAL {
+                    let m = crate::machine::read(&self.config().runtime.data_dir);
+                    (json!(m), json!(0))
+                } else {
+                    match self.node_hub().and_then(|h| h.launcher(&id)) {
+                        None => (Value::Null, Value::Null),
+                        Some(l) => match l.machine().await {
+                            Ok((m, d)) => {
+                                (json!(m), json!((d.as_secs_f64() * 10_000.0).round() / 10.0))
+                            }
+                            Err(e) => {
+                                tracing::debug!(node = id, "查不到机器资源：{e}");
+                                (Value::Null, Value::Null)
+                            }
+                        },
+                    }
+                };
+                n["machine"] = machine;
+                n["latency_ms"] = latency;
+                n
+            }
+        });
+        Ok(futures::future::join_all(queries).await)
+    }
+
     /// 新建实例时确定并检查所属节点，返回节点 ID 和它公布的基础系统。
     pub(crate) fn create_node(&self, requested: Option<&str>) -> ApiResult<(String, Vec<String>)> {
         let id = match requested.filter(|s| !s.is_empty()) {

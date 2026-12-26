@@ -724,6 +724,19 @@ async fn a108_remote_node_reports_and_checks_hardware() {
     eventually(|| async { c.get(&path).await.body["reported"] == true }).await;
     let list = c.get(&path).await.body;
     assert_eq!(list["allow_remote"], false, "{list}");
+    // 总管现查远端机器的资源和延迟。
+    let m = c.running("总管").await;
+    assert_eq!(c.set_manager(&m, true).await.status, StatusCode::OK);
+    let r = h.cli(&m, &["admin", "nodes", "--json"], "").await;
+    let v: Value = serde_json::from_str(r.out.trim()).unwrap();
+    let n = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == nid.as_str())
+        .unwrap();
+    assert!(n["machine"]["cpus"].as_u64().unwrap() > 0, "{n}");
+    assert!(n["latency_ms"].is_number(), "{n}");
     let key = list["devices"]
         .as_array()
         .unwrap()

@@ -17,6 +17,8 @@ use crate::supervisor::{DriverError, StartRequest, Stats};
 /// 答复的等待时间（自定）。
 pub const LAUNCH_TIMEOUT: Duration = Duration::from_secs(600);
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// 查询机器资源：节点慢或断了时，总管的命令不久等。
+const MACHINE_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub struct RemoteLauncher {
     node: String,
@@ -83,6 +85,20 @@ impl RemoteLauncher {
             CALL_TIMEOUT,
         )
         .await
+    }
+
+    /// 机器此刻的资源和往返延迟（17）。问两次，取较短的一次作延迟：第一次可能要等
+    /// 连接上正在传的数据。
+    pub async fn machine(&self) -> Result<(crate::machine::Machine, Duration), DriverError> {
+        let mut best = Duration::MAX;
+        let mut m = Value::Null;
+        for _ in 0..2 {
+            let at = std::time::Instant::now();
+            m = self.call(Req::Machine {}, MACHINE_TIMEOUT).await?;
+            best = best.min(at.elapsed());
+        }
+        let m = serde_json::from_value(m).map_err(|e| DriverError::Failed(e.to_string()))?;
+        Ok((m, best))
     }
 
     /// 其他一问一答的硬件请求（添加引脚和地址的检查、最近操作）。

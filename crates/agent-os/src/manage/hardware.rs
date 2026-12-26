@@ -540,7 +540,7 @@ impl Control {
         node: &str,
         body: &Value,
     ) -> ApiResult<Value> {
-        admin_only(actor)?;
+        self.authorize(actor)?;
         let n = self.store.get_node(node)?;
         if n.status != "active" {
             return Err(unprocessable("node_offline", "节点已撤销或退出"));
@@ -683,7 +683,7 @@ impl Control {
 
     /// `DELETE /api/hardware/{hw}`：停用。
     pub fn disable_hardware(&self, actor: &Actor, hw: &str) -> ApiResult<Value> {
-        admin_only(actor)?;
+        self.authorize(actor)?;
         let h = self.store.get_hardware(hw)?;
         match self.store.delete_hardware(&h.id) {
             Ok(()) => {}

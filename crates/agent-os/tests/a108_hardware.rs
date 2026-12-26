@@ -213,20 +213,87 @@ async fn a109_grants_are_exclusive_and_visible_to_the_agent() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a109_admin_agent_can_grant_but_not_enable() {
+async fn a109_admin_agent_scans_enables_and_grants() {
     let h = Harness::start().await;
     let c = h.admin().await;
     let list = c.get("/api/nodes/local/hardware").await.body;
-    let key = device(&list, |d| d["serial_tail"] == "4F2A")["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert_eq!(
-        enable(&c, &key, "meter", json!({})).await.status,
-        StatusCode::OK
-    );
+    let id_of = |f: &dyn Fn(&Value) -> bool| device(&list, f)["id"].as_str().unwrap().to_string();
+    let key = id_of(&|d| d["serial_tail"] == "4F2A");
+    let net = id_of(&|d| d["label"] == "USB 网卡");
     let m = c.running("总管").await;
+    // 没有管理权时不能扫描，也不能启用。
+    for args in [
+        vec!["admin", "hardware", "scan"],
+        vec![
+            "admin", "hardware", "enable", "local", &key, "--name", "meter",
+        ],
+    ] {
+        assert_eq!(h.cli(&m, &args, "").await.code, 77, "{args:?}");
+    }
     assert_eq!(c.set_manager(&m, true).await.status, StatusCode::OK);
+
+    // 扫描列出还没启用的设备和宿主在用的原因；宿主在用的不能启用。
+    let r = h.cli(&m, &["admin", "hardware", "scan"], "").await;
+    assert_eq!(r.code, 0, "{r:?}");
+    assert!(r.out.contains(&key) && r.out.contains("空闲"), "{}", r.out);
+    assert!(
+        r.out.contains("宿主在用：") && r.out.contains("GPIO 控制器"),
+        "{}",
+        r.out
+    );
+    let r = h
+        .cli(
+            &m,
+            &[
+                "admin", "hardware", "enable", "local", &net, "--name", "net",
+            ],
+            "",
+        )
+        .await;
+    assert_ne!(r.code, 0);
+    assert!(r.err.contains("默认路由"), "{r:?}");
+    let r = h
+        .cli(&m, &["admin", "hardware", "enable", "local", &key], "")
+        .await;
+    assert_eq!(r.code, 2, "{r:?}");
+    let r = h
+        .cli(
+            &m,
+            &[
+                "admin", "hardware", "enable", "local", &key, "--name", "meter",
+            ],
+            "",
+        )
+        .await;
+    assert_eq!(r.code, 0, "{r:?}");
+    let chip = list["gpio"][0]["id"].as_str().unwrap();
+    let r = h
+        .cli(
+            &m,
+            &[
+                "admin",
+                "hardware",
+                "enable",
+                "local",
+                "--gpio",
+                chip,
+                "--line",
+                "17",
+                "--direction",
+                "out",
+                "--safe",
+                "1",
+                "--name",
+                "pump",
+                "--json",
+            ],
+            "",
+        )
+        .await;
+    assert_eq!(r.code, 0, "{r:?}");
+    let v: Value = serde_json::from_str(r.out.trim()).unwrap();
+    assert_eq!(v["params"]["safe"], 1);
+    assert_eq!(v["params"]["direction"], "out");
     let w = c.create("浇水", json!({})).await["id"]
         .as_str()
         .unwrap()
@@ -238,9 +305,14 @@ async fn a109_admin_agent_can_grant_but_not_enable() {
     assert_eq!(r.code, 0, "{r:?}");
     let r = h.cli(&m, &["admin", "hardware", "--json"], "").await;
     let v: Value = serde_json::from_str(r.out.trim()).unwrap();
-    assert_eq!(v["items"][0]["grant"]["instance"], w.as_str());
-    let r = h.cli(&m, &["admin", "hardware", "enable", "x"], "").await;
-    assert_eq!(r.code, 77, "{r:?}");
+    let meter = device(&json!({"devices": v["items"]}), |d| d["name"] == "meter").clone();
+    assert_eq!(meter["grant"]["instance"], w.as_str());
+    let r = h.cli(&m, &["admin", "hardware", "scan", "local"], "").await;
+    assert!(r.out.contains("已启用为 meter，授权给 浇水"), "{}", r.out);
+    let r = h
+        .cli(&m, &["admin", "hardware", "disable", "meter"], "")
+        .await;
+    assert_eq!(r.code, 3, "已授权的不能停用：{r:?}");
     let r = h
         .cli(&m, &["admin", "hardware", "revoke", "meter", &w], "")
         .await;
@@ -255,7 +327,12 @@ async fn a109_admin_agent_can_grant_but_not_enable() {
                 && i["actor"].as_str().unwrap().starts_with("agent:")),
         "{audit}"
     );
-    // 管理 Agent 不能通过接口启用。
+    assert_eq!(
+        h.cli(&m, &["admin", "hardware", "disable", "meter"], "")
+            .await
+            .code,
+        0
+    );
     let r = h
         .cli(&m, &["admin", "hardware", "grant", "nothing", &w], "")
         .await;

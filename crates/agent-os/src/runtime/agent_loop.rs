@@ -66,7 +66,11 @@ fn first_line(s: &str) -> String {
 }
 
 fn usage_json(u: &Usage) -> serde_json::Value {
-    json!({"input_tokens": u.input_tokens, "output_tokens": u.output_tokens})
+    json!({
+        "input_tokens": u.input_tokens,
+        "cached_tokens": u.cached_tokens,
+        "output_tokens": u.output_tokens,
+    })
 }
 
 impl AgentLoop {

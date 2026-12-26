@@ -107,7 +107,13 @@ async fn a69_admin_cli_nodes() {
         r.out
     );
     let r = h.cli(&m, &["admin", "nodes", "--json"], "").await;
-    assert_eq!(json_of(&r.out)[0]["id"], "local", "{}", r.out);
+    let n = &json_of(&r.out)[0];
+    assert_eq!(n["id"], "local", "{}", r.out);
+    // 总管按这些选机器：资源、延迟和运行中的实例占用的配额。
+    assert!(n["machine"]["cpus"].as_u64().unwrap() > 0, "{}", r.out);
+    assert!(n["machine"]["memory_free_mb"].as_u64().unwrap() > 0);
+    assert_eq!(n["latency_ms"], 0);
+    assert_eq!(n["allocated"]["cpu"], 4.0, "{}", r.out);
 
     let r = h.cli(&m, &["admin", "node", "info", "local"], "").await;
     assert_eq!(r.code, 0, "{r:?}");
@@ -117,13 +123,27 @@ async fn a69_admin_cli_nodes() {
         .cli(
             &m,
             &[
-                "admin", "create", "--name", "日报", "--node", "local", "--key", "k-node", "--json",
+                "admin",
+                "create",
+                "--name",
+                "日报",
+                "--node",
+                "local",
+                "--cpu",
+                "1",
+                "--memory-mb",
+                "1024",
+                "--key",
+                "k-node",
+                "--json",
             ],
             "",
         )
         .await;
     assert_eq!(r.code, 0, "{r:?}");
-    assert_eq!(json_of(&r.out)["node_id"], "local");
+    let v = json_of(&r.out);
+    assert_eq!(v["node_id"], "local");
+    assert_eq!(v["runtime_pending"]["memory_mb"], 1024, "{v}");
     let r = h
         .cli(
             &m,

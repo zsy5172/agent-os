@@ -135,6 +135,8 @@ pub enum Req {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         address: Option<u32>,
     },
+    /// 机器此刻的处理器、内存、磁盘和负载（17）。
+    Machine {},
     /// Main 打开的流：连接本机实例的端口（第 5 批）。
     Connect {
         instance: String,
@@ -166,6 +168,7 @@ impl Req {
             Req::HwActivity { .. } => "hw_activity",
             Req::HwEject { .. } => "hw_eject",
             Req::UsbipProbe { .. } => "usbip_probe",
+            Req::Machine {} => "machine",
         }
     }
 }
