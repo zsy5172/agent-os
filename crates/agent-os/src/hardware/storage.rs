@@ -228,7 +228,9 @@ mod tests {
             std::fs::read_to_string(dev.join("max_sectors")).unwrap(),
             MAX_SECTORS
         );
-        std::fs::write(dev.join("ioerr_cnt"), "0x3\n").unwrap();
+        // 改名替换：直接写会先清空文件，后台线程可能恰好读到空内容。
+        std::fs::write(dev.join("new"), "0x3\n").unwrap();
+        std::fs::rename(dev.join("new"), dev.join("ioerr_cnt")).unwrap();
         let t0 = std::time::Instant::now();
         while std::fs::read_to_string(dev.join("max_sectors")).unwrap() != "240"
             && t0.elapsed() < std::time::Duration::from_secs(2)

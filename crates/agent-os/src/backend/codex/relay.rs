@@ -593,10 +593,12 @@ mod tests {
     fn host_reaper() -> Reaper {
         Arc::new(|tag| {
             Box::pin(async move {
-                let _ = Command::new("sh")
+                let t0 = std::time::Instant::now();
+                let r = Command::new("sh")
                     .args(["-c", &reap_script(&tag)])
                     .status()
                     .await;
+                eprintln!("清理脚本：{r:?}，用时 {:?}", t0.elapsed());
             })
         })
     }
@@ -910,7 +912,11 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert!(!alive(server), "执行服务应已结束");
+        assert!(
+            !alive(server),
+            "执行服务应已结束：{}",
+            std::fs::read_to_string(format!("/proc/{server}/status")).unwrap_or_default()
+        );
         assert!(alive(command), "它启动的命令不动");
         let _ = std::process::Command::new("kill")
             .args(["-KILL", &command.to_string()])

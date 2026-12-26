@@ -477,11 +477,12 @@ fn cp2112_probe_and_output_pin() {
     // 连接断开：宽限时间为 0，立即置安全值。
     drop(h);
     let t = std::time::Instant::now();
-    while *line.value.lock().unwrap() != 0 && t.elapsed() < Duration::from_secs(3) {
+    // 先改电平，后写操作记录。
+    while hold.ops().last().unwrap().op != "safe" && t.elapsed() < Duration::from_secs(3) {
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(*line.value.lock().unwrap(), 0);
     assert_eq!(hold.ops().last().unwrap().op, "safe");
+    assert_eq!(*line.value.lock().unwrap(), 0);
 }
 
 #[test]
