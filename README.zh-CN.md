@@ -85,9 +85,9 @@ Agent OS 里没有语音助手这个功能，也没有控制灯的代码，这�
 
 ## 目前的状态
 
-**早期、实验性，接口仍可能变化。** 除了打开网页，上面说的功能都在 [v0.2.0](https://github.com/zsy5172/agent-os/releases/tag/v0.2.0) 里。
+**早期、实验性，接口仍可能变化。** 上面说的功能都在 [v0.3.0](https://github.com/zsy5172/agent-os/releases/tag/v0.3.0) 里。
 
-- **在真实环境里测过**：只给总管写信，由它选机器、启用设备、派活和汇报；x86_64 机器上的虚拟机和容器；从 ARM64 开发板把 USB 声卡、通信模块（含它的网卡）、USB 转串口、I²C 和 GPIO 交给另一台机器上的 Agent。
+- **在真实环境里测过**：只给总管写信，由它选机器、启用设备、派活和汇报；x86_64 机器上的虚拟机和容器；用真实 Codex 账号运行的 Agent；在浏览器里打开两台机器上的 Agent 做的网页；从 ARM64 开发板把 USB 声卡、通信模块（含它的网卡）、USB 转串口、I²C 和 GPIO 交给另一台机器上的 Agent。
 - **只在模拟设备上测过**：U 盘、键盘、无线网卡。
 - **还没有测过**：跨公网传递设备、摄像头、板载串口、ARM64 上的虚拟机、长时间运行。
 
@@ -135,7 +135,7 @@ Agent OS 里没有语音助手这个功能，也没有控制灯的代码，这�
 ### 安装
 
 ```sh
-v=v0.2.0; arch=$(uname -m)
+v=v0.3.0; arch=$(uname -m)
 for f in agent-os-$v-$arch.tar.gz rootfs-debian-13-$arch.tar.zst vm-$arch.tar.zst SHA256SUMS; do
   curl -fLO https://github.com/zsy5172/agent-os/releases/download/$v/$f
 done
@@ -147,7 +147,7 @@ sudoedit /etc/agent-os/agent-os.toml
 sudo systemctl enable --now agent-os
 ```
 
-配置里要改三处：`[runtime] driver = "real"`（运行真实实例，按节点选用虚拟机或容器；v0.2.0 的包里还叫 `"runsc"`）、密码哈希、至少一个 `[[model_connections]]`（密钥写进 0600 的文件，用 `api_key_file` 指过去）。没有 KVM 的机器不需要虚拟机文件，去掉 `--vm`。
+配置里要改三处：`[runtime] driver = "real"`（运行真实实例，按节点选用虚拟机或容器）、密码哈希、至少一个 `[[model_connections]]`（密钥写进 0600 的文件，用 `api_key_file` 指过去）。没有 KVM 的机器不需要虚拟机文件，去掉 `--vm`。
 
 打开 `https://<这台机器>:7700`，证书是自签名的，`sudo agent-os admin tls-fingerprint` 显示指纹。新建一个实例，在它的设置里开启“管理权”，它就是总管，之后直接给它写信。其他机器在节点页邀请加入。
 
@@ -192,9 +192,9 @@ sudo scripts/build-vm.sh /usr/lib/agent-os/vm   # 只有虚拟机需要；在 De
 ### 生成发行包
 
 ```sh
-scripts/package.sh v0.2.0          # dist/agent-os-v0.2.0-<架构>.tar.gz（需要 musl-tools、bash-static）
-scripts/check-package.sh dist/agent-os-v0.2.0-$(uname -m).tar.gz
-tar -xzf dist/agent-os-v0.2.0-$(uname -m).tar.gz && cd agent-os-v0.2.0-$(uname -m)
+scripts/package.sh v0.3.0          # dist/agent-os-v0.3.0-<架构>.tar.gz（需要 musl-tools、bash-static）
+scripts/check-package.sh dist/agent-os-v0.3.0-$(uname -m).tar.gz
+tar -xzf dist/agent-os-v0.3.0-$(uname -m).tar.gz && cd agent-os-v0.3.0-$(uname -m)
 sudo ./install.sh                  # 宿主服务、/opt/agent-os 工具目录、缺少时新建配置、systemd unit
 sudo systemctl enable --now agent-os
 ```

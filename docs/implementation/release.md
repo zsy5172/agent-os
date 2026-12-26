@@ -127,7 +127,7 @@ RestartSec=5
 
 ## 发布工作流
 
-`release.yml` 支持推送版本标签，也可用 `gh workflow run release.yml --ref main -f tag=v0.2.0` 指定新版本。手动发布在测试与构建通过后才为本次提交创建标签，不覆盖已有标签。
+`release.yml` 支持推送版本标签，也可用 `gh workflow run release.yml --ref main -f tag=v0.3.0` 指定新版本。手动发布在测试与构建通过后才为本次提交创建标签，不覆盖已有标签。
 
 | 任务 | 权限 | 内容 |
 | --- | --- | --- |
@@ -146,7 +146,7 @@ RestartSec=5
 - `scripts/package.sh v0.0.0-test /tmp/dist` 生成的包约 11 MB（未去符号的 `agent-os` 约 24 MB），归档里的属主都是 0。
 - `scripts/check-package.sh` 通过：摘要正确；安装后文件齐全，配置权限 0640；`sim` 驱动启动并在回环地址响应；再次安装后配置未变、保留了 `/opt/agent-os.prev`、数据库未被改动，服务再次启动正常。
 - 手工检查 `--rootfs`：同名同内容跳过；同名不同内容在安装任何文件之前拒绝，退出码 1；名称含空格等字符时退出码 2。`check-package.sh` 另外检查：模拟升级（改 `VERSION`）时内容相同的归档沿用旧名字、不另存；内容不同时按新默认名安装；写了 `--rootfs-name` 时按这个名字安装。
-- `release.yml` 已用来发布 v0.1.0 和 v0.2.0，两个架构的构建、测试和产物检验都在托管 runner 上完成。
+- `release.yml` 已用来发布 v0.1.0、v0.2.0 和 v0.3.0，两个架构的构建、测试和产物检验都在托管 runner 上完成。
 
 ## A17 验证记录
 

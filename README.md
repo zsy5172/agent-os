@@ -85,9 +85,9 @@ Agent OS has no voice assistant feature and no code for lamps. The agent built a
 
 ## Status
 
-**Early and experimental; interfaces may still change.** Everything above except opening web pages is in [v0.2.0](https://github.com/zsy5172/agent-os/releases/tag/v0.2.0).
+**Early and experimental; interfaces may still change.** Everything above is in [v0.3.0](https://github.com/zsy5172/agent-os/releases/tag/v0.3.0).
 
-- **Tested for real**: one message to the manager, which picks machines, enables a device, hands out the work and reports back; virtual machines and containers on an x86_64 host; a USB sound card, a modem (with its network interface), a USB serial adapter, I²C and GPIO passed from an ARM64 board to an agent on another machine.
+- **Tested for real**: one message to the manager, which picks machines, enables a device, hands out the work and reports back; virtual machines and containers on an x86_64 host; agents running on a real Codex account; opening web pages made by agents on two machines in a browser; a USB sound card, a modem (with its network interface), a USB serial adapter, I²C and GPIO passed from an ARM64 board to an agent on another machine.
 - **Tested with simulated devices only**: USB sticks, keyboards, Wi-Fi adapters.
 - **Not tested yet**: passing devices across the internet, cameras, onboard serial ports, virtual machines on ARM64, long runs.
 
@@ -135,7 +135,7 @@ Hardware stays where it is plugged in. The node that holds it exports it over US
 ### Install
 
 ```sh
-v=v0.2.0; arch=$(uname -m)
+v=v0.3.0; arch=$(uname -m)
 for f in agent-os-$v-$arch.tar.gz rootfs-debian-13-$arch.tar.zst vm-$arch.tar.zst SHA256SUMS; do
   curl -fLO https://github.com/zsy5172/agent-os/releases/download/$v/$f
 done
@@ -147,7 +147,7 @@ sudoedit /etc/agent-os/agent-os.toml
 sudo systemctl enable --now agent-os
 ```
 
-Three things to change in the config: `[runtime] driver = "real"` (real instances, run as a VM or a container depending on the node; the v0.2.0 package still calls it `"runsc"`), the password hash, and at least one `[[model_connections]]` entry (put the key in a 0600 file and point `api_key_file` at it). A machine without KVM doesn't need the virtual machine files; leave out `--vm`.
+Three things to change in the config: `[runtime] driver = "real"` (real instances, run as a VM or a container depending on the node), the password hash, and at least one `[[model_connections]]` entry (put the key in a 0600 file and point `api_key_file` at it). A machine without KVM doesn't need the virtual machine files; leave out `--vm`.
 
 Open `https://<this machine>:7700`. The certificate is self-signed; `sudo agent-os admin tls-fingerprint` prints its fingerprint. Create an instance and turn on admin rights in its settings: that is your manager, and from then on you write to it. Other machines are invited from the nodes page.
 
@@ -192,9 +192,9 @@ Then add at least one `[[model_connections]]` entry. `[runtime] isolation = ["kv
 ### Build a package
 
 ```sh
-scripts/package.sh v0.2.0          # dist/agent-os-v0.2.0-<arch>.tar.gz (musl-tools, bash-static)
-scripts/check-package.sh dist/agent-os-v0.2.0-$(uname -m).tar.gz
-tar -xzf dist/agent-os-v0.2.0-$(uname -m).tar.gz && cd agent-os-v0.2.0-$(uname -m)
+scripts/package.sh v0.3.0          # dist/agent-os-v0.3.0-<arch>.tar.gz (musl-tools, bash-static)
+scripts/check-package.sh dist/agent-os-v0.3.0-$(uname -m).tar.gz
+tar -xzf dist/agent-os-v0.3.0-$(uname -m).tar.gz && cd agent-os-v0.3.0-$(uname -m)
 sudo ./install.sh                  # binary, /opt/agent-os tools, config if missing, systemd unit
 sudo systemctl enable --now agent-os
 ```
