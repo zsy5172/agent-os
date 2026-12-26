@@ -119,6 +119,8 @@ pub fn tagged(tag: &str, argv: &[String]) -> Vec<String> {
 
 /// 在实例内结束执行服务的 `sh` 脚本：环境变量带本连接标记、父进程不带的进程就是执行
 /// 服务本身（它启动的命令继承了标记，父进程也带，不动）。标记只含字母、数字、`-`、`_`。
+/// 一次 `grep` 查全部进程：逐个进程启动子进程来查，进程多、机器慢时会超过 [`REAP_WAIT`]。
+/// 第一行的写法不能变：发往远端节点时按它认出标记（`node::rpc::purpose_of`）。
 pub fn reap_script(tag: &str) -> String {
     debug_assert!(
         tag.chars()
@@ -126,13 +128,11 @@ pub fn reap_script(tag: &str) -> String {
     );
     format!(
         r#"t='{TAG_VAR}={tag}'
-has() {{ tr '\0' '\n' < "/proc/$1/environ" | grep -qx "$t"; }} 2>/dev/null
+m=$(grep -lzxF "$t" /proc/[0-9]*/environ 2>/dev/null | tr -dc '0-9\n' | tr '\n' ' ')
 k=
-for d in /proc/[0-9]*; do
-  p=${{d#/proc/}}
-  has "$p" || continue
-  pp=$(sed -n 's/^PPid:[[:space:]]*//p' "$d/status" 2>/dev/null)
-  if [ -n "$pp" ] && has "$pp"; then continue; fi
+for p in $m; do
+  pp=$(sed -n 's/^PPid:[[:space:]]*//p' "/proc/$p/status" 2>/dev/null)
+  case " $m" in *" $pp "*) continue ;; esac
   k="$k $p"
 done
 [ -z "$k" ] || kill -KILL $k 2>/dev/null
