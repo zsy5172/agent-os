@@ -12,8 +12,8 @@ use serde::Deserialize;
 
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/agent-os/agent-os.toml";
 pub const DEFAULT_PORT: u16 = 7700;
-/// 网页端口的默认范围（自定）。
-pub const DEFAULT_PAGE_PORTS: &str = "7800-7899";
+/// 网页可以用的端口：默认是 1024 以上的全部。
+pub const DEFAULT_PAGE_PORTS: &str = "1025-65535";
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -898,7 +898,7 @@ impl AdminConfig {
             r => {
                 let parsed = parse_ports(r);
                 if parsed.is_none() {
-                    problems.push(format!("page_ports 须写成 \"7800-7899\" 或 \"off\": {r}"));
+                    problems.push(format!("page_ports 须写成 \"1025-65535\" 或 \"off\": {r}"));
                 }
                 parsed
             }

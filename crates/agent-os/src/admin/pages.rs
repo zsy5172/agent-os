@@ -25,6 +25,8 @@ use crate::store::{PortRow, Store};
 
 /// 管理员最近一次打开管理页用的来源，拼给 Agent 的网址用。
 const ORIGIN_KEY: &str = "admin_origin";
+/// 有记录但没有监听的端口多久再试一次（自定）。
+const RETRY: Duration = Duration::from_secs(30);
 /// 长连接多久核对一次登录是否还有效（自定）。
 const RECHECK: Duration = Duration::from_secs(60);
 
@@ -60,20 +62,32 @@ impl Pages {
             open: Mutex::default(),
             gate: Default::default(),
         });
-        me.apply();
+        me.apply(false);
         state.ctl.set_pages(me.clone());
-        // 实例归档时记录已经删除，这里停止监听。
+        // 实例归档时记录已经删除，这里停止监听。启动时端口暂时被占用的，之后再试。
         let mut changes = state.store.subscribe();
         let weak = Arc::downgrade(&me);
         tokio::spawn(async move {
+            let mut retry = tokio::time::interval(RETRY);
+            retry.tick().await;
             loop {
-                let changed = match changes.recv().await {
-                    Ok(crate::store::Notice::State { instance }) => Some(instance),
-                    Ok(_) => continue,
-                    Err(RecvError::Lagged(_)) => None,
-                    Err(RecvError::Closed) => return,
+                let changed = tokio::select! {
+                    _ = retry.tick() => {
+                        let Some(me) = weak.upgrade() else { return };
+                        let _gate = me.gate.lock().await;
+                        me.apply(true);
+                        continue;
+                    }
+                    r = changes.recv() => match r {
+                        Ok(crate::store::Notice::State { instance }) => Some(instance),
+                        Ok(_) => continue,
+                        Err(RecvError::Lagged(_)) => None,
+                        Err(RecvError::Closed) => return,
+                    },
                 };
                 let Some(me) = weak.upgrade() else { return };
+                // 申请时先监听、后写记录，两步之间不能清理。
+                let _gate = me.gate.lock().await;
                 me.sweep(changed.as_deref());
             }
         });
@@ -81,7 +95,8 @@ impl Pages {
     }
 
     /// 按配置监听已有的记录；`page_ports = "off"` 时全部停下，记录留着。
-    pub(super) fn apply(&self) {
+    /// `again` 是定时重试，不再重复警告。
+    pub(super) fn apply(&self, again: bool) {
         let Some(state) = self.state.upgrade() else {
             return;
         };
@@ -89,22 +104,16 @@ impl Pages {
             return self.shutdown();
         }
         for r in state.store.list_ports().unwrap_or_default() {
-            if let Err(e) = self.listen(r.port, &r.instance_id) {
-                tracing::warn!("网页端口 {} 不能监听：{e}", r.port);
+            if let Err(e) = self.listen(r.port, &r.instance_id)
+                && !again
+            {
+                tracing::warn!("网页端口 {} 不能监听，之后再试：{e}", r.port);
             }
         }
     }
 
-    /// 在 `port` 上提供 `instance` 的网页。已经在监听时什么也不做。
-    pub fn listen(&self, port: u16, instance: &str) -> io::Result<()> {
-        let state = self
-            .state
-            .upgrade()
-            .ok_or_else(|| io::Error::other("服务正在停止"))?;
-        let mut open = self.open.lock().unwrap();
-        if open.contains_key(&port) {
-            return Ok(());
-        }
+    /// 在管理页的各个地址上占用 `port`。没有 IPv6 之类的地址跳过，一个都不行才算失败。
+    fn bind(&self, port: u16) -> io::Result<Vec<std::net::TcpListener>> {
         let mut sockets = Vec::new();
         let mut last = io::Error::other("管理页没有监听地址");
         for ip in &self.ips {
@@ -117,6 +126,25 @@ impl Pages {
         if sockets.is_empty() {
             return Err(last);
         }
+        Ok(sockets)
+    }
+
+    /// 现在有没有程序占用 `port`。
+    pub fn free(&self, port: u16) -> bool {
+        self.bind(port).is_ok()
+    }
+
+    /// 在 `port` 上提供 `instance` 的网页。已经在监听时什么也不做。
+    pub fn listen(&self, port: u16, instance: &str) -> io::Result<()> {
+        let state = self
+            .state
+            .upgrade()
+            .ok_or_else(|| io::Error::other("服务正在停止"))?;
+        let mut open = self.open.lock().unwrap();
+        if open.contains_key(&port) {
+            return Ok(());
+        }
+        let sockets = self.bind(port)?;
         let cancel = CancellationToken::new();
         let mut handles = Vec::new();
         for l in sockets {

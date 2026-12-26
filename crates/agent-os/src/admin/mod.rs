@@ -71,7 +71,7 @@ impl AppState {
             .map(|c| c.fingerprint.clone());
         self.ctl.set_config(cfg);
         if let Some(p) = self.ctl.pages() {
-            p.apply();
+            p.apply(false);
         }
         push::prune(self);
         let conn = self.store.conn();

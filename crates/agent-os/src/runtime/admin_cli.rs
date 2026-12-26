@@ -368,8 +368,7 @@ pub fn peers(ctl: &Control, instance: &str, args: &[&str]) -> CallReply {
 
 /// `agent port`：为本机的网页申请用户浏览器能打开的网址（pages.md）。
 pub async fn port(ctl: &Control, instance: &str, epoch: i64, args: &[&str]) -> CallReply {
-    const USAGE: &str =
-        "agent: 用法 agent port open PORT [--name N] | agent port list | agent port close PORT\n";
+    const USAGE: &str = "agent: 用法 agent port open PORT [--as PORT2] [--name N] | agent port list | agent port close PORT\n";
     let a = match Args::parse(args) {
         Ok(a) => a,
         Err(_) => return CallReply::err(2, USAGE),
@@ -380,7 +379,7 @@ pub async fn port(ctl: &Control, instance: &str, epoch: i64, args: &[&str]) -> C
     };
     let pos: Vec<&str> = a.pos.iter().map(String::as_str).collect();
     let allowed: &[&str] = if pos.first() == Some(&"open") {
-        &["--name"]
+        &["--as", "--name"]
     } else {
         &[]
     };
@@ -399,12 +398,14 @@ pub async fn port(ctl: &Control, instance: &str, epoch: i64, args: &[&str]) -> C
                 table(&["网址", "本机端口", "名称"], &rows)
             })
         }),
-        ["open", p] => match number(p) {
-            Some(n) => ctl
-                .open_port(&actor, instance, n, a.get("--name"))
-                .await
-                .map(|v| opened(&v, a.json())),
-            None => return CallReply::err(2, USAGE),
+        ["open", p] => match (number(p), a.get("--as").map(number)) {
+            (Some(n), None | Some(Some(_))) => {
+                let port = a.get("--as").and_then(number);
+                ctl.open_port(&actor, instance, n, port, a.get("--name"))
+                    .await
+                    .map(|v| opened(&v, a.json()))
+            }
+            _ => return CallReply::err(2, USAGE),
         },
         ["close", p] => match number(p) {
             Some(n) => ctl
@@ -421,7 +422,7 @@ pub async fn port(ctl: &Control, instance: &str, epoch: i64, args: &[&str]) -> C
 fn port_row(p: &Value) -> [String; 3] {
     let url = match p["listening"] == true {
         true => s(p, "url"),
-        false => "没有生效，请重新 open".into(),
+        false => format!("{} 没有生效，重新 open 看原因", s(p, "url")),
     };
     [url, p["target"].to_string(), s(p, "name")]
 }

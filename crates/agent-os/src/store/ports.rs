@@ -54,19 +54,13 @@ impl Store {
             .optional()?)
     }
 
-    pub fn insert_port(&self, port: u16, instance: &str, target: u16, name: &str) -> Result<()> {
+    /// 写入实例 `target` 端口的记录；已经有的改用新的端口和名称。
+    pub fn save_port(&self, port: u16, instance: &str, target: u16, name: &str) -> Result<()> {
         self.conn().execute(
             "INSERT INTO instance_ports (port, instance_id, target, name, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (instance_id, target) DO UPDATE SET port=excluded.port, name=excluded.name",
             params![i64::from(port), instance, i64::from(target), name, now()],
-        )?;
-        Ok(())
-    }
-
-    pub fn rename_port(&self, port: u16, name: &str) -> Result<()> {
-        self.conn().execute(
-            "UPDATE instance_ports SET name = ?2 WHERE port = ?1",
-            params![i64::from(port), name],
         )?;
         Ok(())
     }

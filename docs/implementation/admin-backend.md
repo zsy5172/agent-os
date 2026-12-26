@@ -63,7 +63,7 @@ models = ["example-model"]
 
 - `model_connections` 只登记名称和可选模型名。长期密钥不在本文件，也不出现在任何接口响应中。
 - 收到 `SIGHUP` 时重新读取整个文件，只替换 `[admin]` 中除 `listen` 和 `tls` 以外的字段、`model_connections` 和 `tls = "files"` 的证书。`listen`、`tls` 或 `[runtime]` 变化时记录“需要重启服务”。
-- `page_ports` 是给实例的网页用的端口范围，默认 `"7800-7899"`，见[网页端口](pages.md)。
+- `page_ports` 是实例的网页可以申请的端口范围，默认 `"1025-65535"`，见[网页端口](pages.md)。
 - 配置文件不属于 root 或模式宽于 `0640` 时记录警告。
 
 ## 监听与 TLS

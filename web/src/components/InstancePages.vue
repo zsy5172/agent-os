@@ -39,7 +39,7 @@ async function close(p: InstancePort) {
           <td data-label="名称">{{ p.name || '—' }}</td>
           <td data-label="网址">
             <a :href="pageUrl(p.port)" target="_blank" rel="noopener">{{ pageUrl(p.port) }}</a>
-            <span v-if="!p.listening" class="tag red" title="端口可能被别的程序占用，原因见 Main 的日志">没有监听</span>
+            <span v-if="!p.listening" class="tag red" title="端口可能被别的程序占用，空出来后自动恢复">没有监听</span>
           </td>
           <td data-label="实例端口">{{ p.target }}</td>
           <td>

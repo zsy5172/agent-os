@@ -78,10 +78,10 @@ async fn site() -> SocketAddr {
     a
 }
 
-/// 每个测试用自己的一段端口，同时跑时不会互相占用。
-async fn harness(tls: &'static str, ports: RangeInclusive<u16>) -> Harness {
+/// 各个测试申请的端口互不相同（17800-17899），同时跑时不会互相占用。
+async fn harness(tls: &'static str) -> Harness {
     let (_fake, base) = fake_model().await;
-    let h = Harness::with(Opts {
+    Harness::with(Opts {
         process: true,
         sim_echo: false,
         tls,
@@ -92,9 +92,7 @@ async fn harness(tls: &'static str, ports: RangeInclusive<u16>) -> Harness {
         ),
         ..Default::default()
     })
-    .await;
-    page_ports(&h, Some(ports));
-    h
+    .await
 }
 
 fn page_ports(h: &Harness, ports: Option<RangeInclusive<u16>>) {
@@ -161,19 +159,18 @@ async fn visit(c: &Client, url: &str, login: bool, html: bool) -> Resp {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a125_page_opens_after_login() {
-    let h = harness("self-signed", 7800..=7819).await;
+    let h = harness("self-signed").await;
     let c = h.admin().await;
     let id = create(&c, "报表", "lan").await;
     serve_at(&h, h.dir.path(), &id, 8080, site().await);
 
-    let r = h
-        .cli(&id, &["port", "open", "8080", "--name", "日报"], "")
-        .await;
+    let args = ["port", "open", "8080", "--as", "17800", "--name", "日报"];
+    let r = h.cli(&id, &args, "").await;
     assert_eq!(r.code, 0, "{}", r.err);
     let url = r.out.trim_end().to_string();
-    assert!(url.starts_with("https://127.0.0.1:78"), "{url}");
+    assert_eq!(url, "https://127.0.0.1:17800/");
     assert!(r.err.contains("登录管理页后"), "{}", r.err);
-    let port = url.trim_end_matches('/').rsplit(':').next().unwrap();
+    let port = 17800;
 
     // 没有登录：网页转到管理页，其他请求直接拒绝；实例收不到请求。
     let r = visit(&c, &format!("{url}a?b=1"), false, true).await;
@@ -248,11 +245,12 @@ async fn a125_page_opens_after_login() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a125_websocket_ends_when_port_is_closed() {
-    let h = harness("off", 7840..=7859).await;
+    let h = harness("off").await;
     let c = h.admin().await;
     let id = create(&c, "看板", "lan").await;
     serve_at(&h, h.dir.path(), &id, 3000, site().await);
-    let r = h.cli(&id, &["port", "open", "3000"], "").await;
+    let args = ["port", "open", "3000", "--as", "17801"];
+    let r = h.cli(&id, &args, "").await;
     let url = r.out.trim_end().to_string();
     let cookie = c.cookie.lock().unwrap().clone().unwrap();
 
@@ -294,12 +292,13 @@ async fn a125_websocket_ends_when_port_is_closed() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a125_port_follows_the_instance() {
-    let h = harness("off", 7820..=7839).await;
+    let h = harness("off").await;
     let c = h.admin().await;
     let id = create(&c, "网站", "lan").await;
 
     // 程序还没启动：先给网址，并说明原因。
-    let r = h.cli(&id, &["port", "open", "8080"], "").await;
+    let args = ["port", "open", "8080", "--as", "17802"];
+    let r = h.cli(&id, &args, "").await;
     assert_eq!(r.code, 0, "{}", r.err);
     assert!(r.err.contains("0.0.0.0"), "{}", r.err);
     let url = r.out.trim_end().to_string();
@@ -349,7 +348,7 @@ async fn a125_port_follows_the_instance() {
     eventually(|| async { tokio::net::TcpStream::connect(&host).await.is_err() }).await;
     let r = h.cli(&id, &["port", "open", "8080"], "").await;
     assert_eq!(r.code, 77, "{}", r.err);
-    page_ports(&h, Some(7820..=7839));
+    page_ports(&h, Some(1025..=65535));
     assert_eq!(visit(&c, &url, true, true).await.status, StatusCode::OK);
 
     // 归档时收回。
@@ -360,7 +359,7 @@ async fn a125_port_follows_the_instance() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a125_limits_and_bad_requests() {
-    let h = harness("off", 7860..=7879).await;
+    let h = harness("off").await;
     let c = h.admin().await;
     let off = create(&c, "离线", "offline").await;
     let r = h.cli(&off, &["port", "open", "80"], "").await;
@@ -379,24 +378,102 @@ async fn a125_limits_and_bad_requests() {
         assert_eq!(r.code, 2, "{bad:?} {}", r.err);
         assert!(r.err.contains("agent port open PORT"), "{}", r.err);
     }
-    let ports: Vec<String> = (1..=10).map(|p| p.to_string()).collect();
-    let args: Vec<_> = ports.iter().map(|p| ["port", "open", p]).collect();
-    let all = futures::future::join_all(args.iter().map(|a| h.cli(&id, a, ""))).await;
-    for r in &all {
-        assert_eq!(r.code, 0, "{}", r.err);
+    // 写错的循环：到上限后要先收回。
+    for p in 1..=100 {
+        h.state.store.save_port(1024 + p, &id, p, "").unwrap();
     }
-    let urls: std::collections::HashSet<_> = all.iter().map(|r| &r.out).collect();
-    assert_eq!(urls.len(), 10);
-    let r = h.cli(&id, &["port", "open", "11"], "").await;
+    let args = ["port", "open", "101", "--as", "17803"];
+    let r = h.cli(&id, &args, "").await;
     assert_eq!(r.code, 3, "{}", r.err);
     assert_eq!(h.cli(&id, &["port", "close", "3"], "").await.code, 0);
-    assert_eq!(h.cli(&id, &["port", "open", "11"], "").await.code, 0);
+    let r = h.cli(&id, &args, "").await;
+    assert_eq!(r.code, 0, "{}", r.err);
+}
+
+/// 默认用同一个端口号；不能用时说明原因并给出能用的，由 Agent 用 --as 换。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a125_agent_picks_another_port() {
+    let h = harness("off").await;
+    let c = h.admin().await;
+    let id = create(&c, "甲", "lan").await;
+    let other = create(&c, "乙", "lan").await;
+    let open = async |id: &str, args: &str| {
+        let args: Vec<_> = ["port", "open"]
+            .into_iter()
+            .chain(args.split(' '))
+            .collect();
+        h.cli(id, &args, "").await
+    };
+    let refused = async |id: &str, args: &str, why: &str, next: &str| {
+        let r = open(id, args).await;
+        assert_eq!((r.code, r.out.as_str()), (3, ""), "{args} {}", r.err);
+        assert!(r.err.contains(why) && r.err.contains(next), "{}", r.err);
+    };
+
+    let r = open(&id, "17810").await;
+    assert_eq!(r.out, "http://127.0.0.1:17810/\n", "{}", r.err);
+
+    // 已经申请过的、别的程序占用的，建议都跳过。
+    let busy = tokio::net::TcpListener::bind("127.0.0.1:17811")
+        .await
+        .unwrap();
+    let next = "agent port open 17810 --as 17812";
+    refused(&other, "17810", "另一个实例", next).await;
+    refused(&other, "17811", "别的程序", "--as 17812").await;
+    refused(&id, "5000 --as 17810", "本机 17810 端口", "--as 17812").await;
+    refused(&other, "17810 --as 80", "1025-65535", "--as 80").await;
+    refused(&other, "80", "1025-65535", "agent port open 80 --as 80").await;
+    refused(&other, "6000", "浏览器", "--as 60").await;
+    let relay = h.state.config().runtime.network.relay_port.to_string();
+    refused(&other, &relay, "Agent OS", "--as").await;
+    assert!(h.state.store.instance_ports(&other).unwrap().is_empty());
+    let r = open(&other, "17810 --as 17812").await;
+    assert_eq!(r.out, "http://127.0.0.1:17812/\n", "{}", r.err);
+
+    // 换端口：旧网址停用，名称留着；换不成时旧网址照常。
+    let r = open(&id, "17810 --as 17813 --name 首页").await;
+    assert_eq!(r.out, "http://127.0.0.1:17813/\n", "{}", r.err);
+    refused(&id, "17810 --as 17811", "别的程序", "--as").await;
+    let r = open(&id, "17810").await;
+    assert_eq!(r.out, "http://127.0.0.1:17813/\n", "{}", r.err);
+    let list = h.cli(&id, &["port", "list"], "").await.out;
+    assert!(list.contains(":17813/") && list.contains("首页"), "{list}");
+    assert!(!list.contains(":17810/"), "{list}");
+    let up = |p: u16| tokio::net::TcpStream::connect(("127.0.0.1", p));
+    eventually(|| async { up(17810).await.is_err() }).await;
+    assert!(up(17813).await.is_ok());
+
+    // 管理员缩小范围：不影响已有的，新申请只能用范围里的。
+    page_ports(&h, Some(17814..=17815));
+    assert!(up(17813).await.is_ok());
+    refused(&id, "5000", "17814-17815", "--as 17814").await;
+    page_ports(&h, Some(17811..=17811));
+    refused(&id, "5000", "17811-17811", "--as 端口").await;
+
+    // 重启时端口被占用：注明没有生效，重新申请时说明原因。
+    drop(busy);
+    h.state.ctl.pages().unwrap().shutdown();
+    let busy = loop {
+        match tokio::net::TcpListener::bind("127.0.0.1:17813").await {
+            Ok(l) => break l,
+            Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    };
+    let h = h.restart().await;
+    let r = h.cli(&id, &["port", "list"], "").await;
+    assert!(r.out.contains("没有生效"), "{}", r.out);
+    let r = h.cli(&id, &["port", "open", "17810"], "").await;
+    assert_eq!(r.code, 3, "{}", r.err);
+    assert!(r.err.contains("别的程序"), "{}", r.err);
+    drop(busy);
+    let r = h.cli(&id, &["port", "open", "17810"], "").await;
+    assert_eq!(r.out, "http://127.0.0.1:17813/\n", "{}", r.err);
 }
 
 /// 用完的连接正常关闭，不重置：否则保持长连接的网页服务会反复记错误。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a125_connections_close_cleanly() {
-    let h = harness("off", 7880..=7899).await;
+    let h = harness("off").await;
     let c = h.admin().await;
     let id = create(&c, "长连接", "lan").await;
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -421,7 +498,8 @@ async fn a125_connections_close_cleanly() {
             });
         }
     });
-    let r = h.cli(&id, &["port", "open", "8080"], "").await;
+    let args = ["port", "open", "8080", "--as", "17804"];
+    let r = h.cli(&id, &args, "").await;
     let url = r.out.trim_end();
     for _ in 0..3 {
         assert_eq!(visit(&c, url, true, true).await.text, "ok");
@@ -441,7 +519,7 @@ fn a125_page_ports_config() {
         .unwrap()
         .admin
     };
-    assert_eq!(cfg("").page_ports, Some(7800..=7899));
+    assert_eq!(cfg("").page_ports, Some(1025..=65535));
     assert_eq!(
         cfg("page_ports = \"9000-9001\"").page_ports,
         Some(9000..=9001)

@@ -82,7 +82,7 @@ models = ["example-model"]
 # tls = "self-signed"            # 或 "files"（配 tls_cert、tls_key），或 "off"（只能监听回环或经可信代理）
 # public_origin = "https://agent-os.example.test"
 # trusted_proxies = ["192.0.2.1"]
-# page_ports = "7800-7899"      # Agent 申请网址时从这里分配端口，"off" 关闭；防火墙也要放行
+# page_ports = "1025-65535"     # Agent 可以给网页申请的端口，"off" 关闭；有防火墙时改成放行的那一段
 username = "admin"
 # 用 `agent-os admin hash-password` 生成，只写哈希，不写明文密码。
 # 下面是无法解析的占位值，不对应任何密码；不替换时管理端拒绝登录，实例照常运行。

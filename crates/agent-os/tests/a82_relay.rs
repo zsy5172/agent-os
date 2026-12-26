@@ -314,13 +314,15 @@ async fn a82_cross_node_tcp() {
     nodem.redirect(SocketAddrV4::new(ba, 3000), site.local_addr().unwrap());
     let app = axum::Router::new().fallback(|| async { vec![b'x'; 3_000_000] });
     tokio::spawn(async move { axum::serve(site, app).await });
-    let r = h.cli(&b, &["port", "open", "3000"], "").await;
+    let r = h
+        .cli(&b, &["port", "open", "3000", "--as", "17890"], "")
+        .await;
     assert!(r.err.contains("登录管理页后"), "{}", r.err);
     let cookie = c.cookie.lock().unwrap().clone().unwrap();
     let page = c.http.get(r.out.trim_end()).header("cookie", cookie);
     let page = c.send(page).await;
     assert_eq!((page.status, page.text.len()), (StatusCode::OK, 3_000_000));
-    let r = h.cli(&b, &["port", "open", "9"], "").await;
+    let r = h.cli(&b, &["port", "open", "9", "--as", "17891"], "").await;
     assert!(r.err.contains("0.0.0.0"), "{}", r.err);
     eventually(|| async { nodem.flow_count() == 0 }).await;
 
