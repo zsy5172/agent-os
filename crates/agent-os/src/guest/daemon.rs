@@ -280,12 +280,26 @@ fn listen(path: &Path) -> std::io::Result<UnixListener> {
     Ok(l)
 }
 
+/// `agent job list` 默认列出的已结束作业数。
+const RECENT_JOBS: usize = 20;
+
 impl Daemon {
+    /// 控制帧不能悄悄丢掉：队列满了就断开，由宿主重连后重新核对（03）。
     fn send_ctrl(&self, f: Frame) -> bool {
-        let g = self.host.lock().unwrap_or_else(|e| e.into_inner());
-        match g.as_ref() {
-            Some(h) => h.ctrl.try_send(f).is_ok(),
-            None => false,
+        let (sent, id) = {
+            let g = self.host.lock().unwrap_or_else(|e| e.into_inner());
+            match g.as_ref() {
+                Some(h) => (h.ctrl.try_send(f), h.id),
+                None => return false,
+            }
+        };
+        match sent {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.drop_conn(id);
+                false
+            }
         }
     }
 
@@ -515,9 +529,26 @@ impl Daemon {
                 protocol::VERSION_MIN,
                 protocol::VERSION_MAX
             )),
-            ["job", "list"] => {
+            ["job", "list"] | ["job", "list", "--all"] => {
                 let mut out = String::new();
-                for j in self.jobs.list() {
+                let all = self.jobs.list();
+                // 脚本每运行一次就是一个作业，连续运行几个月会有上万个：默认只列还在运行的和最近结束的。
+                let ended = all.iter().filter(|j| j.state == "exited").count();
+                let mut skip = if args.len() == 3 {
+                    0
+                } else {
+                    ended.saturating_sub(RECENT_JOBS)
+                };
+                if skip > 0 {
+                    out.push_str(&format!(
+                        "[更早结束的 {skip} 个没有列出：agent job list --all]\n"
+                    ));
+                }
+                for j in all {
+                    if j.state == "exited" && skip > 0 {
+                        skip -= 1;
+                        continue;
+                    }
                     let status = match (j.state.as_str(), j.exit, &j.signal) {
                         ("exited", Some(c), _) => format!("exit {c}"),
                         ("exited", None, Some(s)) => format!("killed by {s}"),
@@ -536,7 +567,7 @@ impl Daemon {
                 Ok(n) => self.job_read(id, n).await,
                 Err(_) => usage("agent job read ID [--after N]"),
             },
-            ["job", ..] => usage("agent job list|read|cancel"),
+            ["job", ..] => usage("agent job list [--all]|read|cancel"),
             _ => self.call(args, job, stdin).await,
         }
     }

@@ -754,7 +754,13 @@ impl AgentLoop {
             let req = context::continued_summary_request(&built.request, &rows, &open);
             requests.push(("continued", req));
         }
-        let req = context::summary_request(inst, previous, &rows, &open, conn.max_output_tokens);
+        // 提供方已经说过超长：按最坏情况每个 token 一个字节，留出回答的位置。
+        let budget = (!continued).then(|| {
+            let ctx = conn.context_tokens.max(1000);
+            (ctx.saturating_sub(conn.max_output_tokens)).max(ctx / 4) as usize * 9 / 10
+        });
+        let max = conn.max_output_tokens;
+        let req = context::summary_request(inst, previous, &rows, &open, max, budget);
         requests.push(("separate", req));
         let mut attempts = Vec::new();
         let mut summary = None;

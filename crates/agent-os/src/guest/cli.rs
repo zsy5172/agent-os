@@ -20,14 +20,15 @@ pub const HELP: &str = "agent：本机与 Agent OS 宿主之间的接口
   agent history --after N       序号大于 N 的会话记录
   agent job list                本次开机的作业：转到后台的脚本，结束时会叫醒你
   agent job read ID [--after N] 作业输出，N 为输出块序号
-  agent job cancel ID           停止作业
+  agent job cancel ID           停止作业；已经结束的，停掉它留在后台的程序
   agent schedule add --at TIME --message TEXT
   agent schedule add --cron EXPR --tz ZONE --message TEXT
   agent schedule list
   agent schedule remove ID      提醒
   agent backend list            可用的外部后端（Codex）与账号状态
   agent backend start codex [--cwd DIR]
-                                从 stdin 读任务，新建受管子会话，输出 sN
+                                从 stdin 读任务，新建受管子会话，输出 sN；回合结束会叫醒你，
+                                不用反复查状态
   agent backend status sN       子会话状态与当前请求
   agent backend send sN [--steer]
                                 从 stdin 读消息：排到下一回合，或追加到当前回合

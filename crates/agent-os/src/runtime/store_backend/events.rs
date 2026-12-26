@@ -67,10 +67,11 @@ impl Store {
     }
 
     /// 序号大于 `after` 的事件，最多 `limit` 条；另返回最早保留的序号（日志被截断时
-    /// 用来输出缺失范围）。
+    /// 用来输出缺失范围）。给出 `request` 时只取这个请求的。
     pub fn backend_events(
         &self,
         session: i64,
+        request: Option<i64>,
         after: i64,
         limit: i64,
     ) -> Result<(Vec<BackendEvent>, Option<i64>)> {
@@ -83,9 +84,10 @@ impl Store {
         let rows = conn
             .prepare(
                 "SELECT seq, request_id, kind, turn_id, item_id, content, at FROM backend_events
-                 WHERE session_id=?1 AND seq>?2 ORDER BY seq LIMIT ?3",
+                 WHERE session_id=?1 AND seq>?2 AND (?4 IS NULL OR request_id=?4)
+                 ORDER BY seq LIMIT ?3",
             )?
-            .query_map(params![session, after, limit], |r| {
+            .query_map(params![session, after, limit, request], |r| {
                 let content: String = r.get(5)?;
                 Ok(BackendEvent {
                     seq: r.get(0)?,

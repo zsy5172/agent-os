@@ -11,15 +11,16 @@ impl Store {
         Ok(())
     }
 
-    pub fn latest_memory_snapshot(
+    /// 当前上下文窗口装入的快照。窗口还没有装入时为空。
+    pub fn window_memory_snapshot(
         &self,
         instance: &str,
     ) -> Result<Option<(String, String, String)>> {
         Ok(self
             .conn()
             .query_row(
-                "SELECT digest, content, created_at FROM memory_snapshots WHERE instance_id=?1
-                 ORDER BY id DESC LIMIT 1",
+                "SELECT s.digest, s.content, s.created_at FROM instances i
+                 JOIN memory_snapshots s ON s.id = i.window_snapshot WHERE i.id=?1",
                 [instance],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )

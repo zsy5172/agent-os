@@ -116,7 +116,7 @@ disk_gib = 16
 - **套接字目录**。`/run/agent-os/vm/<runtime_id>/`，属于 Cloud Hypervisor 的编号，模式 `0700`，放 `api.sock`、`vsock.sock`、三个 `fs-*.sock`。系统盘的属主改为 Cloud Hypervisor 的编号，绑定挂到这个目录的 `system.img`，Cloud Hypervisor 不需要进入 `0700` 的数据目录。
 - **进程记录**。`/run/agent-os/vm/<runtime_id>.pid`，在 root 的目录里，虚拟机进程改不了：Cloud Hypervisor 的进程号、启动时间和三个 `virtiofsd` 的进程号。
 - **Cloud Hypervisor 参数**。`--kernel`、`--initramfs`、`--cmdline`、`--disk path=<套接字目录>/system.img,image_type=raw`、`--fs tag=<标签>,socket=...` 三项、`--vsock cid=3,socket=<套接字目录>/vsock.sock`、`--net fd=3,mac=<地址>`（联网实例）、`--cpus boot=<核数向上取整>`、`--memory size=<上限>M,shared=on`（virtiofs 需要共享内存）、`--balloon size=0,free_page_reporting=on`、`--seccomp true`、`--landlock`、`--api-socket path=<套接字目录>/api.sock`、`--guest-reset-action exit-vmm`、`--serial off --console off`。不提供其他设备。磁盘格式必须写明，否则实例可以把盘头改成带后端文件的 qcow2 去读宿主文件。参数和工具版本记在 bundle 的 `vm.json`。
-- **cgroup**。虚拟机需要 cgroup v2。Cloud Hypervisor 和各 `virtiofsd` 在子进程里先把自己写进 `/agent-os/<runtime_id>` 再降权：内存上限为实例内存加 256 MiB（自定），进程数上限 64，CPU 上限为实例的核数。
+- **cgroup**。虚拟机需要 cgroup v2。Cloud Hypervisor 和各 `virtiofsd` 在子进程里先把自己写进 `/agent-os/<runtime_id>` 再降权：内存上限为实例内存加 256 MiB（自定），进程数（含线程）上限为 64 加每个虚拟处理器 2 个（自定），CPU 上限为实例的核数。
 - **网络**。CNI 照常在本代命名空间建 `eth0`。节点在命名空间里以 `TUNSETIFF` 建一个不持久的 `tap0`（描述符关闭即删除），用 `tc` 的 `mirred` 在 `eth0` 与 `tap0` 之间互相转发全部帧，清掉 `eth0` 上的地址，把 `eth0` 的网卡地址交给虚拟机。虚拟机里的地址由 `systemd-networkd` 按内核命令行配置。宿主访问边界仍在宿主上的 iptables 链里，不受影响。
 
 ### 命令通道

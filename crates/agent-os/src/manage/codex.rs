@@ -42,6 +42,27 @@ pub struct LoginReq {
     pub kind: String,
 }
 
+/// 新账号可以用的系统用户号：起点，以及同名账号留下的目录的属主。删除账号不删目录，里面可能还有
+/// 登录凭据，所以起点要高过每个留下的目录的属主，免得新账号的进程能读到。
+fn account_uids(dir: &std::path::Path, id: &str, base: i64) -> (i64, Option<i64>) {
+    use std::os::unix::fs::MetadataExt;
+    let mut floor = base;
+    let mut own = None;
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let Some(uid) = e.metadata().ok().map(|m| m.uid() as i64) else {
+            continue;
+        };
+        if uid < base {
+            continue;
+        }
+        floor = floor.max(uid + 1);
+        if e.file_name() == id {
+            own = Some(uid);
+        }
+    }
+    (floor, own)
+}
+
 impl Control {
     /// `[codex]` 已配置且账号进程可以启动。
     pub(crate) fn codex_ready(&self) -> ApiResult<&std::sync::Arc<crate::backend::codex::Hub>> {
@@ -175,10 +196,13 @@ impl Control {
                 ));
             }
         };
-        let uid_base = cfg.codex.as_ref().map(|c| c.uid_base).unwrap_or(64000) as i64;
+        let (floor, own) = match &cfg.codex {
+            Some(c) => account_uids(&c.accounts_dir, &id, c.uid_base as i64),
+            None => (64000, None),
+        };
         let a = match self
             .store
-            .create_codex_account(&id, &name, &req.method, conn, uid_base)
+            .create_codex_account(&id, &name, &req.method, conn, floor, own)
         {
             Ok(a) => a,
             Err(StoreError::Conflict(_)) => {
@@ -368,6 +392,7 @@ impl Control {
         actor: &Actor,
         id: &str,
         session: i64,
+        request: Option<i64>,
         after: i64,
     ) -> ApiResult<Value> {
         self.authorize(actor)?;
@@ -375,7 +400,9 @@ impl Control {
         if s.instance_id != id {
             return Err(ApiError::not_found());
         }
-        let (items, first) = self.store.backend_events(session, after, EVENTS_LIMIT)?;
+        let (items, first) = self
+            .store
+            .backend_events(session, request, after, EVENTS_LIMIT)?;
         let truncated = first.is_some_and(|f| f > after + 1);
         Ok(json!({
             "session": s,

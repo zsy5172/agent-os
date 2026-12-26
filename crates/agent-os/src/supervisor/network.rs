@@ -171,6 +171,8 @@ impl Network {
             return Ok(());
         }
         install_host_rules(&self.cfg.bridge, net).await?;
+        // 网桥还没建时由 `setup` 在接入第一个实例之后设置。
+        no_ipv6(&self.cfg.bridge)?;
         crate::relay::Mesh::for_dir(&self.data_dir)
             .enable(&self.cfg.bridge, *net)
             .await?;
@@ -199,6 +201,10 @@ impl Network {
         );
         match self.cni("ADD", runtime_id, &path, ipam).await {
             Ok(v) => {
+                if let Err(e) = no_ipv6(&self.cfg.bridge) {
+                    self.teardown(runtime_id).await;
+                    return Err(e);
+                }
                 let address = v["ips"][0]["address"]
                     .as_str()
                     .map(|a| a.split('/').next().unwrap_or(a).to_string());
@@ -292,19 +298,24 @@ pub(crate) async fn rules_present(
 /// 宿主可能默认拒绝转发（装了 Docker 就是），所以实例互访、实例主动访问外面和外面的答复由
 /// 这里放行，不放行外面主动连进来。去往 Docker 网桥的不管，仍由 Docker 自己的规则决定：它的
 /// 容器没有公开的端口靠默认拒绝挡着。
+///
+/// 按网桥匹配，不按来源地址：实例能随意填写自己发出的来源地址，从网桥进来而地址不在网段里的
+/// 一律丢弃。
 fn filter_payload(bridge: &str, net: &IpNet) -> String {
     format!(
         "*filter
 :AOS-INPUT - [0:0]
 :AOS-FORWARD - [0:0]
--A AOS-INPUT -s {net} -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
--A AOS-INPUT -s {net} -p udp -m udp --dport 67 -j ACCEPT
--A AOS-INPUT -s {net} -p udp -m udp --dport 53 -j ACCEPT
--A AOS-INPUT -s {net} -p tcp -m tcp --dport 53 -j ACCEPT
--A AOS-INPUT -s {net} -j {input}
--A AOS-INPUT -s {net} -j DROP
--A AOS-FORWARD -s {net} -j {forward}
--A AOS-FORWARD -s {net} -d 169.254.0.0/16 -j DROP
+-A AOS-INPUT ! -s {net} -i {bridge} -j DROP
+-A AOS-INPUT -i {bridge} -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+-A AOS-INPUT -i {bridge} -p udp -m udp --dport 67 -j ACCEPT
+-A AOS-INPUT -i {bridge} -p udp -m udp --dport 53 -j ACCEPT
+-A AOS-INPUT -i {bridge} -p tcp -m tcp --dport 53 -j ACCEPT
+-A AOS-INPUT -i {bridge} -j {input}
+-A AOS-INPUT -i {bridge} -j DROP
+-A AOS-FORWARD ! -s {net} -i {bridge} -j DROP
+-A AOS-FORWARD -i {bridge} -j {forward}
+-A AOS-FORWARD -d 169.254.0.0/16 -i {bridge} -j DROP
 -A AOS-FORWARD -o {bridge} -d {net} -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 -A AOS-FORWARD -i {bridge} -o {bridge} -s {net} -j ACCEPT
 -A AOS-FORWARD -o docker0 -j RETURN
@@ -327,6 +338,20 @@ fn nat_payload(net: &IpNet) -> String {
 COMMIT
 "
     )
+}
+
+/// 关掉宿主在网桥上的 IPv6。实例网络只用 IPv4，上面的规则也只管 IPv4；网桥默认有链路本地地址，
+/// 不关掉的话实例能经它访问宿主监听在 `[::]` 上的服务。网桥或内核没有 IPv6 时不用设置。
+fn no_ipv6(bridge: &str) -> Result<()> {
+    let path = Path::new("/proc/sys/net/ipv6/conf")
+        .join(bridge)
+        .join("disable_ipv6");
+    match std::fs::write(&path, "1") {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("无法关闭网桥 {bridge} 的 IPv6"))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// 建一个网络命名空间，绑定挂载到 `path`。没有指定用户命名空间时在新线程里
@@ -405,19 +430,30 @@ iptables-save",
             String::from_utf8_lossy(&out.stderr)
         );
         assert_eq!(text.matches("-j MASQUERADE").count(), 1, "{text}");
-        assert_eq!(text.matches("-A AOS-INPUT").count(), 6, "{text}");
+        assert_eq!(text.matches("-A AOS-INPUT").count(), 7, "{text}");
         assert_eq!(text.matches("-j AOS-RELAY-INPUT").count(), 1, "{text}");
         assert_eq!(text.matches("-j AOS-RELAY-FORWARD").count(), 1, "{text}");
-        // 先拒绝其他节点的子网和元数据地址，再放行；去往 Docker 网桥的在放行之前返回。
+        // 来源地址不在网段里的先丢掉。
+        for chain in ["INPUT", "FORWARD"] {
+            let first = text
+                .lines()
+                .find(|l| l.starts_with(&format!("-A AOS-{chain} ")))
+                .unwrap();
+            assert!(
+                first.ends_with("! -s 10.90.1.0/24 -i aos0 -j DROP"),
+                "{text}"
+            );
+        }
+        // 再拒绝其他节点的子网和元数据地址，然后放行；去往 Docker 网桥的在放行之前返回。
         let forward: Vec<&str> = text
             .lines()
             .filter(|l| l.starts_with("-A AOS-FORWARD "))
             .collect();
-        assert_eq!(forward.len(), 7, "{text}");
+        assert_eq!(forward.len(), 8, "{text}");
         let at = |s: &str| forward.iter().position(|l| l.contains(s)).unwrap();
-        assert_eq!(at("-j AOS-RELAY-FORWARD"), 0, "{text}");
-        assert_eq!(at("-d 169.254.0.0/16"), 1, "{text}");
-        assert!(at("-o br-+ -j RETURN") < 6 && at("-o docker0 -j RETURN") < 6);
-        assert!(forward[6].contains("-i aos0") && forward[6].ends_with("-j ACCEPT"));
+        assert_eq!(at("-j AOS-RELAY-FORWARD"), 1, "{text}");
+        assert_eq!(at("-d 169.254.0.0/16"), 2, "{text}");
+        assert!(at("-o br-+ -j RETURN") < 7 && at("-o docker0 -j RETURN") < 7);
+        assert!(forward[7].contains("-i aos0") && forward[7].ends_with("-j ACCEPT"));
     }
 }

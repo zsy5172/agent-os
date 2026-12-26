@@ -478,7 +478,7 @@ podman 的网桥（如 `10.88.0.0/16`）、公司 VPN 推送的同网段路由�
 
 | 表 | 链 | 内容 | 跳转位置 |
 | --- | --- | --- | --- |
-| filter | `AOS-RELAY-FORWARD` | 对每个远端受管子网 `-s <本机子网> -d <远端子网> -j DROP` | `AOS-FORWARD` 开头 |
+| filter | `AOS-RELAY-FORWARD` | 对每个远端受管子网 `-i <网桥> -d <远端子网> -j DROP` | `AOS-FORWARD` 里来源地址检查之后 |
 | filter | `AOS-RELAY-INPUT` | 对每个截获的子网 `-i <网桥> -s <本机子网> -d <网关> -p tcp --dport <端口> -m conntrack --ctstate DNAT --ctorigdst <远端子网> -j ACCEPT` | `AOS-INPUT` 的最终拒绝规则之前 |
 | nat | `AOS-RELAY-PRE` | 对每个截获的子网 `-i <网桥> -s <本机子网> -d <远端子网> -p tcp -j REDIRECT --to-ports <端口>` | `PREROUTING` 开头 |
 

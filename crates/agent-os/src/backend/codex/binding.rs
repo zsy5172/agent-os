@@ -86,24 +86,46 @@ pub async fn read_thread(conn: &Conn, thread: &str, turns: bool) -> Result<Value
 }
 
 /// 已有线程：未载入时恢复，确认没有进行中的回合后选回本代环境。
-pub async fn reselect(conn: &Conn, env: &Env, thread: &str) -> Result<(), BindError> {
-    let t = read_thread(conn, thread, false).await?;
-    if !proto::thread_loaded(&t) {
-        conn.request(
-            "thread/resume",
-            json!({"threadId": thread, "excludeTurns": true}),
-        )
-        .await?;
-    }
+///
+/// `renew` 表示开发者说明改过：退订后带新说明重新恢复，之后压缩时用的就是新说明；再把
+/// 新说明加进当前上下文，下一回合就看得到。线程和它的上下文都保留。
+pub async fn reselect(
+    conn: &Conn,
+    env: &Env,
+    thread: &str,
+    instructions: &str,
+    renew: bool,
+) -> Result<(), BindError> {
     let t = read_thread(conn, thread, false).await?;
     if proto::thread_active(&t) {
         return Err(BindError::Busy);
+    }
+    let loaded = proto::thread_loaded(&t);
+    if loaded && renew {
+        // 没有订阅者的空闲线程，恢复时才会按新参数重建。
+        conn.request("thread/unsubscribe", json!({"threadId": thread}))
+            .await?;
+    }
+    if !loaded || renew {
+        conn.request("thread/resume", proto::thread_resume(thread, instructions))
+            .await?;
+        let t = read_thread(conn, thread, false).await?;
+        if proto::thread_active(&t) {
+            return Err(BindError::Busy);
+        }
     }
     conn.request(
         "thread/settings/update",
         json!({"threadId": thread, "environments": proto::environments(&env.id, &env.cwd)}),
     )
     .await?;
+    if renew {
+        conn.request(
+            "thread/inject_items",
+            proto::inject_instructions(thread, instructions),
+        )
+        .await?;
+    }
     Ok(())
 }
 
@@ -141,16 +163,17 @@ pub async fn environment_ready(conn: &Conn, env: &str) -> Result<(), String> {
     }
 }
 
-/// 选定线程：有线程 ID 时恢复并选回环境，否则新建。随后核对。
+/// 选定线程：有线程 ID 时恢复并选回环境，否则新建。随后核对。`renew` 见 [`reselect`]。
 pub async fn bind_thread(
     conn: &Conn,
     env: &Env,
     thread: Option<&str>,
     instructions: &str,
+    renew: bool,
 ) -> Result<Selected, BindError> {
     let sel = match thread {
         Some(t) => {
-            reselect(conn, env, t).await?;
+            reselect(conn, env, t, instructions, renew).await?;
             Selected::Resumed(t.to_string())
         }
         None => Selected::Started(start_thread(conn, env, instructions).await?),

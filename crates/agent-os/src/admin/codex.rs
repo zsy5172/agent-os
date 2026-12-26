@@ -77,6 +77,7 @@ pub async fn backend(
 #[serde(deny_unknown_fields)]
 pub struct EventsQuery {
     after: Option<i64>,
+    request: Option<i64>,
 }
 
 pub async fn events(
@@ -94,6 +95,7 @@ pub async fn events(
         &a.actor(),
         &id,
         sid,
+        q.request,
         q.after.unwrap_or(0),
     )?))
 }

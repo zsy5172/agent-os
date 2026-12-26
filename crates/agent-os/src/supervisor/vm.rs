@@ -40,7 +40,7 @@ use crate::store::Network as NetMode;
 pub const RUN_DIR: &str = "/run/agent-os";
 /// 虚拟机进程组额外的内存（自定）。
 const VMM_OVERHEAD_MB: u64 = 256;
-/// 虚拟机进程组的进程数上限。
+/// 虚拟机进程组的线程数上限：设备和 virtiofsd 的线程用这么多，每个虚拟处理器再加两个（自定）。
 const VMM_PIDS: u64 = 64;
 /// 实例里的 vsock CID。
 const GUEST_CID: u32 = 3;
@@ -644,7 +644,10 @@ impl VmLauncher {
             dir.join("memory.max"),
             ((memory_mb + VMM_OVERHEAD_MB) * 1024 * 1024).to_string(),
         )?;
-        std::fs::write(dir.join("pids.max"), VMM_PIDS.to_string())?;
+        std::fs::write(
+            dir.join("pids.max"),
+            (VMM_PIDS + 2 * cpu.ceil() as u64).to_string(),
+        )?;
         std::fs::write(
             dir.join("cpu.max"),
             format!("{} 100000", (cpu * 100_000.0).round().max(1000.0) as u64),

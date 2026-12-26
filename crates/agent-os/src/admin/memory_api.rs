@@ -43,7 +43,7 @@ pub async fn snapshot(
             ws.snapshot(auto).map_err(crate::manage::memory::mem_err)
         })
         .await?;
-    let window = state.store.latest_memory_snapshot(&id)?;
+    let window = state.store.window_memory_snapshot(&id)?;
     Ok(Json(json!({
         "window": window.map(|(d, text, at)| json!({"digest": d, "text": text, "created_at": at})),
         "disk": disk,

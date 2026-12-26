@@ -53,11 +53,15 @@ pub enum DbError {
 }
 
 impl DbError {
-    /// 唯一约束冲突：SQLite 的约束错误或 PostgreSQL 的 `23505`。
+    /// 唯一约束冲突：SQLite 的唯一或主键约束，或 PostgreSQL 的 `23505`。
     pub fn is_unique_violation(&self) -> bool {
         match self {
             DbError::Sqlite(rusqlite::Error::SqliteFailure(e, _)) => {
-                e.code == rusqlite::ErrorCode::ConstraintViolation
+                matches!(
+                    e.extended_code.get(),
+                    rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+                        | rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
+                )
             }
             DbError::Pg(e) => e.code() == Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION),
             _ => false,

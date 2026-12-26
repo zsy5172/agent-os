@@ -302,8 +302,11 @@ impl Jobs {
         self.lock().jobs.get(job).map(Job::info)
     }
 
+    /// 本代的作业，按作业号的数字从小到大。
     pub fn list(&self) -> Vec<JobInfo> {
-        self.lock().jobs.values().map(Job::info).collect()
+        let mut v: Vec<JobInfo> = self.lock().jobs.values().map(Job::info).collect();
+        v.sort_by_key(|j| (j.job.len(), j.job.clone()));
+        v
     }
 
     fn unacked_terminal(st: &State) -> usize {
@@ -572,6 +575,8 @@ impl Jobs {
 
     /// 取消作业：向进程组发 `SIGTERM`，宽限期后组内仍有进程就发 `SIGKILL`。
     /// 顶层 Bash 先退出不影响补发：忽略 TERM 的后台子进程同样被杀掉。
+    /// 作业已经结束、留下的后台程序又没有占着输出管道时，进程组号可能已被别人用上，改为按环境变量
+    /// `AGENT_JOB` 找它留下的进程。
     pub fn cancel(&self, id: &str) -> Option<JobInfo> {
         let st = self.lock();
         let j = st.jobs.get(id)?;
@@ -582,6 +587,12 @@ impl Jobs {
                 if group_alive(pg) {
                     kill_group(pg, rustix::process::Signal::KILL);
                 }
+            });
+        } else if j.phase == Phase::Exited && kill_left(id, rustix::process::Signal::TERM) {
+            let id = id.to_string();
+            tokio::spawn(async move {
+                tokio::time::sleep(KILL_GRACE).await;
+                kill_left(&id, rustix::process::Signal::KILL);
             });
         }
         Some(j.info())
@@ -608,6 +619,26 @@ fn kill_group(pg: i32, sig: rustix::process::Signal) {
     if let Some(pid) = rustix::process::Pid::from_raw(pg) {
         let _ = rustix::process::kill_process_group(pid, sig);
     }
+}
+
+/// 向作业留下的进程发信号：环境变量 `AGENT_JOB` 是这个作业的进程。返回是否找到。
+fn kill_left(job: &str, sig: rustix::process::Signal) -> bool {
+    let want = format!("AGENT_JOB={job}");
+    let mut found = false;
+    for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else {
+            continue;
+        };
+        let Ok(env) = std::fs::read(e.path().join("environ")) else {
+            continue;
+        };
+        if env.split(|b| *b == 0).any(|v| v == want.as_bytes())
+            && let Some(p) = rustix::process::Pid::from_raw(pid)
+        {
+            found |= rustix::process::kill_process(p, sig).is_ok();
+        }
+    }
+    found
 }
 
 /// 进程组里是否还有进程（`kill(-pg, 0)`）。
@@ -702,6 +733,48 @@ mod tests {
                 .starts_with('Z'),
             Err(_) => false,
         }
+    }
+
+    /// 作业结束后留下的后台程序把输出重定向走了，仍能按作业号停掉；别的作业不受影响。
+    #[tokio::test]
+    async fn cancel_finds_redirected_leftovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let scripts = dir.path().join("scripts");
+        std::fs::create_dir(&scripts).unwrap();
+        let jobs = Jobs::new(Env {
+            workspace: dir.path().to_path_buf(),
+            bash: "/bin/bash".into(),
+            scripts,
+            vars: vec![("PATH".into(), "/usr/bin:/bin".into())],
+        });
+        // 作业号写得特别，免得碰到同时运行的其他测试。
+        let me = std::process::id();
+        let (a, b) = (format!("jt{me}a"), format!("jt{me}b"));
+        for (id, f) in [(&a, "a"), (&b, "b")] {
+            let s = format!("setsid sleep 60 > log 2>&1 &\necho $! > {f}\n");
+            jobs.dispatch(id, s.into_bytes()).unwrap();
+        }
+        let ended = |id: &str| jobs.info(id).is_some_and(|j| j.state == "exited");
+        for _ in 0..200 {
+            if ended(&a) && ended(&b) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let pid = |f: &str| -> i32 {
+            let s = std::fs::read_to_string(dir.path().join(f)).unwrap();
+            s.trim().parse().unwrap()
+        };
+        assert!(alive(pid("a")) && alive(pid("b")));
+        jobs.cancel(&a).unwrap();
+        for _ in 0..100 {
+            if !alive(pid("a")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!alive(pid("a")) && alive(pid("b")));
+        jobs.cancel(&b).unwrap();
     }
 
     /// 03：顶层 Bash 先退出，组内忽略 TERM 的后台进程仍被宽限期后的 KILL 结束；

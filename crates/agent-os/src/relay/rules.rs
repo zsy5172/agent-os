@@ -31,7 +31,7 @@ pub fn filter(p: &Plan) -> String {
     let mut s = String::from("*filter\n");
     s += &format!(":{FORWARD} - [0:0]\n:{INPUT} - [0:0]\n");
     for b in &p.blocked {
-        s += &format!("-A {FORWARD} -s {} -d {b} -j DROP\n", p.local);
+        s += &format!("-A {FORWARD} -d {b} -i {} -j DROP\n", p.bridge);
     }
     for i in &p.intercept {
         s += &format!(
@@ -155,8 +155,8 @@ mod tests {
     #[test]
     fn drop_covers_all_remote_and_accept_only_intercepted() {
         let f = filter(&plan());
-        assert!(f.contains("-A AOS-RELAY-FORWARD -s 10.90.1.0/24 -d 10.90.2.0/24 -j DROP"));
-        assert!(f.contains("-A AOS-RELAY-FORWARD -s 10.90.1.0/24 -d 10.90.3.0/24 -j DROP"));
+        assert!(f.contains("-A AOS-RELAY-FORWARD -d 10.90.2.0/24 -i aos0 -j DROP"));
+        assert!(f.contains("-A AOS-RELAY-FORWARD -d 10.90.3.0/24 -i aos0 -j DROP"));
         assert_eq!(f.matches("-j ACCEPT").count(), 1, "{f}");
         assert!(f.contains("--ctstate DNAT --ctorigdst 10.90.2.0/24"), "{f}");
         assert!(

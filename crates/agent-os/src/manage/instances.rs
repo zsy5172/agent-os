@@ -830,7 +830,7 @@ impl Control {
         self.authorize(actor)?;
         let inst = self.store.get_instance(id)?;
         let system_prompt = prompt::system_prompt(&inst);
-        let snapshot = match self.store.latest_memory_snapshot(id)? {
+        let snapshot = match self.store.window_memory_snapshot(id)? {
             Some((digest, text, at)) => {
                 json!({"source": "window", "digest": digest, "text": text, "created_at": at})
             }

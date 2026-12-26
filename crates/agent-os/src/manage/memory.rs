@@ -399,7 +399,7 @@ impl Control {
         self.authorize(actor)?;
         let inst = self.store.get_instance(id)?;
         let list = self.with_ws(id, |ws| ws.list().map_err(mem_err)).await?;
-        let window = self.store.latest_memory_snapshot(id)?;
+        let window = self.store.window_memory_snapshot(id)?;
         Ok(json!({
             "auto_memory": inst.auto_memory,
             "config_rev": inst.config_rev,

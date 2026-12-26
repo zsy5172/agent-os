@@ -477,7 +477,7 @@ onBeforeUnmount(() => ctx.setDirty(false))
     </AppModal>
 
     <AppModal :open="confirmDelete" title="删除记忆条目" @close="confirmDelete = false">
-      <p>确定删除 <code>{{ fileLabel }}</code> 吗？索引中指向它的行不会自动删除。</p>
+      <p>确定删除 <code>{{ fileLabel }}</code> 吗？索引中指向它的行会一起删除。</p>
       <template #footer>
         <button type="button" class="btn" @click="confirmDelete = false">取消</button>
         <button type="button" class="btn danger solid" @click="removeEntry">删除</button>
@@ -492,7 +492,7 @@ onBeforeUnmount(() => ctx.setDirty(false))
           <p v-if="!snapshot.window" class="muted">当前窗口还没有装入记忆快照。</p>
           <template v-else>
             <p class="muted small">
-              <template v-if="snapshot.window.at">{{ dateTime(snapshot.window.at) }} 装入</template>
+              <template v-if="snapshot.window.created_at">{{ dateTime(snapshot.window.created_at) }} 生成</template>
               <template v-if="snapshot.window.digest === snapshot.disk.digest">，与磁盘现状相同</template>
             </p>
             <pre>{{ snapshot.window.text }}</pre>

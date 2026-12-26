@@ -258,7 +258,7 @@ onBeforeUnmount(() => ctx.setDirty(false))
     <section class="card">
       <h2>管理 Agent</h2>
       <p class="muted">
-        管理 Agent 可以通过 <code>agent manage</code> 查看和修改其他实例的配置与记忆。同时最多一个实例拥有管理权。
+        管理 Agent 可以通过 <code>agent admin</code> 查看和修改其他实例的配置与记忆。同时最多一个实例拥有管理权。
       </p>
       <div class="row">
         <span>{{ ctx.detail.value?.can_manage ? '这个实例拥有管理权。' : '这个实例没有管理权。' }}</span>
@@ -266,14 +266,14 @@ onBeforeUnmount(() => ctx.setDirty(false))
         <button
           type="button"
           class="btn"
-          :disabled="managing || (!ctx.detail.value?.can_manage && !!otherManager)"
+          :disabled="managing"
           @click="toggleManager"
         >
-          {{ ctx.detail.value?.can_manage ? '收回管理权' : '授予管理权' }}
+          {{ ctx.detail.value?.can_manage ? '收回管理权' : otherManager ? '转移到这个实例' : '授予管理权' }}
         </button>
       </div>
       <p v-if="!ctx.detail.value?.can_manage && otherManager" class="hint">
-        {{ otherManager.name }} 已拥有管理权，先在它的设置页收回。
+        现在由 {{ otherManager.name }} 拥有管理权，转移后它的管理权同时收回。
       </p>
     </section>
 

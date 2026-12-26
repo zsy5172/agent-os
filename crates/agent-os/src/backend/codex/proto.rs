@@ -3,6 +3,11 @@
 
 use serde_json::{Value, json};
 
+/// 开发者说明改过后，新说明前面的一句：说清楚旧的作废，新说明里没有的要求不再照做。
+pub const INSTRUCTIONS_CHANGED: &str = "Your developer instructions have changed. \
+Every developer instruction above, including earlier updates like this one, no longer applies: \
+do not follow anything that is missing below. The complete current instructions are:";
+
 /// `initialize` 的参数。
 pub fn initialize_params() -> Value {
     json!({
@@ -41,6 +46,30 @@ pub fn thread_start(cwd: &str, instructions: &str, env_id: &str) -> Value {
         "sandbox": "danger-full-access",
         "developerInstructions": instructions,
         "environments": environments(env_id, cwd),
+    })
+}
+
+/// `thread/resume` 的参数。Codex 不保存开发者说明，恢复时不带就会在下一次压缩后丢掉。
+pub fn thread_resume(thread: &str, instructions: &str) -> Value {
+    json!({
+        "threadId": thread,
+        "excludeTurns": true,
+        "developerInstructions": instructions,
+    })
+}
+
+/// `thread/inject_items` 的参数：把改过的开发者说明作为开发者消息加进当前上下文。
+pub fn inject_instructions(thread: &str, instructions: &str) -> Value {
+    json!({
+        "threadId": thread,
+        "items": [{
+            "type": "message",
+            "role": "developer",
+            "content": [{
+                "type": "input_text",
+                "text": format!("{INSTRUCTIONS_CHANGED}\n\n{instructions}"),
+            }],
+        }],
     })
 }
 

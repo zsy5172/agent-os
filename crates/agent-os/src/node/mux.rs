@@ -107,7 +107,8 @@ impl Mux {
         cfg.set_max_connection_receive_window(Some(MAX_STREAMS * 256 * 1024));
         cfg.set_split_send_size(16 * 1024);
         let (cmd_tx, cmd_rx) = mpsc::channel(16);
-        let (in_tx, in_rx) = mpsc::channel(16);
+        // 一条连接最多这么多条流，接收方再慢也装得下，不会因为排不下而丢流。
+        let (in_tx, in_rx) = mpsc::channel(MAX_STREAMS);
         let gone = CancellationToken::new();
         let driver = Driver {
             gone: gone.clone().drop_guard(),
@@ -200,7 +201,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Future for Driver<T> {
             }
             match me.conn.poll_next_inbound(cx) {
                 Poll::Ready(Some(Ok(s))) => {
-                    // 接收方处理不过来时丢弃（对端看到流被重置）。
+                    // 接收方已经退出时丢弃（对端看到流被重置）。
                     let s = Stream::new(s, me.gone.token());
                     let _ = me.inbound.try_send(s);
                 }

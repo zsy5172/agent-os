@@ -186,7 +186,7 @@ pub async fn dial(
             }
             Endpoint::Wss { host, port, .. } => {
                 let s = TcpStream::connect((host.as_str(), *port)).await?;
-                let _ = s.set_nodelay(true);
+                tune(&s);
                 let mut cfg = rustls::ClientConfig::builder_with_provider(crate::tls::provider())
                     .with_safe_default_protocol_versions()
                     .map_err(std::io::Error::other)?
