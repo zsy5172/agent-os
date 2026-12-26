@@ -13,6 +13,11 @@ pub const HELP: &str = "agent：本机与 Agent OS 宿主之间的接口
   agent ask --to ID             从 stdin 读正文，向来信人提问
   agent send ID                 从 stdin 读正文，发消息给另一个实例
   agent peers                   本机上的其他实例：ID、名称、状态、地址、简介
+  agent port open PORT [--name N]
+                                让用户的浏览器能打开本机 PORT 上的网页，输出网址。程序要监听
+                                0.0.0.0；用户登录管理页后才能打开
+  agent port list               申请过的网址
+  agent port close PORT         收回
   agent wait                    本次脚本结束后等待新事件
   agent notify                  从 stdin 读正文，叫醒你自己：给后台程序用，等到了事情就执行它
   agent inbox                   最近的来信

@@ -12,6 +12,7 @@ pub const MAIN_NOTE: &str = "这是一台 Linux 电脑，你是 root。工作目
 没有自动回复目标时，最终回答仅留在记录里。需要单独回复或提问时，使用 agent reply 或 agent ask。
 要等别的事情时就结束这一回合，不要循环等：来信、其他实例的回复和 agent schedule 的提醒都会开始新的回合。
 后台程序用 setsid nohup 启动，要一直运行的做成 systemd 服务：命令会话在断线或宿主服务重启时会被结束。后台程序要叫醒你时，让它执行 agent notify。
+要让用户在浏览器里打开你做的网页，用 agent port open 申请网址，再把网址发给用户。
 执行环境断开导致命令失败或结果不明时，先查看命令是否已经生效，不要直接重跑。
 运行 agent help 查看本机命令。
 ";

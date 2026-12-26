@@ -1,21 +1,25 @@
 //! Main 的对接端（20，第 5 批）：核对来源和目标，打开到目标节点的流，在两条流之间搬运。
+//! 网页端口（pages.md）也从这里连到实例。
 //! 见 docs/implementation/nodes.md 的“一次连接”和“关闭和失效”。
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddrV4};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::Value;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use super::hub::NodeHub;
 use super::mux::Stream;
 use super::rpc::{self, ErrorBody, Reply, Req};
 use crate::relay::{Conflict, DIAL_TIMEOUT, Link, MAX_FLOWS, Managed, Mesh, Owners, Table};
-use crate::store::{Network, Store};
+use crate::store::{Instance, Network, Store};
 use crate::supervisor::launcher::{Launcher, SandboxState};
 use crate::supervisor::nodes::LOCAL;
 
@@ -169,12 +173,7 @@ impl Relay {
             .map_err(|e| e.to_string())?
             .ok_or("目标地址没有实例")?;
         let tgt = self.store.get_instance(&tid).map_err(|e| e.to_string())?;
-        if !tgt.enabled
-            || tgt.archived
-            || tgt.epoch <= 0
-            || tgt.runtime_id.is_none()
-            || tgt.runtime_applied.network != Network::Lan
-        {
+        if !reachable(&tgt) {
             return Err("目标实例没有运行".into());
         }
         if tgt.node_id == source {
@@ -201,7 +200,19 @@ impl Relay {
                 .try_acquire_owned()
                 .map_err(|_| "目标节点的跨节点连接过多".to_string())?,
         ];
-        let io: crate::relay::Io = if tgt.node_id == LOCAL {
+        let io = self.connect_target(&tgt, dst).await?;
+        let ends = [(src.id.clone(), src.epoch), (tgt.id.clone(), tgt.epoch)];
+        let nodes = [source.to_string(), tgt.node_id.clone()];
+        Ok(self.register(io, ends, nodes, permits))
+    }
+
+    /// 连到目标实例，返回分帧的流（见 `relay::pump`）。
+    async fn connect_target(
+        &self,
+        tgt: &Instance,
+        dst: SocketAddrV4,
+    ) -> Result<crate::relay::Io, String> {
+        Ok(if tgt.node_id == LOCAL {
             let mesh = self.local.as_ref().ok_or("本机执行已关闭")?.clone();
             let (tcp, permit) = mesh.connect(&tgt.id, tgt.epoch, dst).await?;
             // 本机目标：一对内存管道，另一端由本机截获端分帧搬运。
@@ -235,20 +246,30 @@ impl Relay {
                 .map_err(|e| e.to_string())?;
             match reply {
                 Reply::Ok(_) => Box::new(s),
-                Reply::Error(e) => return Err(format!("{e:?}")),
+                Reply::Error(e) => return Err(e.into_driver().to_string()),
             }
-        };
+        })
+    }
+
+    /// 登记一条流：实例换代、节点断开时能找到并关闭它。
+    fn register(
+        self: &Arc<Self>,
+        io: crate::relay::Io,
+        ends: [(String, i64); 2],
+        nodes: [String; 2],
+        permits: Vec<OwnedSemaphorePermit>,
+    ) -> Link {
         let cancel = Arc::new(Notify::new());
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         self.flows.lock().unwrap().insert(
             id,
             Flow {
-                ends: [(src.id.clone(), src.epoch), (tgt.id.clone(), tgt.epoch)],
-                nodes: [source.to_string(), tgt.node_id.clone()],
+                ends,
+                nodes,
                 cancel: cancel.clone(),
             },
         );
-        Ok(Link {
+        Link {
             io,
             cancel,
             guard: Box::new(Guard {
@@ -256,7 +277,47 @@ impl Relay {
                 id,
                 _permits: permits,
             }),
-        })
+        }
+    }
+
+    /// Main 自己连到实例的一个端口（网页端口，pages.md）。返回的流丢弃时连接随即关闭。
+    pub async fn open(self: &Arc<Self>, instance: &str, port: u16) -> Result<Conn, OpenError> {
+        let tgt = self
+            .store
+            .get_instance(instance)
+            .map_err(|e| OpenError::Failed(e.to_string()))?;
+        if !reachable(&tgt) {
+            return Err(OpenError::Stopped);
+        }
+        let ip: Ipv4Addr = tgt
+            .address
+            .as_deref()
+            .and_then(|a| a.parse().ok())
+            .ok_or(OpenError::Stopped)?;
+        let permit = self
+            .limit(&tgt.node_id)
+            .try_acquire_owned()
+            .map_err(|_| OpenError::Failed("这个节点上的连接过多".into()))?;
+        let io = self
+            .connect_target(&tgt, SocketAddrV4::new(ip, port))
+            .await
+            .map_err(OpenError::Failed)?;
+        let end = (tgt.id.clone(), tgt.epoch);
+        let link = self.register(
+            io,
+            [end.clone(), end],
+            [tgt.node_id.clone(), tgt.node_id.clone()],
+            vec![permit],
+        );
+        let (mine, mut theirs) = tokio::io::duplex(crate::relay::MAX_CHUNK * 2);
+        let dropped = Arc::new(Notify::new());
+        let gone = dropped.clone();
+        tokio::spawn(async move {
+            // 整个移进来：只用到其中几项时，登记会在这里返回时就撤销。
+            let mut link = link;
+            crate::relay::pump(&mut theirs, &mut link.io, &[&link.cancel, &gone]).await;
+        });
+        Ok(Conn { io: mine, dropped })
     }
 
     /// 关闭一端是 `instance` 且代次满足 `pred` 的流。
@@ -315,6 +376,63 @@ impl Relay {
                 let _ = rpc::write_json(&mut s, &unavailable(e)).await;
             }
         }
+    }
+}
+
+/// 实例在运行，而且有固定地址可以连。
+fn reachable(i: &Instance) -> bool {
+    i.enabled
+        && !i.archived
+        && i.epoch > 0
+        && i.runtime_id.is_some()
+        && i.runtime_applied.network == Network::Lan
+}
+
+/// [`Relay::open`] 失败的原因。
+#[derive(Debug)]
+pub enum OpenError {
+    /// 实例没有运行，或者没有网络。
+    Stopped,
+    Failed(String),
+}
+
+/// Main 到实例端口的一条连接。
+pub struct Conn {
+    io: tokio::io::DuplexStream,
+    dropped: Arc<Notify>,
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        self.dropped.notify_one();
+    }
+}
+
+impl AsyncRead for Conn {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Conn {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
     }
 }
 

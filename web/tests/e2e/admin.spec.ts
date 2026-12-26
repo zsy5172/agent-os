@@ -50,6 +50,21 @@ test('登录失败与成功', async ({ page, baseURL }) => {
   expect(problems).toEqual([])
 })
 
+test('从网页端口转来：先登录，再回到原来的网址', async ({ page, baseURL }) => {
+  const problems = watch(page, baseURL!)
+  const port = new URL(baseURL!).port
+  // 用管理页自己的端口代替实例的网页。
+  await page.goto(`/open?port=${port}&path=${encodeURIComponent('/nodes?from=open')}`)
+  await expect(page).toHaveURL(/\/login/)
+  await page.getByLabel('用户名').fill(USER)
+  await page.getByLabel('密码').fill(PASS)
+  await page.getByRole('button', { name: '登录' }).click()
+  await expect(page).toHaveURL(`${baseURL}/nodes?from=open`)
+  await page.goto('/open?port=0')
+  await expect(page.getByRole('alert')).toContainText('缺少端口')
+  expect(problems).toEqual([])
+})
+
 test('新建并启动实例，发消息后看到回复', async ({ page, baseURL }) => {
   const problems = watch(page, baseURL!)
   await login(page)

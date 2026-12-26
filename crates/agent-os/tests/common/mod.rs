@@ -234,6 +234,9 @@ impl Harness {
     /// 模拟服务重启：停掉当前监听，用同一个数据目录和配置重新启动。
     pub async fn restart(self) -> Self {
         self.handle.shutdown();
+        if let Some(p) = self.state.ctl.pages() {
+            p.shutdown();
+        }
         // 与服务退出时一样关闭节点会话（19）。
         if let Some(nh) = self.state.ctl.node_hub() {
             nh.shutdown();
@@ -318,6 +321,7 @@ impl Harness {
         let app = admin::router(state.clone());
         let rustls = tls.map(axum_server::tls_rustls::RustlsConfig::from_config);
         let nh = state.ctl.node_hub().cloned();
+        admin::pages::Pages::start(&state, rustls.clone(), &[addr]);
         tokio::spawn(admin::serve(listener, rustls, app, handle.clone(), nh));
         let scheme = if cert_pem.is_some() { "https" } else { "http" };
         let origin = format!("{scheme}://{addr}");

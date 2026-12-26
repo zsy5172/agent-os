@@ -28,7 +28,7 @@ curl http://10.90.2.2:8080/report.csv
 - **同节点**走现有 CNI 网桥，TCP、UDP 和 ICMP 都可用。
 - **跨节点**只转发 TCP。源节点截获发往其他节点子网的连接，经 [19](19-node-connection.md) 的节点会话由 Main 交给目标节点，再由目标节点连到实例。跨节点的 UDP 和 ICMP 不通，`ping` 远端实例会失败。
 
-实例出网仍走所在节点原有的出口。离线实例沿用 `--network=none`，没有实例地址，仍可通过 bridge 使用 `agent send`。不提供内部域名、广播、组播发现或 IPv6 互通。`agent peers` 给出的固定地址就是访问入口，并注明跨节点只通 TCP。
+实例出网仍走所在节点原有的出口。离线实例沿用 `--network=none`，没有实例地址，仍可通过 bridge 使用 `agent send`。不提供内部域名、广播、组播发现或 IPv6 互通。`agent peers` 给出的固定地址就是访问入口，并注明跨节点只通 TCP。用户的电脑不在这个网络里，要看实例的网页时用 `agent port open` 申请的网址，见[网页端口](../implementation/pages.md)。
 
 ## 地址
 

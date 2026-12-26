@@ -137,6 +137,16 @@ export interface Stats {
   protocol: number | null
 }
 
+/** 实例申请的网页端口：`port` 是 Main 上的，`target` 是实例里的。 */
+export interface InstancePort {
+  port: number
+  target: number
+  name: string
+  created_at: string
+  url: string | null
+  listening: boolean
+}
+
 export interface InstanceDetail extends InstanceSummary {
   /** 已应用的运行方式（25）。 */
   isolation: Isolation
@@ -157,6 +167,8 @@ export interface InstanceDetail extends InstanceSummary {
   main_session: number | null
   model: string
   model_connection: string
+  /** 申请到的网页端口。 */
+  ports: InstancePort[]
   prompt: string
   prompt_is_default: boolean
   recent_operations: Operation[]

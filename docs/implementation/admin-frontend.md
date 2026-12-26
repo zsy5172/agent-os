@@ -58,10 +58,11 @@ scripts/build-web.sh    pnpm install --frozen-lockfile 与 pnpm build，输出 w
 | 路径 | 页面 | 主要接口 |
 | --- | --- | --- |
 | `/login` | 登录 | `GET`、`POST /api/session` |
+| `/open?port=N&path=…` | 登录后转到同一主机上实例的网页，见[网页端口](pages.md) | 无 |
 | `/` | 无实例时的空状态，有实例时跳到第一个 | `GET /api/instances` |
 | `/new` | 新建实例 | `GET /api/meta`、`POST /api/instances` |
 | `/i/:id` | 会话（默认标签页） | `timeline`、`stream`、`messages` |
-| `/i/:id/overview` | 概览 | `GET /api/instances/{id}`、`backend` |
+| `/i/:id/overview` | 概览，含实例申请的网页 | `GET /api/instances/{id}`、`backend`、`DELETE …/ports/{target}` |
 | `/i/:id/jobs` | 作业 | `jobs`、`jobs/{job}/output`、`jobs/{job}/cancel` |
 | `/i/:id/memory` | 记忆 | `memory`、`memory/*`、`memory/snapshot`、`memory/versions` |
 | `/i/:id/settings` | 设置 | `PATCH /api/instances/{id}`、`prompt-preview`、`config-revisions`、`manage` |

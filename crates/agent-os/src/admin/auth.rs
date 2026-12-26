@@ -100,7 +100,7 @@ pub fn ctx_of(parts: &Parts) -> Result<ReqCtx, ApiError> {
         .ok_or_else(|| ApiError::internal("缺少请求上下文"))
 }
 
-fn not_configured(state: &AppState) -> ApiError {
+pub(super) fn not_configured(state: &AppState) -> ApiError {
     let cfg = state.config();
     ApiError::new(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -122,6 +122,20 @@ pub(super) fn current_session(
     state: &AppState,
     headers: &HeaderMap,
     ctx: &ReqCtx,
+) -> Result<Option<SessionRow>, ApiError> {
+    find_session(state, headers, ctx, true)
+}
+
+/// 会话是否仍然有效，不算作一次使用（长连接定时核对用）。
+pub(super) fn session_alive(state: &AppState, headers: &HeaderMap, ctx: &ReqCtx) -> bool {
+    matches!(find_session(state, headers, ctx, false), Ok(Some(_)))
+}
+
+fn find_session(
+    state: &AppState,
+    headers: &HeaderMap,
+    ctx: &ReqCtx,
+    touch: bool,
 ) -> Result<Option<SessionRow>, ApiError> {
     let cfg = state.config();
     let Some(cred) = cfg.admin.credentials.as_ref() else {
@@ -167,7 +181,7 @@ pub(super) fn current_session(
         )?;
         return Ok(None);
     }
-    if parse_time(&last_seen).is_some_and(|t| now_t - t > Duration::seconds(60)) {
+    if touch && parse_time(&last_seen).is_some_and(|t| now_t - t > Duration::seconds(60)) {
         conn.execute(
             "UPDATE admin_sessions SET last_seen_at=?2 WHERE token_hash=?1",
             params![token_hash, fmt_time(now_t)],
@@ -262,6 +276,9 @@ pub async fn get_session(
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
     let s = current_session(&state, &headers, &ctx)?;
+    if s.is_some() {
+        super::pages::remember_origin(&state.store, &ctx);
+    }
     Ok(Json(session_json(&state, s.as_ref())))
 }
 
@@ -444,6 +461,7 @@ pub async fn login(
         username: cred.username.clone(),
         created_at: ts,
     };
+    super::pages::remember_origin(&state.store, &ctx);
     let max_age = cfg.admin.session_max_hours * 3600;
     let mut cookie = format!(
         "{}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}",

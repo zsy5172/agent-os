@@ -19,6 +19,8 @@ mod memory;
 mod messages;
 mod nodes;
 mod operations;
+mod ports;
+pub use ports::PortRow;
 mod timeline;
 
 /// `console` 是每个实例固定的消息入口，不进入可配置路由表。

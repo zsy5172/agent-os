@@ -324,6 +324,7 @@ pub async fn run(config_path: &Path) -> Result<()> {
     crate::admin::push::start(&state);
 
     let mut handles = Vec::new();
+    let mut listening = Vec::new();
     let mut rustls_cfg: Option<RustlsConfig> = None;
     if let Some(p) = &cfg.admin.startup_problem {
         tracing::error!("管理端未启动：{p}。实例照常运行");
@@ -355,6 +356,7 @@ pub async fn run(config_path: &Path) -> Result<()> {
                         );
                         let handle = axum_server::Handle::new();
                         handles.push(handle.clone());
+                        listening.push(l.local_addr()?);
                         let app = app.clone();
                         let t = rustls_cfg.clone();
                         let nh = rt.ctl.node_hub().cloned();
@@ -369,6 +371,8 @@ pub async fn run(config_path: &Path) -> Result<()> {
             }
             if handles.is_empty() {
                 tracing::error!("管理端没有可用的监听地址");
+            } else {
+                admin::pages::Pages::start(&state, rustls_cfg.clone(), &listening);
             }
         }
     }

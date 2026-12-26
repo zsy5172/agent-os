@@ -16,7 +16,7 @@
       "max_tokens": 1024,
       "messages": [
         {
-          "content": "sha256:56b1a00ea98a92f49946fdf83a769ef119cbeed19e67cbcdc44e2beb262e6cc8",
+          "content": "sha256:102af56b57b59d139b63815596012debb40fc6a6463d351a196a1274149e5c59",
           "role": "system"
         },
         {
@@ -32,7 +32,7 @@
       "max_tokens": 1024,
       "messages": [
         {
-          "content": "sha256:56b1a00ea98a92f49946fdf83a769ef119cbeed19e67cbcdc44e2beb262e6cc8",
+          "content": "sha256:102af56b57b59d139b63815596012debb40fc6a6463d351a196a1274149e5c59",
           "role": "system"
         },
         {
@@ -127,7 +127,7 @@
         "config_rev": 1,
         "connection": "replay",
         "decision": 0,
-        "estimated_tokens": 749,
+        "estimated_tokens": 787,
         "model": "replay-model",
         "provider": "openai",
         "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
@@ -185,7 +185,7 @@
         "config_rev": 1,
         "connection": "replay",
         "decision": 0,
-        "estimated_tokens": 792,
+        "estimated_tokens": 830,
         "model": "replay-model",
         "provider": "openai",
         "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",

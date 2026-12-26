@@ -76,7 +76,18 @@ pub async fn guard(State(state): State<Arc<AppState>>, mut req: Request, next: N
     resp
 }
 
-fn check(cfg: &AdminConfig, req: &Request) -> Result<ReqCtx, ApiError> {
+/// 从连接和代理头里认出的协议、来源地址，和请求的 `Host`。
+struct Seen {
+    https: bool,
+    scheme: &'static str,
+    client_ip: IpAddr,
+    host: String,
+    port: u16,
+    via_proxy: bool,
+    listener: ListenerInfo,
+}
+
+fn seen(cfg: &AdminConfig, req: &Request) -> Result<Seen, ApiError> {
     let peer = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -123,11 +134,79 @@ fn check(cfg: &AdminConfig, req: &Request) -> Result<ReqCtx, ApiError> {
     let host = request_host(req)?;
     let (h, port) = split_authority(&host, default_port(scheme))
         .ok_or_else(|| ApiError::bad_request("bad_host", "Host 无效"))?;
+    Ok(Seen {
+        https,
+        scheme,
+        client_ip,
+        host: h,
+        port,
+        via_proxy,
+        listener,
+    })
+}
 
+/// 没有设置 `public_origin` 时，`Host` 只能是 IP 地址。
+fn ip_host(h: &str) -> Result<IpAddr, ApiError> {
+    h.parse()
+        .map_err(|_| ApiError::bad_request("bad_host", "未设置 public_origin 时只接受 IP 地址访问"))
+}
+
+/// 网页端口（pages.md）上的请求：主机与管理页相同，端口就是这个端口。
+pub(super) fn check_page(cfg: &AdminConfig, req: &Request, port: u16) -> Result<PageCtx, ApiError> {
+    let s = seen(cfg, req)?;
+    if cfg.public_origin.is_empty() {
+        ip_host(&s.host)?;
+    } else if !cfg
+        .public_origin
+        .iter()
+        .any(|o| o.scheme == s.scheme && o.host == s.host)
+    {
+        return Err(ApiError::bad_request(
+            "bad_host",
+            "Host 不在 public_origin 中",
+        ));
+    }
+    if s.port != port {
+        return Err(ApiError::bad_request(
+            "bad_host",
+            "Host 的端口与网页端口不一致",
+        ));
+    }
+    let authority = format_authority(&s.host, port, default_port(s.scheme));
+    Ok(PageCtx {
+        ctx: ReqCtx {
+            https: s.https,
+            client_ip: s.client_ip,
+            origin: format!("{}://{authority}", s.scheme),
+        },
+        scheme: s.scheme,
+        host: s.host,
+        authority,
+    })
+}
+
+pub(super) struct PageCtx {
+    pub ctx: ReqCtx,
+    pub scheme: &'static str,
+    /// 不带端口的主机名或地址。
+    pub host: String,
+    /// 转给实例的 `Host`。
+    pub authority: String,
+}
+
+fn check(cfg: &AdminConfig, req: &Request) -> Result<ReqCtx, ApiError> {
+    let Seen {
+        https,
+        scheme,
+        client_ip,
+        host: h,
+        port,
+        via_proxy,
+        listener,
+    } = seen(cfg, req)?;
+    let headers = req.headers();
     let origin = if cfg.public_origin.is_empty() {
-        let ip: IpAddr = h.parse().map_err(|_| {
-            ApiError::bad_request("bad_host", "未设置 public_origin 时只接受 IP 地址访问")
-        })?;
+        let ip = ip_host(&h)?;
         if !via_proxy && port != listener.local.port() {
             return Err(ApiError::bad_request(
                 "bad_host",

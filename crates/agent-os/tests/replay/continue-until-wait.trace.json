@@ -16,7 +16,7 @@
       "max_tokens": 1024,
       "messages": [
         {
-          "content": "sha256:56b1a00ea98a92f49946fdf83a769ef119cbeed19e67cbcdc44e2beb262e6cc8",
+          "content": "sha256:102af56b57b59d139b63815596012debb40fc6a6463d351a196a1274149e5c59",
           "role": "system"
         },
         {
@@ -32,7 +32,7 @@
       "max_tokens": 1024,
       "messages": [
         {
-          "content": "sha256:56b1a00ea98a92f49946fdf83a769ef119cbeed19e67cbcdc44e2beb262e6cc8",
+          "content": "sha256:102af56b57b59d139b63815596012debb40fc6a6463d351a196a1274149e5c59",
           "role": "system"
         },
         {
@@ -56,7 +56,7 @@
       "max_tokens": 1024,
       "messages": [
         {
-          "content": "sha256:56b1a00ea98a92f49946fdf83a769ef119cbeed19e67cbcdc44e2beb262e6cc8",
+          "content": "sha256:102af56b57b59d139b63815596012debb40fc6a6463d351a196a1274149e5c59",
           "role": "system"
         },
         {
@@ -88,7 +88,7 @@
       "max_tokens": 1024,
       "messages": [
         {
-          "content": "sha256:56b1a00ea98a92f49946fdf83a769ef119cbeed19e67cbcdc44e2beb262e6cc8",
+          "content": "sha256:102af56b57b59d139b63815596012debb40fc6a6463d351a196a1274149e5c59",
           "role": "system"
         },
         {
@@ -128,7 +128,7 @@
       "max_tokens": 1024,
       "messages": [
         {
-          "content": "sha256:56b1a00ea98a92f49946fdf83a769ef119cbeed19e67cbcdc44e2beb262e6cc8",
+          "content": "sha256:102af56b57b59d139b63815596012debb40fc6a6463d351a196a1274149e5c59",
           "role": "system"
         },
         {
@@ -250,7 +250,7 @@
         "config_rev": 1,
         "connection": "replay",
         "decision": 0,
-        "estimated_tokens": 798,
+        "estimated_tokens": 836,
         "model": "replay-model",
         "provider": "openai",
         "snapshot": "281f17f1ecf5f1b5e9323db021840bc120a179a7d609820f5d0d7c5af0952ba7",
@@ -308,7 +308,7 @@
         "config_rev": 1,
         "connection": "replay",
         "decision": 0,
-        "estimated_tokens": 843,
+        "estimated_tokens": 881,
         "model": "replay-model",
         "provider": "openai",
         "snapshot": "281f17f1ecf5f1b5e9323db021840bc120a179a7d609820f5d0d7c5af0952ba7",
@@ -354,7 +354,7 @@
         "config_rev": 1,
         "connection": "replay",
         "decision": 0,
-        "estimated_tokens": 867,
+        "estimated_tokens": 905,
         "model": "replay-model",
         "provider": "openai",
         "snapshot": "281f17f1ecf5f1b5e9323db021840bc120a179a7d609820f5d0d7c5af0952ba7",
@@ -400,7 +400,7 @@
         "config_rev": 1,
         "connection": "replay",
         "decision": 0,
-        "estimated_tokens": 906,
+        "estimated_tokens": 944,
         "model": "replay-model",
         "provider": "openai",
         "snapshot": "281f17f1ecf5f1b5e9323db021840bc120a179a7d609820f5d0d7c5af0952ba7",
@@ -457,7 +457,7 @@
         "config_rev": 1,
         "connection": "replay",
         "decision": 0,
-        "estimated_tokens": 934,
+        "estimated_tokens": 972,
         "model": "replay-model",
         "provider": "openai",
         "reason": "脚本里没有要执行的命令，视为等待新事件",

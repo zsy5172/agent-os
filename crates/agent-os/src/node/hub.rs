@@ -147,16 +147,9 @@ impl NodeHub {
 
     /// 当前地址列表和摘要。
     pub fn endpoints(&self) -> Result<(Vec<String>, String)> {
-        let v: Option<String> = self
+        let list: Vec<String> = self
             .store
-            .conn()
-            .query_row(
-                "SELECT value FROM main_settings WHERE key=?1",
-                [ENDPOINTS_KEY],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let list: Vec<String> = v
+            .setting(ENDPOINTS_KEY)?
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
         let d = endpoint::digest(&list);

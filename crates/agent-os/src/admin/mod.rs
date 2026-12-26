@@ -26,6 +26,7 @@ mod instances;
 pub(crate) mod live;
 mod memory_api;
 mod nodes;
+pub mod pages;
 pub(crate) mod push;
 mod split;
 pub(crate) mod timeline;
@@ -69,6 +70,9 @@ impl AppState {
             .as_ref()
             .map(|c| c.fingerprint.clone());
         self.ctl.set_config(cfg);
+        if let Some(p) = self.ctl.pages() {
+            p.apply();
+        }
         push::prune(self);
         let conn = self.store.conn();
         let res = match fp {
@@ -195,6 +199,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/hardware/{hw}/grants/{instance}",
             put(nodes::grant_hardware).delete(nodes::revoke_hardware),
+        )
+        .route(
+            "/instances/{id}/ports/{target}",
+            axum::routing::delete(instances::close_port),
         )
         .route("/instances/{id}/hardware", get(nodes::instance_hardware))
         .route("/hardware/{hw}/activity", get(nodes::hardware_activity))

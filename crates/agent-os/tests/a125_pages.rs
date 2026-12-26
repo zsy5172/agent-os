@@ -1,0 +1,417 @@
+//! A125：Agent 申请网页端口，登录后的浏览器能打开它做的网页（docs/implementation/pages.md）。
+//! 实例用进程启动器，固定地址在截获端里替换成本机回环地址上的测试网站。只用合成数据。
+
+mod common;
+
+use std::net::{SocketAddr, SocketAddrV4};
+use std::ops::RangeInclusive;
+use std::path::Path;
+use std::time::Duration;
+
+use agent_os::relay::Mesh;
+use axum::extract::ws::{WebSocket, WebSocketUpgrade};
+use axum::response::IntoResponse;
+use axum::routing::{any, get};
+use common::fake::{fake_key, fake_model};
+use common::*;
+use futures::{SinkExt, StreamExt};
+use reqwest::header::{HeaderMap, HeaderValue};
+use reqwest::{Method, StatusCode};
+use serde_json::{Value, json};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+/// 实例里的测试网站。
+async fn site() -> SocketAddr {
+    async fn echo(headers: HeaderMap, uri: axum::http::Uri, body: axum::body::Bytes) -> Value2 {
+        let h = |n: &str| {
+            headers
+                .get(n)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        };
+        let mut out = HeaderMap::new();
+        out.append("set-cookie", HeaderValue::from_static("theme=dark; Path=/"));
+        out.append(
+            "set-cookie",
+            HeaderValue::from_static("aos_session=stolen; Path=/"),
+        );
+        out.insert(
+            "strict-transport-security",
+            HeaderValue::from_static("max-age=9"),
+        );
+        let v = json!({
+            "uri": uri.to_string(), "cookie": h("cookie"), "host": h("host"),
+            "proto": h("x-forwarded-proto"), "for": h("x-forwarded-for"), "bytes": body.len(),
+        });
+        (out, axum::Json(v))
+    }
+    type Value2 = (HeaderMap, axum::Json<Value>);
+    async fn ws(up: WebSocketUpgrade) -> impl IntoResponse {
+        up.on_upgrade(|mut s: WebSocket| async move {
+            while let Some(Ok(m)) = s.recv().await {
+                if s.send(m).await.is_err() {
+                    break;
+                }
+            }
+        })
+    }
+    /// 先发一条，之后一直不结束。
+    async fn events() -> impl IntoResponse {
+        let s = futures::stream::once(async { Ok::<_, std::io::Error>("data: 1\n\n") })
+            .chain(futures::stream::pending());
+        (
+            [("content-type", "text/event-stream")],
+            axum::body::Body::from_stream(s),
+        )
+    }
+    let app = axum::Router::new()
+        .route("/ws", any(ws))
+        .route("/events", get(events))
+        .fallback(echo)
+        .layer(axum::extract::DefaultBodyLimit::disable());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await });
+    a
+}
+
+/// 每个测试用自己的一段端口，同时跑时不会互相占用。
+async fn harness(tls: &'static str, ports: RangeInclusive<u16>) -> Harness {
+    let (_fake, base) = fake_model().await;
+    let h = Harness::with(Opts {
+        process: true,
+        sim_echo: false,
+        tls,
+        extra: format!(
+            "[[model_connections]]\nname = \"fake\"\nmodels = [\"fake-model\"]\nkind = \"openai\"\n\
+             base_url = \"{base}\"\napi_key_file = \"{}\"\n",
+            fake_key().display()
+        ),
+        ..Default::default()
+    })
+    .await;
+    page_ports(&h, Some(ports));
+    h
+}
+
+fn page_ports(h: &Harness, ports: Option<RangeInclusive<u16>>) {
+    let mut cfg = (*h.state.config()).clone();
+    cfg.admin.page_ports = ports;
+    h.state.replace_config(cfg);
+}
+
+async fn create(c: &Client, name: &str, network: &str) -> String {
+    let body = json!({"start": true, "model_connection": "fake", "model": "fake-model",
+        "runtime": {"base_system": "debian-13", "network": network}});
+    let v = c.create(name, body).await;
+    let done = c.wait_op(v["operation"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["phase"], "succeeded", "{done}");
+    v["id"].as_str().unwrap().to_string()
+}
+
+async fn operate(c: &Client, id: &str, kind: &str, extra: Value) {
+    let mut body = json!({"kind": kind});
+    body.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    let r = c.operate(id, &format!("{kind}-1"), body).await;
+    let op = r.body["operation"]["id"]
+        .as_str()
+        .or(r.body["id"].as_str())
+        .unwrap_or_else(|| panic!("{}", r.text))
+        .to_string();
+    let done = c.wait_op(&op).await;
+    assert_eq!(done["phase"], "succeeded", "{done}");
+}
+
+/// 实例的 `port` 端口就是 `to`。
+fn serve_at(h: &Harness, data: &Path, id: &str, port: u16, to: SocketAddr) {
+    let ip = h.state.store.get_instance(id).unwrap().address.unwrap();
+    Mesh::for_dir(data).redirect(SocketAddrV4::new(ip.parse().unwrap(), port), to);
+}
+
+fn flows(h: &Harness) -> usize {
+    h.state
+        .ctl
+        .node_hub()
+        .unwrap()
+        .relay()
+        .unwrap()
+        .flow_count()
+}
+
+/// 浏览器：带着 `c` 的登录 Cookie（`login` 为真时）访问完整网址。
+async fn visit(c: &Client, url: &str, login: bool, html: bool) -> Resp {
+    let mut rb = c.http.get(url);
+    if login {
+        let cookie = c.cookie.lock().unwrap().clone().unwrap();
+        rb = rb.header("cookie", format!("own=1; {cookie}"));
+    }
+    if html {
+        rb = rb.header("accept", "text/html,*/*");
+    }
+    let jar = c.cookie.lock().unwrap().clone();
+    let r = c.send(rb).await;
+    *c.cookie.lock().unwrap() = jar;
+    r
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a125_page_opens_after_login() {
+    let h = harness("self-signed", 7800..=7819).await;
+    let c = h.admin().await;
+    let id = create(&c, "报表", "lan").await;
+    serve_at(&h, h.dir.path(), &id, 8080, site().await);
+
+    let r = h
+        .cli(&id, &["port", "open", "8080", "--name", "日报"], "")
+        .await;
+    assert_eq!(r.code, 0, "{}", r.err);
+    let url = r.out.trim_end().to_string();
+    assert!(url.starts_with("https://127.0.0.1:78"), "{url}");
+    assert!(r.err.contains("登录管理页后"), "{}", r.err);
+    let port = url.trim_end_matches('/').rsplit(':').next().unwrap();
+
+    // 没有登录：网页转到管理页，其他请求直接拒绝；实例收不到请求。
+    let r = visit(&c, &format!("{url}a?b=1"), false, true).await;
+    assert_eq!(r.status, StatusCode::FOUND);
+    assert_eq!(
+        r.header("location").unwrap(),
+        format!("{}/open?port={port}&path=%2Fa%3Fb%3D1", h.origin)
+    );
+    assert_eq!(
+        visit(&c, &url, false, false).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    // 换个主机名访问（DNS 重绑定）被拒。
+    let r = c
+        .send(
+            c.http
+                .get(&url)
+                .header("host", format!("evil.example:{port}")),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+
+    // 登录后打开：登录 Cookie 不给实例，实例也改不了它。
+    let r = visit(&c, &format!("{url}a?b=1"), true, true).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["uri"], "/a?b=1");
+    assert_eq!(r.body["cookie"], "own=1");
+    assert_eq!(r.body["host"], format!("127.0.0.1:{port}"));
+    assert_eq!(r.body["proto"], "https");
+    assert_eq!(r.body["for"], "127.0.0.1");
+    let set: Vec<_> = r.headers.get_all("set-cookie").iter().collect();
+    assert_eq!(set, ["theme=dark; Path=/"]);
+    assert!(r.header("strict-transport-security").is_none());
+
+    // 大的上传。
+    let cookie = c.cookie.lock().unwrap().clone().unwrap();
+    let r = c
+        .http
+        .post(&url)
+        .header("cookie", &cookie)
+        .body(vec![7u8; 5_000_000])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.json::<Value>().await.unwrap()["bytes"], 5_000_000);
+
+    // 流式输出立刻到达；浏览器关掉后到实例的连接随即关闭。
+    let mut r = c
+        .http
+        .get(format!("{url}events"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(5), r.chunk())
+        .await
+        .unwrap();
+    assert_eq!(&first.unwrap().unwrap()[..], b"data: 1\n\n");
+    assert!(flows(&h) > 0);
+    drop(r);
+    eventually(|| async { flows(&h) == 0 }).await;
+
+    // 注销后不能再打开。
+    let r = c.send(c.req(Method::DELETE, "/api/session")).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    *c.cookie.lock().unwrap() = Some(cookie);
+    assert_eq!(
+        visit(&c, &url, true, false).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a125_websocket_ends_when_port_is_closed() {
+    let h = harness("off", 7840..=7859).await;
+    let c = h.admin().await;
+    let id = create(&c, "看板", "lan").await;
+    serve_at(&h, h.dir.path(), &id, 3000, site().await);
+    let r = h.cli(&id, &["port", "open", "3000"], "").await;
+    let url = r.out.trim_end().to_string();
+    let cookie = c.cookie.lock().unwrap().clone().unwrap();
+
+    let ws_url = format!("{}ws", url.replace("http://", "ws://"));
+    let mut req = ws_url.as_str().into_client_request().unwrap();
+    assert!(
+        tokio_tungstenite::connect_async(req.clone()).await.is_err(),
+        "没有登录"
+    );
+    req.headers_mut().insert("cookie", cookie.parse().unwrap());
+    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    ws.send(Message::Text("hi".into())).await.unwrap();
+    assert_eq!(
+        ws.next().await.unwrap().unwrap(),
+        Message::Text("hi".into())
+    );
+
+    // 管理员在网页上收回：要 CSRF 令牌；连接断开，端口不再监听。
+    let path = format!("/api/instances/{id}/ports/3000");
+    let r = c
+        .send(
+            c.bare(Method::DELETE, &path)
+                .header("origin", &c.origin)
+                .header("cookie", &cookie),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(c.delete(&path, None).await.status, StatusCode::OK);
+    let end = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("连接没有断开");
+    assert!(!matches!(end, Some(Ok(Message::Text(_)))), "{end:?}");
+    let host = url.trim_start_matches("http://").trim_end_matches('/');
+    eventually(|| async { tokio::net::TcpStream::connect(host).await.is_err() }).await;
+    eventually(|| async { flows(&h) == 0 }).await;
+    let r = h.cli(&id, &["port", "close", "3000"], "").await;
+    assert_eq!(r.code, 1, "{}", r.err);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a125_port_follows_the_instance() {
+    let h = harness("off", 7820..=7839).await;
+    let c = h.admin().await;
+    let id = create(&c, "网站", "lan").await;
+
+    // 程序还没启动：先给网址，并说明原因。
+    let r = h.cli(&id, &["port", "open", "8080"], "").await;
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(r.err.contains("0.0.0.0"), "{}", r.err);
+    let url = r.out.trim_end().to_string();
+    let host = url[7..].trim_end_matches('/').to_string();
+    let r = visit(&c, &url, true, true).await;
+    assert_eq!(r.status, StatusCode::BAD_GATEWAY);
+    assert!(r.text.contains("网站"), "{}", r.text);
+
+    // 重复申请不换端口，可以改名；列表和管理页都看得到。
+    serve_at(&h, h.dir.path(), &id, 8080, site().await);
+    let r = h
+        .cli(&id, &["port", "open", "8080", "--name", "首页"], "")
+        .await;
+    assert_eq!(r.out.trim_end(), url);
+    let r = h.cli(&id, &["port", "list"], "").await;
+    assert!(r.out.contains(&url) && r.out.contains("首页"), "{}", r.out);
+    let v = c.get(&format!("/api/instances/{id}")).await.body;
+    assert_eq!(v["ports"][0]["url"], url);
+    assert_eq!(v["ports"][0]["listening"], true);
+
+    // 停止实例时，还开着的连接断开；之后给出说明，再启动后原网址可用。
+    let cookie = c.cookie.lock().unwrap().clone().unwrap();
+    let mut live = c
+        .http
+        .get(format!("{url}events"))
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap();
+    assert!(live.chunk().await.unwrap().is_some());
+    operate(&c, &id, "stop", json!({})).await;
+    let end = tokio::time::timeout(Duration::from_secs(5), live.chunk())
+        .await
+        .expect("连接没有断开");
+    assert!(!matches!(end, Ok(Some(_))), "{end:?}");
+    let r = visit(&c, &url, true, true).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+    operate(&c, &id, "start", json!({})).await;
+    assert_eq!(visit(&c, &url, true, true).await.status, StatusCode::OK);
+
+    // 重启服务后网址不变。配置里关闭时停用，改回来后恢复。
+    let h = h.restart().await;
+    let c = h.admin().await;
+    eventually(|| async { visit(&c, &url, true, true).await.status == StatusCode::OK }).await;
+
+    page_ports(&h, None);
+    eventually(|| async { tokio::net::TcpStream::connect(&host).await.is_err() }).await;
+    let r = h.cli(&id, &["port", "open", "8080"], "").await;
+    assert_eq!(r.code, 77, "{}", r.err);
+    page_ports(&h, Some(7820..=7839));
+    assert_eq!(visit(&c, &url, true, true).await.status, StatusCode::OK);
+
+    // 归档时收回。
+    operate(&c, &id, "archive", json!({"confirm_name": "网站"})).await;
+    eventually(|| async { tokio::net::TcpStream::connect(&host).await.is_err() }).await;
+    assert!(h.state.store.list_ports().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a125_limits_and_bad_requests() {
+    let h = harness("off", 7860..=7879).await;
+    let c = h.admin().await;
+    let off = create(&c, "离线", "offline").await;
+    let r = h.cli(&off, &["port", "open", "80"], "").await;
+    assert_eq!(r.code, 3, "{}", r.err);
+
+    let id = create(&c, "很多", "lan").await;
+    for bad in [
+        &["port"][..],
+        &["port", "open"],
+        &["port", "open", "0"],
+        &["port", "open", "70000"],
+        &["port", "open", "80", "--public", "1"],
+        &["port", "list", "--name", "x"],
+    ] {
+        let r = h.cli(&id, bad, "").await;
+        assert_eq!(r.code, 2, "{bad:?} {}", r.err);
+        assert!(r.err.contains("agent port open PORT"), "{}", r.err);
+    }
+    let ports: Vec<String> = (1..=10).map(|p| p.to_string()).collect();
+    let args: Vec<_> = ports.iter().map(|p| ["port", "open", p]).collect();
+    let all = futures::future::join_all(args.iter().map(|a| h.cli(&id, a, ""))).await;
+    for r in &all {
+        assert_eq!(r.code, 0, "{}", r.err);
+    }
+    let urls: std::collections::HashSet<_> = all.iter().map(|r| &r.out).collect();
+    assert_eq!(urls.len(), 10);
+    let r = h.cli(&id, &["port", "open", "11"], "").await;
+    assert_eq!(r.code, 3, "{}", r.err);
+    assert_eq!(h.cli(&id, &["port", "close", "3"], "").await.code, 0);
+    assert_eq!(h.cli(&id, &["port", "open", "11"], "").await.code, 0);
+}
+
+#[test]
+fn a125_page_ports_config() {
+    let cfg = |s: &str| {
+        agent_os::config::Config::parse(&format!(
+            "[admin]\ntls = \"off\"\nlisten = \"127.0.0.1:7700\"\n{s}"
+        ))
+        .unwrap()
+        .admin
+    };
+    assert_eq!(cfg("").page_ports, Some(7800..=7899));
+    assert_eq!(
+        cfg("page_ports = \"9000-9001\"").page_ports,
+        Some(9000..=9001)
+    );
+    assert_eq!(cfg("page_ports = \"off\"").page_ports, None);
+    for bad in ["9001-9000", "0-5", "x", "80"] {
+        assert!(
+            cfg(&format!("page_ports = \"{bad}\""))
+                .startup_problem
+                .is_some(),
+            "{bad}"
+        );
+    }
+}

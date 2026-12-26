@@ -75,6 +75,8 @@ export const api = {
     }),
   setManager: (id: string, can_manage: boolean) =>
     request<InstanceDetail>(`${inst(id)}/manage`, { method: 'PUT', body: { can_manage } }),
+  closePort: (id: string, target: number) =>
+    request<unknown>(`${inst(id)}/ports/${target}`, { method: 'DELETE' }),
   unarchive: (id: string) => request<InstanceDetail>(`${inst(id)}/unarchive`, { method: 'POST' }),
   resumePeers: (a: string, b: string) =>
     request<unknown>('/api/peer-pauses/resume', {

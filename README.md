@@ -79,17 +79,17 @@ Agent OS has no voice assistant feature and no code for lamps. The agent built a
 **Ways in, and models**
 
 - **Chat apps and voice calls.** Bind a Feishu or WeCom bot, or call an agent from the console.
+- **Open the web pages agents make.** An agent asks for an address with one command, and any browser signed in to the console can open it, whichever machine the agent runs on ([details](docs/implementation/pages.md), in Chinese).
 - **Bring your own model.** OpenAI- or Anthropic-style endpoints, with keys from environment variables or files.
 - **Easy on tokens.** No model calls while nothing is happening. Conversations only ever grow at the end, and compaction reuses the same prefix, so the provider's prompt cache keeps hitting ([measured](docs/implementation/runtime.md#提示词缓存与压缩2026-12-26): 80% to 97% of input tokens).
 
 ## Status
 
-**Early and experimental; interfaces may still change.** Everything above is in [v0.2.0](https://github.com/zsy5172/agent-os/releases/tag/v0.2.0).
+**Early and experimental; interfaces may still change.** Everything above except opening web pages is in [v0.2.0](https://github.com/zsy5172/agent-os/releases/tag/v0.2.0).
 
 - **Tested for real**: one message to the manager, which picks machines, enables a device, hands out the work and reports back; virtual machines and containers on an x86_64 host; a USB sound card, a modem (with its network interface), a USB serial adapter, I²C and GPIO passed from an ARM64 board to an agent on another machine.
 - **Tested with simulated devices only**: USB sticks, keyboards, Wi-Fi adapters.
 - **Not tested yet**: passing devices across the internet, cameras, onboard serial ports, virtual machines on ARM64, long runs.
-- **Not possible yet**: web pages an agent serves can be opened by other agents, but not by your browser.
 
 The [implementation records](#documentation) list what was tested and what the limits are. Feedback and contributions are very welcome.
 

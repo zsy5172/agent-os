@@ -309,6 +309,21 @@ async fn a82_cross_node_tcp() {
     };
     reset(intercept(&main, aa, SocketAddrV4::new(empty, 8080)).await).await;
     reset(intercept(&main, aa, SocketAddrV4::new(ba, 9)).await).await;
+    // 远端实例申请的网页端口（A125）：经同一条节点会话打开。
+    let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    nodem.redirect(SocketAddrV4::new(ba, 3000), site.local_addr().unwrap());
+    let app = axum::Router::new().fallback(|| async { vec![b'x'; 3_000_000] });
+    tokio::spawn(async move { axum::serve(site, app).await });
+    let r = h.cli(&b, &["port", "open", "3000"], "").await;
+    assert!(r.err.contains("登录管理页后"), "{}", r.err);
+    let cookie = c.cookie.lock().unwrap().clone().unwrap();
+    let page = c.http.get(r.out.trim_end()).header("cookie", cookie);
+    let page = c.send(page).await;
+    assert_eq!((page.status, page.text.len()), (StatusCode::OK, 3_000_000));
+    let r = h.cli(&b, &["port", "open", "9"], "").await;
+    assert!(r.err.contains("0.0.0.0"), "{}", r.err);
+    eventually(|| async { nodem.flow_count() == 0 }).await;
+
     // 不在截获范围里的目标（本机网段）。
     reset(intercept(&main, aa, SocketAddrV4::new(aa, 8080)).await).await;
 

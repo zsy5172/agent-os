@@ -5,6 +5,7 @@ export const router = createRouter({
   history: createWebHistory(),
   routes: [
     { path: '/login', name: 'login', component: () => import('./views/LoginView.vue'), meta: { public: true } },
+    { path: '/open', name: 'open', component: () => import('./views/OpenView.vue') },
     {
       path: '/',
       component: () => import('./views/AppShell.vue'),

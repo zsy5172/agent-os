@@ -18,6 +18,25 @@ fn running_of(instance: &str, item: &Value) -> Vec<(i64, String)> {
 }
 
 impl Store {
+    /// Main 的一项设置。
+    pub fn setting(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT value FROM main_settings WHERE key=?1", [key], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO main_settings (key, value, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value=?2, updated_at=?3",
+            params![key, value, now()],
+        )?;
+        Ok(())
+    }
+
     pub fn list_nodes(&self) -> Result<Vec<NodeRow>> {
         let conn = self.conn();
         let rows = conn

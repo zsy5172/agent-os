@@ -29,7 +29,7 @@ Agent OS 是安装在现有 Linux 上的 Rust 应用。管理员在同一服务�
 - [17 · 管理 Agent 与实例间消息](17-main-agent.md)
 - [18 · 一个 Main，多台执行节点](18-execution-nodes.md)
 - [19 · 节点邀请与反向连接](19-node-connection.md)
-- [20 · 跨节点的实例网络](20-instance-network.md)
+- [20 · 跨节点的实例网络](20-instance-network.md) · [用浏览器打开实例的网页](../implementation/pages.md)
 - [24 · 给实例接硬件，并在节点之间传递](24-hardware-devices.md)
 - [25 · 实例的运行方式：KVM 虚拟机与容器](25-instance-isolation.md)
 
@@ -40,7 +40,7 @@ Agent OS 是安装在现有 Linux 上的 Rust 应用。管理员在同一服务�
 - [12 · 执行计划与验收用例](12-implementation-plan.md)
 - [13 · 第三方 Agent 后端](13-agent-backends.md)
 
-执行节点和跨节点 TCP 见 [nodes](../implementation/nodes.md)。管理端后端的实现记录见 [admin-backend](../implementation/admin-backend.md)，管理端前端见 [admin-frontend](../implementation/admin-frontend.md)，Runtime 的实现记录见 [runtime](../implementation/runtime.md)，数据库（SQLite 与 PostgreSQL）见 [storage](../implementation/storage.md)。Codex 后端（13）见 [agent-backends](../implementation/agent-backends.md)。发行包、安装与更新（09）见 [release](../implementation/release.md)。实例备份与恢复（05、A21）见 [backup](../implementation/backup.md)。确定性回放（04、A20）见 [replay](../implementation/replay.md)。实例运行方式（25，容器与虚拟机）见 [isolation](../implementation/isolation.md)。硬件（24）见 [hardware](../implementation/hardware.md)。
+执行节点和跨节点 TCP 见 [nodes](../implementation/nodes.md)。在浏览器里打开实例的网页见 [pages](../implementation/pages.md)。管理端后端的实现记录见 [admin-backend](../implementation/admin-backend.md)，管理端前端见 [admin-frontend](../implementation/admin-frontend.md)，Runtime 的实现记录见 [runtime](../implementation/runtime.md)，数据库（SQLite 与 PostgreSQL）见 [storage](../implementation/storage.md)。Codex 后端（13）见 [agent-backends](../implementation/agent-backends.md)。发行包、安装与更新（09）见 [release](../implementation/release.md)。实例备份与恢复（05、A21）见 [backup](../implementation/backup.md)。确定性回放（04、A20）见 [replay](../implementation/replay.md)。实例运行方式（25，容器与虚拟机）见 [isolation](../implementation/isolation.md)。硬件（24）见 [hardware](../implementation/hardware.md)。
 
 编号保留历史空位。设计与已实现行为分开记录。
 

@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api } from '@/api'
 import { errorText } from '@/api/client'
 import type { BackendView, WorkspaceUsage } from '@/api/types'
+import InstancePages from '@/components/InstancePages.vue'
 import StateBadge from '@/components/StateBadge.vue'
 import { REQUEST_KIND, REQUEST_PHASE, SESSION_STATUS } from '@/lib/codex'
 import { bytes, dateTime, duration } from '@/lib/format'
@@ -174,6 +175,8 @@ function diffValue(field: string, v: unknown): string {
         <dt>创建时间</dt><dd>{{ dateTime(d.created_at) }}</dd>
       </dl>
     </section>
+
+    <InstancePages :instance="d.id" :ports="d.ports" @changed="ctx.reload()" />
 
     <section class="card">
       <h2>最近一次启动</h2>

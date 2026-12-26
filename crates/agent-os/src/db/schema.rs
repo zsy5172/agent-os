@@ -559,6 +559,17 @@ CREATE TABLE usbip_sources (
     r#"
 CREATE INDEX outbox_timeline ON outbox (timeline_seq);
 "#,
+    // 16：实例申请的网页端口（pages.md）。
+    r#"
+CREATE TABLE instance_ports (
+  port BIGINT PRIMARY KEY,
+  instance_id TEXT NOT NULL REFERENCES instances(id),
+  target BIGINT NOT NULL,
+  name TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE (instance_id, target)
+);
+"#,
 ];
 
 pub const POSTGRES: &[&str] = &[
@@ -1091,5 +1102,16 @@ CREATE TABLE usbip_sources (
     // 15：会话页逐条查出站状态用。
     r#"
 CREATE INDEX outbox_timeline ON outbox (timeline_seq);
+"#,
+    // 16：实例申请的网页端口（pages.md）。
+    r#"
+CREATE TABLE instance_ports (
+  port BIGINT PRIMARY KEY,
+  instance_id TEXT COLLATE "C" NOT NULL REFERENCES instances(id),
+  target BIGINT NOT NULL,
+  name TEXT COLLATE "C" NOT NULL,
+  created_at TEXT COLLATE "C" NOT NULL,
+  UNIQUE (instance_id, target)
+);
 "#,
 ];

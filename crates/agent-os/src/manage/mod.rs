@@ -24,6 +24,7 @@ pub mod memory;
 pub mod node_invites;
 pub mod nodes;
 pub mod peers;
+pub mod ports;
 mod records;
 
 /// 宿主上共用的管理状态。服务启动时与 `Lifecycle` 一起创建，交给管理端和宿主接口。
@@ -49,6 +50,8 @@ pub struct Control {
     hw_links: std::sync::OnceLock<Arc<hwlink::HwLinks>>,
     /// 本机硬件识别结果的缓存（24）。
     local_hardware: std::sync::Mutex<Option<(std::time::Instant, crate::hardware::Catalog)>>,
+    /// 网页端口的监听（pages.md）。管理页没有启动时为空。
+    pages: OnceLock<Arc<crate::admin::pages::Pages>>,
 }
 
 impl Control {
@@ -65,6 +68,7 @@ impl Control {
             local_isolation: Default::default(),
             local_hardware: Default::default(),
             hw_links: Default::default(),
+            pages: OnceLock::new(),
         })
     }
 

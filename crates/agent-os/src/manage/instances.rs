@@ -203,6 +203,7 @@ impl Control {
             "recent_operations": self.store.recent_operations(&i.id, 5)?,
             "last_boot": self.store.last_boot(&i.id)?.map(|r| json!({"seq": r.seq, "at": r.at, "boot": r.payload})),
             "stats": self.life.sup.stats(&i.id),
+            "ports": self.port_views(&i.id)?,
             "jobs_running": self.store.list_jobs(&i.id)?.iter().filter(|j| j.state == "running").count(),
         });
         if let (Value::Object(a), Value::Object(b)) = (&mut v, extra) {

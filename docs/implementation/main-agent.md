@@ -124,7 +124,7 @@ CLI 在发送前做三件事：
 | 命令 | 对应接口 | 说明 |
 | --- | --- | --- |
 | `list` | `GET /api/instances` | ID、名称、状态、简介、管理权 |
-| `show ID` | `GET /api/instances/{id}` | 不含密钥。模型连接只显示名称 |
+| `show ID` | `GET /api/instances/{id}` | 列出实例申请的[网址](pages.md)。不含密钥。模型连接只显示名称 |
 | `models` | `GET /api/meta` 的 `model_connections` | 连接名、类型、模型列表，不含地址和密钥来源 |
 | `create --name N [--connection C] [--model M] [--description T] [--node ID] [--isolation kvm\|container] [--cpu N] [--memory-mb N] [--pids N] [--network lan\|offline] [--base-system NAME] [--prompt-file P] [--start]` | `POST /api/instances` | 提示词文件的内容接在默认提示词后面，写长期有效的要求。未归档实例达到 `[manager] max_instances` 时 422，网页不受限。`--backend codex --account A` 新建 Codex 主后端实例，与网页同一校验，`--prompt-file` 的内容作为 Codex 补充要求 |
 | `config get ID` / `config set ID --rev N [...]` | `GET` / `PATCH /api/instances/{id}` | `set` 可改 `--name`、`--description`、`--connection`、`--model`、`--auto-memory on\|off`、`--cpu`、`--memory-mb`、`--pids`、`--network lan\|offline`、`--base-system`。运行设置存为待应用 |

@@ -259,3 +259,12 @@ pub async fn resume_peers(
 pub(super) fn summary(state: &AppState, i: &crate::store::Instance) -> ApiResult<Value> {
     state.ctl.summary(i)
 }
+
+/// 收回实例为自己的 `target` 端口申请的网页端口。
+pub async fn close_port(
+    State(state): State<Arc<AppState>>,
+    a: Authed,
+    Path((id, target)): Path<(String, u16)>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(state.ctl.close_port(&a.actor(), &id, target).await?))
+}

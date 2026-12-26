@@ -1,4 +1,4 @@
-//! `agent admin`、`agent send`、`agent peers`、`agent help` 与跨实例的 `reply`、`progress`、
+//! `agent admin`、`agent send`、`agent peers`、`agent port`、`agent help` 与跨实例的 `reply`、`progress`、
 //! `ask`（17）。CLI 经 daemon 和 bridge 把参数和 stdin 发到宿主，这里解析参数、调用
 //! `Control`，把结果写成给模型读的文本或 `--json`。
 
@@ -366,6 +366,80 @@ pub fn peers(ctl: &Control, instance: &str, args: &[&str]) -> CallReply {
     }
 }
 
+/// `agent port`：为本机的网页申请用户浏览器能打开的网址（pages.md）。
+pub async fn port(ctl: &Control, instance: &str, epoch: i64, args: &[&str]) -> CallReply {
+    const USAGE: &str =
+        "agent: 用法 agent port open PORT [--name N] | agent port list | agent port close PORT\n";
+    let a = match Args::parse(args) {
+        Ok(a) => a,
+        Err(_) => return CallReply::err(2, USAGE),
+    };
+    let actor = Actor::Agent {
+        id: instance.into(),
+        epoch,
+    };
+    let pos: Vec<&str> = a.pos.iter().map(String::as_str).collect();
+    let allowed: &[&str] = if pos.first() == Some(&"open") {
+        &["--name"]
+    } else {
+        &[]
+    };
+    if a.only(allowed).is_err() {
+        return CallReply::err(2, USAGE);
+    }
+    let number = |p: &str| p.parse::<u16>().ok().filter(|n| *n > 0);
+    let res = match pos.as_slice() {
+        ["list"] => ctl.port_views(instance).map(|items| {
+            let v = json!(items);
+            out(a.json(), &v, || {
+                if items.is_empty() {
+                    return "没有申请过端口\n".into();
+                }
+                let rows: Vec<Vec<String>> = items.iter().map(port_row).collect();
+                table(&["网址", "本机端口", "名称"], &rows)
+            })
+        }),
+        ["open", p] => match number(p) {
+            Some(n) => ctl
+                .open_port(&actor, instance, n, a.get("--name"))
+                .await
+                .map(|v| opened(&v, a.json())),
+            None => return CallReply::err(2, USAGE),
+        },
+        ["close", p] => match number(p) {
+            Some(n) => ctl
+                .close_port(&actor, instance, n)
+                .await
+                .map(|v| out(a.json(), &v, || format!("已收回 {n}\n"))),
+            None => return CallReply::err(2, USAGE),
+        },
+        _ => return CallReply::err(2, USAGE),
+    };
+    res.unwrap_or_else(|e| error_reply(&e))
+}
+
+fn port_row(p: &Value) -> Vec<String> {
+    let url = match p["listening"] == true {
+        true => s(p, "url"),
+        false => "没有生效，请重新 open".into(),
+    };
+    vec![url, p["target"].to_string(), s(p, "name")]
+}
+
+/// stdout 只有网址，说明写到 stderr。
+fn opened(v: &Value, json_mode: bool) -> CallReply {
+    let mut r = out(json_mode, v, || format!("{}\n", s(v, "url")));
+    let target = &v["target"];
+    r.stderr = if v["reachable"] == true {
+        format!("用户登录管理页后就能打开，内容来自本机 {target} 端口。\n")
+    } else {
+        format!(
+            "网址已经可用，但现在连不上本机 {target} 端口。程序要监听 0.0.0.0，只监听 127.0.0.1 不行；启动后不用重新申请。\n"
+        )
+    };
+    r
+}
+
 /// `agent send ID`：从 stdin 读正文。
 pub fn send(ctl: &Control, instance: &str, args: &[&str], stdin: &[u8]) -> CallReply {
     if args.iter().any(|a| matches!(*a, "--from" | "--as")) {
@@ -626,6 +700,9 @@ fn show(ctl: &Control, actor: &Actor, a: &Args, id: &str) -> R {
     let v = api(ctl.show(actor, id))?;
     Ok(out(a.json(), &v, || {
         let mut t = kv(&v, DETAIL_KEYS);
+        for p in v["ports"].as_array().into_iter().flatten() {
+            t.push_str(&format!("网页: {}\n", port_row(p).join(" ")));
+        }
         if v["operation"].is_object() {
             t.push_str(&op_text(&v["operation"]));
         }

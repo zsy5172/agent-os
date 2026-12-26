@@ -255,20 +255,7 @@ impl Control {
             endpoint::validate(&list).map_err(|m| ApiError::bad_request("invalid_endpoints", m))?;
         }
         let value = serde_json::to_string(&list).expect("json");
-        let t = now();
-        {
-            let conn = self.store.conn();
-            let n = conn.execute(
-                "UPDATE main_settings SET value=?2, updated_at=?3 WHERE key=?1",
-                params![ENDPOINTS_KEY, value, t],
-            )?;
-            if n == 0 {
-                conn.execute(
-                    "INSERT INTO main_settings (key, value, updated_at) VALUES (?1, ?2, ?3)",
-                    params![ENDPOINTS_KEY, value, t],
-                )?;
-            }
-        }
+        self.store.set_setting(ENDPOINTS_KEY, &value)?;
         let digest = endpoint::digest(&list);
         self.audit(
             actor,

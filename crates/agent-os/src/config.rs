@@ -12,6 +12,8 @@ use serde::Deserialize;
 
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/agent-os/agent-os.toml";
 pub const DEFAULT_PORT: u16 = 7700;
+/// 网页端口的默认范围（自定）。
+pub const DEFAULT_PAGE_PORTS: &str = "7800-7899";
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -790,6 +792,8 @@ pub struct AdminConfig {
     pub session_idle_minutes: u64,
     pub session_max_hours: u64,
     pub trusted_proxies: Vec<IpNet>,
+    /// 实例用 `agent port open` 能申请的端口。`None` 表示关闭。
+    pub page_ports: Option<std::ops::RangeInclusive<u16>>,
     /// 管理端不能启动的原因。为 `Some` 时不监听，实例照常运行。
     pub startup_problem: Option<String>,
 }
@@ -825,6 +829,8 @@ struct RawAdmin {
     session_max_hours: Option<u64>,
     #[serde(default)]
     trusted_proxies: Vec<String>,
+    #[serde(default)]
+    page_ports: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -887,6 +893,17 @@ impl AdminConfig {
             }
         }
 
+        let page_ports = match raw.page_ports.as_deref().unwrap_or(DEFAULT_PAGE_PORTS) {
+            "off" => None,
+            r => {
+                let parsed = parse_ports(r);
+                if parsed.is_none() {
+                    problems.push(format!("page_ports 须写成 \"7800-7899\" 或 \"off\": {r}"));
+                }
+                parsed
+            }
+        };
+
         let tls = match raw.tls.as_deref().unwrap_or("self-signed") {
             "self-signed" => TlsMode::SelfSigned,
             "off" => TlsMode::Off,
@@ -939,6 +956,7 @@ impl AdminConfig {
             session_idle_minutes: raw.session_idle_minutes.unwrap_or(720),
             session_max_hours: raw.session_max_hours.unwrap_or(168),
             trusted_proxies,
+            page_ports,
             startup_problem: if problems.is_empty() {
                 None
             } else {
@@ -951,6 +969,13 @@ impl AdminConfig {
         let ip = canonical_ip(ip);
         self.trusted_proxies.iter().any(|n| n.contains(&ip))
     }
+}
+
+/// `低-高`，两端都算在内，不含 0。
+fn parse_ports(s: &str) -> Option<std::ops::RangeInclusive<u16>> {
+    let (a, b) = s.split_once('-')?;
+    let (a, b): (u16, u16) = (a.trim().parse().ok()?, b.trim().parse().ok()?);
+    (a > 0 && a <= b).then_some(a..=b)
 }
 
 /// IPv4 映射的 IPv6 地址按 IPv4 处理。
