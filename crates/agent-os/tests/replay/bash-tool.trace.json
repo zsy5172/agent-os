@@ -267,6 +267,7 @@
         "config_rev": 1,
         "connection": "replay",
         "decision": 0,
+        "estimated_tokens": 731,
         "model": "replay-model",
         "provider": "openai",
         "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
@@ -274,6 +275,7 @@
         "text": "我来处理。",
         "upto": 1,
         "usage": {
+          "cached_tokens": null,
           "input_tokens": 0,
           "output_tokens": 0
         }
@@ -325,6 +327,7 @@
         "config_rev": 1,
         "connection": "replay",
         "decision": 0,
+        "estimated_tokens": 773,
         "model": "replay-model",
         "provider": "openai",
         "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
@@ -332,6 +335,7 @@
         "text": "我来处理。",
         "upto": 5,
         "usage": {
+          "cached_tokens": null,
           "input_tokens": 0,
           "output_tokens": 0
         }
@@ -371,6 +375,7 @@
         "config_rev": 1,
         "connection": "replay",
         "decision": 0,
+        "estimated_tokens": 792,
         "model": "replay-model",
         "provider": "openai",
         "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
@@ -378,6 +383,7 @@
         "text": "我来处理。",
         "upto": 8,
         "usage": {
+          "cached_tokens": null,
           "input_tokens": 0,
           "output_tokens": 0
         }

@@ -439,6 +439,9 @@ impl HostApi for Api {
                 None => CallReply::err(75, "agent: 宿主暂时不可用\n"),
             },
             ["wait"] => match job {
+                Some(_) if let Ok(Some(text)) = self.store.remind_unanswered(instance) => {
+                    CallReply::err(1, format!("agent: {text}\n"))
+                }
                 Some(j) => match self.store.set_wait(instance, &j) {
                     Ok(true) => CallReply::ok(""),
                     Ok(false) => CallReply::err(

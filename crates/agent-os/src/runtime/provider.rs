@@ -261,10 +261,12 @@ impl Outcome {
         )
     }
 
-    /// 摘要请求等只要正文的场合。
-    pub fn into_text(self) -> Option<String> {
+    /// 摘要请求等只要普通文本的场合：工具调用里的脚本不算。
+    pub fn into_plain_text(self) -> Option<String> {
         match self.kind {
-            Kind::Script(s) => Some(s.body),
+            Kind::Script(s) if s.call.is_none() => Some(s.body),
+            // 工具模式下没有调用工具的回答，正文在 `text` 里。
+            Kind::Empty => self.text,
             _ => None,
         }
     }

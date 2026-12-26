@@ -167,9 +167,70 @@ fn ids(rows: &[&TimelineRow]) -> String {
     }
 }
 
-/// 压缩用的摘要请求（04）：上一窗口的摘要、本窗口要压缩的记录、未结束的作业和
-/// 本段记录里尚未回复的来信。上一份摘要必须交给摘要模型，否则第二次压缩会丢掉
-/// 只存在于第一次摘要里的用户目标。
+/// 摘要里要保留的内容，两种摘要请求共用。
+const SUMMARY_KEEP: &str = "保留：当前用户目标与用户的要求、纠正（上一份摘要里仍然有效的\
+部分要并入，不能丢）、尚未处理的来信（写消息 ID 和处理到哪一步，原文会自动附在\
+后面）、已经完成的事和得到的结论、以后还\
+要用到的文件路径、端口、实例 ID 和约定、附件编号和从附件里得到的结论、进行中的作业\
+（作业号与用途）、尚未完成的外部动作、最近一段脚本和它的结果。不要编造记录里没有的\
+内容，不要把结果未知的动作写成成功。";
+
+/// 沿用对话的摘要请求里，回答开头必须有的标记。模型平时的回答都是脚本，没有这个
+/// 标记的回答不能当成摘要。
+const SUMMARY_MARK: &str = "摘要：";
+
+fn open_items(rows: &[TimelineRow], open_jobs: &[String]) -> String {
+    let jobs = if open_jobs.is_empty() {
+        "无".to_string()
+    } else {
+        open_jobs.join(" ")
+    };
+    format!(
+        "未结束的作业：{jobs}\n本段记录里尚未回复的来信：{}\n",
+        ids(&unanswered(rows))
+    )
+}
+
+/// 沿用对话的摘要请求（04）：`main` 是刚构造好的主请求，前面的内容一个字节都不改，
+/// 只在末尾加上摘要要求，提供方的提示词缓存因此能命中之前各次请求写入的前缀。
+pub fn continued_summary_request(
+    main: &ChatRequest,
+    rows: &[TimelineRow],
+    open_jobs: &[String],
+) -> ChatRequest {
+    let text = format!(
+        "\n[压缩上下文] 上下文快满了，上面的终端记录接下来会清空，你之后只能看到这次写的摘要、\
+重新读取的记忆文件和新的终端记录。这次不要写脚本，也不要调用工具，回答不会被执行。\
+用纯文本写一份摘要，第一行只写“{SUMMARY_MARK}”，从第二行开始写内容，取代开头的 \
+[压缩摘要]（如果有）。记忆文件里已经有的内容不用重复。{SUMMARY_KEEP}\n{}\
+现在只输出摘要，以“{SUMMARY_MARK}”开头。\n",
+        open_items(rows, open_jobs)
+    );
+    let mut req = main.clone();
+    match req.messages.last_mut() {
+        // 工具结果后面另起一条 user 消息，不混进工具的输出里。
+        Some(m) if !(main.bash_tool && m.call.is_some()) => m.text.push_str(&text),
+        _ => req.messages.push(Message::user(text)),
+    }
+    req
+}
+
+/// 从沿用对话的摘要回答里取出摘要；开头没有标记时返回 `None`。
+pub fn continued_summary(answer: &str) -> Option<String> {
+    let t = answer.trim().trim_start_matches(['#', '*', ' ']);
+    let rest = t.strip_prefix("摘要")?;
+    let rest = rest.trim_start_matches('*');
+    let body = rest
+        .strip_prefix(['：', ':'])
+        .or_else(|| rest.starts_with('\n').then_some(rest))?
+        .trim_start_matches('*')
+        .trim();
+    (!body.is_empty()).then(|| body.to_string())
+}
+
+/// 单独的摘要请求（04），沿用对话的请求没有得到摘要时使用：上一窗口的摘要、本窗口要
+/// 压缩的记录、未结束的作业和本段记录里尚未回复的来信。上一份摘要必须交给摘要模型，
+/// 否则第二次压缩会丢掉只存在于第一次摘要里的用户目标。
 pub fn summary_request(
     inst: &Instance,
     previous: Option<&str>,
@@ -192,26 +253,35 @@ pub fn summary_request(
     for r in rows {
         text.push_str(&render(r));
     }
-    let jobs = if open_jobs.is_empty() {
-        "无".to_string()
-    } else {
-        open_jobs.join(" ")
-    };
-    text.push_str(&format!(
-        "\n未结束的作业：{jobs}\n本段记录里尚未回复的来信：{}\n",
-        ids(&unanswered(rows))
-    ));
+    text.push('\n');
+    text.push_str(&open_items(rows, open_jobs));
     ChatRequest {
-        system: "你在为一个运行在 Linux 终端里的智能体压缩上下文。阅读下面的上一份摘要\
-（如果有）和终端记录，用纯文本写一份新的摘要，取代上一份。保留：当前用户目标与\
-用户的纠正（上一份摘要里仍然有效的部分要并入，不能丢）、尚未处理的来信（含消息 ID）、\
-进行中的作业（作业号与用途）、尚未完成的外部动作、最近一段脚本和它的结果。不要输出\
-命令，不要编造记录里没有的内容，不要把结果未知的动作写成成功。"
-            .into(),
+        system: format!(
+            "你在为一个运行在 Linux 终端里的智能体压缩上下文。阅读下面的上一份摘要\
+（如果有）和终端记录，用纯文本写一份新的摘要，取代上一份。不要输出命令。{SUMMARY_KEEP}"
+        ),
         messages: vec![Message::user(text)],
         max_tokens,
         bash_tool: false,
     }
+}
+
+/// 附在摘要后面的来信原文：最近几条，每条最多多少字节。
+const LETTERS: usize = 10;
+const LETTER_KEEP: usize = 4 * 1024;
+
+/// 本段记录里还没有用 `agent reply` 回复过的来信原文，附在模型写的摘要后面：正在处理
+/// 的要求不能只剩转述。
+pub fn open_letters(rows: &[TimelineRow]) -> String {
+    let open = unanswered(rows);
+    if open.is_empty() {
+        return String::new();
+    }
+    let mut out = "\n[还没有用 agent reply 回复过的来信，原文]\n".to_string();
+    for r in &open[open.len().saturating_sub(LETTERS)..] {
+        out.push_str(&clip(&render(r), LETTER_KEEP));
+    }
+    out
 }
 
 /// 确定性截断里上一份摘要保留的字节数：超过时保留首尾各一半。
@@ -296,6 +366,69 @@ mod tests {
             kind: kind.into(),
             at: "2026-12-15T09:12:03.000Z".into(),
             payload,
+        }
+    }
+
+    #[test]
+    fn continued_summary_keeps_the_prefix_and_needs_the_mark() {
+        let rows = vec![
+            row(
+                1,
+                "message.in",
+                json!({"message_id":"m1","source":"console","from":"admin","body":"hi"}),
+            ),
+            row(
+                2,
+                "script",
+                json!({"script_id":"s1","body":"ls","tool_call":"call_1"}),
+            ),
+            row(
+                3,
+                "observation",
+                json!({"script_id":"s1","stdout":"a\n","stderr":"","exit":0}),
+            ),
+        ];
+        let main = |bash_tool| ChatRequest {
+            system: "sys".into(),
+            messages: transcript("", &rows),
+            max_tokens: 100,
+            bash_tool,
+        };
+        let jobs = ["j3".to_string()];
+        // 文本模式接在最后一条 user 消息后面，前面的字节不变。
+        let (a, b) = (
+            main(false),
+            continued_summary_request(&main(false), &rows, &jobs),
+        );
+        assert_eq!((&a.system, a.messages.len()), (&b.system, b.messages.len()));
+        assert_eq!(a.messages[..2], b.messages[..2]);
+        let tail = b.messages[2].text.strip_prefix(a.messages[2].text.as_str());
+        assert!(tail.is_some_and(|t| t.contains("j3") && t.contains("m1")));
+        // 工具模式另起一条，工具结果不变。
+        let (a, b) = (
+            main(true),
+            continued_summary_request(&main(true), &rows, &jobs),
+        );
+        assert_eq!(a.messages[..], b.messages[..3]);
+        assert_eq!((b.messages.len(), &b.messages[3].call), (4, &None));
+        assert!(b.bash_tool);
+
+        for s in [
+            "摘要：\n目标",
+            "**摘要：**\n目标",
+            "摘要\n目标",
+            " 摘要: 目标",
+        ] {
+            assert_eq!(continued_summary(s).as_deref(), Some("目标"), "{s}");
+        }
+        for s in [
+            "echo 摘要：目标",
+            "agent wait",
+            "摘要：",
+            "",
+            "摘要一：目标",
+        ] {
+            assert_eq!(continued_summary(s), None, "{s}");
         }
     }
 

@@ -251,13 +251,14 @@ impl Supervisor for FakeSup {
     }
 }
 
-/// 假 OpenAI 兼容模型。摘要请求（系统提示词含“压缩上下文”）按 `summaries`
-/// 依次回答，用完或为 `None` 时返回 400；其他请求回答 `agent wait`。`on_summary`
+/// 假 OpenAI 兼容模型。摘要请求（第一条或最后一条消息含“压缩上下文”）按 `summaries`
+/// 依次回答，用完或为 `None` 时返回 `summary_error`（默认 400）；其他请求回答 `agent wait`。`on_summary`
 /// 在回答摘要请求之前调用，用来模拟摘要生成期间到达的事件。
 #[derive(Clone, Default)]
 pub struct FakeModel {
     pub requests: Arc<Mutex<Vec<Value>>>,
     pub summaries: Arc<Mutex<Vec<Option<String>>>>,
+    pub summary_error: Arc<Mutex<Option<u16>>>,
     pub summary_delay: Arc<Mutex<Duration>>,
     #[allow(clippy::type_complexity)]
     pub on_summary: Arc<Mutex<Option<Box<dyn FnMut() + Send>>>>,
@@ -285,9 +286,14 @@ impl FakeModel {
 }
 
 fn is_summary(req: &Value) -> bool {
-    req["messages"][0]["content"]
-        .as_str()
-        .is_some_and(|s| s.contains("压缩上下文"))
+    let msgs = req["messages"].as_array();
+    msgs.is_some_and(|m| {
+        [m.first(), m.last()].into_iter().flatten().any(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("压缩上下文"))
+        })
+    })
 }
 
 async fn chat(
@@ -310,8 +316,9 @@ async fn chat(
         match next {
             Some(t) => t,
             None => {
+                let code = f.summary_error.lock().unwrap().unwrap_or(400);
                 return (
-                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::http::StatusCode::from_u16(code).unwrap(),
                     axum::Json(json!({"error": {"message": "synthetic failure"}})),
                 )
                     .into_response();

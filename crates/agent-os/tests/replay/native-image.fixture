@@ -20,7 +20,7 @@
       "text": "agent attach sample.png"
     },
     {
-      "text": "agent wait"
+      "text": "agent reply --to {m1} <<'EOF'\n看到一张样本图片。\nEOF\nagent wait"
     }
   ],
   "receipts": [
@@ -43,6 +43,14 @@
     },
     {
       "calls": [
+        {
+          "args": [
+            "reply",
+            "--to",
+            "{m1}"
+          ],
+          "stdin": "看到一张样本图片。\n"
+        },
         {
           "args": [
             "wait"

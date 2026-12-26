@@ -14,9 +14,11 @@ use crate::util::parse_time;
 
 use super::Settings;
 use super::context::{self, Built};
-use super::provider::{Client, Kind, Outcome, ProviderError, Usage};
+use super::provider::{ChatRequest, Client, Kind, Outcome, ProviderError, Usage};
 use super::store_ext::{Dispatch, Foreground, ROUND_LIMIT};
 
+/// 连续这么多个脚本只打印文字、又没有新事件时，视为等待。
+const TALK_LIMIT: usize = 3;
 const RETRY_MIN: Duration = Duration::from_secs(5);
 const RETRY_MAX: Duration = Duration::from_secs(600);
 
@@ -50,6 +52,15 @@ pub struct AgentLoop {
     pub settings: Arc<Settings>,
 }
 
+/// 一次压缩的结果。
+enum Compact {
+    Done,
+    /// 实例已停止、换代或改了后端。
+    Stopped,
+    /// 限流、断连或 5xx：什么都没写，退避后重来。
+    Retry(Retry),
+}
+
 enum Gen {
     Done(Result<Outcome, ProviderError>),
     Cancelled,
@@ -63,6 +74,90 @@ fn first_line(s: &str) -> String {
         out.push('…');
     }
     out
+}
+
+/// 脚本什么也不做：只有注释、`exit 0`、`:`、`true`、`set`、`cd`。模型没事可做又没写
+/// `agent wait` 时常这样回答，接着请求只会一直空转。每个脚本都用新的 Bash，单独的
+/// `set` 和 `cd` 没有作用。
+fn is_noop(body: &str) -> bool {
+    let plain = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._- \t".contains(&b))
+    };
+    body.lines().map(str::trim).all(|l| {
+        let l = match l.strip_prefix(": #") {
+            Some(_) => ":",
+            None => l,
+        };
+        l.is_empty()
+            || l.starts_with('#')
+            || matches!(l, "exit" | "exit 0" | ":" | "true")
+            || (plain(l) && (l.starts_with("set ") || l.starts_with("cd ")))
+    })
+}
+
+/// 脚本只打印写死的文字：只有 `echo`、`printf` 和 `cat <<'EOF'`，没有变量、管道、
+/// 重定向。模型多半是想对用户说话，但输出只有它自己看得到。
+fn is_talk(body: &str) -> bool {
+    let mut said = false;
+    let mut lines = body.lines();
+    // 去掉引号内容后的一条命令。
+    let mut cmd = String::new();
+    let mut quote = None;
+    while let Some(line) = lines.next() {
+        if quote.is_none()
+            && cmd.is_empty()
+            && let Some(end) = line.trim().strip_prefix("cat <<")
+        {
+            let end = end.trim_start_matches('-').trim();
+            let quoted = end.starts_with(['\'', '"']);
+            let end = end.trim_matches(['\'', '"']);
+            if !quoted || end.is_empty() || !end.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return false;
+            }
+            said = true;
+            if !lines.any(|l| l.trim() == end) {
+                return false;
+            }
+            continue;
+        }
+        let mut chars = line.chars();
+        while let Some(c) = chars.next() {
+            match (quote, c) {
+                (Some(q), c) if c == q => quote = None,
+                (Some('"'), '$' | '`') => return false,
+                (Some('\''), _) => {}
+                (_, '\\') => {
+                    // 行末的反斜杠把下一行接上来。
+                    if chars.next().is_none() {
+                        cmd.push(' ');
+                    }
+                }
+                (Some(_), _) => {}
+                (None, '\'' | '"') => {
+                    quote = Some(c);
+                    cmd.push('_');
+                }
+                (None, '#') if cmd.is_empty() || cmd.ends_with(' ') => break,
+                (None, '|' | '<' | '>' | '&' | ';' | '(' | ')' | '`' | '$' | '*' | '{') => {
+                    return false;
+                }
+                (None, c) => cmd.push(c),
+            }
+        }
+        if quote.is_some() || line.ends_with('\\') {
+            continue;
+        }
+        let words: Vec<&str> = cmd.split_whitespace().collect();
+        match words.first() {
+            Some(&("echo" | "printf")) => said = true,
+            None | Some(&("set" | "cd" | ":" | "true")) => {}
+            Some(&"exit") if matches!(words[1..], [] | ["0"]) => {}
+            _ => return false,
+        }
+        cmd.clear();
+    }
+    said && quote.is_none()
 }
 
 fn usage_json(u: &Usage) -> serde_json::Value {
@@ -263,8 +358,10 @@ impl AgentLoop {
             .project_images(&self.store, &conn, &inst.model, &rejected);
         let estimated = built.tokens.saturating_add((images as u64) * 1600);
         if estimated * 10 >= ctx * 8 {
-            if !self.compact(&inst, &st, &conn).await {
-                return None;
+            match self.compact(&inst, &st, &conn, &built, true).await {
+                Compact::Done => {}
+                Compact::Stopped => return None,
+                Compact::Retry(r) => return Some(r),
             }
             st = self.store.loop_state(&self.id).ok()?;
             built = context::build(
@@ -315,8 +412,11 @@ impl AgentLoop {
                 Gen::Done(Err(ProviderError::ContextTooLong(m))) if !compacted_once => {
                     tracing::info!(instance = %self.id, "{m}，压缩后重试");
                     compacted_once = true;
-                    if !self.compact(&inst, &st, &conn).await {
-                        return None;
+                    // 主请求已经超长，沿用它只会再超长一次。
+                    match self.compact(&inst, &st, &conn, &built, false).await {
+                        Compact::Done => {}
+                        Compact::Stopped => return None,
+                        Compact::Retry(r) => return Some(r),
                     }
                     st = self.store.loop_state(&self.id).ok()?;
                     built = context::build(
@@ -462,6 +562,8 @@ impl AgentLoop {
             "decision": decision,
             "snapshot": built.snapshot_digest,
             "upto": built.upto,
+            // 压缩按估计值触发，与 usage.input_tokens 对照能看出估得准不准。
+            "estimated_tokens": built.tokens,
         });
         let with = |status: &str, usage: &Usage| {
             let mut v = base.clone();
@@ -476,16 +578,31 @@ impl AgentLoop {
         if let Some(t) = &outcome.text {
             generation["text"] = json!(t);
         }
+        // 没事可做，等同于 agent wait；连续几次只打印文字也一样。
+        let talk = matches!(&outcome.kind, Kind::Script(s) if is_talk(&s.body));
+        let repeated = || {
+            let last = self.store.recent_scripts(&self.id, TALK_LIMIT - 1);
+            last.is_ok_and(|v| v.len() == TALK_LIMIT - 1 && v.iter().all(|b| is_talk(b)))
+        };
+        let idle = !built.had_wake
+            && match &outcome.kind {
+                Kind::Script(s) => is_noop(&s.body) || (talk && repeated()),
+                _ => false,
+            };
         let script = match outcome.kind {
-            Kind::Script(s) => s,
+            // 刚收到新事件时照常执行：模型可能把要说的话写成了注释，下一轮能发现没有回复。
+            Kind::Script(s) if !idle => s,
             other => {
                 generation["status"] = json!("not_executed");
                 generation["reason"] = json!(match other {
+                    Kind::Script(_) if talk => {
+                        "连续几个脚本只打印文字，视为等待新事件".to_string()
+                    }
+                    Kind::Script(_) => "脚本里没有要执行的命令，视为等待新事件".to_string(),
                     Kind::Truncated => "回答被截断，不执行".to_string(),
                     Kind::Refused => "回答被拒绝，不执行".to_string(),
                     Kind::Empty => "没有脚本，不执行".to_string(),
                     Kind::Conflict(why) => format!("协议冲突，不执行：{why}"),
-                    Kind::Script(_) => unreachable!(),
                 });
                 if let Err(e) =
                     self.store
@@ -493,6 +610,9 @@ impl AgentLoop {
                 {
                     tracing::warn!(instance = %self.id, "生成记录写入失败：{e}");
                     return Some(Retry::BACKOFF);
+                }
+                if idle {
+                    self.remind(true);
                 }
                 let _ = self.store.set_loop_state(&self.id, self.epoch, "waiting");
                 return None;
@@ -533,6 +653,10 @@ impl AgentLoop {
                 return Some(Retry::BACKOFF);
             }
         };
+        // 提醒与脚本的输出一起交给下一轮。
+        if talk {
+            self.remind(false);
+        }
         match self
             .sup
             .dispatch(&self.id, self.epoch, &job, decision, body.as_bytes())
@@ -547,33 +671,73 @@ impl AgentLoop {
         None
     }
 
-    /// 压缩（04、15）：单独的摘要请求，失败时退回确定性截断；写一条系统记录作为
-    /// 新窗口的起点。压缩范围在发出摘要请求前确定，摘要生成期间新到的记录（来信、
-    /// 作业结束等）不在摘要里，留在新窗口中交给模型。上一份摘要一并交给摘要请求。
+    /// 最近一条来信还没有回复时写一条提醒，同一条来信只提醒一次。
+    fn remind(&self, wake: bool) {
+        if let Ok(Some(text)) = self.store.remind_unanswered(&self.id) {
+            let notice = json!({"kind": "notice", "text": text});
+            let _ = self.store.record_system(&self.id, notice, wake, true);
+        }
+    }
+
+    /// 等一次摘要请求；实例中途停止、换代或改了后端时返回 `None`。来信不打断它，
+    /// 留给新窗口。
+    async fn summarize(
+        &self,
+        conn: &ModelConnection,
+        model: &str,
+        req: &ChatRequest,
+    ) -> Option<Result<Outcome, ProviderError>> {
+        // Subscribe before checking state to close the race between the check and waiting.
+        let mut rx = self.store.subscribe();
+        if !self.compactable() {
+            return None;
+        }
+        let completion = self.client.complete(conn, model, req);
+        tokio::pin!(completion);
+        let result = loop {
+            tokio::select! {
+                r = &mut completion => break r,
+                _ = self.next_notice(&mut rx, Duration::from_secs(5)) => {
+                    if !self.compactable() {
+                        return None;
+                    }
+                }
+            }
+        };
+        self.compactable().then_some(result)
+    }
+
+    fn compactable(&self) -> bool {
+        self.current()
+            && self
+                .store
+                .get_instance(&self.id)
+                .is_ok_and(|i| i.backend == "native")
+    }
+
+    /// 压缩（04、15）：让模型写摘要，写一条系统记录作为新窗口的起点。`built` 是刚构造
+    /// 好的主请求，`continued` 时先沿用它要摘要（能命中提示词缓存），没有得到摘要再发
+    /// 单独的摘要请求，仍不行就用确定性截断。压缩范围就是 `built` 包含的记录，之后新到
+    /// 的（来信、作业结束等）不在摘要里，留在新窗口中交给模型。
     async fn compact(
         &self,
         inst: &Instance,
         st: &super::store_ext::LoopState,
         conn: &ModelConnection,
-    ) -> bool {
-        // Subscribe before checking state to close the race between the check and waiting.
-        let mut rx = self.store.subscribe();
-        let current = || {
-            self.current()
-                && self
-                    .store
-                    .get_instance(&self.id)
-                    .is_ok_and(|i| i.backend == "native")
-        };
-        if !current() {
-            return false;
+        built: &Built,
+        continued: bool,
+    ) -> Compact {
+        if !self.compactable() {
+            return Compact::Stopped;
         }
-        let upto = self.store.latest_timeline_seq(&self.id).unwrap_or(0);
-        let Ok(rows) = self.store.window_rows(&self.id, st.window_start, upto) else {
-            return true;
+        let Ok(rows) = self
+            .store
+            .window_rows(&self.id, st.window_start, built.upto)
+        else {
+            return Compact::Done;
         };
         let (Some(first), Some(last)) = (rows.first(), rows.last()) else {
-            return true;
+            return Compact::Done;
         };
         let (a, b) = (first.seq, last.seq);
         let open: Vec<String> = self
@@ -585,31 +749,58 @@ impl AgentLoop {
             .map(|j| j.job_id)
             .collect();
         let previous = st.window_summary.as_deref();
+        let mut requests = Vec::new();
+        if continued {
+            let req = context::continued_summary_request(&built.request, &rows, &open);
+            requests.push(("continued", req));
+        }
         let req = context::summary_request(inst, previous, &rows, &open, conn.max_output_tokens);
-        let completion = self.client.complete(conn, &inst.model, &req);
-        tokio::pin!(completion);
-        let result = loop {
-            tokio::select! {
-                r = &mut completion => break r,
-                _ = self.next_notice(&mut rx, Duration::from_secs(5)) => {
-                    if !current() {
-                        return false;
+        requests.push(("separate", req));
+        let mut attempts = Vec::new();
+        let mut summary = None;
+        for (method, req) in requests {
+            let Some(result) = self.summarize(conn, &inst.model, &req).await else {
+                return Compact::Stopped;
+            };
+            match result {
+                Ok(o) => {
+                    let mut attempt = json!({"method": method, "usage": usage_json(&o.usage)});
+                    let kind = format!("{:?}", std::mem::discriminant(&o.kind));
+                    let answer = o.into_plain_text();
+                    summary = match &answer {
+                        Some(t) if method == "continued" => context::continued_summary(t),
+                        _ => answer.clone(),
+                    };
+                    if summary.is_none() {
+                        attempt["error"] = json!(match &answer {
+                            Some(t) => format!("回答不是摘要：{}", first_line(t)),
+                            None => format!("没有得到文本回答：{kind}"),
+                        });
                     }
-                    // New messages do not cancel compaction; they belong to the next window.
+                    attempts.push(attempt);
+                    if summary.is_some() {
+                        break;
+                    }
+                }
+                // 提供方暂时不可用时主请求也发不出去，不必为此丢掉上下文。
+                Err(ProviderError::Retryable {
+                    message,
+                    retry_after,
+                }) => {
+                    tracing::warn!(instance = %self.id, "摘要请求失败，稍后重试：{message}");
+                    return Compact::Retry(Retry { after: retry_after });
+                }
+                Err(e) => {
+                    tracing::warn!(instance = %self.id, method, "摘要请求失败：{e}");
+                    attempts.push(json!({"method": method, "error": e.to_string()}));
                 }
             }
+        }
+        let truncated = summary.is_none();
+        let summary = match summary {
+            Some(s) => s + &context::open_letters(&rows),
+            None => context::fallback_summary(previous, &rows, &open),
         };
-        if !current() {
-            return false;
-        }
-        let summary = match result {
-            Ok(o) => o.into_text(),
-            Err(e) => {
-                tracing::warn!(instance = %self.id, "摘要请求失败，使用确定性截断：{e}");
-                None
-            }
-        }
-        .unwrap_or_else(|| context::fallback_summary(previous, &rows, &open));
         let text = format!("seq {a}–{b} 已压缩，原文: agent history --after {}", a - 1);
         // 压缩记录与新窗口起点在一个事务里写入，并且只在实例仍是本代、窗口起点没变时
         // 写入：摘要请求期间实例可能已停机、换代或改了后端。新窗口从 b 之后开始，摘要
@@ -618,7 +809,8 @@ impl AgentLoop {
             &self.id,
             self.epoch,
             st.window_start,
-            json!({"kind": "compacted", "text": text, "from": a, "to": b, "summary": summary}),
+            json!({"kind": "compacted", "text": text, "from": a, "to": b, "summary": summary,
+                   "attempts": attempts, "truncated": truncated}),
             b,
             &summary,
         ) {
@@ -626,7 +818,11 @@ impl AgentLoop {
             Ok(false) => tracing::info!(instance = %self.id, "实例已变化，丢弃这次压缩"),
             Err(e) => tracing::warn!(instance = %self.id, "写入压缩结果失败：{e}"),
         }
-        current()
+        if self.compactable() {
+            Compact::Done
+        } else {
+            Compact::Stopped
+        }
     }
 }
 

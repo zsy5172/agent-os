@@ -1,6 +1,6 @@
 {
   "name": "continue-until-wait",
-  "description": "脚本不等待时循环继续，观察进入下一次上下文；记忆快照在窗口开头（合成数据）",
+  "description": "脚本不等待时循环继续，观察进入下一次上下文；没有要执行的命令时视为等待；记忆快照在窗口开头（合成数据）",
   "connection": {
     "kind": "openai"
   },
@@ -28,7 +28,10 @@
       "text": "cat /workspace/demo/port.txt"
     },
     {
-      "text": "agent reply --to {m1} <<'EOF'\n8080\nEOF\nagent wait"
+      "text": "agent reply --to {m1} <<'EOF'\n8080\nEOF"
+    },
+    {
+      "text": "#!/usr/bin/env bash\nset -euo pipefail\n# 已经回复。\nexit 0"
     }
   ],
   "receipts": [
@@ -58,11 +61,6 @@
             "{m1}"
           ],
           "stdin": "8080\n"
-        },
-        {
-          "args": [
-            "wait"
-          ]
         }
       ]
     }

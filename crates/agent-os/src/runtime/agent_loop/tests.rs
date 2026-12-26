@@ -40,6 +40,61 @@ async fn env() -> Env {
     }
 }
 
+#[test]
+fn noop_scripts() {
+    for s in [
+        "exit 0",
+        "#!/usr/bin/env bash\nset -euo pipefail\nexit 0\n",
+        ": # 没有新的请求。",
+        "cd /workspace\n\n# 等待\ntrue",
+        "",
+    ] {
+        assert!(is_noop(s), "{s}");
+    }
+    for s in [
+        "agent wait",
+        ": > /workspace/log",
+        "cd /tmp && rm -rf x",
+        "set -e; make",
+        "cd $(mktemp -d)",
+        "exit 1",
+        "true || reboot",
+        "cat <<'EOF'\nexit 0\nEOF",
+    ] {
+        assert!(!is_noop(s), "{s}");
+    }
+}
+
+#[test]
+fn talk_scripts() {
+    for s in [
+        "#!/bin/bash\nprintf '%s\\n' '好的。'",
+        "echo done # 完成",
+        "set -e\ncd /workspace\necho \"第一行\n第二行 | > ;\"\nexit 0",
+        "cat <<'EOF'\n$HOME | 摘要\nEOF",
+        "printf '%s\\n' \\\n  'a'",
+        "echo a\\ b",
+    ] {
+        assert!(is_talk(s), "{s}");
+    }
+    for s in [
+        "agent wait",
+        "exit 0",
+        "echo $HOME",
+        "echo \"$(date)\"",
+        "echo hi > /workspace/a",
+        "echo hi | agent reply --to m1",
+        "echo hi; reboot",
+        "printf ok\nls",
+        "cat <<'EOF' > /etc/x\nhi\nEOF",
+        "cat <<EOF\n$(id)\nEOF",
+        "cat <<'EOF'\nhi\nEOF\nmake",
+        "echo 'unterminated",
+    ] {
+        assert!(!is_talk(s), "{s}");
+    }
+}
+
 impl Env {
     fn st(&self) -> super::super::store_ext::LoopState {
         self.fx.store.loop_state(&self.fx.id).unwrap()
@@ -47,12 +102,16 @@ impl Env {
     fn inst(&self) -> Instance {
         self.fx.store.get_instance(&self.fx.id).unwrap()
     }
-    async fn compact(&self) {
-        self.lp.compact(&self.inst(), &self.st(), &self.conn).await;
+    fn built(&self) -> Built {
+        context::build(&self.fx.store, &self.inst(), &self.st(), 1024, false).unwrap()
+    }
+    async fn compact(&self) -> Compact {
+        let (inst, st, built) = (self.inst(), self.st(), self.built());
+        self.lp.compact(&inst, &st, &self.conn, &built, true).await
     }
     fn request_text(&self) -> String {
-        let b = context::build(&self.fx.store, &self.inst(), &self.st(), 1024, false).unwrap();
-        b.request
+        self.built()
+            .request
             .messages
             .iter()
             .map(|m| m.text.as_str())
@@ -91,7 +150,10 @@ async fn message_arriving_during_compaction_stays_in_window() {
         st.window_start
     );
     assert!(e.request_text().contains("先停下，改做示例报表。"));
-    assert!(e.request_text().contains("摘要：用户要求整理示例日志。"));
+    assert!(
+        e.request_text()
+            .contains("[压缩摘要]\n用户要求整理示例日志。")
+    );
 }
 
 /// 审查 P1：第二次压缩的摘要请求要带上第一次的摘要。
@@ -100,8 +162,8 @@ async fn second_compaction_sees_previous_summary() {
     let e = env().await;
     e.fx.message("a", "长期目标：每天生成示例日报。");
     e.model.summaries.lock().unwrap().extend([
-        Some("摘要一：长期目标是每天生成示例日报。".to_string()),
-        Some("摘要二".to_string()),
+        Some("摘要：第一份，长期目标是每天生成示例日报。".to_string()),
+        Some("摘要：第二份".to_string()),
     ]);
     e.compact().await;
     e.fx.message("b", "顺便把示例表格转成 CSV。");
@@ -109,7 +171,7 @@ async fn second_compaction_sees_previous_summary() {
     let reqs = e.model.summary_requests();
     assert_eq!(reqs.len(), 2);
     assert!(
-        reqs[1].contains("摘要一：长期目标是每天生成示例日报。"),
+        reqs[1].contains("第一份，长期目标是每天生成示例日报。"),
         "second summary request lost the first summary:\n{}",
         reqs[1]
     );
@@ -125,17 +187,126 @@ async fn fallback_summary_carries_previous_summary() {
         .summaries
         .lock()
         .unwrap()
-        .push(Some("摘要一：长期目标是每天生成示例日报。".into()));
+        .push(Some("摘要：第一份，长期目标是每天生成示例日报。".into()));
     e.compact().await;
     e.fx.message("b", "顺便把示例表格转成 CSV。");
-    // 队列已空：第二次摘要请求返回 400，走确定性截断。
+    // 队列已空：第二次压缩的两种摘要请求都返回 400，走确定性截断。
     e.compact().await;
     let sum = e.st().window_summary.unwrap_or_default();
     assert!(
-        sum.contains("摘要一：长期目标是每天生成示例日报。"),
+        sum.contains("第一份，长期目标是每天生成示例日报。"),
         "fallback summary lost the previous summary:\n{sum}"
     );
     assert!(sum.contains("顺便把示例表格转成 CSV。"));
+}
+
+/// 沿用对话的摘要请求前面与主请求完全相同（提示词缓存才能命中）；模型照旧写了脚本
+/// 时，改发单独的摘要请求。
+#[tokio::test]
+async fn summary_continues_the_main_request_then_falls_back() {
+    let e = env().await;
+    e.fx.message("a", "请整理示例日志。");
+    let main = e.built().request;
+    e.model.summaries.lock().unwrap().extend([
+        Some("agent wait".to_string()),
+        Some("用户要整理示例日志。".to_string()),
+    ]);
+    e.compact().await;
+    let sum = e.st().window_summary.unwrap();
+    assert!(sum.starts_with("用户要整理示例日志。\n[还没有用 agent reply"));
+    assert!(sum.contains("请整理示例日志。"), "来信原文附在后面");
+    let reqs = e.model.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 2);
+    let text =
+        |r: &serde_json::Value, i: usize| r["messages"][i]["content"].as_str().unwrap().to_string();
+    assert_eq!(text(&reqs[0], 0), main.system);
+    assert!(text(&reqs[0], 1).starts_with(&main.messages[0].text));
+    assert_ne!(text(&reqs[1], 0), main.system);
+}
+
+/// 提供方暂时不可用时不丢上下文：窗口不动，退避后重来。
+#[tokio::test]
+async fn unavailable_provider_postpones_compaction() {
+    let e = env().await;
+    e.fx.message("a", "请整理示例日志。");
+    *e.model.summary_error.lock().unwrap() = Some(503);
+    let before = e.st().window_start;
+    assert!(matches!(e.compact().await, Compact::Retry(_)));
+    assert_eq!(e.st().window_start, before);
+    assert!(e.st().window_summary.is_none());
+}
+
+/// 把答复打印在终端里：当场提醒；连续几次都只打印文字时不再请求。
+#[tokio::test]
+async fn talking_to_the_terminal_is_reminded_then_stopped() {
+    let e = env().await;
+    let m = e.fx.message("a", "示例端口是多少？");
+    for n in 1..=TALK_LIMIT {
+        let st = e.st();
+        let b = e.built();
+        let retry =
+            e.lp.finish(&e.inst(), &e.conn, st.decision, &b, text("printf 8080"))
+                .await;
+        assert!(retry.is_none());
+        let note = format!("[{} 还没有回复，对方看不到脚本的输出", m.message_id);
+        assert_eq!(e.request_text().matches(&note).count(), 1);
+        assert_eq!(
+            e.sup.dispatched.lock().unwrap().len(),
+            n.min(TALK_LIMIT - 1)
+        );
+    }
+    assert_eq!(e.st().state, "waiting");
+}
+
+/// 用户来信没有回复时，第一次等待先提醒；没事可做的脚本也一样，提醒会叫醒模型。
+#[tokio::test]
+async fn waiting_without_reply_is_reminded_once() {
+    let e = env().await;
+    let m = e.fx.message("a", "示例端口是多少？");
+    let think = async |body: &str| {
+        let st = e.st();
+        let b = context::build(&e.fx.store, &e.inst(), &st, 1024, false).unwrap();
+        e.lp.finish(&e.inst(), &e.conn, st.decision, &b, text(body))
+            .await
+    };
+    // 还没交给模型的来信不提醒。
+    assert_eq!(e.fx.store.remind_unanswered(&e.fx.id).unwrap(), None);
+    assert!(think("ls").await.is_none());
+    assert!(e.st().delivered_seq >= m.timeline_seq);
+    assert!(think("exit 0").await.is_none());
+    let mid = &m.message_id;
+    assert!(
+        e.request_text()
+            .contains(&format!("[{mid} 还没有回复，对方看不到脚本的输出"))
+    );
+    let has_wake = || {
+        e.fx.store
+            .has_wake_after(&e.fx.id, e.st().delivered_seq)
+            .unwrap()
+    };
+    assert!(has_wake());
+    // 提醒过一次就不再拦。
+    assert!(think("exit 0").await.is_none());
+    assert_eq!(
+        e.sup.dispatched.lock().unwrap().len(),
+        2,
+        "刚收到提醒时照常执行"
+    );
+    assert!(think("exit 0").await.is_none());
+    assert!(!has_wake());
+    assert_eq!(e.st().state, "waiting");
+
+    // 新的来信重新提醒；回复过就不提醒。
+    let n = e.fx.message("b", "再说一遍。");
+    assert!(think("ls").await.is_none());
+    let t = e.fx.store.remind_unanswered(&e.fx.id).unwrap().unwrap();
+    assert!(t.contains(&format!("agent reply --to {}", n.message_id)));
+    let k = e.fx.message("c", "谢谢。");
+    assert!(think("true").await.is_none());
+    e.fx.store
+        .record_outbound_keyed(&e.fx.id, "reply", &k.message_id, "不客气", None)
+        .unwrap();
+    assert_eq!(e.fx.store.remind_unanswered(&e.fx.id).unwrap(), None);
 }
 
 fn text(s: &str) -> Outcome {

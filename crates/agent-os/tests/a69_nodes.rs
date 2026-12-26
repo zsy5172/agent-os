@@ -144,6 +144,28 @@ async fn a69_admin_cli_nodes() {
     let v = json_of(&r.out);
     assert_eq!(v["node_id"], "local");
     assert_eq!(v["runtime_pending"]["memory_mb"], 1024, "{v}");
+    // 新建时给的提示词接在默认提示词后面，新实例仍知道怎样执行和回复。
+    let r = h
+        .cli(
+            &m,
+            &[
+                "admin",
+                "create",
+                "--name",
+                "月报",
+                "--prompt-stdin",
+                "--key",
+                "k-node-3",
+                "--json",
+            ],
+            "只写月报。\n",
+        )
+        .await;
+    assert_eq!(r.code, 0, "{r:?}");
+    let v = json_of(&r.out);
+    let p = v["prompt"].as_str().unwrap();
+    assert!(p.starts_with(&agent_os::prompt::default_prompt()), "{p}");
+    assert!(p.ends_with("只写月报。\n"), "{p}");
     let r = h
         .cli(
             &m,

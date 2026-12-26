@@ -44,13 +44,15 @@ pub const ADMIN_HELP: &str = "agent admin：管理其他实例（17）
          [--node NODE_ID] [--isolation kvm|container] [--cpu N] [--memory-mb N]
          [--network lan|offline] [--prompt-file PATH] [--start]
                                           新建实例，默认在本机节点、2 个处理器、4096 MB
-                                          内存，运行方式默认为节点支持的最强隔离
+                                          内存，运行方式默认为节点支持的最强隔离。
+                                          PATH 的内容接在默认提示词后面，只写长期有效的
+                                          要求；具体任务建好后用 agent send 交代
   config get ID
   config set ID --rev N [--name N] [--description T] [--connection C] [--model M]
          [--auto-memory on|off] [--cpu N] [--memory-mb N] [--pids N]
          [--network lan|offline] [--base-system NAME] [--isolation kvm|container]
   prompt get ID
-  prompt set ID --rev N < FILE
+  prompt set ID --rev N < FILE            整份替换，先用 prompt get 取原文再改
   prompt preview ID                       下一次请求的系统提示词与记忆快照
   start ID | stop ID | restart ID [--force] [--wait]
   reset ID --confirm ID [--force] [--wait]
@@ -854,10 +856,15 @@ fn create(ctl: &Control, actor: &Actor, a: &Args, stdin: &[u8]) -> R {
     };
     let text = a.has("--prompt-stdin").then(|| body_text(stdin));
     // Codex 主后端的提示词只是 13 的补充要求（17）。
+    // 原生主后端接在默认提示词后面：默认提示词说明了回答怎样执行、怎样收发消息，
+    // 整份换掉后新实例不知道自己该输出脚本。
     let (prompt, codex_prompt) = if backend.is_some() {
         (None, text)
     } else {
-        (text, None)
+        (
+            text.map(|t| format!("{}\n{t}", crate::prompt::default_prompt())),
+            None,
+        )
     };
     let req = CreateReq {
         name: name.to_string(),

@@ -138,6 +138,66 @@ impl Store {
             .optional()?)
     }
 
+    /// 最近一条交给模型的用户来信还没有任何回复时，返回提醒的文字；同一条只返回一次。
+    /// 模型有时把答复打印到终端就去等待，用户看不到脚本的输出。
+    pub fn remind_unanswered(&self, id: &str) -> Result<Option<String>> {
+        let (seq, mid) = {
+            let conn = self.conn();
+            let st = conn.prepare(
+                "SELECT t.seq, t.payload FROM timeline t JOIN instances i ON i.id = t.instance_id
+                 WHERE t.instance_id=?1 AND t.type='message.in' AND t.seq <= i.delivered_seq
+                 ORDER BY t.seq DESC LIMIT 20",
+            )?;
+            let rows: Vec<(i64, String)> = st
+                .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<std::result::Result<_, _>>()?;
+            let letter = rows.into_iter().find_map(|(seq, p)| {
+                let p: Value = serde_json::from_str(&p).ok()?;
+                let source = p["source"].as_str()?;
+                // 其他 Agent 对本实例消息的回复不需要再回复，它们交代的事要。
+                let answer = source == crate::store::AGENT && p["reply_ref"].is_string();
+                (!answer && !source.starts_with("system."))
+                    .then(|| Some((seq, p["message_id"].as_str()?.to_string())))?
+            });
+            let Some((seq, mid)) = letter else {
+                return Ok(None);
+            };
+            let st = conn.prepare(
+                "SELECT payload FROM timeline WHERE instance_id=?1 AND type='message.out' AND seq>?2",
+            )?;
+            let replies: Vec<String> = st
+                .query_map(params![id, seq], |r| r.get(0))?
+                .collect::<std::result::Result<_, _>>()?;
+            let answered = replies.iter().any(|p| {
+                serde_json::from_str::<Value>(p).is_ok_and(|p| p["reply_to"] == mid.as_str())
+            });
+            if answered {
+                return Ok(None);
+            }
+            (seq, mid)
+        };
+        let mut done = self.reminded.lock().unwrap_or_else(|e| e.into_inner());
+        if done.insert(id.to_string(), seq) == Some(seq) {
+            return Ok(None);
+        }
+        Ok(Some(format!(
+            "{mid} 还没有回复，对方看不到脚本的输出。先用 agent reply --to {mid} 回复，再 agent wait；确实不用回复就再执行一次 agent wait"
+        )))
+    }
+
+    /// 最近派发的几个脚本的原文，新的在前。
+    pub fn recent_scripts(&self, id: &str, n: usize) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let st = conn.prepare(
+            "SELECT json_extract(payload,'$.body') FROM timeline
+             WHERE instance_id=?1 AND type='script' ORDER BY seq DESC LIMIT ?2",
+        )?;
+        let v = st
+            .query_map(params![id, n as i64], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(v)
+    }
+
     /// `agent wait`：登记本脚本的等待意向。
     pub fn set_wait(&self, id: &str, job: &str) -> Result<bool> {
         Ok(self.conn().execute(

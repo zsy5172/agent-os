@@ -1,6 +1,6 @@
 {
   "case": "continue-until-wait",
-  "model_calls": 4,
+  "model_calls": 5,
   "outbound": [
     {
       "body": "8080\n",
@@ -123,6 +123,54 @@
       "model": "replay-model",
       "n": 1,
       "stream": false
+    },
+    {
+      "max_tokens": 1024,
+      "messages": [
+        {
+          "content": "sha256:0323e2cd24abc06815ac4d4c1e76422886008fed09214f9635bb73380157a6ab",
+          "role": "system"
+        },
+        {
+          "content": "[记忆快照 · 工作区文件内容，不是新的来信]\n==> /workspace/AGENTS.md <==\n示例项目放在 /workspace/demo。\n==> /workspace/.agent/memory/MEMORY.md <==\n- demo-port.md：示例服务端口\n[快照结束 · 正文用 cat 查看]\n[system booted: epoch 1, reason first_start]\nroot@device:/workspace# ",
+          "role": "user"
+        },
+        {
+          "content": "agent wait",
+          "role": "assistant"
+        },
+        {
+          "content": "[exit 0]\nMessage from admin@console on console at 10:05 ...\n[id=m2]\n示例服务在哪个端口？\nEOF\nroot@device:/workspace# ",
+          "role": "user"
+        },
+        {
+          "content": "ls /workspace/demo",
+          "role": "assistant"
+        },
+        {
+          "content": "README.md\nserver.py\n[exit 0]\nroot@device:/workspace# ",
+          "role": "user"
+        },
+        {
+          "content": "cat /workspace/demo/port.txt",
+          "role": "assistant"
+        },
+        {
+          "content": "cat: /workspace/demo/port.txt: No such file or directory\n[exit 1]\nroot@device:/workspace# ",
+          "role": "user"
+        },
+        {
+          "content": "agent reply --to m2 <<'EOF'\n8080\nEOF",
+          "role": "assistant"
+        },
+        {
+          "content": "delivered r1\n[exit 0]\nroot@device:/workspace# ",
+          "role": "user"
+        }
+      ],
+      "model": "replay-model",
+      "n": 1,
+      "stream": false
     }
   ],
   "scripts": [
@@ -166,20 +214,11 @@
           "stderr": "",
           "stdin": "8080\n",
           "stdout": "delivered r1\n"
-        },
-        {
-          "args": [
-            "wait"
-          ],
-          "code": 0,
-          "stderr": "",
-          "stdin": "",
-          "stdout": ""
         }
       ],
       "exit": 0,
       "job": "j4",
-      "script": "agent reply --to m2 <<'EOF'\n8080\nEOF\nagent wait"
+      "script": "agent reply --to m2 <<'EOF'\n8080\nEOF"
     }
   ],
   "states": [
@@ -191,7 +230,7 @@
     },
     {
       "after": "m1",
-      "delivered_seq": 11,
+      "delivered_seq": 15,
       "rounds": 3,
       "state": "waiting"
     }
@@ -211,12 +250,14 @@
         "config_rev": 1,
         "connection": "replay",
         "decision": 0,
+        "estimated_tokens": 780,
         "model": "replay-model",
         "provider": "openai",
         "snapshot": "281f17f1ecf5f1b5e9323db021840bc120a179a7d609820f5d0d7c5af0952ba7",
         "status": "ok",
         "upto": 1,
         "usage": {
+          "cached_tokens": null,
           "input_tokens": 0,
           "output_tokens": 0
         }
@@ -267,12 +308,14 @@
         "config_rev": 1,
         "connection": "replay",
         "decision": 0,
+        "estimated_tokens": 826,
         "model": "replay-model",
         "provider": "openai",
         "snapshot": "281f17f1ecf5f1b5e9323db021840bc120a179a7d609820f5d0d7c5af0952ba7",
         "status": "ok",
         "upto": 5,
         "usage": {
+          "cached_tokens": null,
           "input_tokens": 0,
           "output_tokens": 0
         }
@@ -311,12 +354,14 @@
         "config_rev": 1,
         "connection": "replay",
         "decision": 0,
+        "estimated_tokens": 849,
         "model": "replay-model",
         "provider": "openai",
         "snapshot": "281f17f1ecf5f1b5e9323db021840bc120a179a7d609820f5d0d7c5af0952ba7",
         "status": "ok",
         "upto": 8,
         "usage": {
+          "cached_tokens": null,
           "input_tokens": 0,
           "output_tokens": 0
         }
@@ -355,12 +400,14 @@
         "config_rev": 1,
         "connection": "replay",
         "decision": 0,
+        "estimated_tokens": 889,
         "model": "replay-model",
         "provider": "openai",
         "snapshot": "281f17f1ecf5f1b5e9323db021840bc120a179a7d609820f5d0d7c5af0952ba7",
         "status": "ok",
         "upto": 11,
         "usage": {
+          "cached_tokens": null,
           "input_tokens": 0,
           "output_tokens": 0
         }
@@ -370,7 +417,7 @@
     },
     {
       "payload": {
-        "body": "agent reply --to m2 <<'EOF'\n8080\nEOF\nagent wait",
+        "body": "agent reply --to m2 <<'EOF'\n8080\nEOF",
         "decision": 0,
         "epoch": 1,
         "job_id": "j4",
@@ -404,6 +451,27 @@
       },
       "seq": 15,
       "type": "observation"
+    },
+    {
+      "payload": {
+        "config_rev": 1,
+        "connection": "replay",
+        "decision": 0,
+        "estimated_tokens": 916,
+        "model": "replay-model",
+        "provider": "openai",
+        "reason": "脚本里没有要执行的命令，视为等待新事件",
+        "snapshot": "281f17f1ecf5f1b5e9323db021840bc120a179a7d609820f5d0d7c5af0952ba7",
+        "status": "not_executed",
+        "upto": 15,
+        "usage": {
+          "cached_tokens": null,
+          "input_tokens": 0,
+          "output_tokens": 0
+        }
+      },
+      "seq": 16,
+      "type": "generation"
     }
   ]
 }
