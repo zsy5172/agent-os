@@ -588,12 +588,14 @@ impl Jobs {
                     kill_group(pg, rustix::process::Signal::KILL);
                 }
             });
-        } else if j.phase == Phase::Exited && kill_left(id, rustix::process::Signal::TERM) {
-            let id = id.to_string();
-            tokio::spawn(async move {
-                tokio::time::sleep(KILL_GRACE).await;
-                kill_left(&id, rustix::process::Signal::KILL);
-            });
+        } else if j.phase == Phase::Exited {
+            let left = Left::of(id, &self.env.vars);
+            if left.kill(rustix::process::Signal::TERM) {
+                tokio::spawn(async move {
+                    tokio::time::sleep(KILL_GRACE).await;
+                    left.kill(rustix::process::Signal::KILL);
+                });
+            }
         }
         Some(j.info())
     }
@@ -621,24 +623,51 @@ fn kill_group(pg: i32, sig: rustix::process::Signal) {
     }
 }
 
-/// 向作业留下的进程发信号：环境变量 `AGENT_JOB` 是这个作业的进程。返回是否找到。
-fn kill_left(job: &str, sig: rustix::process::Signal) -> bool {
-    let want = format!("AGENT_JOB={job}");
-    let mut found = false;
-    for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
-        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else {
-            continue;
-        };
-        let Ok(env) = std::fs::read(e.path().join("environ")) else {
-            continue;
-        };
-        if env.split(|b| *b == 0).any(|v| v == want.as_bytes())
-            && let Some(p) = rustix::process::Pid::from_raw(pid)
-        {
-            found |= rustix::process::kill_process(p, sig).is_ok();
+/// 作业留下的进程：环境变量 `AGENT_JOB` 是这个作业，运行目录也是本 daemon 的。
+/// 进程驱动的几个实例与宿主共用进程空间，作业号会重复，只看作业号会停掉别人的程序。
+struct Left {
+    job: String,
+    run_dir: Option<String>,
+}
+
+impl Left {
+    fn of(job: &str, vars: &[(String, String)]) -> Self {
+        let dir = vars.iter().find(|(k, _)| k == super::RUN_DIR_ENV);
+        Self {
+            job: job.to_string(),
+            run_dir: dir.map(|(_, v)| v.clone()),
         }
     }
-    found
+
+    fn owns(&self, environ: &[u8]) -> bool {
+        let get = |name: &str| {
+            environ.split(|b| *b == 0).find_map(|v| {
+                v.strip_prefix(name.as_bytes())
+                    .and_then(|v| v.strip_prefix(b"="))
+            })
+        };
+        get("AGENT_JOB") == Some(self.job.as_bytes())
+            && get(super::RUN_DIR_ENV) == self.run_dir.as_deref().map(str::as_bytes)
+    }
+
+    /// 发信号，返回是否找到。
+    fn kill(&self, sig: rustix::process::Signal) -> bool {
+        let mut found = false;
+        for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+            let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else {
+                continue;
+            };
+            let Ok(env) = std::fs::read(e.path().join("environ")) else {
+                continue;
+            };
+            if self.owns(&env)
+                && let Some(p) = rustix::process::Pid::from_raw(pid)
+            {
+                found |= rustix::process::kill_process(p, sig).is_ok();
+            }
+        }
+        found
+    }
 }
 
 /// 进程组里是否还有进程（`kill(-pg, 0)`）。
@@ -733,6 +762,19 @@ mod tests {
                 .starts_with('Z'),
             Err(_) => false,
         }
+    }
+
+    /// 同一进程空间里另一个实例的同号作业不算自己的。
+    #[test]
+    fn leftovers_belong_to_this_daemon() {
+        let dir = |d: &str| vec![(super::super::RUN_DIR_ENV.to_string(), d.to_string())];
+        let env = b"PATH=/bin\0AGENT_JOB=j1\0AGENT_OS_RUN_DIR=/tmp/a\0";
+        assert!(Left::of("j1", &dir("/tmp/a")).owns(env));
+        assert!(!Left::of("j1", &dir("/tmp/b")).owns(env));
+        assert!(!Left::of("j1", &[]).owns(env));
+        assert!(!Left::of("j", &dir("/tmp/a")).owns(env));
+        assert!(Left::of("j1", &[]).owns(b"AGENT_JOB=j1\0"));
+        assert!(!Left::of("j1", &dir("/tmp/a")).owns(b"AGENT_JOB=j1\0"));
     }
 
     /// 作业结束后留下的后台程序把输出重定向走了，仍能按作业号停掉；别的作业不受影响。
