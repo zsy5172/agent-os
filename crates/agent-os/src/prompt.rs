@@ -86,6 +86,28 @@ GPIO 引脚是一个只有 0 号引脚的控制器，按设备文件和引脚号
 USB 网卡的网卡名就是硬件名称，默认没有配置地址。用 dhcpcd -4 -m 2048 -C resolv.conf 网卡名 获取地址，不影响原来的默认路由和 DNS；要用它的 DNS 就去掉 -C resolv.conf。
 ";
 
+/// 附加说明里只适合原生后端的句子，和 Codex 后端用的写法（13）。Codex 的命令不是作业，
+/// 结束时不叫醒模型；没有 `agent wait`，结束回合就是等待。
+const FOR_CODEX: [(&str, &str); 2] = [
+    (
+        "交代完就用 agent wait 等，回复会叫醒你。",
+        "交代完就结束这一回合，最终回答里先告诉用户安排了什么；对方的回复会开始新的回合，到时用 agent reply 把结果告诉用户。不要在回合里循环等。",
+    ),
+    (
+        "把等待写成脚本并让它转到后台，等到了就输出结果并退出：作业结束会叫醒你，处理完再启动下一次等待。",
+        "把等待写成后台程序，等到了就用 agent notify 把结果告诉你：这会开始新的回合。",
+    ),
+];
+
+/// 把附加说明改成 Codex 后端用的写法。
+pub fn for_codex(note: &str) -> String {
+    let mut s = note.to_string();
+    for (from, to) in FOR_CODEX {
+        s = s.replace(from, to);
+    }
+    s
+}
+
 pub fn default_prompt() -> String {
     format!("{BASE_PROMPT}\n{MEMORY_NOTE}")
 }
@@ -127,6 +149,21 @@ fn base_prompt(inst: &Instance) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Codex 后端没有作业和 `agent wait`：附加说明里不能留下只适合原生后端的写法。
+    #[test]
+    fn codex_notes_do_not_mention_native_waiting() {
+        for (from, to) in FOR_CODEX {
+            let hits = [MANAGER_NOTE, HARDWARE_NOTE].map(|n| n.matches(from).count());
+            assert_eq!(hits.iter().sum::<usize>(), 1, "{from}");
+            assert!(for_codex(&format!("{MANAGER_NOTE}{HARDWARE_NOTE}")).contains(to));
+        }
+        let all = for_codex(&format!("{MANAGER_NOTE}{HARDWARE_NOTE}"));
+        assert!(
+            !all.contains("agent wait") && !all.contains("作业结束"),
+            "{all}"
+        );
+    }
 
     #[test]
     fn manager_note_names_the_users_time_zone() {

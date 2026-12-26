@@ -63,7 +63,8 @@ root@device:/workspace# agent wait
 | `agent reply --to ID`、`agent progress --to ID` | 从 stdin 读取文本，按原消息路由，返回出站回执 ID |
 | `agent peers`、`agent send ID` | 列出其他实例；从 stdin 读取文本发给指定实例，返回出站回执 ID，见 [17](17-main-agent.md) |
 | `agent ask --to ID` | 提交问题并返回关联 ID。需要暂停时再调用等待 |
-| `agent wait` | 请求本次脚本结束后暂停，若有待处理事件立即返回调度 |
+| `agent wait` | 请求本次脚本结束后暂停，若有待处理事件立即返回调度。Codex 主后端结束回合就是等待，不需要它 |
+| `agent notify` | 从 stdin 读取文本，叫醒本机的 Agent。给后台程序用：等到了事情（按键、声音、任务完成）就执行一次。文本按程序输出交付，不当作来信 |
 | `agent job list`、`agent job read ID --after N` | 查看转到后台的脚本的状态和增量输出，游标为该作业的输出块序号 |
 | `agent job cancel ID` | 停止作业的进程组。重复取消返回当前状态 |
 | `agent schedule add --at TIME --message TEXT` | 按带时区的时间创建一次唤醒，将文本作为事件交付 |

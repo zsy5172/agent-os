@@ -594,6 +594,12 @@ impl Lifecycle {
                 && inst.epoch > 0
                 && let Err(e) = self.sup.reap(&inst.id, rid).await
             {
+                // 节点还没连上：实例保持停用，节点回来后再核对（`reconcile_node`）。不改状态，
+                // 否则每次重启服务，远程节点上停用的实例都会报一次“需要处理”。
+                if e.is_node_offline() {
+                    tracing::info!(instance = %inst.id, "启动核对跳过：{e}");
+                    return Ok(());
+                }
                 tracing::warn!(instance = %inst.id, "停用实例的旧沙箱无法清理：{e}");
                 let msg = format!("停用实例的旧沙箱无法清理：{e}");
                 self.store.set_state(&inst.id, "error", Some(&msg))?;
@@ -602,6 +608,7 @@ impl Lifecycle {
             if inst.state != "stopped" {
                 self.store.settle_jobs(&inst.id)?;
                 self.store.set_state(&inst.id, "stopped", None)?;
+                self.store.clear_error(&inst.id)?;
             }
         }
         Ok(())

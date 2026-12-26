@@ -4,6 +4,7 @@ import { api } from '@/api'
 import { ApiError, errorText } from '@/api/client'
 import type { CodexAccount, CodexLogin, Meta } from '@/api/types'
 import AppModal from '@/components/AppModal.vue'
+import { ACCOUNT_STATUS } from '@/lib/codex'
 import { dateTime } from '@/lib/format'
 import { useInstances } from '@/stores/instances'
 
@@ -123,14 +124,8 @@ async function remove() {
   }
 }
 
-const STATUS: Record<string, string> = {
-  ready: '已登录',
-  logged_out: '未登录',
-  pending: '等待登录',
-  error: '出错',
-}
 function statusText(s: string): string {
-  return STATUS[s] ?? s
+  return ACCOUNT_STATUS[s] ?? s
 }
 function statusTone(s: string): string {
   return s === 'ready' ? 'green' : s === 'error' ? 'red' : s === 'pending' ? 'yellow' : ''
@@ -281,10 +276,8 @@ function identityText(a: CodexAccount): string {
 h1 {
   font-size: 20px;
 }
-.ops {
-  display: flex;
-  gap: 6px;
-  flex-wrap: wrap;
+.ops .btn {
+  margin: 0 6px 4px 0;
 }
 .small {
   font-size: 12px;

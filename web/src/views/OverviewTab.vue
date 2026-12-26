@@ -4,6 +4,7 @@ import { api } from '@/api'
 import { errorText } from '@/api/client'
 import type { BackendView, WorkspaceUsage } from '@/api/types'
 import StateBadge from '@/components/StateBadge.vue'
+import { REQUEST_KIND, REQUEST_PHASE, SESSION_STATUS } from '@/lib/codex'
 import { bytes, dateTime, duration } from '@/lib/format'
 import { useInstanceContext } from '@/lib/instanceContext'
 import { BOOT_REASONS, OPERATION_LABELS, isRunning } from '@/lib/states'
@@ -204,7 +205,7 @@ function diffValue(field: string, v: unknown): string {
         <p v-if="!backend.main_session" class="muted">还没有主会话。</p>
         <dl v-else class="kv">
           <dt>主会话</dt>
-          <dd>s{{ backend.main_session.id }} · {{ backend.main_session.status }} · {{ backend.main_session.backend_version }}</dd>
+          <dd>s{{ backend.main_session.id }} · {{ SESSION_STATUS[backend.main_session.status] ?? backend.main_session.status }} · {{ backend.main_session.backend_version }}</dd>
           <dt>线程</dt><dd class="mono">{{ backend.main_session.thread_id ?? '—' }}</dd>
         </dl>
         <h3 v-if="backend.sub_sessions.length">子会话</h3>
@@ -212,7 +213,7 @@ function diffValue(field: string, v: unknown): string {
           <thead><tr><th>会话</th><th>状态</th><th>更新时间</th></tr></thead>
           <tbody>
             <tr v-for="s in backend.sub_sessions" :key="s.id">
-              <td data-label="会话">s{{ s.id }}</td><td data-label="状态">{{ s.status }}</td><td data-label="更新时间">{{ dateTime(s.updated_at) }}</td>
+              <td data-label="会话">s{{ s.id }}</td><td data-label="状态">{{ SESSION_STATUS[s.status] ?? s.status }}</td><td data-label="更新时间">{{ dateTime(s.updated_at) }}</td>
             </tr>
           </tbody>
         </table>
@@ -221,7 +222,7 @@ function diffValue(field: string, v: unknown): string {
           <thead><tr><th>#</th><th>类型</th><th>阶段</th><th>说明</th><th>时间</th></tr></thead>
           <tbody>
             <tr v-for="r in backend.recent_requests" :key="r.id">
-              <td data-label="#">{{ r.id }}</td><td data-label="类型">{{ r.kind }}</td><td data-label="阶段">{{ r.phase }}</td>
+              <td data-label="#">{{ r.id }}</td><td data-label="类型">{{ REQUEST_KIND[r.kind] ?? r.kind }}</td><td data-label="阶段">{{ REQUEST_PHASE[r.phase] ?? r.phase }}</td>
               <td data-label="说明">
                 <span v-if="r.retrying" class="tag blue" :title="dateTime(r.retrying.at)">正在重试：{{ r.retrying.message }}</span>
                 {{ r.diagnostic ?? '' }}

@@ -273,6 +273,16 @@ impl Subs {
         if queued > 0 {
             out.push_str(&format!("queued {queued}\n"));
         }
+        // 会话空闲时看不出上一回合怎样结束的，写明结果，不用再翻事件。
+        let last = self
+            .store
+            .recent_backend_requests(s.id, 20)
+            .map_err(internal)?
+            .into_iter()
+            .find(|r| r.kind == "turn" && !open.iter().any(|o| o.id == r.id));
+        if let Some(r) = last {
+            out.push_str(&format!("last r{} {}\n", r.id, r.phase));
+        }
         out.push_str(&format!("capabilities {CAPABILITIES}\n"));
         Ok(out)
     }

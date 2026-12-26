@@ -14,6 +14,7 @@ pub const HELP: &str = "agent：本机与 Agent OS 宿主之间的接口
   agent send ID                 从 stdin 读正文，发消息给另一个实例
   agent peers                   本机上的其他实例：ID、名称、状态、地址、简介
   agent wait                    本次脚本结束后等待新事件
+  agent notify                  从 stdin 读正文，叫醒你自己：给后台程序用，等到了事情就执行它
   agent inbox                   最近的来信
   agent attach PATH...          给原生模型附带本机图片（最多 20 个）
   agent attach --id a<N>        再次附带已保存的图片
@@ -45,12 +46,15 @@ pub const HELP: &str = "agent：本机与 Agent OS 宿主之间的接口
 重试同一条命令，宿主不会重复投递。
 ";
 
+/// `agent notify` 在宿主不可用时最多重试多久（自定）。
+const NOTIFY_RETRY: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// 这些命令从 stdin 读取正文。
 fn reads_stdin(args: &[String]) -> bool {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     matches!(
         a.as_slice(),
-        ["reply" | "progress" | "ask" | "send", ..]
+        ["reply" | "progress" | "ask" | "send" | "notify", ..]
             | ["admin", "prompt", "set", ..]
             | ["admin", "memory", "write", ..]
             | ["backend", "start" | "send", ..]
@@ -63,6 +67,12 @@ fn body_as_argument(args: &[String]) -> Option<String> {
     let targets = match args.first().map(String::as_str) {
         Some("reply" | "progress" | "ask") => 0,
         Some("send") => 1,
+        Some("notify") if args.len() > 1 => {
+            return Some(
+                "没有发出：正文要从 stdin 读，不能写成参数。写法：\nagent notify <<'EOF'\n正文\nEOF"
+                    .into(),
+            );
+        }
         _ => return None,
     };
     let mut rest = 0;
@@ -295,10 +305,30 @@ pub fn main(args: Vec<String>) -> i32 {
     };
     let path = super::run_dir().join("cli.sock");
     let job = std::env::var("AGENT_JOB").ok();
+    // 叫醒自己的后台程序往往只执行一次：宿主暂时不可用（请求没有发出）时等它回来再发。
+    let deadline = std::time::Instant::now() + NOTIFY_RETRY;
+    let retry = args.first().is_some_and(|a| a == "notify");
     let res = rt.block_on(async move {
-        let mut s = UnixStream::connect(&path).await?;
-        write_frame(&mut s, &Frame::with(Msg::Cli { args, job }, stdin)).await?;
-        read_frame(&mut s).await
+        loop {
+            let mut s = UnixStream::connect(&path).await?;
+            let msg = Msg::Cli {
+                args: args.clone(),
+                job: job.clone(),
+            };
+            write_frame(&mut s, &Frame::with(msg, stdin.clone())).await?;
+            let r = read_frame(&mut s).await?;
+            let down = matches!(
+                &r,
+                Some(Frame {
+                    msg: Msg::CliOut { code: 75, .. },
+                    ..
+                })
+            );
+            if !(retry && down) || std::time::Instant::now() >= deadline {
+                return Ok::<_, std::io::Error>(r);
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        }
     });
     match res {
         Ok(Some(Frame {
@@ -354,6 +384,10 @@ mod tests {
 
     #[test]
     fn body_as_argument_is_refused_with_the_right_form() {
+        let e = prepare(v(&["notify", "门铃响了"]), || Ok(Vec::new())).unwrap_err();
+        assert!(e.contains("agent notify <<'EOF'"), "{e}");
+        let (_, stdin, key) = prepare(v(&["notify"]), || Ok(b"x".to_vec())).unwrap();
+        assert_eq!((stdin.as_slice(), key), (&b"x"[..], None));
         for given in [
             vec!["reply", "--to", "m1", "好的"],
             vec!["ask", "好的", "--to", "m1"],
