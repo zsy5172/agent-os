@@ -84,7 +84,7 @@ Agent OS 里没有语音助手这个功能，也没有控制灯的代码，这�
 
 ## 目前的状态
 
-**早期、实验性，接口仍可能变化。** 已发布的 v0.1.0 只有 gVisor 沙箱；虚拟机、容器、设备传递，以及总管自己选机器、管设备，都在它之后完成，要从源码构建才能用。
+**早期、实验性，接口仍可能变化。** 上面说的功能都在 [v0.2.0](https://github.com/zsy5172/agent-os/releases/tag/v0.2.0) 里。
 
 - **在真实环境里测过**：只给总管写信，由它选机器、启用设备、派活和汇报；x86_64 机器上的虚拟机和容器；从 ARM64 开发板把 USB 声卡、通信模块（含它的网卡）、USB 转串口、I²C 和 GPIO 交给另一台机器上的 Agent。
 - **只在模拟设备上测过**：U 盘、键盘、无线网卡。
@@ -124,18 +124,36 @@ Agent OS 里没有语音助手这个功能，也没有控制灯的代码，这�
 
 ## 快速开始
 
-> 下面的步骤从源码构建，包含虚拟机、容器和设备传递。[v0.1.0 发行包](https://github.com/zsy5172/agent-os/releases)只有 gVisor 沙箱。自己生成安装包见[生成发行包](#生成发行包)。
-
 ### 环境要求
 
-- x86_64 或 ARM64 Linux
-- 通过 `rustup` 安装的 Rust（会自动使用 `rust-toolchain.toml` 中固定的版本）
-- 运行真实实例还需要：root、用于联网的 CNI 插件，以及以下两者之一
-  - **虚拟机**：可读写的 `/dev/kvm`（ARM64 须是 GICv3）、cgroup v2、`mkfs.ext4`，以及 `scripts/build-vm.sh` 生成的 Cloud Hypervisor、virtiofsd 和内核文件
+- x86_64 或 ARM64 Linux，有 systemd 和 root
+- 用于联网的 CNI 插件（Debian 的 `containernetworking-plugins`）和 iptables，以及以下两者之一
+  - **虚拟机**：可读写的 `/dev/kvm`（ARM64 须是 GICv3）、cgroup v2、`mkfs.ext4`
   - **容器**：`runc`、用户命名空间、cgroup v2（或带 v2 层的混合挂载），内核支持映射挂载
 - 使用硬件：相关节点上有 `usbip-host` 和 `vhci-hcd` 内核模块
 
-### 构建与测试
+### 安装
+
+```sh
+v=v0.2.0; arch=$(uname -m)
+for f in agent-os-$v-$arch.tar.gz rootfs-debian-13-$arch.tar.zst vm-$arch.tar.zst SHA256SUMS; do
+  curl -fLO https://github.com/zsy5172/agent-os/releases/download/$v/$f
+done
+sha256sum --ignore-missing -c SHA256SUMS
+tar -xzf agent-os-$v-$arch.tar.gz
+sudo agent-os-$v-$arch/install.sh --rootfs rootfs-debian-13-$arch.tar.zst --rootfs-name debian-13 --vm vm-$arch.tar.zst
+agent-os admin hash-password        # 把输出的哈希填进 [admin] password_hash
+sudoedit /etc/agent-os/agent-os.toml
+sudo systemctl enable --now agent-os
+```
+
+配置里要改三处：`[runtime] driver = "runsc"`（这个名字早于虚拟机，现在表示运行真实实例，按节点选用虚拟机、容器或 gVisor）、密码哈希、至少一个 `[[model_connections]]`。没有 KVM 的机器不需要虚拟机文件，去掉 `--vm`。
+
+打开 `https://<这台机器>:7700`，证书是自签名的，`sudo agent-os admin tls-fingerprint` 显示指纹。新建一个实例，在它的设置里开启“管理权”，它就是总管，之后直接给它写信。其他机器在节点页邀请加入。
+
+### 从源码构建
+
+需要通过 `rustup` 安装的 Rust，会自动使用 `rust-toolchain.toml` 中固定的版本。
 
 ```sh
 git clone https://github.com/zsy5172/agent-os.git
@@ -157,9 +175,9 @@ sudo ./target/release/agent-os                      # 等同于 `agent-os serve`
 
 管理端接口和管理页面默认监听 7700 端口并使用自签名证书，`agent-os admin tls-fingerprint` 显示证书指纹。从源码构建时，先运行 `scripts/build-web.sh` 并加 `--features embed-web` 才带管理页面；发行包总是带。用 `--config <路径>` 指定其他配置文件。
 
-### 运行真实实例
+### 用自己构建的文件运行真实实例
 
-把 `[runtime] driver` 改为 `"runsc"`（这个名字早于虚拟机，现在表示运行真实实例，按节点选用虚拟机、容器或 gVisor），再构建实例需要的文件：
+把 `[runtime] driver` 改为 `"runsc"`，再构建实例需要的文件：
 
 ```sh
 rustup target add "$(uname -m)-unknown-linux-musl"
@@ -169,16 +187,14 @@ sudo scripts/build-rootfs.sh    # Debian 13 基础系统 → /var/lib/agent-os/i
 sudo scripts/build-vm.sh /usr/lib/agent-os/vm   # 只有虚拟机需要；在 Debian 13 上运行
 ```
 
-然后至少添加一个 `[[model_connections]]`。启动服务后，在管理页新建一个实例，在它的设置里开启“管理权”，它就是总管，之后直接给它写信。其他机器在节点页邀请加入。
-
-`[runtime] isolation = ["kvm", "container"]` 可以限制本机提供的运行方式。详见 [Runtime](docs/implementation/runtime.md) 和[运行方式](docs/implementation/isolation.md)实现记录。
+然后至少添加一个 `[[model_connections]]`。`[runtime] isolation = ["kvm", "container"]` 可以限制本机提供的运行方式。详见 [Runtime](docs/implementation/runtime.md) 和[运行方式](docs/implementation/isolation.md)实现记录。
 
 ### 生成发行包
 
 ```sh
-scripts/package.sh v0.1.0          # dist/agent-os-v0.1.0-<架构>.tar.gz（需要 musl-tools、bash-static）
-scripts/check-package.sh dist/agent-os-v0.1.0-$(uname -m).tar.gz
-tar -xzf dist/agent-os-v0.1.0-$(uname -m).tar.gz && cd agent-os-v0.1.0-$(uname -m)
+scripts/package.sh v0.2.0          # dist/agent-os-v0.2.0-<架构>.tar.gz（需要 musl-tools、bash-static）
+scripts/check-package.sh dist/agent-os-v0.2.0-$(uname -m).tar.gz
+tar -xzf dist/agent-os-v0.2.0-$(uname -m).tar.gz && cd agent-os-v0.2.0-$(uname -m)
 sudo ./install.sh                  # 宿主服务、/opt/agent-os 工具目录、缺少时新建配置、systemd unit
 sudo systemctl enable --now agent-os
 ```
@@ -186,8 +202,6 @@ sudo systemctl enable --now agent-os
 更新时运行新包的 `install.sh`，再 `systemctl restart agent-os`。运行中的实例不停，服务启动后接回；实例停启后换用新工具。详见[发行包实现记录](docs/implementation/release.md)。
 
 备份实例时先在管理页停止它，再运行 `agent-os backup --instance <ID> --out inst.tar.zst`；用 `agent-os restore --instance <ID> --from inst.tar.zst` 恢复。符号链接只归档链接文本，不跟随；其中的挂载点跳过。数据库另行备份（SQLite 文件或 `pg_dump`）。详见[备份与恢复实现记录](docs/implementation/backup.md)。
-
-**从旧原型升级**。先停用实例，备份工作区、系统目录和数据库。重新构建工具和 Debian 镜像后，旧实例需要重建系统。重建只保留工作区和宿主记录。工作区启动脚本不再运行，它启动的程序请改为 systemd unit，或由 Agent 在收到 `system.booted` 后自行恢复，并检查已有的自定义提示词。
 
 ## 配置
 
@@ -215,13 +229,12 @@ Agent OS 以文档驱动开发：设计写成提案，已实现的行为另行�
 
 ## 发布与验证
 
-[GitHub Releases](https://github.com/zsy5172/agent-os/releases) 提供两种架构的 Linux 发行包、Debian 13 基础系统及 SHA256SUMS，下一个版本起还有虚拟机文件（用 `install.sh --vm` 安装）。使用 Codex 时，CLI 和 code-mode 辅助程序留在宿主。每台执行主机安装时传入 `--codex-exec-server /path/to/codex-exec-server`，各组件版本须一致。
+[GitHub Releases](https://github.com/zsy5172/agent-os/releases) 提供两种架构的 Linux 发行包、Debian 13 基础系统、虚拟机文件及 SHA256SUMS。使用 Codex 时，CLI 和 code-mode 辅助程序留在宿主。每台执行主机安装时传入 `--codex-exec-server /path/to/codex-exec-server`，各组件版本须一致。
 
 在 1 GiB ARM64 香橙派上，Main 与两个 Arch Linux ARM 本地沙箱同时运行。Codex 0.178.0 执行对账脚本，gpt-6.1-terra 独立复核。共享工具快照从 371 MiB 降至 81.5 MiB，全部停机并重启服务后仍可复用。详见[测试条件与限制](docs/implementation/arm64-validation.md)。
 
 ## 路线图
 
-- 发布带虚拟机、容器、设备传递和上述总管的版本。
 - 在不同网络的机器之间测试设备传递。
 - 用真实的 U 盘、摄像头和板载串口补完设备传递的测试。
 - 在 ARM64 的 KVM 机器上启动虚拟机，之后移除 gVisor。

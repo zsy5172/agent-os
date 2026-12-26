@@ -84,7 +84,7 @@ Agent OS has no voice assistant feature and no code for lamps. The agent built a
 
 ## Status
 
-**Early and experimental; interfaces may still change.** The published v0.1.0 only has gVisor sandboxes. Virtual machines, containers, device passthrough, and a manager that picks machines and enables devices by itself all came after it, so you need to build from source to use them.
+**Early and experimental; interfaces may still change.** Everything above is in [v0.2.0](https://github.com/zsy5172/agent-os/releases/tag/v0.2.0).
 
 - **Tested for real**: one message to the manager, which picks machines, enables a device, hands out the work and reports back; virtual machines and containers on an x86_64 host; a USB sound card, a modem (with its network interface), a USB serial adapter, I²C and GPIO passed from an ARM64 board to an agent on another machine.
 - **Tested with simulated devices only**: USB sticks, keyboards, Wi-Fi adapters.
@@ -124,18 +124,36 @@ Hardware stays where it is plugged in. The node that holds it exports it over US
 
 ## Quick start
 
-> These steps build from source, which includes virtual machines, containers and device passthrough. The [v0.1.0 packages](https://github.com/zsy5172/agent-os/releases) only have gVisor sandboxes. To build an installable package yourself, see [Build a package](#build-a-package).
-
 ### Requirements
 
-- Linux on x86_64 or ARM64
-- Rust via `rustup` (the pinned toolchain in `rust-toolchain.toml` is picked up automatically)
-- For real instances: root, CNI plugins for networking, and either
-  - **virtual machines**: a readable and writable `/dev/kvm` (GICv3 on ARM64), cgroup v2, `mkfs.ext4`, and the Cloud Hypervisor, virtiofsd and kernel files built by `scripts/build-vm.sh`; or
+- Linux on x86_64 or ARM64, with systemd and root
+- CNI plugins for networking (`containernetworking-plugins` on Debian) and iptables, and either
+  - **virtual machines**: a readable and writable `/dev/kvm` (GICv3 on ARM64), cgroup v2 and `mkfs.ext4`; or
   - **containers**: `runc`, user namespaces, cgroup v2 (or a hybrid mount with a v2 layer) and a kernel that supports idmapped mounts
 - For hardware: the `usbip-host` and `vhci-hcd` kernel modules on the nodes involved
 
-### Build and test
+### Install
+
+```sh
+v=v0.2.0; arch=$(uname -m)
+for f in agent-os-$v-$arch.tar.gz rootfs-debian-13-$arch.tar.zst vm-$arch.tar.zst SHA256SUMS; do
+  curl -fLO https://github.com/zsy5172/agent-os/releases/download/$v/$f
+done
+sha256sum --ignore-missing -c SHA256SUMS
+tar -xzf agent-os-$v-$arch.tar.gz
+sudo agent-os-$v-$arch/install.sh --rootfs rootfs-debian-13-$arch.tar.zst --rootfs-name debian-13 --vm vm-$arch.tar.zst
+agent-os admin hash-password        # put the hash in [admin] password_hash
+sudoedit /etc/agent-os/agent-os.toml
+sudo systemctl enable --now agent-os
+```
+
+Three things to change in the config: `[runtime] driver = "runsc"` (the name predates virtual machines; it means real instances, run as a VM, container or gVisor sandbox per node), the password hash, and at least one `[[model_connections]]` entry. A machine without KVM doesn't need the virtual machine files; leave out `--vm`.
+
+Open `https://<this machine>:7700`. The certificate is self-signed; `sudo agent-os admin tls-fingerprint` prints its fingerprint. Create an instance and turn on admin rights in its settings: that is your manager, and from then on you write to it. Other machines are invited from the nodes page.
+
+### Build from source
+
+You need Rust via `rustup`; the pinned toolchain in `rust-toolchain.toml` is picked up automatically.
 
 ```sh
 git clone https://github.com/zsy5172/agent-os.git
@@ -157,9 +175,9 @@ sudo ./target/release/agent-os                      # same as `agent-os serve`
 
 The admin API and web console listen on port 7700 with a self-signed certificate; `agent-os admin tls-fingerprint` prints its fingerprint. A source build includes the web console only when built with `scripts/build-web.sh` and `--features embed-web`; release packages always include it. Pass `--config <path>` to use a config file somewhere else.
 
-### Run real instances
+### Run real instances from your own build
 
-Set `[runtime] driver = "runsc"` (the name predates virtual machines; it means real instances, run as a VM, container or gVisor sandbox per node) and build what the instances need:
+Set `[runtime] driver = "runsc"` and build what the instances need:
 
 ```sh
 rustup target add "$(uname -m)-unknown-linux-musl"
@@ -169,16 +187,14 @@ sudo scripts/build-rootfs.sh    # Debian 13 base system → /var/lib/agent-os/im
 sudo scripts/build-vm.sh /usr/lib/agent-os/vm   # only for virtual machines; run on Debian 13
 ```
 
-Then add at least one `[[model_connections]]` entry and start the service. In the web console, create an instance and turn on admin rights in its settings: that is your manager, and from then on you write to it. Other machines are invited from the nodes page.
-
-`[runtime] isolation = ["kvm", "container"]` limits which ways this machine offers. The [runtime](docs/implementation/runtime.md) and [isolation](docs/implementation/isolation.md) notes have the details.
+Then add at least one `[[model_connections]]` entry. `[runtime] isolation = ["kvm", "container"]` limits which ways this machine offers. The [runtime](docs/implementation/runtime.md) and [isolation](docs/implementation/isolation.md) notes have the details.
 
 ### Build a package
 
 ```sh
-scripts/package.sh v0.1.0          # dist/agent-os-v0.1.0-<arch>.tar.gz (musl-tools, bash-static)
-scripts/check-package.sh dist/agent-os-v0.1.0-$(uname -m).tar.gz
-tar -xzf dist/agent-os-v0.1.0-$(uname -m).tar.gz && cd agent-os-v0.1.0-$(uname -m)
+scripts/package.sh v0.2.0          # dist/agent-os-v0.2.0-<arch>.tar.gz (musl-tools, bash-static)
+scripts/check-package.sh dist/agent-os-v0.2.0-$(uname -m).tar.gz
+tar -xzf dist/agent-os-v0.2.0-$(uname -m).tar.gz && cd agent-os-v0.2.0-$(uname -m)
 sudo ./install.sh                  # binary, /opt/agent-os tools, config if missing, systemd unit
 sudo systemctl enable --now agent-os
 ```
@@ -186,8 +202,6 @@ sudo systemctl enable --now agent-os
 To update, run the new package's `install.sh` and `systemctl restart agent-os`. Running instances keep going and are reconnected; they pick up the new tools when restarted. See [release](docs/implementation/release.md).
 
 To back up an instance, stop it in the admin console, then run `agent-os backup --instance <ID> --out inst.tar.zst`; `agent-os restore --instance <ID> --from inst.tar.zst` puts it back. Symlinks are archived as link text and never followed, and mount points inside are skipped. Back up the database separately (the SQLite file or `pg_dump`). See [backup](docs/implementation/backup.md).
-
-**Upgrading from the previous prototype?** Stop instances and back up their workspaces, system directories and database first. Rebuild the tools and Debian image, then rebuild each instance’s system. Only the workspace and host records survive a system rebuild. Workspace boot scripts no longer run, so move anything they started into systemd units or have the agent restore it after `system.booted`, and review existing custom prompts.
 
 ## Configuration
 
@@ -215,13 +229,12 @@ Agent OS is developed docs-first: designs are written as proposals, and what has
 
 ## Releases and verification
 
-[GitHub Releases](https://github.com/zsy5172/agent-os/releases) hosts native Linux packages, Debian 13 root filesystems and SHA256SUMS; from the next version on, also virtual machine files (install them with `install.sh --vm`). For Codex, keep the CLI and code-mode helper on the host. Pass `--codex-exec-server /path/to/codex-exec-server` to the installer on each execution host. Use the same Codex version throughout.
+[GitHub Releases](https://github.com/zsy5172/agent-os/releases) hosts native Linux packages, Debian 13 root filesystems, virtual machine files and SHA256SUMS. For Codex, keep the CLI and code-mode helper on the host. Pass `--codex-exec-server /path/to/codex-exec-server` to the installer on each execution host. Use the same Codex version throughout.
 
 On a 1 GiB ARM64 Orange Pi running Main and two local Arch Linux ARM sandboxes, Codex 0.178.0 ran a reconciliation script and gpt-6.1-terra checked its output. The shared tool snapshot shrank from 371 to 81.5 MiB and survived a full stop and service restart. See the [test setup and limitations](docs/implementation/arm64-validation.md).
 
 ## Roadmap
 
-- Publish a release with virtual machines, containers, device passthrough and the manager described above.
 - Test device passthrough between machines on different networks.
 - Finish testing device passthrough with real USB sticks, cameras and onboard serial ports.
 - Boot virtual machines on ARM64 KVM hosts, then remove gVisor.
