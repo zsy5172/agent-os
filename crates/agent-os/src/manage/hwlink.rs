@@ -1,5 +1,5 @@
 //! 硬件的接通器（24，hardware.md 的“接通与断开”）：按授权、实例和节点的状态接通或断开
-//! 硬件流。每 5 秒核对一次，授权和收回时立即核对。
+//! 硬件流。每 5 秒核对一次，授权、收回和实例启动后立即核对。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
@@ -18,7 +18,7 @@ use crate::supervisor::nodes::LOCAL;
 
 /// 核对的间隔。
 const EVERY: Duration = Duration::from_secs(5);
-/// 一条流断开后，同一硬件再次接通前的等待。
+/// 一条流断开后，同一硬件再次接通前的等待。实例换代后不等。
 const BACKOFF: Duration = Duration::from_secs(10);
 /// 等节点答复的时间。
 const REPLY: Duration = Duration::from_secs(30);
@@ -37,7 +37,8 @@ pub struct HwLinks {
     local: Option<Endpoint>,
     local_enabled: bool,
     links: Mutex<HashMap<String, Link>>,
-    ended: Arc<Mutex<HashMap<String, Instant>>>,
+    /// 最近断开的流：硬件 ID 对应实例和沙箱、断开的时间。
+    ended: Arc<Mutex<HashMap<String, (String, Instant)>>>,
     /// 已弹出的 U 盘：硬件 ID 对应实例和沙箱，换代后失效（第 4 批）。
     ejected: Mutex<HashMap<String, String>>,
     kick: tokio::sync::Notify,
@@ -113,7 +114,7 @@ impl HwLinks {
         });
     }
 
-    /// 立即核对一次（授权、收回之后）。
+    /// 立即核对一次（授权、收回和实例启动之后）。
     pub fn kick(&self) {
         self.kick.notify_one();
     }
@@ -298,20 +299,20 @@ impl HwLinks {
             if links.contains_key(&id) {
                 continue;
             }
+            let sig = format!("{}:{rid}", inst.id);
             if self
                 .ended
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&id)
-                .is_some_and(|t| now.duration_since(*t) < BACKOFF)
+                .is_some_and(|(s, t)| *s == sig && now.duration_since(*t) < BACKOFF)
             {
                 continue;
             }
-            let sig = format!("{}:{rid}", inst.id);
             let stop = (h.kind == "gpio").then(|| (h.node_id.clone(), h.hw_key.clone()));
             let me = self.clone();
             let ended = self.ended.clone();
-            let hid = id.clone();
+            let last = (id.clone(), sig.clone());
             let task = tokio::spawn(async move {
                 if let Err(e) = me.run(&h, &inst, &rid).await {
                     tracing::warn!(hardware = %h.name, "硬件流断开：{e}");
@@ -319,7 +320,7 @@ impl HwLinks {
                 ended
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(hid, Instant::now());
+                    .insert(last.0, (last.1, Instant::now()));
             });
             links.insert(id, Link { sig, task, stop });
         }

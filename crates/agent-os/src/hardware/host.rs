@@ -335,7 +335,8 @@ impl UsbHost for SysHost {
         let drv = Path::new(USB).join("drivers/usbip-host");
         let _ = write_sys(&dev.join("usbip_sockfd"), "-1");
         let _ = write_sys(&drv.join("unbind"), &busid);
-        let _ = write_sys(&drv.join("match_busid"), &format!("del {busid}"));
+        // 不写 `match_busid` 的 `del`：已解绑时它什么也不做；碰上内核还没解绑完，这个插口会被
+        // 标成“已移除”，之后再 `add` 也改不回来，要重新加载模块才能导出。
         let _ = write_sys(&Path::new(USB).join("drivers_probe"), &busid);
     }
 

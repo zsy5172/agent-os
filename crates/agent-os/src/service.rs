@@ -212,6 +212,12 @@ fn open_runtime_inner(
         );
         let weak = Arc::downgrade(&ctl);
         links.spawn(move |node| weak.upgrade().and_then(|c| c.hardware_catalog(node)));
+        let kick = Arc::downgrade(&links);
+        life.on_booted(move || {
+            if let Some(l) = kick.upgrade() {
+                l.kick();
+            }
+        });
         ctl.set_hw_links(links);
     }
     ctl.set_node_hub(node_hub);

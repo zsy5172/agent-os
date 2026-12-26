@@ -1,7 +1,7 @@
 //! 生命周期操作的持久化部分（14、16）：启动原因、代次、启动通知、停止与重建。
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -36,6 +36,8 @@ pub struct Lifecycle {
     pub sup: Arc<dyn Supervisor>,
     stop_timeout: Duration,
     turns: Mutex<HashMap<String, Turn>>,
+    /// 实例启动完成后调用：马上接通它的硬件，不等下一次核对。
+    booted: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 /// 一个实例的操作和核对轮流进行：两边都会启动和停止沙箱，同时做会启动两次。后到的等前一个
@@ -59,7 +61,12 @@ impl Lifecycle {
             sup,
             stop_timeout,
             turns: Mutex::default(),
+            booted: OnceLock::new(),
         })
+    }
+
+    pub fn on_booted(&self, f: impl Fn() + Send + Sync + 'static) {
+        let _ = self.booted.set(Box::new(f));
     }
 
     fn turn(&self, instance: &str) -> Turn {
@@ -360,6 +367,9 @@ impl Lifecycle {
                     "lan_address": info.lan_address,
                 });
                 self.store.finish_boot(&inst.id, epoch, payload)?;
+                if let Some(f) = self.booted.get() {
+                    f();
+                }
                 self.store.interrupt_old_scripts(&inst.id, epoch)?;
                 Ok(())
             }
