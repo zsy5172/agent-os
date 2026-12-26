@@ -1,39 +1,70 @@
 # Agent OS
 
-**Give every AI agent a Linux computer of its own, for the long haul.**
+**Give every AI agent a Linux computer of its own, and plug in any device from any of your machines.**
 
 English · [简体中文](README.zh-CN.md)
 
-Agent OS is a Rust service you install on an existing Linux server. It runs many independent agents side by side and gives each one its own sandboxed Linux machine: a terminal, a filesystem, a message inbox and its own working habits. You describe the job in plain language, and the agent gets it done with Bash on its own computer.
+Agent OS is a Rust service you install on a Linux server. Every agent gets its own computer (a virtual machine or a container) with root access, where it installs software, writes programs and keeps its files. You write to it in plain language, and it does the work on its own computer.
 
-> **Status: early and experimental.** The design is written up in full, and a working core exists: the [admin backend](docs/implementation/admin-backend.md), the [runtime](docs/implementation/runtime.md) (in-sandbox daemon and bridge, native model loop), [instance isolation](docs/implementation/isolation.md) with KVM virtual machines and runc containers, [execution nodes](docs/implementation/nodes.md), [hardware passthrough](docs/implementation/hardware.md), [storage](docs/implementation/storage.md) on SQLite or PostgreSQL, [admin agents with instance-to-instance messaging](docs/implementation/main-agent.md), [chat-app entry](docs/implementation/im-entry.md) for Feishu and WeCom, the [Codex backend](docs/implementation/agent-backends.md), [release packaging](docs/implementation/release.md), [instance backup and restore](docs/implementation/backup.md), and the [web admin console](docs/implementation/admin-frontend.md). Virtual machines and containers are tested on a real x86_64 KVM host and in CI; USB hardware has been passed between a real ARM64 board and a VM or container on another machine (sound card, modem, network adapter), while GPIO does not work yet. No release has been published yet, so expect rough edges and breaking changes. Feedback and contributions are very welcome.
+## An example
+
+A dev board with 1 GB of memory has a microphone and a speaker plugged in, and a lamp wired to it. The agent's computer is a virtual machine on a different server.
+
+```text
+  Dev board (ARM64)                    Server (x86_64)
+ ┌────────────────────┐              ┌──────────────────────┐
+ │ USB mic + speaker  │              │ The agent's VM       │
+ │ A lamp on a GPIO   │ ───────────► │  /dev/aos/audio      │
+ │                    │  encrypted   │  /dev/aos/lamp       │
+ └────────────────────┘  connection  └──────────────────────┘
+```
+
+You tick both devices for the agent in the web console and write: *"Keep listening to the microphone. When I say something, decide for yourself what to do, then answer through the speaker."* The agent installs speech recognition and synthesis, and writes the program that waits for a voice. From then on you talk to the board (we used Chinese):
+
+- You say *"It's dark, I can't read my book."* The lamp comes on, and it answers: *"I've turned the lamp on for you. You should be able to read now."*
+- You say *"From now on, when I say good night, turn the lamp off."* It writes that into its memory. Later you just say *"Good night"*, and the lamp goes out.
+- When nobody speaks, it waits, and no model calls are made.
+- After the VM restarts, the devices reconnect and it goes back to listening by itself.
+
+Agent OS has no voice assistant feature and no code for lamps. The agent built all of this on its own computer. When recognition was poor or the voice sounded robotic, we wrote to it and it fixed the problem; the whole thing took 7 messages. All of it ran on real devices; the lamp was the board's own LED, and synthesized speech stood in for a person. See the [test record and its limits](docs/implementation/hardware.md#端到端用另一台机器的麦克风音箱和灯) (in Chinese).
 
 ## Why Agent OS?
 
-Most agents start from zero every time. Agent OS gives them a computer that keeps what they build.
-
-Say you ask: *"Every morning, summarise yesterday's orders and list any duplicate records separately."*
-
-- **On day one**, the agent inspects the file format, writes a small program, checks it against a few samples, and saves the program and its tests in `/workspace`.
-- **On day two**, it just runs the program it already has.
-- **When the data source renames a column**, it adds a test and fixes the parser.
-
-While a job runs in the background you can still message the agent and ask how it's going. When nothing new happens, the agent simply waits, and no model calls are made while it idles.
+- **The computer lasts.** Most agents start from zero every time. Here, installed software, finished programs and your corrections all stay. What the agent wrote on day one it simply runs on day two, and it fixes the parser when the data format changes.
+- **The computer is yours.** It runs on your own machines, with the model endpoint you choose. When one machine isn't enough, add more Linux machines and manage them all from one console.
+- **The computer reaches the real world.** A device can be plugged into any of your machines; it doesn't have to be the one the agent runs on. To the agent it is an ordinary device under `/dev/aos/`, used with standard Linux tools. No plugin per device.
 
 ## Features
 
-- **One computer per agent.** Each agent runs in its own virtual machine (KVM, via Cloud Hypervisor) or, on hosts without KVM, its own container (runc with user namespaces). It has root inside, its own `/workspace`, background jobs and reminders. Existing gVisor instances keep working during the migration.
-- **Plain Bash as the protocol.** The model's answer *is* the script. Messages arrive like letters in the terminal, separate from whatever is running, and the agent answers with `agent reply`.
-- **Many agents on one server.** Through the admin API, an administrator adds instances, picks a model for each, edits its system prompt, sets resource limits and binds message inputs. Stopping one never stops another.
-- **Agents that work together.** Networked agents reach each other like machines on a LAN (one serves a data-cleaning API, another calls it with `curl`), and they can message each other directly with `agent send`.
-- **Safe resets.** `agent reset` rebuilds an agent's system from a clean base image. Running programs stop, but files in `/workspace`, messages, conversation history and memory are kept.
-- **Long-term memory.** Preferences and corrections go into memory files in the workspace (`AGENTS.md`, `MEMORY.md`), so they survive context compaction and resets. Admins can read and edit them.
-- **Agents that manage agents.** Grant one instance admin rights and it can create, configure and look after the others with `agent admin`.
-- **More machines, one console.** Other Linux machines join as [execution nodes](docs/proposals/19-node-connection.md); instances on any node appear in the same console and reach each other over TCP.
-- **Real hardware.** USB devices, serial ports, I²C sensors and GPIO pins attached to any node can be enabled in the console and granted to an instance on any other node. Inside, they show up as ordinary devices under `/dev/aos/`, and USB sticks are mounted at `/media/<name>`.
-- **Chat apps and voice.** Bind a Feishu or WeCom bot to an instance, or call an agent from the console.
-- **Built to survive restarts.** Restarting the host service doesn't stop running programs; output buffered in the meantime is read back on reconnect.
-- **Bring your own model.** Model connections are OpenAI- or Anthropic-style endpoints set in TOML. API keys come from environment variables or files, never from the config itself.
+**The computer**
+
+- **One per agent.** A virtual machine where KVM is available (Cloud Hypervisor), otherwise a container (runc with user namespaces). Inside: root, its own `/workspace`, background jobs and reminders.
+- **Plain Bash.** The model's answer *is* the script. Messages arrive like letters in the terminal without interrupting running programs, and the agent answers with `agent reply`.
+- **Long-term memory.** Preferences and corrections go into `AGENTS.md` and `MEMORY.md` in the workspace, so they survive context compaction and system resets. You can read and edit them.
+- **Survives restarts and resets.** Restarting the host service doesn't stop running programs. `agent reset` rebuilds the system from a clean image and keeps the workspace, messages and memory.
+
+**Devices and machines**
+
+- **Whole USB devices**: sound cards, serial adapters, modems, USB sticks, network adapters, keyboards, barcode scanners and more. There is no list of allowed types; apart from what the host itself is using, you decide who gets what.
+- **Not just USB**: onboard serial ports, I²C sensors and GPIO pins.
+- **More machines.** Other Linux machines join as [execution nodes](docs/implementation/nodes.md). They can run agents, or only provide devices.
+
+**Working together**
+
+- **Agents work together.** They reach each other like machines on a LAN, and can message each other with `agent send`.
+- **Agents manage agents.** Grant one instance admin rights and it can create, configure and look after the others with `agent admin`, including handing out devices.
+- **Chat apps and voice calls.** Bind a Feishu or WeCom bot, or call an agent from the console.
+- **Bring your own model.** OpenAI- or Anthropic-style endpoints, with keys from environment variables or files.
+
+## Status
+
+**Early and experimental; interfaces may still change.** The published v0.1.0 only has gVisor sandboxes. Virtual machines, containers and device passthrough came after it, so you need to build from source to use them.
+
+- **Tested for real**: virtual machines and containers on an x86_64 host; a USB sound card, a modem (with its network interface), a USB serial adapter, I²C and GPIO passed from an ARM64 board to an agent on another machine.
+- **Tested with simulated devices only**: USB sticks, keyboards, Wi-Fi adapters.
+- **Not tested yet**: cameras, onboard serial ports, virtual machines on ARM64.
+
+The [implementation records](#documentation) list what was tested and what the limits are. Feedback and contributions are very welcome.
 
 ## How it works
 
@@ -60,13 +91,13 @@ While a job runs in the background you can still message the agent and ask how i
 
 Each node reports which ways of running it supports, and a new instance uses the first one available: a **KVM virtual machine** (Cloud Hypervisor, its own kernel, the strongest isolation, from about 150 MiB each) or, without KVM, a **runc container** (shares the host kernel, user namespaces map root inside to an unprivileged range outside, from about 30 MiB each). gVisor is kept only for existing instances during the migration and will be removed in a later version; the console points out which instances still use it. Switching takes a system rebuild, which keeps the workspace and conversation. See [instance isolation](docs/implementation/isolation.md).
 
-Each Debian 13 system boots systemd as PID 1. Use `systemctl` for services and `journalctl` for their logs. Scripts that run too long or are interrupted by a message move to the background, where `agent job` shows them. The guest service `agent.service` runs `agent daemon` and connects to the host over the bridge (vsock in a virtual machine). It is never restarted on its own: if the daemon exits, the instance powers off and the host starts a new generation.
+Each Debian 13 system boots systemd as PID 1. Use `systemctl` for services and `journalctl` for their logs. Scripts that run too long or are interrupted by a message move to the background, where `agent job` shows them; when one finishes, it wakes the agent. That is also how an agent waits for a sound, a button or a sensor without any model calls in the meantime. The guest service `agent.service` runs `agent daemon` and connects to the host over the bridge (vsock in a virtual machine). It is never restarted on its own: if the daemon exits, the instance powers off and the host starts a new generation.
 
-Hardware stays where it is plugged in. The node that holds it exports it over USB/IP through the encrypted node connection, and the node running the instance attaches it: into the virtual machine's own kernel, or, for a container, only the granted device files. Onboard serial ports, I²C addresses and GPIO pins are emulated by the node as USB adapters. See [hardware](docs/implementation/hardware.md).
+Hardware stays where it is plugged in. The node that holds it exports it over USB/IP through the encrypted node connection, and the node running the instance attaches it: into the virtual machine's own kernel, or, for a container, only the granted device files and network interfaces. Onboard serial ports, I²C addresses and GPIO pins are emulated by the node as USB adapters. See [hardware](docs/implementation/hardware.md).
 
 ## Quick start
 
-> No release has been published yet. These steps build from source for development and experimentation. To build an installable package yourself, see [Build a package](#build-a-package).
+> These steps build from source, which includes virtual machines, containers and device passthrough. The [v0.1.0 packages](https://github.com/zsy5172/agent-os/releases) only have gVisor sandboxes. To build an installable package yourself, see [Build a package](#build-a-package).
 
 ### Requirements
 
@@ -155,13 +186,15 @@ Agent OS is developed docs-first: designs are written as proposals, and what has
 
 ## Releases and verification
 
-[GitHub Releases](https://github.com/zsy5172/agent-os/releases) hosts native Linux packages, Debian 13 root filesystems, virtual machine files (install them with `install.sh --vm`) and SHA256SUMS. For Codex, keep the CLI and code-mode helper on the host. Pass `--codex-exec-server /path/to/codex-exec-server` to the installer on each execution host. Use the same Codex version throughout.
+[GitHub Releases](https://github.com/zsy5172/agent-os/releases) hosts native Linux packages, Debian 13 root filesystems and SHA256SUMS; from the next version on, also virtual machine files (install them with `install.sh --vm`). For Codex, keep the CLI and code-mode helper on the host. Pass `--codex-exec-server /path/to/codex-exec-server` to the installer on each execution host. Use the same Codex version throughout.
 
 On a 1 GiB ARM64 Orange Pi running Main and two local Arch Linux ARM sandboxes, Codex 0.178.0 ran a reconciliation script and gpt-6.1-terra checked its output. The shared tool snapshot shrank from 371 to 81.5 MiB and survived a full stop and service restart. See the [test setup and limitations](docs/implementation/arm64-validation.md).
 
 ## Roadmap
 
-- Boot virtual machines on ARM64 KVM hosts and finish hardware passthrough on an ARM64 board (onboard serial, I²C sensors, cameras, USB sticks), then remove gVisor.
+- Publish a release with virtual machines, containers and device passthrough.
+- Finish testing device passthrough with real USB sticks, cameras and onboard serial ports.
+- Boot virtual machines on ARM64 KVM hosts, then remove gVisor.
 - Exercise the official API-key flow and real rate limits for Codex. Evaluate Claude Code and other backends.
 - Test the Anthropic adapter against a live endpoint and expand routine dual-architecture sandbox coverage.
 

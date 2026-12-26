@@ -18,7 +18,11 @@
 
 ## 能接上真实硬件吗？
 
-按[硬件提案](proposals/24-hardware-devices.md)，把 USB 设备、传感器或继电器接到任一节点上，在管理页启用，再勾选哪个实例可以使用。实例不必和硬件在同一台机器上，里面看到的是 `/dev/aos/<名称>` 下的标准设备，用法与普通电脑相同：串口用 pyserial，I²C 用现成工具，GPIO 用 `gpioset -c /dev/aos/pump 0=1`，U 盘在 `/media/<名称>`。这要求实例改用[虚拟机或容器](proposals/25-instance-isolation.md)运行。两项功能已实现，见 [isolation](implementation/isolation.md) 和 [hardware](implementation/hardware.md)；虚拟机的启动和真实硬件的传递还要在 KVM 机器和开发板上验证。
+能，而且硬件不必和 Agent 在同一台机器上。把 USB 设备、传感器或继电器接到任一节点，在管理页启用，再勾选哪个实例可以使用。实例里看到的是 `/dev/aos/<名称>` 下的普通设备，用法与普通电脑相同：声卡用 `arecord` 和 `aplay`，串口用 pyserial，I²C 用现成工具，GPIO 用 `gpioset -c /dev/aos/pump 0=1`，U 盘在 `/media/<名称>`，网卡的名字就是硬件名称。USB 设备整台交给实例，不按类型限制，由管理员决定给谁。
+
+Agent 可以把等待写成后台脚本：听到一句话、按钮被按下或传感器越过阈值时脚本结束，把它叫醒，平时不调用模型。[首页的例子](../README.zh-CN.md#一个例子)就是这样做的：麦克风、音箱和灯在一块开发板上，Agent 在另一台机器的虚拟机里。
+
+这要求实例用[虚拟机或容器](implementation/isolation.md)运行。设计见[硬件提案](proposals/24-hardware-devices.md)，已经测过哪些设备、还有哪些限制见[硬件实现记录](implementation/hardware.md)。
 
 ## Agent 看到什么？
 
