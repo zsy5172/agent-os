@@ -15,7 +15,7 @@ pub const HELP: &str = "agent：本机与 Agent OS 宿主之间的接口
   agent peers                   本机上的其他实例：ID、名称、状态、地址、简介
   agent port open PORT [--name N]
                                 让用户的浏览器能打开本机 PORT 上的网页，输出网址。程序要监听
-                                0.0.0.0；用户登录管理页后才能打开
+                                0.0.0.0；用户登录管理页后才能打开，实例里打不开
   agent port list               申请过的网址
   agent port close PORT         收回
   agent wait                    本次脚本结束后等待新事件

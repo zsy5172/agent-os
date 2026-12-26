@@ -395,7 +395,7 @@ pub async fn port(ctl: &Control, instance: &str, epoch: i64, args: &[&str]) -> C
                 if items.is_empty() {
                     return "没有申请过端口\n".into();
                 }
-                let rows: Vec<Vec<String>> = items.iter().map(port_row).collect();
+                let rows: Vec<Vec<String>> = items.iter().map(|p| port_row(p).to_vec()).collect();
                 table(&["网址", "本机端口", "名称"], &rows)
             })
         }),
@@ -418,12 +418,12 @@ pub async fn port(ctl: &Control, instance: &str, epoch: i64, args: &[&str]) -> C
     res.unwrap_or_else(|e| error_reply(&e))
 }
 
-fn port_row(p: &Value) -> Vec<String> {
+fn port_row(p: &Value) -> [String; 3] {
     let url = match p["listening"] == true {
         true => s(p, "url"),
         false => "没有生效，请重新 open".into(),
     };
-    vec![url, p["target"].to_string(), s(p, "name")]
+    [url, p["target"].to_string(), s(p, "name")]
 }
 
 /// stdout 只有网址，说明写到 stderr。
@@ -431,7 +431,9 @@ fn opened(v: &Value, json_mode: bool) -> CallReply {
     let mut r = out(json_mode, v, || format!("{}\n", s(v, "url")));
     let target = &v["target"];
     r.stderr = if v["reachable"] == true {
-        format!("用户登录管理页后就能打开，内容来自本机 {target} 端口。\n")
+        format!(
+            "用户登录管理页后就能打开，内容来自本机 {target} 端口。实例里打不开这个网址，要检查就访问本机端口。\n"
+        )
     } else {
         format!(
             "网址已经可用，但现在连不上本机 {target} 端口。程序要监听 0.0.0.0，只监听 127.0.0.1 不行；启动后不用重新申请。\n"
@@ -701,7 +703,11 @@ fn show(ctl: &Control, actor: &Actor, a: &Args, id: &str) -> R {
     Ok(out(a.json(), &v, || {
         let mut t = kv(&v, DETAIL_KEYS);
         for p in v["ports"].as_array().into_iter().flatten() {
-            t.push_str(&format!("网页: {}\n", port_row(p).join(" ")));
+            let [url, port, name] = port_row(p);
+            let addr = s(&v, "address");
+            t.push_str(&format!(
+                "网页: {url} {name}（给用户的网址，要登录；你核对用 http://{addr}:{port}/）\n"
+            ));
         }
         if v["operation"].is_object() {
             t.push_str(&op_text(&v["operation"]));
