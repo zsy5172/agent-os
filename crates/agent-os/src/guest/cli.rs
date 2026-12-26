@@ -18,7 +18,7 @@ pub const HELP: &str = "agent：本机与 Agent OS 宿主之间的接口
   agent attach PATH...          给原生模型附带本机图片（最多 20 个）
   agent attach --id a<N>        再次附带已保存的图片
   agent history --after N       序号大于 N 的会话记录
-  agent job list                本次开机的作业：转到后台的脚本
+  agent job list                本次开机的作业：转到后台的脚本，结束时会叫醒你
   agent job read ID [--after N] 作业输出，N 为输出块序号
   agent job cancel ID           停止作业
   agent schedule add --at TIME --message TEXT
