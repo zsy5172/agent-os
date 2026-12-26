@@ -178,7 +178,7 @@ impl Store {
             return Ok(None);
         }
         Ok(Some(format!(
-            "{mid} 还没有回复，对方看不到脚本的输出。先用 agent reply --to {mid} 回复，再 agent wait；确实不用回复就再执行一次 agent wait"
+            "{mid} 还没有回复，对方看不到脚本的输出。先用 agent reply --to {mid} 回复，再 agent wait；还没有结果或不用回复，就再执行一次 agent wait"
         )))
     }
 

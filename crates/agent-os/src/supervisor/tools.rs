@@ -119,7 +119,11 @@ fn copy_tree(base: &Path, entries: &[(PathBuf, Entry)], dest: &Path) -> Result<(
 /// 容器 bundle 里记录工具版本目录的注解键（25）。
 pub const TOOLS_ANNOTATION: &str = "io.agent-os.tools";
 
-/// bundle 的 `config.json` 中 `/opt/agent-os` 挂载的来源；容器取注解里的版本目录。
+/// bundle 目录里记录了工具版本的文件：容器和 gVisor 是 `config.json`，虚拟机是
+/// `vm.json`。
+const BUNDLE_FILES: [&str; 2] = ["config.json", "vm.json"];
+
+/// bundle 的记录文件中 `/opt/agent-os` 挂载的来源；容器和虚拟机取注解里的版本目录。
 pub fn mounted_tools(config: &Path) -> Option<PathBuf> {
     let v: serde_json::Value = serde_json::from_slice(&std::fs::read(config).ok()?).ok()?;
     // 容器的挂载来源是映射挂载点，工具版本目录写在注解里（25）。
@@ -200,9 +204,8 @@ impl ToolStore {
                 continue;
             };
             for b in bundles.flatten() {
-                if let Some(src) = mounted_tools(&b.path().join("config.json")) {
-                    out.insert(src);
-                }
+                let used = BUNDLE_FILES.map(|f| mounted_tools(&b.path().join(f)));
+                out.extend(used.into_iter().flatten());
             }
         }
         out
@@ -325,8 +328,16 @@ mod tests {
         assert_eq!(store.gc(), 1, "只删除临时目录");
         assert!(dir1.is_dir() && dir2.is_dir() && src.is_dir());
 
+        // 虚拟机的记录在 vm.json 里，同样算在用。
+        let a = data.join("instances/inst-a/bundles/a-e1");
+        std::fs::remove_file(a.join("config.json")).unwrap();
+        let vm = serde_json::json!({"annotations": {TOOLS_ANNOTATION: dir1}});
+        std::fs::write(a.join("vm.json"), vm.to_string()).unwrap();
+        assert_eq!(store.gc(), 0);
+        assert!(dir1.is_dir());
+
         // 沙箱删除后 bundle 消失，版本随之清理。
-        std::fs::remove_dir_all(data.join("instances/inst-a/bundles/a-e1")).unwrap();
+        std::fs::remove_dir_all(a).unwrap();
         assert_eq!(store.gc(), 1);
         assert!(!dir1.exists() && dir2.is_dir());
     }

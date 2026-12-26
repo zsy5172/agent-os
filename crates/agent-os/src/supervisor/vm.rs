@@ -1256,12 +1256,19 @@ impl VmLauncher {
             .open(cg.join("cgroup.procs"))
             .map_err(fail)?;
 
+        let record = |args: &Value, tools: &Path| {
+            let v = json!({"args": args, "uid": uid, "annotations": {TOOLS_ANNOTATION: tools}});
+            let text = serde_json::to_vec_pretty(&v).map_err(fail)?;
+            std::fs::write(bundle.join("vm.json"), text).map_err(fail)
+        };
         let ns = idmap::userns(base).map_err(fail)?;
         let (tools_id, tools_dir, mnt) = {
             let pinned = self.tools.pin().map_err(|e| fail(format!("{e:#}")))?;
             let mnt = self
                 .mount_shares(rid, ns.as_fd(), &req.workspace, &pinned.dir)
                 .map_err(|e| fail(format!("无法建立映射挂载：{e}")))?;
+            // 放开 `pinned` 之前先记下用的是哪个版本，清理时才知道它在用。
+            record(&json!([]), &pinned.dir)?;
             (pinned.id.clone(), pinned.dir.clone(), mnt)
         };
 
@@ -1312,16 +1319,7 @@ impl VmLauncher {
             memory_mb: req.runtime.memory_mb,
             net: ip.as_ref().map(|i| (3, i.mac.as_str())),
         });
-        std::fs::write(
-            bundle.join("vm.json"),
-            serde_json::to_vec_pretty(&json!({
-                "args": args,
-                "uid": uid,
-                "annotations": { TOOLS_ANNOTATION: tools_dir },
-            }))
-            .map_err(fail)?,
-        )
-        .map_err(fail)?;
+        record(&json!(args), &tools_dir)?;
         let pid = self
             .spawn_vmm(
                 &args,

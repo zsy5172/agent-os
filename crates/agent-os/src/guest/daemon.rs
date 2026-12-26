@@ -611,9 +611,14 @@ impl Daemon {
                 .and_then(|m| m["state"].as_str().map(str::to_string))
                 .unwrap_or_default(),
         };
-        stderr.push_str(&format!(
-            "[job {id} {state}; next: agent job read {id} --after {last}]\n"
-        ));
+        // 还在运行时说明会被叫醒：只给“接着看”的命令，模型会每隔几秒就查一次。
+        stderr.push_str(&if state == "running" {
+            format!(
+                "[job {id} running，结束时会叫醒你：没有别的事就 agent wait，不用反复查看；之后的输出: agent job read {id} --after {last}]\n"
+            )
+        } else {
+            format!("[job {id} {state}; next: agent job read {id} --after {last}]\n")
+        });
         Reply {
             code: 0,
             stdout,
