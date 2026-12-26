@@ -6,6 +6,7 @@ mod common;
 use std::net::{SocketAddr, SocketAddrV4};
 use std::ops::RangeInclusive;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_os::relay::Mesh;
@@ -18,6 +19,7 @@ use futures::{SinkExt, StreamExt};
 use reqwest::header::{HeaderMap, HeaderValue};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
@@ -389,6 +391,45 @@ async fn a125_limits_and_bad_requests() {
     assert_eq!(r.code, 3, "{}", r.err);
     assert_eq!(h.cli(&id, &["port", "close", "3"], "").await.code, 0);
     assert_eq!(h.cli(&id, &["port", "open", "11"], "").await.code, 0);
+}
+
+/// 用完的连接正常关闭，不重置：否则保持长连接的网页服务会反复记错误。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a125_connections_close_cleanly() {
+    let h = harness("off", 7880..=7899).await;
+    let c = h.admin().await;
+    let id = create(&c, "长连接", "lan").await;
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    serve_at(&h, h.dir.path(), &id, 8080, l.local_addr().unwrap());
+    let ends = Arc::new(Mutex::new(Vec::new()));
+    let seen = ends.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match s.read(&mut buf).await {
+                        Ok(0) => break seen.lock().unwrap().push("closed".to_string()),
+                        Ok(_) => {
+                            let r = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
+                            s.write_all(r).await.unwrap();
+                        }
+                        Err(e) => break seen.lock().unwrap().push(e.to_string()),
+                    }
+                }
+            });
+        }
+    });
+    let r = h.cli(&id, &["port", "open", "8080"], "").await;
+    let url = r.out.trim_end();
+    for _ in 0..3 {
+        assert_eq!(visit(&c, url, true, true).await.text, "ok");
+    }
+    // 申请时试连一次，加上三次请求。
+    eventually(|| async { ends.lock().unwrap().len() == 4 }).await;
+    assert_eq!(*ends.lock().unwrap(), ["closed"; 4]);
+    eventually(|| async { flows(&h) == 0 }).await;
 }
 
 #[test]

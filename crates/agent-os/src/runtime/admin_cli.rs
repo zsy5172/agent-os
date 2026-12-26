@@ -393,7 +393,7 @@ pub async fn port(ctl: &Control, instance: &str, epoch: i64, args: &[&str]) -> C
             let v = json!(items);
             out(a.json(), &v, || {
                 if items.is_empty() {
-                    return "没有申请过端口\n".into();
+                    return "本机没有申请过网址。这里只列本机的，不含其他实例。\n".into();
                 }
                 let rows: Vec<Vec<String>> = items.iter().map(|p| port_row(p).to_vec()).collect();
                 table(&["网址", "本机端口", "名称"], &rows)
@@ -706,7 +706,7 @@ fn show(ctl: &Control, actor: &Actor, a: &Args, id: &str) -> R {
             let [url, port, name] = port_row(p);
             let addr = s(&v, "address");
             t.push_str(&format!(
-                "网页: {url} {name}（给用户的网址，要登录；你核对用 http://{addr}:{port}/）\n"
+                "网页: {url} {name}\n  用户登录管理页后能打开，实例里打不开；你核对内容用 http://{addr}:{port}/\n"
             ));
         }
         if v["operation"].is_object() {

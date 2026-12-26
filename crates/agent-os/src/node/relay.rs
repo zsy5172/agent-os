@@ -310,14 +310,27 @@ impl Relay {
             vec![permit],
         );
         let (mine, mut theirs) = tokio::io::duplex(crate::relay::MAX_CHUNK * 2);
-        let dropped = Arc::new(Notify::new());
-        let gone = dropped.clone();
+        let (gone, done) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let conn = Conn {
+            io: mine,
+            finished: false,
+            gone: gone.clone(),
+            done: done.clone(),
+        };
         tokio::spawn(async move {
             // 整个移进来：只用到其中几项时，登记会在这里返回时就撤销。
             let mut link = link;
-            crate::relay::pump(&mut theirs, &mut link.io, &[&link.cancel, &gone]).await;
+            let late = async {
+                done.notified().await;
+                tokio::time::sleep(CLOSE_WAIT).await;
+            };
+            let stop: [&Notify; 2] = [&link.cancel, &gone];
+            tokio::select! {
+                _ = crate::relay::pump(&mut theirs, &mut link.io, &stop) => {}
+                _ = late => {}
+            }
         });
-        Ok(Conn { io: mine, dropped })
+        Ok(conn)
     }
 
     /// 关闭一端是 `instance` 且代次满足 `pred` 的流。
@@ -396,15 +409,24 @@ pub enum OpenError {
     Failed(String),
 }
 
-/// Main 到实例端口的一条连接。
+/// Main 用完连接后，等实例那边关闭的最长时间（自定）。
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
+
+/// Main 到实例端口的一条连接。先 `shutdown` 再丢弃时正常关闭，等实例那边也关；直接丢弃时重置。
+/// 每次都重置的话，保持长连接的网页服务会反复记下“Connection reset”。
 pub struct Conn {
     io: tokio::io::DuplexStream,
-    dropped: Arc<Notify>,
+    finished: bool,
+    gone: Arc<Notify>,
+    done: Arc<Notify>,
 }
 
 impl Drop for Conn {
     fn drop(&mut self) {
-        self.dropped.notify_one();
+        match self.finished {
+            true => self.done.notify_one(),
+            false => self.gone.notify_one(),
+        }
     }
 }
 
@@ -432,6 +454,7 @@ impl AsyncWrite for Conn {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.finished = true;
         Pin::new(&mut self.io).poll_shutdown(cx)
     }
 }

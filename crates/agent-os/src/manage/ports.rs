@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
 
 use super::{Actor, Control};
 use crate::admin::pages::Pages;
@@ -152,10 +153,13 @@ impl Control {
         let Some(relay) = self.node_hub().and_then(|h| h.relay()) else {
             return false;
         };
-        matches!(
-            tokio::time::timeout(PROBE, relay.open(instance, target)).await,
-            Ok(Ok(_))
-        )
+        match tokio::time::timeout(PROBE, relay.open(instance, target)).await {
+            Ok(Ok(mut conn)) => {
+                let _ = conn.shutdown().await;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// 收回。`target` 是实例自己的端口。
