@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import type { TimelineItem } from '@/api/types'
-import { groupBlocks, mergeItems, systemText, terminalLines, terminalText } from '@/lib/timeline'
+import type { BackendTurnItem, TimelineItem } from '@/api/types'
+import { groupBlocks, mergeItems, systemText, terminalLines, terminalText, turnText } from '@/lib/timeline'
 
 const at = '2026-12-17T00:00:00Z'
 const msgIn = (seq: number, body = 'hi'): TimelineItem => ({
@@ -45,6 +45,24 @@ describe('groupBlocks', () => {
     const exec = blocks[0] as Extract<ReturnType<typeof groupBlocks>[number], { kind: 'exec' }>
     expect(exec.steps[0]!.script).toBeNull()
     expect(exec.scriptCount).toBe(0)
+  })
+})
+
+describe('Codex 回合', () => {
+  const turn = (seq: number, over: Partial<BackendTurnItem> = {}): BackendTurnItem => ({
+    type: 'backend.turn', seq, at, terminal: '', request_id: seq, session: 's2', phase: 'completed', final_answer: 'ok',
+    delivered: true, out_id: 'o3', reason: null, diagnostic: null, ...over,
+  })
+  it('放在自己的回复前面，别的回复不动', () => {
+    expect(groupBlocks([msgIn(1), out(3), turn(4)]).map((b) => b.kind)).toEqual(['in', 'turn', 'out'])
+    expect(groupBlocks([msgIn(1), out(3), turn(4, { out_id: null })]).map((b) => b.kind)).toEqual(['in', 'out', 'turn'])
+  })
+  it('没有发出的回答写明原因', () => {
+    expect(turnText(turn(4))).toBe('已完成')
+    expect(turnText(turn(4, { delivered: false, out_id: null, reason: 'no_target' }))).toBe(
+      '已完成 · 最终回答没有发出：没有要回复的来信',
+    )
+    expect(turnText(turn(4, { phase: 'interrupted', delivered: false, reason: 'interrupted' }))).toBe('已中断')
   })
 })
 

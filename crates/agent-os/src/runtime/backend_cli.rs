@@ -117,7 +117,10 @@ impl Subs {
     fn list(&self, instance: &str) -> Result<String, (i32, String)> {
         let inst = self.store.get_instance(instance).map_err(internal)?;
         let Some(account) = inst.codex_account else {
-            return Ok(String::new());
+            return Ok(
+                "这个实例没有设置 Codex 账号，不能用 agent backend start。请管理员在实例设置里选一个账号\n"
+                    .into(),
+            );
         };
         let status = self
             .store
@@ -329,7 +332,7 @@ impl Subs {
         let s = self.own(instance, label)?;
         let (rows, first) = self
             .store
-            .backend_events(s.id, after, EVENTS_LIMIT)
+            .backend_events(s.id, None, after, EVENTS_LIMIT)
             .map_err(internal)?;
         let mut out = String::new();
         if let Some(first) = first
@@ -588,14 +591,23 @@ impl Subs {
             id: envb.env.id.clone(),
             cwd: s.cwd.clone(),
         };
-        let thread = match binding::bind_thread(&conn, &env, s.thread_id.as_deref(), &instr).await {
-            Ok(sel) => sel.thread().to_string(),
-            Err(BindError::Busy) => s.thread_id.clone().unwrap_or_default(),
-            Err(BindError::Failed(e)) => return Err(e),
-        };
+        let sha = instructions::digest(&instr);
+        let renew = s.thread_id.is_some() && s.instructions_sha.as_deref() != Some(sha.as_str());
+        let (thread, bound) =
+            match binding::bind_thread(&conn, &env, s.thread_id.as_deref(), &instr, renew).await {
+                Ok(sel) => (sel.thread().to_string(), true),
+                Err(BindError::Busy) => (s.thread_id.clone().unwrap_or_default(), false),
+                Err(BindError::Failed(e)) => return Err(e),
+            };
         let identity = self.hub.identity(&account);
         self.store
-            .bind_backend_session(s.id, &thread, s.epoch, identity.as_ref(), None)
+            .bind_backend_session(
+                s.id,
+                &thread,
+                s.epoch,
+                identity.as_ref(),
+                bound.then_some(sha.as_str()),
+            )
             .map_err(|e| e.to_string())?;
         Ok(Bound {
             conn,

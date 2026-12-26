@@ -378,6 +378,21 @@ export interface AttachmentItem extends ItemBase {
   height: number
 }
 
+/** Codex 主后端的一个回合。最终回答已发出时，发出的那条在前面的 `message.out` 里。 */
+export interface BackendTurnItem extends ItemBase {
+  type: 'backend.turn'
+  request_id: number
+  /** 会话标签，例如 `s2`。 */
+  session: string
+  phase: 'completed' | 'failed' | 'interrupted' | 'unknown' | string
+  final_answer: string | null
+  delivered: boolean
+  out_id: string | null
+  /** 没有发出最终回答的原因。 */
+  reason: string | null
+  diagnostic: string | null
+}
+
 export type TimelineItem =
   | MessageInItem
   | MessageOutItem
@@ -387,6 +402,7 @@ export type TimelineItem =
   | GenerationItem
   | SystemItem
   | AttachmentItem
+  | BackendTurnItem
 
 export interface TimelinePage {
   items: TimelineItem[]
@@ -491,7 +507,7 @@ export interface SnapshotText {
 
 export interface MemorySnapshot {
   disk: SnapshotText
-  window: (SnapshotText & { at?: string }) | null
+  window: (SnapshotText & { created_at?: string }) | null
 }
 
 export interface MemoryVersion {
@@ -549,6 +565,23 @@ export interface WorkspaceUsage {
   skipped_mounts: number
 }
 
+export interface BackendEvent {
+  seq: number
+  request_id: number | null
+  kind: 'started' | 'progress' | 'output' | 'retry' | 'error' | string
+  content: {
+    type?: string
+    command?: string
+    exit_code?: number
+    output?: string
+    status?: string
+    text?: string
+    phase?: string | null
+    message?: string
+  } | null
+  at: string
+}
+
 export interface BackendView {
   backend: string
   codex_account: string | null
@@ -557,6 +590,7 @@ export interface BackendView {
   sub_sessions: BackendSession[]
   recent_requests: {
     id: number
+    session_id: number
     kind: string
     phase: string
     final_answer: string | null

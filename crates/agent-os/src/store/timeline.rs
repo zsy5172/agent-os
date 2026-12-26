@@ -36,14 +36,16 @@ impl Store {
         payload: Value,
     ) -> Result<TimelineRow> {
         let at = now();
-        let seq = {
-            let mut conn = self.conn();
-            let tx = conn.transaction()?;
-            let owner = load_instance(&tx, instance)?.ok_or(StoreError::NotFound)?;
+        let check = |owner: &Instance| {
             if owner.epoch != epoch || owner.backend != "native" || owner.archived {
                 return Err(StoreError::Conflict("实例已变更".into()));
             }
-            let path = self.native_media_path(digest)?;
+            Ok(())
+        };
+        // 文件按内容取名，重复写也没有影响：先落盘，再开事务，几次 fsync 不占着数据库连接。
+        check(&self.get_instance(instance)?)?;
+        let path = self.native_media_path(digest)?;
+        {
             if let Some(bytes) = bytes {
                 use std::io::Write as _;
                 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
@@ -75,6 +77,11 @@ impl Store {
             } else if !path.is_file() {
                 return Err(StoreError::NotFound);
             }
+        }
+        let seq = {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            check(&load_instance(&tx, instance)?.ok_or(StoreError::NotFound)?)?;
             let seq = insert_timeline(&tx, instance, "attachment", &at, &payload)?;
             tx.commit()?;
             seq

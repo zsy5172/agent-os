@@ -333,8 +333,6 @@ impl CodexLoop {
                 && !proto::same_identity(a, b)
             {
                 Some("identity_changed")
-            } else if s.instructions_sha.as_deref().is_some_and(|x| x != sha) {
-                Some("instructions_changed")
             } else {
                 None
             };
@@ -385,7 +383,16 @@ impl CodexLoop {
                 acct.status
             )));
         }
+        // 开发者说明改过（授予硬件或管理权、改补充要求、升级）：没有进行中的回合时重新绑定，
+        // 线程不换，换上新说明。
+        let renew = active.is_none()
+            && session.thread_id.is_some()
+            && session
+                .instructions_sha
+                .as_deref()
+                .is_some_and(|x| x != sha);
         if let Some(b) = bound.as_ref()
+            && !renew
             && b.session == session.id
             && !b.conn.rpc.is_closed()
             && session.status != "blocked"
@@ -421,6 +428,7 @@ impl CodexLoop {
             &envb.env,
             session.thread_id.as_deref(),
             &instr,
+            renew,
         )
         .await
         {
@@ -438,7 +446,7 @@ impl CodexLoop {
             &thread,
             self.epoch,
             acct.identity.as_ref(),
-            if session.thread_id.is_none() {
+            if session.thread_id.is_none() || (renew && verified) {
                 Some(&sha)
             } else {
                 None

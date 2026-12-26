@@ -572,12 +572,7 @@ pub fn render_out(payload: &Value, at: &str) -> String {
     if payload.get("held").is_some_and(|h| h == true) {
         out.push_str("[held]\n");
     }
-    let body = crate::render::escape(s("body"));
-    out.push_str(&body);
-    if !body.ends_with('\n') {
-        out.push('\n');
-    }
-    out.push_str("EOF\n");
+    crate::render::push_body(&mut out, s("body"));
     out
 }
 

@@ -25,7 +25,7 @@
           "type": "message"
         }
       ],
-      "instructions": "sha256:0323e2cd24abc06815ac4d4c1e76422886008fed09214f9635bb73380157a6ab",
+      "instructions": "sha256:56b1a00ea98a92f49946fdf83a769ef119cbeed19e67cbcdc44e2beb262e6cc8",
       "max_output_tokens": 1024,
       "model": "replay-model",
       "store": false,
@@ -65,7 +65,7 @@
           "type": "message"
         }
       ],
-      "instructions": "sha256:0323e2cd24abc06815ac4d4c1e76422886008fed09214f9635bb73380157a6ab",
+      "instructions": "sha256:56b1a00ea98a92f49946fdf83a769ef119cbeed19e67cbcdc44e2beb262e6cc8",
       "max_output_tokens": 1024,
       "model": "replay-model",
       "store": false,
@@ -147,7 +147,7 @@
         "config_rev": 1,
         "connection": "replay",
         "decision": 0,
-        "estimated_tokens": 731,
+        "estimated_tokens": 749,
         "model": "replay-model",
         "provider": "responses",
         "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
@@ -207,7 +207,7 @@
         "config_rev": 1,
         "connection": "replay",
         "decision": 0,
-        "estimated_tokens": 774,
+        "estimated_tokens": 792,
         "model": "replay-model",
         "provider": "responses",
         "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",

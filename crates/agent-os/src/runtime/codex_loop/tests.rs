@@ -46,7 +46,7 @@ async fn setup_with(sup: FakeSup) -> T {
     let sup = Arc::new(sup);
     let fx = fixture();
     fx.store
-        .create_codex_account("a1", "A", "chatgpt", None, 64000)
+        .create_codex_account("a1", "A", "chatgpt", None, 64000, None)
         .unwrap();
     fx.store
         .conn()
@@ -301,6 +301,8 @@ async fn app_server_crash_reconciles_the_open_request() {
     until("恢复后回复", || outbox(&t).len() == 1).await;
     assert_eq!(main_thread(&t), thread);
     assert!(!t.fake.calls("thread/resume").is_empty());
+    // Codex 不保存开发者说明：恢复时要重新带上。
+    assert!(!t.fake.thread_instructions(&thread).unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -367,7 +369,7 @@ async fn retry_notices_are_recorded_without_settling() {
     until("回复", || outbox(&t).len() == 1).await;
     assert_eq!(phases(&t), vec![("turn".into(), "completed".into())]);
     let session = t.fx.store.main_backend_session(&t.fx.id).unwrap().unwrap();
-    let (events, _) = t.fx.store.backend_events(session.id, 0, 200).unwrap();
+    let (events, _) = t.fx.store.backend_events(session.id, None, 0, 200).unwrap();
     let kinds: Vec<_> = events
         .iter()
         .filter(|e| e.request_id == Some(req))
@@ -406,12 +408,13 @@ async fn epoch_change_interrupts_and_stops() {
 }
 
 #[tokio::test]
-async fn instructions_change_hands_off_to_a_new_thread() {
+async fn instructions_change_keeps_the_thread() {
     let t = setup().await;
     t.fx.message("e1", "一");
     until("第一次回复", || outbox(&t).len() == 1).await;
     let old = t.fx.store.main_backend_session(&t.fx.id).unwrap().unwrap();
-    // 授予管理权改变开发者说明：下一回合前交接。
+    let thread = old.thread_id.clone().unwrap();
+    // 授予管理权改变开发者说明：下一回合前换上新说明，线程和上下文不变。
     t.fx.store
         .conn()
         .execute("UPDATE instances SET can_manage=1 WHERE id=?1", [&t.fx.id])
@@ -419,17 +422,27 @@ async fn instructions_change_hands_off_to_a_new_thread() {
     t.fx.message("e2", "二");
     until("第二次回复", || outbox(&t).len() == 2).await;
     let new = t.fx.store.main_backend_session(&t.fx.id).unwrap().unwrap();
-    assert_ne!(new.id, old.id);
-    assert_eq!(
-        t.fx.store.backend_session(old.id).unwrap().status,
-        "handed_off"
+    assert_eq!(new.id, old.id);
+    assert_eq!(new.thread_id.as_deref(), Some(thread.as_str()));
+    assert_ne!(new.instructions_sha, old.instructions_sha);
+    let inst = t.fx.store.get_instance(&t.fx.id).unwrap();
+    let text = instructions::developer_instructions(&inst, "main");
+    assert_eq!(t.fake.thread_instructions(&thread).unwrap(), text);
+    let injected = t.fake.calls("thread/inject_items");
+    assert_eq!(injected.len(), 1);
+    let item = &injected[0]["items"][0];
+    assert_eq!(item["role"], "developer");
+    assert!(
+        item["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with(&text)
     );
-    assert_ne!(new.thread_id, old.thread_id);
-    let summary = new.handoff_summary.unwrap();
-    assert!(summary.starts_with("handoff (instructions_changed)"));
-    // 交接摘要作为系统事件随新线程的第一回合交付。
-    let last = starts(&t).last().cloned().unwrap();
-    assert!(input_text(&last).contains("instructions_changed"));
+    // 之后不再重复。
+    t.fx.message("e3", "三");
+    until("第三次回复", || outbox(&t).len() == 3).await;
+    assert_eq!(t.fake.calls("thread/inject_items").len(), 1);
+    assert_eq!(t.fake.calls("thread/unsubscribe").len(), 1);
 }
 
 #[tokio::test]

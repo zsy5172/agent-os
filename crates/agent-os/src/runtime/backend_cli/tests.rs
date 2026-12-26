@@ -28,7 +28,7 @@ async fn until(what: &str, mut f: impl FnMut() -> bool) {
 async fn setup(account: bool) -> T {
     let fx = fixture();
     fx.store
-        .create_codex_account("a1", "A", "chatgpt", None, 64000)
+        .create_codex_account("a1", "A", "chatgpt", None, 64000, None)
         .unwrap();
     if account {
         fx.store
@@ -102,10 +102,8 @@ fn system_texts(t: &T) -> Vec<String> {
 #[tokio::test]
 async fn list_and_start_need_an_account() {
     let t = setup(false).await;
-    assert_eq!(
-        run(&t, &["list"], "").await,
-        (0, String::new(), String::new())
-    );
+    let (code, out, _) = run(&t, &["list"], "").await;
+    assert!(code == 0 && out.contains("没有设置 Codex 账号"), "{out}");
     let (code, _, err) = run(&t, &["start", "codex"], "做点事").await;
     assert_eq!(code, 1);
     assert!(err.contains("没有设置 Codex 账号"));

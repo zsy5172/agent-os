@@ -6,9 +6,10 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use crate::memory::MemoryError;
 use crate::prompt::system_prompt;
 use crate::render::{PROMPT, render};
-use crate::store::{Instance, Store, TimelineRow};
+use crate::store::{Instance, Store, StoreError, TimelineRow};
 
 use super::provider::{ChatRequest, ImageSlot, Message};
 use super::store_ext::LoopState;
@@ -28,12 +29,17 @@ pub struct Built {
     pub snapshot_digest: Option<String>,
 }
 
-/// 本窗口的记忆快照：第一次请求前按磁盘生成并保存，窗口内不变。
-fn snapshot(store: &Store, inst: &Instance, st: &LoopState) -> (String, Option<String>) {
+/// 本窗口的记忆快照：第一次请求前按磁盘生成并保存，窗口内不变。工作区暂时读不到（节点刚断开）
+/// 时返回错误，由调用方稍后重试：不能当成没有记忆（15）。
+fn snapshot(
+    store: &Store,
+    inst: &Instance,
+    st: &LoopState,
+) -> crate::store::Result<(String, Option<String>)> {
     if let Some(sid) = st.window_snapshot
-        && let Ok(Some((digest, content))) = store.memory_snapshot_by_id(sid)
+        && let Some((digest, content)) = store.memory_snapshot_by_id(sid)?
     {
-        return (content, Some(digest));
+        return Ok((content, Some(digest)));
     }
     match store
         .open_workspace(inst)
@@ -43,11 +49,12 @@ fn snapshot(store: &Store, inst: &Instance, st: &LoopState) -> (String, Option<S
             if let Ok(sid) = store.put_memory_snapshot(&inst.id, &snap.digest, &snap.text) {
                 let _ = store.set_window_snapshot(&inst.id, sid);
             }
-            (snap.text, Some(snap.digest))
+            Ok((snap.text, Some(snap.digest)))
         }
+        Err(MemoryError::Unavailable(m)) => Err(StoreError::Invalid(format!("记忆读不到：{m}"))),
         Err(e) => {
             tracing::warn!(instance = %inst.id, "记忆快照无法生成：{e}");
-            (String::new(), None)
+            Ok((String::new(), None))
         }
     }
 }
@@ -108,7 +115,7 @@ pub fn build(
     let upto = store.latest_timeline_seq(&inst.id)?;
     let rows = store.window_rows(&inst.id, st.window_start, upto)?;
     let had_wake = store.has_wake_after(&inst.id, st.delivered_seq)?;
-    let (snap, digest) = snapshot(store, inst, st);
+    let (snap, digest) = snapshot(store, inst, st)?;
     let mut head = String::new();
     if !snap.is_empty() {
         head.push_str(&snap);
@@ -258,13 +265,15 @@ pub fn continued_summary(answer: &str) -> Option<String> {
 
 /// 单独的摘要请求（04），沿用对话的请求没有得到摘要时使用：上一窗口的摘要、本窗口要
 /// 压缩的记录、未结束的作业和本段记录里尚未回复的来信。上一份摘要必须交给摘要模型，
-/// 否则第二次压缩会丢掉只存在于第一次摘要里的用户目标。
+/// 否则第二次压缩会丢掉只存在于第一次摘要里的用户目标。`budget` 是终端记录最多多少字节：
+/// 主请求已经超长时，原样再发一遍只会再超长一次。
 pub fn summary_request(
     inst: &Instance,
     previous: Option<&str>,
     rows: &[TimelineRow],
     open_jobs: &[String],
     max_tokens: u64,
+    budget: Option<usize>,
 ) -> ChatRequest {
     let mut text = format!("实例：{}\n\n", inst.name);
     if let Some(p) = previous {
@@ -278,8 +287,10 @@ pub fn summary_request(
     if let (Some(a), Some(b)) = (rows.first(), rows.last()) {
         text.push_str(&format!("终端记录（seq {}–{}）：\n", a.seq, b.seq));
     }
-    for r in rows {
-        text.push_str(&render(r));
+    let shown: Vec<String> = rows.iter().map(render).collect();
+    match budget {
+        Some(b) => text.push_str(&fit(&shown, b)),
+        None => text.push_str(&shown.concat()),
     }
     text.push('\n');
     text.push_str(&open_items(rows, open_jobs));
@@ -292,6 +303,27 @@ pub fn summary_request(
         max_tokens,
         bash_tool: false,
     }
+}
+
+/// 把各条记录缩到 `budget` 字节以内：先把长的截成首尾两段，每条 512 字节还放不下就丢掉最早的。
+fn fit(rows: &[String], budget: usize) -> String {
+    let total = |cap: usize| rows.iter().map(|r| r.len().min(cap)).sum::<usize>();
+    let mut cap = budget;
+    while cap > 512 && total(cap) > budget {
+        cap /= 2;
+    }
+    let cut: Vec<String> = rows.iter().map(|r| clip(r, cap)).collect();
+    let mut first = 0;
+    let mut left: usize = cut.iter().map(String::len).sum();
+    while left > budget && first + 1 < cut.len() {
+        left -= cut[first].len();
+        first += 1;
+    }
+    let head = match first {
+        0 => String::new(),
+        n => format!("[最早的 {n} 条记录放不下，没有列出]\n"),
+    };
+    head + &cut[first..].concat()
 }
 
 /// 附在摘要后面的来信原文：最近几条，每条最多多少字节。
@@ -384,6 +416,24 @@ pub fn fallback_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn too_long_records_are_cut_to_fit() {
+        let rows = vec!["短\n".to_string(), "长".repeat(4000), "尾\n".to_string()];
+        assert_eq!(fit(&rows, 1 << 20), rows.concat());
+        let t = fit(&rows, 4096);
+        assert!(
+            t.len() < 4200 && t.starts_with("短\n") && t.ends_with("尾\n"),
+            "{}",
+            t.len()
+        );
+        let many: Vec<String> = (0..100)
+            .map(|i| format!("{i} {}\n", "x".repeat(600)))
+            .collect();
+        let t = fit(&many, 10_000);
+        assert!(t.starts_with("[最早的 ") && t.len() < 10_200, "{}", t.len());
+        assert!(t.contains("\n99 x") && !t.contains("\n1 x"));
+    }
     use crate::runtime::provider::Role;
     use serde_json::json;
 

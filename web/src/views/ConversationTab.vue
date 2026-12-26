@@ -3,6 +3,8 @@ import LiveCall from '@/components/LiveCall.vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import type { SendResult, TimelineItem } from '@/api/types'
+import { api } from '@/api'
+import BackendTurn from '@/components/BackendTurn.vue'
 import ExecBlock from '@/components/ExecBlock.vue'
 import MarkdownBody from '@/components/MarkdownBody.vue'
 import MessageComposer from '@/components/MessageComposer.vue'
@@ -74,8 +76,30 @@ watch(
   { immediate: true },
 )
 
+/** Codex 主后端正在进行的回合：会话记录里还没有，执行过程从会话事件读。 */
+const liveTurn = ref<{ session: number; request: number } | null>(null)
+async function findLiveTurn() {
+  if (detail.value?.backend !== 'codex' || state.value !== 'thinking') {
+    liveTurn.value = null
+    return
+  }
+  try {
+    const b = await api.backend(ctx.id.value)
+    const r = b.recent_requests.find(
+      (x) => x.kind === 'turn' && x.session_id === b.main_session?.id && ['submitted', 'running'].includes(x.phase),
+    )
+    liveTurn.value = r && b.main_session ? { session: b.main_session.id, request: r.id } : null
+  } catch {
+    // 只影响进行中的显示，下次再读。
+  }
+}
+watch([state, () => tl.items.value.length], () => void findLiveTurn(), { immediate: true })
+
 onMounted(() => {
-  tick = setInterval(() => (now.value = Date.now()), 1000)
+  tick = setInterval(() => {
+    now.value = Date.now()
+    if (state.value === 'thinking' && !liveTurn.value && now.value % 3000 < 1000) void findLiveTurn()
+  }, 1000)
 })
 onBeforeUnmount(() => tick && clearInterval(tick))
 
@@ -222,6 +246,14 @@ function genText(g: Extract<TimelineItem, { type: 'generation' }>): string {
 
           <ExecBlock v-else-if="b.kind === 'exec'" :block="b" :instance-id="ctx.id.value" />
 
+          <BackendTurn
+            v-else-if="b.kind === 'turn'"
+            :instance-id="ctx.id.value"
+            :session="Number(b.item.session.slice(1))"
+            :request="b.item.request_id"
+            :item="b.item"
+          />
+
           <figure v-else-if="b.kind === 'attachment'" class="attachment">
             <img
               :src="`/api/instances/${encodeURIComponent(ctx.id.value)}/attachments/${encodeURIComponent(b.item.digest)}`"
@@ -240,6 +272,15 @@ function genText(g: Extract<TimelineItem, { type: 'generation' }>): string {
             </details>
             <span v-else>{{ clock(b.item.at) }} {{ systemText(b.item) }}</span>
           </div>
+        </li>
+        <li v-if="liveTurn && state === 'thinking'">
+          <BackendTurn
+            :key="liveTurn.request"
+            :instance-id="ctx.id.value"
+            :session="liveTurn.session"
+            :request="liveTurn.request"
+            live
+          />
         </li>
         <li v-if="state === 'thinking'" class="b-gen">
           <div class="bubble agent pending">

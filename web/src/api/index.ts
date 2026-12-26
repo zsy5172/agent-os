@@ -7,6 +7,7 @@ import type {
   HardwareEnabled,
   InstanceHardware,
   NodeHardware,
+  BackendEvent,
   BackendView,
   CodexAccount,
   NodeEndpoints,
@@ -153,6 +154,10 @@ export const api = {
   logoutAccount: (id: string) =>
     request<unknown>(`/api/codex/accounts/${enc(id)}/logout`, { method: 'POST' }),
   backend: (id: string) => request<BackendView>(`${inst(id)}/backend`),
+  backendEvents: (id: string, session: number, requestId: number, after: number) =>
+    request<{ items: BackendEvent[] }>(`${inst(id)}/backend/sessions/${session}/events`, {
+      query: { request: requestId, after },
+    }),
   interrupt: (id: string) => request<unknown>(`${inst(id)}/backend/interrupt`, { method: 'POST' }),
 
   audit: (before?: number) =>

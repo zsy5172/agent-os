@@ -2,6 +2,7 @@
 
 import type {
   AttachmentItem,
+  BackendTurnItem,
   GenerationItem,
   JobItem,
   MessageInItem,
@@ -38,6 +39,7 @@ export type Block =
   | { kind: 'out'; key: string; item: MessageOutItem }
   | { kind: 'attachment'; key: string; item: AttachmentItem }
   | { kind: 'system'; key: string; item: SystemItem }
+  | { kind: 'turn'; key: string; item: BackendTurnItem }
   | { kind: 'generation'; key: string; item: GenerationItem }
   | {
       kind: 'exec'
@@ -131,6 +133,15 @@ export function groupBlocks(items: TimelineItem[]): Block[] {
         flush()
         blocks.push({ kind: 'system', key: `sys-${it.seq}`, item: it })
         break
+      case 'backend.turn': {
+        flush()
+        const turn: Block = { kind: 'turn', key: `turn-${it.seq}`, item: it }
+        // 回合在回复写出之后才记录：放到它自己的回复前面，先看做了什么，再看回答。
+        const prev = blocks[blocks.length - 1]
+        if (it.out_id && prev?.kind === 'out' && prev.item.out_id === it.out_id) blocks.splice(-1, 0, turn)
+        else blocks.push(turn)
+        break
+      }
       default:
         break
     }
@@ -144,6 +155,31 @@ export function systemText(item: SystemItem): string {
   const t = (item.terminal ?? '').trim()
   if (t.startsWith('[') && t.endsWith(']') && !t.includes('\n')) return t.slice(1, -1)
   return t || item.text || item.kind
+}
+
+const TURN_PHASE: Record<string, string> = {
+  completed: '已完成',
+  failed: '失败',
+  interrupted: '已中断',
+  unknown: '结果未知',
+}
+const TURN_REASON: Record<string, string> = {
+  explicit_reply: '已另外用 agent reply 回复',
+  no_target: '没有要回复的来信',
+  no_single_final_answer: '没有唯一的最终回答',
+  epoch_changed: '实例已换代',
+  decision_changed: '主后端或会话已更换',
+  not_main_session: '主后端或会话已更换',
+}
+
+/** 回合的一行说明。最终回答没有发出时写明原因。 */
+export function turnText(it: BackendTurnItem): string {
+  const parts = [TURN_PHASE[it.phase] ?? it.phase]
+  if (it.phase === 'completed' && !it.delivered && it.reason) {
+    parts.push(`最终回答没有发出：${TURN_REASON[it.reason] ?? it.reason}`)
+  }
+  if (it.diagnostic) parts.push(it.diagnostic)
+  return parts.join(' · ')
 }
 
 export function isPromptLine(line: string): boolean {

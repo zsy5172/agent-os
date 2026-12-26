@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -110,9 +111,41 @@ fn mounts_from(mountinfo: &str, dev: &str) -> Vec<PathBuf> {
         .lines()
         .filter_map(|l| {
             let f: Vec<&str> = l.split(' ').collect();
-            (f.len() > 5 && f[2] == dev).then(|| PathBuf::from(f[4]))
+            (f.len() > 5 && f[2] == dev).then(|| mount_path(f[4]))
         })
         .collect()
+}
+
+/// 挂在 `dir` 上的文件系统的设备号（`mountinfo` 的写法）。同一处挂了几层时取最上面的。
+fn mount_dev(mountinfo: &str, dir: &Path) -> Option<String> {
+    mountinfo
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split(' ').collect();
+            (f.len() > 5 && mount_path(f[4]) == dir).then(|| f[2].to_string())
+        })
+        .next_back()
+}
+
+/// `mountinfo` 里的路径：空格、制表符、换行和反斜杠写成三位八进制。
+fn mount_path(s: &str) -> PathBuf {
+    let mut out = Vec::with_capacity(s.len());
+    let mut b = s.as_bytes();
+    while let [c, rest @ ..] = b {
+        if *c == b'\\'
+            && let Some(n) = rest
+                .get(..3)
+                .and_then(|o| std::str::from_utf8(o).ok())
+                .and_then(|o| u8::from_str_radix(o, 8).ok())
+        {
+            out.push(n);
+            b = &rest[3..];
+        } else {
+            out.push(*c);
+            b = rest;
+        }
+    }
+    PathBuf::from(std::ffi::OsString::from_vec(out))
 }
 
 /// 日志文件从 `start` 开始的本次输出，最多读 64 KiB（日志一直追加，不整个读进内存）。
@@ -848,12 +881,25 @@ impl Launcher for RuncLauncher {
         let name = name.to_string();
         tokio::task::spawn_blocking(move || {
             idmap::in_mount_ns(pid, owner, move || {
-                let dst = Path::new("/media").join(&name);
-                std::fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o755)
-                    .create(&dst)?;
-                idmap::move_tree(tree.as_fd(), &dst)
+                let mut dir = std::fs::DirBuilder::new();
+                dir.mode(0o755);
+                if let Err(e) = dir.create("/media")
+                    && e.kind() != std::io::ErrorKind::AlreadyExists
+                {
+                    return Err(e);
+                }
+                idmap::in_parent(&Path::new("/media").join(&name), |n| {
+                    // 容器的 root 能改 `/media`：同名的链接或文件先删掉，只挂在真正的目录上。
+                    if std::fs::symlink_metadata(n).is_ok_and(|m| !m.is_dir()) {
+                        std::fs::remove_file(n)?;
+                    }
+                    if let Err(e) = dir.create(n)
+                        && e.kind() != std::io::ErrorKind::AlreadyExists
+                    {
+                        return Err(e);
+                    }
+                    idmap::move_tree(tree.as_fd(), n)
+                })
             })
         })
         .await
@@ -878,23 +924,37 @@ impl Launcher for RuncLauncher {
         else {
             return Ok(());
         };
-        let name = name.to_string();
         let owner = self.owner(instance)?;
+        // 按文件系统的设备号找挂载点：容器的 root 能把 `/media` 改名，或者换成指向别处的链接。
+        let info = |p: String| std::fs::read_to_string(p).unwrap_or_default();
+        let host = storage::host_dir(runtime_id, name);
+        let mut points = mount_dev(&info("/proc/self/mountinfo".into()), &host)
+            .map(|dev| mounts_from(&info(format!("/proc/{pid}/mountinfo")), &dev))
+            .unwrap_or_default();
+        let own = Path::new("/media").join(name);
+        if points.is_empty() {
+            points.push(own.clone());
+        }
         let r = tokio::task::spawn_blocking(move || {
             idmap::in_mount_ns(pid as u32, owner, move || {
-                let dst = Path::new("/media").join(&name);
-                let flags = if lazy {
-                    rustix::mount::UnmountFlags::DETACH
-                } else {
-                    rustix::mount::UnmountFlags::empty()
-                };
-                match rustix::mount::unmount(&dst, flags) {
-                    Ok(()) | Err(rustix::io::Errno::INVAL) | Err(rustix::io::Errno::NOENT) => {
-                        let _ = std::fs::remove_dir(&dst);
-                        Ok(())
-                    }
-                    Err(e) => Err(std::io::Error::from(e)),
+                use rustix::io::Errno;
+                use rustix::mount::{UnmountFlags, unmount};
+                let mut flags = UnmountFlags::NOFOLLOW;
+                if lazy {
+                    flags |= UnmountFlags::DETACH;
                 }
+                for p in &points {
+                    idmap::in_parent(p, |n| match unmount(n, flags) {
+                        Ok(()) | Err(Errno::INVAL) | Err(Errno::NOENT) => Ok(()),
+                        Err(e) => Err(std::io::Error::from(e)),
+                    })
+                    .or_else(|e| match e.raw_os_error() {
+                        Some(libc::ENOENT | libc::ELOOP | libc::ENOTDIR) => Ok(()),
+                        _ => Err(e),
+                    })?;
+                }
+                let _ = idmap::in_parent(&own, |n| std::fs::remove_dir(n));
+                Ok(())
             })
         })
         .await
@@ -984,6 +1044,25 @@ mod tests {
         assert_eq!(tail.len(), 64 * 1024);
         assert!(tail.ends_with(b"last line\n"));
         assert!(log_since(&d.path().join("missing"), 0).is_empty());
+    }
+
+    #[test]
+    fn mountinfo_paths_and_devices() {
+        let info = "\
+36 35 98:0 / /srv/media rw,noatime shared:1 - ext4 /dev/sda1 rw
+41 35 8:17 / /srv/media/my\\040disk rw,relatime - vfat /dev/sdb1 rw
+42 41 0:52 / /srv/media/my\\040disk rw,relatime - tmpfs none rw
+43 35 8:33 / /srv/media/a\\134b rw - exfat /dev/sdc1 rw
+short line
+";
+        // 同一处挂了两层时取上面那层；带空格和反斜杠的卷标都能对上。
+        let dev = |p: &str| mount_dev(info, Path::new(p));
+        assert_eq!(dev("/srv/media/my disk").as_deref(), Some("0:52"));
+        assert_eq!(dev("/srv/media/a\\b").as_deref(), Some("8:33"));
+        assert_eq!(dev("/srv/media").as_deref(), Some("98:0"));
+        assert_eq!(dev("/srv/other"), None);
+        assert_eq!(mount_path("/x\\04"), Path::new("/x\\04"));
+        assert_eq!(mount_path("/中文\\011"), Path::new("/中文\t"));
     }
 
     #[test]

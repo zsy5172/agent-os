@@ -71,7 +71,6 @@ impl Store {
                     &session,
                     phase,
                     answer.as_deref(),
-                    turn_id.as_deref(),
                     s.peer_limit,
                     &mut notify,
                     &mut peer,
@@ -195,7 +194,6 @@ impl Store {
         session: &BackendSession,
         phase: &str,
         answer: Option<&str>,
-        turn_id: Option<&str>,
         peer_limit: i64,
         notify: &mut Vec<(String, i64)>,
         peer: &mut Option<(String, String, crate::manage::peers::Written)>,
@@ -224,31 +222,19 @@ impl Store {
             None => return no("instance_missing"),
             _ => {}
         }
-        // 目标与已并入的追加消息。
-        let mut targets = vec![target];
-        if let Some(t) = turn_id {
-            let merged: Vec<Option<i64>> = tx
-                .prepare(
-                    "SELECT auto_reply_to FROM backend_requests WHERE session_id=?1
-                       AND kind='steer' AND phase='completed' AND turn_id=?2",
-                )?
-                .query_map(params![session.id, t], |r| r.get(0))?
-                .collect::<db::Result<_>>()?;
-            targets.extend(merged.into_iter().flatten());
-        }
-        for t in &targets {
-            let explicit = tx
-                .query_row(
-                    "SELECT 1 FROM outbox WHERE instance_id=?1 AND reply_to=?2
-                       AND kind IN ('reply','ask') AND request_id IS NULL LIMIT 1",
-                    params![req.instance_id, t],
-                    |_| Ok(()),
-                )
-                .optional()?
-                .is_some();
-            if explicit {
-                return no("explicit_reply");
-            }
+        // 只看目标来信有没有显式回复过。回合中追加的来信可能各自显式回复，最终回答仍是给目标的
+        // 那一份，这时不发就丢了。
+        let explicit = tx
+            .query_row(
+                "SELECT 1 FROM outbox WHERE instance_id=?1 AND reply_to=?2
+                   AND kind IN ('reply','ask') AND request_id IS NULL LIMIT 1",
+                params![req.instance_id, target],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if explicit {
+            return no("explicit_reply");
         }
         let key = format!("auto:r{}", req.id);
         let route = req.route.clone().unwrap_or_default();

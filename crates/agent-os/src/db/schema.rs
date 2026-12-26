@@ -555,6 +555,10 @@ CREATE TABLE usbip_sources (
   added_at TEXT NOT NULL
 );
 "#,
+    // 15：会话页逐条查出站状态用。
+    r#"
+CREATE INDEX outbox_timeline ON outbox (timeline_seq);
+"#,
 ];
 
 pub const POSTGRES: &[&str] = &[
@@ -1083,5 +1087,9 @@ CREATE TABLE usbip_sources (
   product TEXT COLLATE "C" NOT NULL,
   added_at TEXT COLLATE "C" NOT NULL
 );
+"#,
+    // 15：会话页逐条查出站状态用。
+    r#"
+CREATE INDEX outbox_timeline ON outbox (timeline_seq);
 "#,
 ];

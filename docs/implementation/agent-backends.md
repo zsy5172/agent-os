@@ -86,7 +86,7 @@ crates/agent-os/src/
     tmp/                   TMPDIR
 ```
 
-系统用户号为 `uid_base`（默认 64000）加账号的序号，组号相同（自定）。Runtime 以 root 启动 app-server，`setgroups([])`、`setgid`、`setuid` 后执行（标准库的 `uid`/`gid` 设置在 root 下先清空附加组），环境变量只保留 `PATH=/usr/local/bin:/usr/bin:/bin`、`HOME`、`CODEX_HOME`、`TMPDIR`、`LANG=C.UTF-8`，以及 `[codex] pass_env` 列出的名字（用于代理和证书，自定）。标准流以外的文件描述符都带 `CLOEXEC`，数据库、实例目录和其他账号目录对该用户不可读。Runtime 不是 root 时 Codex 后端不可用，管理端显示原因。系统身份隔离只能在代码里为测试关闭，配置文件不能选择（与 [Runtime](runtime.md) 的宿主进程启动器相同）。
+系统用户号从 `uid_base`（默认 64000）往上取，组号相同（自定）。删除账号不删目录，新账号的号要高过数据库里和留下的目录里用过的每一个，读不到别人留下的凭据；重新建同名账号时沿用它的目录原来的号。Runtime 以 root 启动 app-server，`setgroups([])`、`setgid`、`setuid` 后执行（标准库的 `uid`/`gid` 设置在 root 下先清空附加组），环境变量只保留 `PATH=/usr/local/bin:/usr/bin:/bin`、`HOME`、`CODEX_HOME`、`TMPDIR`、`LANG=C.UTF-8`，以及 `[codex] pass_env` 列出的名字（用于代理和证书，自定）。标准流以外的文件描述符都带 `CLOEXEC`，数据库、实例目录和其他账号目录对该用户不可读。Runtime 不是 root 时 Codex 后端不可用，管理端显示原因。系统身份隔离只能在代码里为测试关闭，配置文件不能选择（与 [Runtime](runtime.md) 的宿主进程启动器相同）。
 
 ### 生成的配置
 
@@ -177,7 +177,7 @@ L2 和 L3 共用。
 1. **注册**：上节的中继与 `environment/add`。
 2. **选定**：
    - 新线程：`thread/start`，`cwd` 为工作目录（主线程 `/workspace`），`approvalPolicy: "never"`，`sandbox: "danger-full-access"`，`developerInstructions` 见[开发者说明](#开发者说明)，`environments: [{environmentId, cwd}]`。随后 `thread/memoryMode/set {mode: "disabled"}`。
-   - 已有线程：核对会话的账号和账号身份与当前一致。`thread/read` 看线程是否已载入，未载入时 `thread/resume`。确认没有进行中的回合后，`thread/settings/update {environments: [本代环境]}` 选回唯一环境。线程还有进行中的回合时先不选回、不核对：对账接上本会话的回合，等它结束后重新走选定和核对；不是本会话的回合时等它结束，期间不派发。
+   - 已有线程：核对会话的账号和账号身份与当前一致。`thread/read` 看线程是否已载入，未载入时 `thread/resume`，同时重新带上 `developerInstructions`：Codex 不保存开发者说明，不带就会在恢复后的第一次压缩时丢掉。确认没有进行中的回合后，`thread/settings/update {environments: [本代环境]}` 选回唯一环境。线程还有进行中的回合时先不选回、不核对：对账接上本会话的回合，等它结束后重新走选定和核对；不是本会话的回合时等它结束，期间不派发。
 3. **核对**：`thread/read {includeTurns: false}` 的 `thread.environments` 必须恰好一项，环境 ID 与工作目录都与登记一致。连接状态用 `environment/status` 单独核对，`ready` 才派发。
 4. **派发**：每次 `turn/start` 都带 `environments: [本代环境]`。派发前在同一事务核对会话仍是该实例的当前会话、代次和决策代号未变。
 
@@ -187,7 +187,13 @@ L2 和 L3 共用。
 
 `codex::instructions::developer_instructions(inst)` 依次拼接：提案中的五行环境说明（最后一行是“运行 agent help 查看本机命令。”）；实例有管理权时附 [17](main-agent.md#管理-agent-看到什么) 的管理说明；管理员的 `codex_prompt`。不沿用原生后端的提示词。子会话的环境说明改为说明自己是主 Agent 分派的子会话、最终回答交回主 Agent（自定）。主会话和子会话的环境说明都多一行：“执行环境断开导致命令失败或结果不明时，先查看命令是否已经生效，不要直接重跑。”（2026-12-18 加，见[结算](#结算)）。
 
-文本的 SHA-256 存在会话上。升级到改过环境说明的版本后，已有会话在下一回合开始前按交接换新线程。0.178.0 的 `thread/settings/update` 不能改开发者说明，所以说明变化（改补充要求、授予或收回管理权）后，下一回合开始前按交接新建主线程。宿主对每个 `agent admin` 请求按当时的管理权判断，收回立即生效。
+文本的 SHA-256 存在会话上。说明变化（授予或收回硬件和管理权、改补充要求、升级到改过环境说明的版本）后，下一回合开始前换上新说明，线程和它的上下文都保留（2026-12-26 起，之前是按交接换新线程）。0.178.0 的 `thread/settings/update` 不能改开发者说明，做法是：
+
+1. `thread/unsubscribe` 后带新的 `developerInstructions` 再 `thread/resume`。没有订阅者的空闲线程会按新参数重建，之后压缩时重写进上下文的就是新说明。
+2. 选回环境后用 `thread/inject_items` 加一条开发者消息，先说明之前的开发者说明全部作废、下面没有的不要再照做，再附新说明全文，当前上下文里马上看得到。
+3. 核对通过后更新会话上的摘要。中途失败时下一轮重做，最多重复一条同样的开发者消息。
+
+子会话在重新绑定时同样处理。宿主对每个 `agent admin` 请求按当时的管理权判断，收回立即生效。
 
 ## L3 主后端循环
 
@@ -223,7 +229,7 @@ L2 和 L3 共用。
 3. 以下情况请求为 `unknown`，不投递，写唤醒的系统事件：
    - 回合在派发后发生过本环境的 `thread/environment/disconnected`，或核对不到执行会话（自定：断线期间的命令结果无法核实）。
    - 回合终态是 `interrupted`，Runtime 没有为这个请求发过 `turn/interrupt`，而且当前账号连接的标记与请求上的 `conn_tag` 不同（含没有标记的旧请求）。这表示 app-server 或 Runtime 在回合中重启过，`interrupted` 是 Codex 推断的，命令是否执行完无法核实。诊断为“派发后账号连接变过（app-server 或 Runtime 重启），回合被中断，结果无法核实”。终态是 `completed` 或 `failed` 的照常结算；管理员或停机发过中断的，仍记 `interrupted`。
-4. 只有同时满足以下条件才自动回复：状态 `completed`；该回合恰好一条 `phase` 为 `final_answer` 且正文非空的 `agentMessage`；请求的代次、决策代号与实例当前值一致；会话仍是当前主会话；`auto_reply_to` 非空；本实例 `outbox` 中没有指向目标或已并入的追加消息、类型为 `reply` 或 `ask` 的显式出站记录（含 `held`）。满足时按原路由写出站记录（类型 `reply`，`request_id` 为本请求），实例间消息沿用 [17](main-agent.md#投递) 的投递和暂停规则。
+4. 只有同时满足以下条件才自动回复：状态 `completed`；该回合恰好一条 `phase` 为 `final_answer` 且正文非空的 `agentMessage`；请求的代次、决策代号与实例当前值一致；会话仍是当前主会话；`auto_reply_to` 非空；本实例 `outbox` 中没有指向目标来信、类型为 `reply` 或 `ask` 的显式出站记录（含 `held`）。满足时按原路由写出站记录（类型 `reply`，`request_id` 为本请求），实例间消息沿用 [17](main-agent.md#投递) 的投递和暂停规则。
 5. 写一条会话记录 `backend.turn`（不唤醒、不交给模型），载荷含请求、终态、最终回答、是否已投递与原因。
 
 `commentary`、`partial_answer`、`phase` 缺失的文字都不投递。多个或零个最终回答时只记录，诊断写入 `backend.turn`。
@@ -277,7 +283,7 @@ L2 和 L3 共用。
 3. **切换**：一个事务里写新配置修订、`bump_decision`、旧主会话改为 `handed_off`、清空 `main_session`，并写一条交给模型的系统事件 `handoff`，正文是交接摘要：原后端、原线程、最近 10 条来信与出站的首行、结果未知的请求（自定）。实例绑定旧账号的 L2 会话改为 `closed`，不跨账号恢复。
 4. 新后端从 `delivered_seq` 之后继续，交接摘要随第一回合交付。旧会话的迟到事件只归档。
 
-开发者说明变化和账号换身份走第 3、4 步，不改配置。
+账号换身份走第 3、4 步，不改配置。开发者说明变化不交接，见[开发者说明](#开发者说明)。
 
 ## 管理端接口
 
@@ -289,7 +295,7 @@ L2 和 L3 共用。
 | `POST`、`PATCH /api/instances` | 主后端可选 `codex`，增加 `codex_account`、`codex_prompt`（0 到 20000 字符，自定）。主后端为 `codex` 时必须有账号 |
 | `GET /api/instances/{id}/prompt-preview` | 主后端为 `codex` 时返回待使用的开发者说明 |
 | `GET /api/instances/{id}/backend` | 主会话、子会话、最近的请求。未结算的请求最近一条事件是 `retry` 时带 `retrying: {message, at}` |
-| `GET /api/instances/{id}/backend/sessions/{sid}/events?after=` | 会话事件 |
+| `GET /api/instances/{id}/backend/sessions/{sid}/events?after=&request=` | 会话事件，每次最多 200 条；给出 `request` 时只取这个请求的。会话页的“Codex 执行过程”用它 |
 | `POST /api/instances/{id}/backend/interrupt` | 中断主线程当前回合 |
 
 账号的增删、登录、退出写审计，详情不含验证地址、一次性代码和密钥。`agent admin create --backend codex --account A` 与网页新建走同一校验。
@@ -327,7 +333,7 @@ Runtime 每次读状态时检查这个路径是不是可执行的普通文件（
 | --- | --- |
 | 接口草案 | 只有一个后端，方法落在 `codex::Hub`，出现第二个后端时再抽特征 |
 | 账号目录 | `/var/lib/agent-os-codex`，账号目录 0700 |
-| 系统用户号 | `uid_base`（64000）加账号序号，组号相同 |
+| 系统用户号 | 从 `uid_base`（64000）往上取，不重复使用，组号相同 |
 | 传给 app-server 的环境变量 | 固定的 5 个加 `pass_env` |
 | 凭据存储 | `cli_auth_credentials_store = "file"`，在账号目录里 |
 | 网页搜索 | 关闭 |
@@ -370,7 +376,7 @@ Runtime 每次读状态时检查这个路径是不是可执行的普通文件（
 主后端循环（第四批，`runtime/codex_loop.rs`）：
 
 - `Manager` 按（代次、主后端）记录每个实例的循环，主后端改变时停掉旧循环再启动新的。没有 `[codex]` 时主后端为 `codex` 的实例不启动任何循环。`[codex]` 存在时服务启动即为所有账号启动 app-server，退出时关闭。
-- 循环每轮先检查代次、运行状态和主后端，再确保主会话与绑定。主会话不存在时只在账号为 `ready` 时新建。账号、身份或开发者说明摘要与主会话不一致时，没有进行中的请求才交接（与管理端交接共用 `Store::handoff_main`），否则先等请求结算。
+- 循环每轮先检查代次、运行状态和主后端，再确保主会话与绑定。主会话不存在时只在账号为 `ready` 时新建。账号或身份与主会话不一致时，没有进行中的请求才交接（与管理端交接共用 `Store::handoff_main`），否则先等请求结算。只有开发者说明摘要不一致时重新绑定，不换线程。
 - 交接摘要以交给模型、唤醒的系统事件 `handoff` 写入会话记录，因此作为新线程第一回合的一部分渲染，不另外拼在输入最前面。新主会话的 `handoff_summary` 保存同一段文字供管理端查看。
 - 绑定前等账号进程就绪最多 2 秒（自定）。仍未就绪，或核对途中进程退出，都只是等待：实例不进入 `paused`，不唤醒管理 Agent，在本实例有新通知、账号连接变化或 5 秒后重试。服务刚重启时库里的账号状态还是上次的 `ready`，所以按连接是否已建立判断；小内存设备上 app-server 启动可能超过 2 秒。
 - 不能派发时记一条不唤醒的系统事件，同一原因只记一次：`Codex 主后端等待：<原因>` 或 `Codex 主后端暂停：<原因>`（自定措辞）。

@@ -3,7 +3,8 @@
 use super::*;
 
 impl Store {
-    /// 新建账号。系统用户号为 `uid_base` 加序号：取已用的最大号加一，不小于 `uid_base`。
+    /// 新建账号。系统用户号取已用的最大号加一，不小于 `uid_base`。`own` 是这个账号原有目录的
+    /// 属主（见 `Control::create_codex_account`），没有被别的账号用着就沿用。
     pub fn create_codex_account(
         &self,
         id: &str,
@@ -11,6 +12,7 @@ impl Store {
         method: &str,
         api_key_connection: Option<&str>,
         uid_base: i64,
+        own: Option<i64>,
     ) -> Result<CodexAccount> {
         {
             let mut conn = self.conn();
@@ -24,7 +26,18 @@ impl Store {
             }
             let max: Option<i64> =
                 tx.query_row("SELECT MAX(uid) FROM codex_accounts", (), |r| r.get(0))?;
-            let uid = max.map(|m| m + 1).unwrap_or(uid_base).max(uid_base);
+            let next = max.map(|m| m + 1).unwrap_or(uid_base).max(uid_base);
+            let uid = match own {
+                Some(u)
+                    if tx
+                        .query_row("SELECT 1 FROM codex_accounts WHERE uid=?1", [u], |_| Ok(()))
+                        .optional()?
+                        .is_none() =>
+                {
+                    u
+                }
+                _ => next,
+            };
             let ts = now();
             tx.execute(
                 "INSERT INTO codex_accounts (id, uid, name, method, api_key_connection, status,

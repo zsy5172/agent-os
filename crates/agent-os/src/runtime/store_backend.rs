@@ -665,16 +665,26 @@ mod tests {
         let fx = fixture();
         let a = fx
             .store
-            .create_codex_account("a", "A", "chatgpt", None, 61000)
+            .create_codex_account("a", "A", "chatgpt", None, 61000, None)
             .unwrap();
         let b = fx
             .store
-            .create_codex_account("b", "B", "api_key", Some("openai"), 61000)
+            .create_codex_account("b", "B", "api_key", Some("openai"), 61000, None)
             .unwrap();
         assert_eq!((a.uid, b.uid), (61000, 61001));
+        // 目录还在的账号沿用原来的号；已被别的账号用着时另取。
+        let uid = |id: &str, own: i64| {
+            fx.store
+                .create_codex_account(id, "C", "chatgpt", None, 61000, Some(own))
+                .unwrap()
+                .uid
+        };
+        assert_eq!((uid("c", 61007), uid("d", 61001)), (61007, 61008));
+        fx.store.delete_codex_account("c").unwrap();
+        fx.store.delete_codex_account("d").unwrap();
         assert_eq!(a.status, "logged_out");
         assert!(matches!(
-            fx.store.create_codex_account("a", "A", "chatgpt", None, 61000),
+            fx.store.create_codex_account("a", "A", "chatgpt", None, 61000, None),
             Err(StoreError::Conflict(c)) if c == "account_exists"
         ));
         fx.store
@@ -878,7 +888,7 @@ mod tests {
         // 追加不算未结算的回合。
         assert_eq!(fx.store.open_backend_requests(s.id).unwrap().len(), 1);
 
-        // 显式回复了追加的那条来信：整个回合不再自动回复。
+        // 显式回复了追加的那条来信：最终回答仍发给目标来信。
         fx.store
             .record_outbound(&fx.id, "reply", &format!("m{}", m2.event_seq), "ok")
             .unwrap();
@@ -887,8 +897,18 @@ mod tests {
             .settle(&done(turn.id, &["answer"]))
             .unwrap()
             .unwrap();
-        assert_eq!(st.reason.as_deref(), Some("explicit_reply"));
-        assert!(st.out_id.is_none());
+        assert_eq!(st.reason, None);
+        let out = st.out_id.unwrap();
+        let to: i64 = fx
+            .store
+            .conn()
+            .query_row(
+                "SELECT reply_to FROM outbox WHERE id=?1",
+                [out[1..].parse::<i64>().unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(to, m1.event_seq);
     }
 
     #[test]
@@ -1089,7 +1109,7 @@ mod tests {
         assert_eq!(systems(), before + 1);
         assert!(fx.store.settle(&done(r.id, &["x"])).unwrap().is_none());
         assert_eq!(systems(), before + 1);
-        let (events, _) = fx.store.backend_events(sub.id, 0, 10).unwrap();
+        let (events, _) = fx.store.backend_events(sub.id, None, 0, 10).unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].kind, "completed");
         assert_eq!(
@@ -1118,7 +1138,7 @@ mod tests {
             .store
             .append_backend_event(s.id, None, "item", None, None, &json!({"n": 2}))
             .unwrap();
-        let (events, oldest) = fx.store.backend_events(s.id, 0, 10).unwrap();
+        let (events, oldest) = fx.store.backend_events(s.id, None, 0, 10).unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].seq, last);
         assert_eq!(oldest, Some(last));

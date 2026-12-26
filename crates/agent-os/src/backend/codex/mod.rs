@@ -652,7 +652,7 @@ mod tests {
     fn setup() -> T {
         let fx = fixture();
         fx.store
-            .create_codex_account("a1", "A", "chatgpt", None, 64000)
+            .create_codex_account("a1", "A", "chatgpt", None, 64000, None)
             .unwrap();
         let fake = FakeCodex::new(V);
         let sup = Arc::new(FakeSup::default());
@@ -914,7 +914,7 @@ mod tests {
         t.hub.wait_conn("a1", Duration::from_secs(2)).await.unwrap();
         let s = session(&t);
         let (b, c) = t.hub.env(&t.fx.id, t.fx.epoch, "a1").await.unwrap();
-        let sel = binding::bind_thread(&c, &b.env, None, "说明")
+        let sel = binding::bind_thread(&c, &b.env, None, "说明", false)
             .await
             .unwrap();
         let thread = sel.thread().to_string();
@@ -932,7 +932,7 @@ mod tests {
         assert!(Arc::ptr_eq(&b, &b2));
         assert!(!Arc::ptr_eq(&c, &c2));
         assert_eq!(t.fake.calls("environment/add").len(), 2);
-        let sel = binding::bind_thread(&c2, &b2.env, Some(&thread), "说明")
+        let sel = binding::bind_thread(&c2, &b2.env, Some(&thread), "说明", false)
             .await
             .unwrap();
         assert_eq!(sel, binding::Selected::Resumed(thread.clone()));
@@ -956,11 +956,13 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            binding::reselect(&c, &b.env, &thread).await,
+            binding::reselect(&c, &b.env, &thread, "x", false).await,
             Err(binding::BindError::Busy)
         );
         assert!(t.fake.finish(&thread, Reply::Answer("好".into())));
-        binding::reselect(&c, &b.env, &thread).await.unwrap();
+        binding::reselect(&c, &b.env, &thread, "x", false)
+            .await
+            .unwrap();
 
         // 线程选的环境与登记不一致时核对失败。
         let other = Env {

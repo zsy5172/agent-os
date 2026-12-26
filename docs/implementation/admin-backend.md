@@ -100,9 +100,9 @@ Runtime 写入会话的入口集中在 `store` 模块：入站消息、生成、
 
 | 类型 | 终端文字 |
 | --- | --- |
-| `message.in` | `Message from admin@console on console at 09:12 ...`、`[id=m42]`、正文、`EOF` |
+| `message.in` | `Message from admin@console on console at 09:12 ...`、`[id=m42]`、正文、`EOF`。正文里有 `EOF` 行或像信头的行时换成 `EOF1` 等，正文前注明 `[body ends with EOF1]` |
 | `script` | 提示符 `root@device:/workspace# ` 加脚本原文 |
-| `observation` | stdout、stderr、`[exit N]` 或终止原因，截断时注明总字节数和查询命令 |
+| `observation` | stdout、stderr、`[exit N]` 或终止原因，截断时注明总字节数和查询命令。输出里像信头、系统通知或提示符的行前面加 `>` |
 | `job` | `[job j4 started]`、`[job j4 done, exit 0]`、`[job j4 cancelled by admin]` |
 | `system` | 启动通知、记忆变更、压缩标记等单行说明 |
 | `message.out`、`generation` | 空。模型从 `agent reply` 的输出看到回执，生成过程本身不进入终端 |

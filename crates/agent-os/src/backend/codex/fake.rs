@@ -54,6 +54,7 @@ struct Thread {
     instructions: String,
     environments: Value,
     loaded: bool,
+    subscribed: bool,
     memory_mode: Option<String>,
     archived: bool,
     turns: Vec<Turn>,
@@ -343,6 +344,7 @@ impl FakeCodex {
         st.envs.clear();
         for t in st.threads.values_mut() {
             t.loaded = false;
+            t.subscribed = false;
             for turn in &mut t.turns {
                 if turn.status == "inProgress" {
                     turn.status = "interrupted".into();
@@ -432,6 +434,7 @@ impl FakeCodex {
                         .to_string(),
                     environments: p["environments"].clone(),
                     loaded: true,
+                    subscribed: true,
                     memory_mode: None,
                     archived: false,
                     turns: Vec::new(),
@@ -460,8 +463,27 @@ fn thread_method(
     match method {
         "thread/read" => Ok(json!({"thread": t.json(p["includeTurns"] == true)})),
         "thread/resume" => {
+            // 与真实 app-server 一致：仍有订阅的已载入线程忽略这些参数；重新载入时不带说明
+            // 就没有说明。
+            if !(t.loaded && t.subscribed) {
+                t.instructions = p["developerInstructions"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+            }
             t.loaded = true;
+            t.subscribed = true;
             Ok(json!({"thread": t.json(false)}))
+        }
+        "thread/unsubscribe" => {
+            t.subscribed = false;
+            Ok(json!({"status": "unsubscribed"}))
+        }
+        "thread/inject_items" => {
+            if !t.loaded {
+                return Err("线程未载入".into());
+            }
+            Ok(json!({}))
         }
         "thread/memoryMode/set" => {
             t.memory_mode = p["mode"].as_str().map(str::to_string);
@@ -664,6 +686,7 @@ impl Spawner for FakeSpawner {
                 st.out = Some(tx.clone());
                 for t in st.threads.values_mut() {
                     t.loaded = false;
+                    t.subscribed = false;
                 }
             }
             let writer = tokio::spawn(async move {

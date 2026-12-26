@@ -612,6 +612,15 @@ struct Row {
 }
 
 fn claim(s: &AppState) -> crate::db::Result<Option<Row>> {
+    // 每 2 秒调用一次：队列为空时只读这一下，不读密钥，也不开写事务。
+    let any: Option<i64> = s
+        .store
+        .conn()
+        .query_row("SELECT 1 FROM admin_push_queue LIMIT 1", (), |r| r.get(0))
+        .optional()?;
+    if any.is_none() {
+        return Ok(None);
+    }
     let match_key =
         key(s).map_err(|_| crate::db::DbError::Other("无法读取 Web Push 密钥".into()))?;
     claim_queue(&mut s.store.conn(), Some(&key_stamp(&match_key)), |id| {
@@ -723,6 +732,13 @@ async fn transmit(s: &AppState, r: &Row) -> anyhow::Result<Outcome> {
     };
     let mut payload =
         json!({"v":1, "kind":r.kind, "at":r.at, "count":r.count, "instance_id":r.instance});
+    // 角标：需要处理的实例数，与管理页打开时的算法相同。
+    let attention: i64 = s.store.conn().query_row(
+        "SELECT COUNT(*) FROM instances WHERE archived=0 AND state IN ('error','paused')",
+        (),
+        |r| r.get(0),
+    )?;
+    payload["attention"] = json!(attention);
     if let Some(name) = name {
         payload["instance_name"] = json!(name);
     }

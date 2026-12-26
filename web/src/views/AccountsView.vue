@@ -124,7 +124,7 @@ async function remove() {
 }
 
 const STATUS: Record<string, string> = {
-  logged_in: '已登录',
+  ready: '已登录',
   logged_out: '未登录',
   pending: '等待登录',
   error: '出错',
@@ -133,7 +133,7 @@ function statusText(s: string): string {
   return STATUS[s] ?? s
 }
 function statusTone(s: string): string {
-  return s === 'logged_in' ? 'green' : s === 'error' ? 'red' : s === 'pending' ? 'yellow' : ''
+  return s === 'ready' ? 'green' : s === 'error' ? 'red' : s === 'pending' ? 'yellow' : ''
 }
 const PROCESS: Record<string, string> = { running: '运行中', starting: '启动中', unavailable: '不可用' }
 
@@ -195,7 +195,7 @@ function identityText(a: CodexAccount): string {
           <td data-label="使用的实例">{{ userNames(a) || '—' }}</td>
           <td data-label="操作" class="ops">
             <button
-              v-if="a.status !== 'logged_in'"
+              v-if="a.status !== 'ready'"
               type="button"
               class="btn small"
               :disabled="busy === a.id"
