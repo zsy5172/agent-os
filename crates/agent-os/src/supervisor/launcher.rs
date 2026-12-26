@@ -279,6 +279,31 @@ impl ProcessLauncher {
     }
 }
 
+/// 启动 daemon，测试进程结束时它收到 `SIGTERM`，停掉作业后退出，不留在宿主上。
+///
+/// 父进程退出的信号跟着派生它的线程，运行时的线程会提前退出，所以由一个一直在的线程来派生。
+fn spawn_tied(mut cmd: Command) -> std::io::Result<Child> {
+    use rustix::process::{Signal, set_parent_process_death_signal};
+    type Job = Box<dyn FnOnce() + Send>;
+    static SPAWNER: std::sync::OnceLock<std::sync::mpsc::Sender<Job>> = std::sync::OnceLock::new();
+    let tx = SPAWNER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        std::thread::spawn(move || rx.into_iter().for_each(|job| job()));
+        tx
+    });
+    // SAFETY：只有一次系统调用，不分配内存。
+    unsafe {
+        cmd.pre_exec(|| Ok(set_parent_process_death_signal(Some(Signal::TERM))?));
+    }
+    let rt = tokio::runtime::Handle::current();
+    let (done, child) = std::sync::mpsc::channel();
+    let _ = tx.send(Box::new(move || {
+        let _in = rt.enter();
+        let _ = done.send(cmd.spawn());
+    }));
+    child.recv().map_err(std::io::Error::other)?
+}
+
 #[async_trait]
 impl Launcher for ProcessLauncher {
     fn name(&self) -> &'static str {
@@ -317,9 +342,8 @@ impl Launcher for ProcessLauncher {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        let child = cmd
-            .spawn()
-            .map_err(|e| DriverError::Failed(format!("无法启动 daemon：{e}")))?;
+        let child =
+            spawn_tied(cmd).map_err(|e| DriverError::Failed(format!("无法启动 daemon：{e}")))?;
         self.lock().insert(req.runtime_id.clone(), child);
         self.workspaces
             .lock()

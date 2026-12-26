@@ -16,6 +16,18 @@ pub struct Fake {
     pub before: Arc<Mutex<String>>,
 }
 
+/// 假模型的密钥文件：每个测试程序写一次，放在构建目录里，不会每次测试都留下一个临时目录。
+pub fn fake_key() -> std::path::PathBuf {
+    static KEY: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| {
+        let p = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(concat!("fake-key-", env!("CARGO_CRATE_NAME")));
+        std::fs::write(&p, "synthetic-test-key\n").unwrap();
+        p
+    })
+    .clone()
+}
+
 fn last_message_id(text: &str) -> Option<String> {
     let i = text.rfind("[id=m")?;
     let rest = &text[i + 4..];

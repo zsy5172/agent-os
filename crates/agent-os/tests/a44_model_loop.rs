@@ -5,21 +5,18 @@ mod common;
 
 use std::time::Duration;
 
-use common::fake::fake_model;
+use common::fake::{fake_key, fake_model};
 use common::*;
 use reqwest::StatusCode;
 use serde_json::json;
 
 async fn harness(base: &str) -> Harness {
-    let tmp = tempfile::tempdir().unwrap();
-    let key = tmp.path().join("key");
-    std::fs::write(&key, "synthetic-test-key\n").unwrap();
+    let key = fake_key();
     let extra = format!(
         "[[model_connections]]\nname = \"fake\"\nmodels = [\"fake-model\"]\nkind = \"openai\"\n\
          base_url = \"{base}\"\napi_key_file = \"{}\"\n",
         key.display()
     );
-    std::mem::forget(tmp);
     Harness::with(Opts {
         process: true,
         sim_echo: false,
@@ -253,16 +250,13 @@ async fn agent_reset_rebuilds_with_reason() {
 /// 第一条脚本（消息阶段或工具调用），生成记录保存 commentary 和调用旁的文本。
 async fn two_messages(kind: &str, model: &str) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
     let (fake, base) = fake_model().await;
-    let tmp = tempfile::tempdir().unwrap();
-    let key = tmp.path().join("key");
-    std::fs::write(&key, "synthetic-test-key\n").unwrap();
+    let key = fake_key();
     let extra = format!(
         "[[model_connections]]\nname = \"fake\"\nmodels = [\"plain-model\", \"tool-model\"]\n\
          bash_tool_models = [\"tool-model\"]\nkind = \"{kind}\"\n\
          base_url = \"{base}\"\napi_key_file = \"{}\"\n",
         key.display()
     );
-    std::mem::forget(tmp);
     let h = Harness::with(Opts {
         process: true,
         sim_echo: false,

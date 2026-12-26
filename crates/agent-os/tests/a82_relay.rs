@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use agent_os::node::agent::{self as node, NodeEnv};
 use agent_os::relay::Mesh;
-use common::fake::fake_model;
+use common::fake::{fake_key, fake_model};
 use common::*;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -64,15 +64,12 @@ fn launcher(dir: &Path) -> Arc<dyn agent_os::supervisor::launcher::Launcher> {
 }
 
 async fn harness(base: &str) -> Harness {
-    let tmp = tempfile::tempdir().unwrap();
-    let key = tmp.path().join("key");
-    std::fs::write(&key, "synthetic-test-key\n").unwrap();
+    let key = fake_key();
     let extra = format!(
         "[[model_connections]]\nname = \"fake\"\nmodels = [\"fake-model\"]\nkind = \"openai\"\n\
          base_url = \"{base}\"\napi_key_file = \"{}\"\n",
         key.display()
     );
-    std::mem::forget(tmp);
     Harness::with(Opts {
         process: true,
         sim_echo: false,
