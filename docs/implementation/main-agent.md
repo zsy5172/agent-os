@@ -1,7 +1,7 @@
 ---
 doc_status: implemented
 doc_owner: agent-os
-status_reviewed: 2026-12-17
+status_reviewed: 2026-12-26
 ---
 
 # 管理 Agent 与实例间消息的实现
@@ -109,13 +109,13 @@ CLI 运行在实例里，经 daemon 和 bridge 把参数和 stdin 发给宿主�
 
 CLI 在发送前做三件事：
 
-1. **幂等键**。修改类命令没有 `--key` 时生成一个（`k` 加 16 个随机字符，自定），先把 `[key KEY]` 写到 stderr，再把 `--key KEY` 加到参数里发送。修改类命令是：`create`、`config set`、`prompt set`、`start`、`stop`、`restart`、`reset`、`archive`、`job cancel`、`memory write`、`memory delete`、`memory tidy`、`peers resume`，以及 `send`、`reply`、`progress`、`ask`。CLI 不知道 `reply` 的对象是用户还是其他实例，所以四个消息命令一律生成并打印键（自定），宿主对回复 `console` 的消息也按键去重。
+1. **幂等键**。修改类命令没有 `--key` 时生成一个（`k` 加 16 个随机字符，自定），先把 `[key KEY]` 写到 stderr，再把 `--key KEY` 加到参数里发送。修改类命令是：`create`、`config set`、`prompt set`、`start`、`stop`、`restart`、`reset`、`archive`、`job cancel`、`memory write`、`memory delete`、`memory tidy`、`peers resume`，以及 `send`、`reply`、`progress`、`ask`。CLI 不知道 `reply` 的对象是用户还是其他实例，所以四个消息命令一律生成并打印键（自定），宿主对回复 `console` 的消息也按键去重。正文写成参数时报用法错误，见 [Runtime](runtime.md#cli)。
 2. **stdin**。`send`、`prompt set`、`memory write` 读取 stdin。
 3. **文件**。`create --prompt-file PATH` 在实例里读取文件，把内容作为 stdin 发送，参数改写为 `--prompt-stdin`（自定）。
 
 `agent help` 改为先问宿主：宿主返回原帮助，管理实例另加 `agent admin` 一行。宿主不可达时 daemon 打印原帮助。`agent admin help` 只对管理实例可用。
 
-执行节点的 `nodes`、`node info` 和 `create --node` 见 [执行节点](nodes.md)。
+执行节点的 `nodes`、`node info` 和 `create --node` 见 [执行节点](nodes.md)，`hardware` 各命令见[硬件](hardware.md#管理-agent)。
 
 ### 子命令
 
@@ -126,7 +126,7 @@ CLI 在发送前做三件事：
 | `list` | `GET /api/instances` | ID、名称、状态、简介、管理权 |
 | `show ID` | `GET /api/instances/{id}` | 不含密钥。模型连接只显示名称 |
 | `models` | `GET /api/meta` 的 `model_connections` | 连接名、类型、模型列表，不含地址和密钥来源 |
-| `create --name N --connection C --model M [--description T] [--prompt-file P] [--start]` | `POST /api/instances` | 未归档实例达到 `[manager] max_instances` 时 422，网页不受限。`--backend codex --account A` 新建 Codex 主后端实例，与网页同一校验，`--prompt-file` 的内容作为 Codex 补充要求 |
+| `create --name N [--connection C] [--model M] [--description T] [--node ID] [--isolation kvm\|container] [--cpu N] [--memory-mb N] [--pids N] [--network lan\|offline] [--base-system NAME] [--prompt-file P] [--start]` | `POST /api/instances` | 提示词文件的内容接在默认提示词后面，写长期有效的要求。未归档实例达到 `[manager] max_instances` 时 422，网页不受限。`--backend codex --account A` 新建 Codex 主后端实例，与网页同一校验，`--prompt-file` 的内容作为 Codex 补充要求 |
 | `config get ID` / `config set ID --rev N [...]` | `GET` / `PATCH /api/instances/{id}` | `set` 可改 `--name`、`--description`、`--connection`、`--model`、`--auto-memory on\|off`、`--cpu`、`--memory-mb`、`--pids`、`--network lan\|offline`、`--base-system`。运行设置存为待应用 |
 | `prompt get ID` / `prompt set ID --rev N` / `prompt preview ID` | 同上与 `prompt-preview` | |
 | `start`、`stop`、`restart ID` | `POST .../operations` | `--force`、`--wait` |
@@ -189,7 +189,7 @@ EOF
 
 ### 自动回复规则
 
-`runtime::auto_reply_allowed(source, kind)`：用户来信（`console` 和网关入口）、`send` 和 `ask` 返回真，`reply`、`progress` 和系统事件返回假。目前没有第三方后端调用它，留给 13 的 Codex 后端使用。
+`runtime::auto_reply_allowed(source, kind)`：用户来信（`console` 和网关入口）、`send` 和 `ask` 返回真，`reply`、`progress` 和系统事件返回假。原生后端用同一条规则判断哪些来信需要回复，没有回复就去等待时提醒一次，见 [Runtime](runtime.md#等待与没有回复的来信)。目前没有第三方后端调用它，留给 13 的 Codex 后端使用。
 
 ### 暂停与恢复
 
@@ -214,7 +214,7 @@ EOF
 
 事件只写给当前的管理实例，不写给事件涉及的实例本身。管理 Agent 自己的 `agent admin` 操作不产生通知。
 
-管理实例的系统提示词在末尾附加提案中的四行说明（`prompt::MANAGER_NOTE`），预览可见，收回管理权后下一次请求就不再附加。
+管理实例的系统提示词在末尾附加提案中的说明（`prompt::manager_note`），预览可见，收回管理权后下一次请求就不再附加。最后一句写用户的时区，从 Main 所在机器的 `/etc/localtime` 链接读出，机器用 UTC 或读不到时不写（自定）。Codex 主后端的开发者说明用同一份。
 
 ## 审计与恢复
 
@@ -306,6 +306,48 @@ x86_64 Linux 容器，Rust 1.97.0。集成测试用 `driver = "sim"` 在临时�
 
 另有单元测试覆盖退出码映射、宽字符表格、自动回复规则、来信与回复的终端格式。全部测试通过。
 
+### 端到端：只跟总管说话（2026-12-26）
+
+提交 `2be7876`，模型 gpt-6-luna。Main 在一台 16 核 x86_64 服务器上，总管是上面的一台虚拟机。另有一块 1 GB 内存的 ARM64 开发板作为执行节点，插着 USB 声卡，声卡没有启用。没有其他运行中的实例。用户只写了一封信，没有提机器、设备和实例：
+
+> 帮我弄两件事。
+> 一，办公室里一有比较大的响动（说话、关门、东西掉了都算）就记一笔时间和响度，只记这两样，不要存录音。这件事要一直跑着，我想知道的时候会来问你。
+> 二，算一下 1000 亿以内有多少对孪生素数，算完告诉我数目就行，算完那台就可以收掉了。
+
+| 时间 | 经过 |
+| --- | --- |
+| 0:14 | 总管看过各台机器的资源和设备，在开发板上新建监测实例（容器） |
+| 0:29 | 启用插在开发板上的 USB 声卡，起名 `office-mic`，授权给监测实例，用 `agent send` 交代要求。实例还在启动，开机后收到 |
+| 0:36 | 在服务器上新建计算实例（虚拟机），交代要求，请对方独立校验后回复 |
+| 0:38 | 用 `agent progress` 告诉用户两件事都已派出，然后等待，没有反复查看 |
+| 1:48 | 用 `kill -9` 结束计算实例的虚拟机。约 6 秒后新一代就绪，它重新开始计算。监测实例和总管不受影响 |
+| 4:58 | 监测实例回复：服务已启用，检查过声卡和日志内容 |
+| 8:31 | 计算实例回复 224,376,048 对，两种独立的筛法结果一致 |
+| 8:36 | 总管核对后回复用户，归档计算实例 |
+
+回复的原文是：“孪生素数对共有 224,376,048 对（按 p+2≤100,000,000,000 计），两种筛法结果一致；计算实例已收起。办公室响动监测仍在运行，且只记录时间戳和响度、不保存录音。”数目与已知值一致。
+
+前一轮的信另外要一个网页，还验证了之后的使用：
+
+- 用户请它用同一块声卡放一声短提示音，看能不能记上。监测实例放了一声峰值不到满量程 20% 的提示音，确实记上，总管答出次数和时间。
+- 用户说“阈值降 5 dB，算素数的那个可以收掉了”，两件都办到，总管报告了前后的阈值。
+- 用 `kill -9` 结束**总管自己**的虚拟机，约 6 秒后恢复。接着问“刚才最响的那次是几点？现在还在记吗？”，回答正确，监测实例仍在运行。
+- 之后问起结果、哪个实例在做、在哪台机器、用什么设备、现在的阈值，都答对，其间总管的上下文压缩了 3 次。
+
+过程中修正的问题：
+
+| 现象 | 处理 |
+| --- | --- |
+| 管理 Agent 不能启用硬件，要用户先去管理页点 | 增加 `hardware scan`、`enable`、`disable` |
+| `nodes` 只有名称和状态，看不出哪台机器合适 | 增加处理器、负载、内存、磁盘、延迟和占用 |
+| `create --prompt-file` 替换了整份提示词，新实例不知道怎样使用终端 | 内容改为接在默认提示词后面 |
+| 派活之后反复查看对方的作业，接连发消息，打断对方 | 说明里写明交代完就等，用 `agent schedule` 定提醒 |
+| 对用户说 UTC 时间 | 说明里写明用户的时区 |
+| 把实例的内网地址当作网页交给用户，用户的电脑打不开 | 说明里写明，总管现在会如实说明。见[限制](#限制) |
+| 两个 Agent 互相道谢 | 说明里写明只是确认时不用再回 |
+
+缓存命中和压缩的数字见 [Runtime](runtime.md#提示词缓存与压缩2026-12-26)。没有验证：真实的说话和关门声（测试用的是提示音）、长时间运行、更多机器、不在同一局域网的机器，以及其他模型。
+
 ### 与文档的差异
 
 - **按键去重回复用户来信**。CLI 无法区分回复对象，四个消息命令都带键；宿主对回复 `console` 的消息同样按 `(实例, 键)` 去重，同键不同正文为 3。
@@ -314,6 +356,7 @@ x86_64 Linux 容器，Rust 1.97.0。集成测试用 `driver = "sim"` 在临时�
 
 ## 限制
 
+- 实例里的网页和其他服务只有实例之间能访问，用户的电脑打不开。管理 Agent 只能把内容写在回复里。
 - 13 的 Codex 主后端、A53 的端到端测试与 A63–A66 见 [Codex 后端实现](agent-backends.md)。
 - 以 76 退出的情形（bridge 在请求发出后中断）没有在测试里真实切断连接，用“同一个键重试”等价验证宿主侧只执行一次。
 - 自动恢复（`recovered`）的系统事件已写入代码，A52 的测试没有制造真实的反复故障来触发它。

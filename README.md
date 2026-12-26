@@ -1,42 +1,69 @@
 # Agent OS
 
-**Give every AI agent a Linux computer of its own, and plug in any device from any of your machines.**
+**Talk to one agent. It puts all your machines, and the devices plugged into them, to work.**
 
 English · [简体中文](README.zh-CN.md)
 
-Agent OS is a Rust service you install on a Linux server. Every agent gets its own computer (a virtual machine or a container) with root access, where it installs software, writes programs and keeps its files. You write to it in plain language, and it does the work on its own computer.
+Agent OS is a Rust service you install on your own Linux machines: a cloud server, a box at home, a dev board in the office. You tell the manager agent what you want. It picks the machines, enables the devices, creates agents, hands out the work and reports back. Every agent has its own computer (a virtual machine or a container), so when one breaks, the others keep working.
 
 ## An example
 
-A dev board with 1 GB of memory has a microphone and a speaker plugged in, and a lamp wired to it. The agent's computer is a virtual machine on a different server.
+You have a server, and a dev board with 1 GB of memory and a microphone plugged in. You write one message to the manager (we used Chinese):
+
+> Two things. First, whenever there's a loud noise in the office, note the time and how loud it was. Don't keep recordings. Leave it running; I'll ask you when I want to know. Second, count the twin primes below 100 billion. Just tell me the number, then you can put that machine away.
+
+The message names no machine, device or agent. The manager works those out:
 
 ```text
-  Dev board (ARM64)                    Server (x86_64)
- ┌────────────────────┐              ┌──────────────────────┐
- │ USB mic + speaker  │              │ The agent's VM       │
- │ A lamp on a GPIO   │ ───────────► │  /dev/aos/audio      │
- │                    │  encrypted   │  /dev/aos/lamp       │
- └────────────────────┘  connection  └──────────────────────┘
+                        You
+                         │  one conversation
+                    ┌────┴────┐
+                    │ Manager │  picks machines, enables devices,
+                    └────┬────┘  hands out work, checks results
+           ┌─────────────┴─────────────┐
+ ┌─────────┴──────────┐      ┌─────────┴──────────┐
+ │ Dev board (ARM64)  │      │ Server (x86_64)    │
+ │                    │      │                    │
+ │ Noise monitor agent│      │ Twin prime agent   │
+ │ /dev/aos/office-mic│      │ virtual machine    │
+ └────────────────────┘      └────────────────────┘
 ```
 
-You tick both devices for the agent in the web console and write: *"Keep listening to the microphone. When I say something, decide for yourself what to do, then answer through the speaker."* The agent installs speech recognition and synthesis, and writes the program that waits for a voice. From then on you talk to the board (we used Chinese):
+- It found the microphone on the board, enabled it, and created an agent there to listen. It created a second agent on the server to do the counting. Both jobs were handed out within 40 seconds.
+- During the count we killed that agent's virtual machine. It recovered by itself in about 6 seconds and started the count again. The noise monitor and the manager weren't affected.
+- After eight and a half minutes the manager replied: there are 224,376,048 pairs, two separate sieves agree, the counting agent has been put away, and the noise monitor is still running and stores only times and levels.
+- From then on you just ask: *"When was the loudest one?"* or *"Make it a bit more sensitive, 5 dB lower."* The manager takes it up with the right agent.
+- We killed the manager's own virtual machine too. It was back in about 6 seconds, carried on answering, and still knew what it had been asked to do.
+
+All of this ran on real machines, with gpt-6-luna as the model. A tone from a speaker stood in for the noise, and both machines were on the same local network. See the [test record and its limits](docs/implementation/main-agent.md#端到端只跟总管说话2026-12-26) (in Chinese).
+
+### A second example: talk to the device
+
+This time the board also has a speaker and a lamp, and the agent runs in a virtual machine on another server. You write: *"Keep listening to the microphone. When I say something, decide for yourself what to do, then answer through the speaker."* The agent installs speech recognition and synthesis, and writes the program that waits for a voice. Then you talk to the board:
 
 - You say *"It's dark, I can't read my book."* The lamp comes on, and it answers: *"I've turned the lamp on for you. You should be able to read now."*
 - You say *"From now on, when I say good night, turn the lamp off."* It writes that into its memory. Later you just say *"Good night"*, and the lamp goes out.
 - When nobody speaks, it waits, and no model calls are made.
-- After the VM restarts, the devices reconnect and it goes back to listening by itself.
 
-Agent OS has no voice assistant feature and no code for lamps. The agent built all of this on its own computer. When recognition was poor or the voice sounded robotic, we wrote to it and it fixed the problem; the whole thing took 7 messages. All of it ran on real devices; the lamp was the board's own LED, and synthesized speech stood in for a person. See the [test record and its limits](docs/implementation/hardware.md#端到端用另一台机器的麦克风音箱和灯) (in Chinese).
+Agent OS has no voice assistant feature and no code for lamps. The agent built all of this on its own computer, over 7 messages. The lamp was the board's own LED, and synthesized speech stood in for a person; see the [test record](docs/implementation/hardware.md#端到端用另一台机器的麦克风音箱和灯) (in Chinese).
 
 ## Why Agent OS?
 
-- **The computer lasts.** Most agents start from zero every time. Here, installed software, finished programs and your corrections all stay. What the agent wrote on day one it simply runs on day two, and it fixes the parser when the data format changes.
-- **The computer is yours.** It runs on your own machines, with the model endpoint you choose. When one machine isn't enough, add more Linux machines and manage them all from one console.
-- **The computer reaches the real world.** A device can be plugged into any of your machines; it doesn't have to be the one the agent runs on. To the agent it is an ordinary device under `/dev/aos/`, used with standard Linux tools. No plugin per device.
+- **You only say what you want.** How many machines there are, where a device is plugged in and which agent gets the job is the manager's business. When you do want details, every agent's conversation, scripts and output are in the web console.
+- **It doesn't matter which machine.** A device stays plugged in where it is, and the agent using it can run somewhere else. To the agent it is an ordinary device under `/dev/aos/`, used with standard Linux tools. No plugin per device.
+- **One failure stays one failure.** Each agent has its own virtual machine or container. A crashed program or a broken system affects only that agent. A computer that dies unexpectedly recovers by itself, and a broken system can be reset.
+- **The computers last, and they're yours.** Installed software, finished programs and your corrections all stay. Everything runs on your own machines, with the model endpoint you choose.
 
 ## Features
 
-**The computer**
+**The manager**
+
+- **Looks after machines and agents.** With `agent admin` it sees each machine's resources and latency, creates, configures, starts, stops and archives other agents, and reads their conversations and jobs.
+- **Looks after devices.** When you plug in something new, it can find it, enable it and hand it to an agent, then let you know. Devices the host itself is using can't be enabled.
+- **Hands out work and reports back.** Agents message each other with `agent send`, and a stopped agent gets its messages when it starts. Every admin action is in the audit log, and configurations can be restored to earlier versions.
+- **Optional.** Without a manager, you create agents in the web console and write to them directly.
+
+**Each agent's computer**
 
 - **One per agent.** A virtual machine where KVM is available (Cloud Hypervisor), otherwise a container (runc with user namespaces). Inside: root, its own `/workspace`, background jobs and reminders.
 - **Plain Bash.** The model's answer *is* the script. Messages arrive like letters in the terminal without interrupting running programs, and the agent answers with `agent reply`.
@@ -45,24 +72,24 @@ Agent OS has no voice assistant feature and no code for lamps. The agent built a
 
 **Devices and machines**
 
-- **Whole USB devices**: sound cards, serial adapters, modems, USB sticks, network adapters, keyboards, barcode scanners and more. There is no list of allowed types; apart from what the host itself is using, you decide who gets what.
+- **Whole USB devices**: sound cards, serial adapters, modems, USB sticks, network adapters, keyboards, barcode scanners and more. There is no list of allowed types.
 - **Not just USB**: onboard serial ports, I²C sensors and GPIO pins.
-- **More machines.** Other Linux machines join as [execution nodes](docs/implementation/nodes.md). They can run agents, or only provide devices.
+- **More machines.** Other Linux machines join as [execution nodes](docs/implementation/nodes.md) and connect back to the main one. They can run agents, or only provide devices. Agents on different machines can reach each other.
 
-**Working together**
+**Ways in, and models**
 
-- **Agents work together.** They reach each other like machines on a LAN, and can message each other with `agent send`.
-- **Agents manage agents.** Grant one instance admin rights and it can create, configure and look after the others with `agent admin`, including handing out devices.
 - **Chat apps and voice calls.** Bind a Feishu or WeCom bot, or call an agent from the console.
 - **Bring your own model.** OpenAI- or Anthropic-style endpoints, with keys from environment variables or files.
+- **Easy on tokens.** No model calls while nothing is happening. Conversations only ever grow at the end, and compaction reuses the same prefix, so the provider's prompt cache keeps hitting ([measured](docs/implementation/runtime.md#提示词缓存与压缩2026-12-26): 80% to 97% of input tokens).
 
 ## Status
 
-**Early and experimental; interfaces may still change.** The published v0.1.0 only has gVisor sandboxes. Virtual machines, containers and device passthrough came after it, so you need to build from source to use them.
+**Early and experimental; interfaces may still change.** The published v0.1.0 only has gVisor sandboxes. Virtual machines, containers, device passthrough, and a manager that picks machines and enables devices by itself all came after it, so you need to build from source to use them.
 
-- **Tested for real**: virtual machines and containers on an x86_64 host; a USB sound card, a modem (with its network interface), a USB serial adapter, I²C and GPIO passed from an ARM64 board to an agent on another machine.
+- **Tested for real**: one message to the manager, which picks machines, enables a device, hands out the work and reports back; virtual machines and containers on an x86_64 host; a USB sound card, a modem (with its network interface), a USB serial adapter, I²C and GPIO passed from an ARM64 board to an agent on another machine.
 - **Tested with simulated devices only**: USB sticks, keyboards, Wi-Fi adapters.
-- **Not tested yet**: cameras, onboard serial ports, virtual machines on ARM64.
+- **Not tested yet**: passing devices across the internet, cameras, onboard serial ports, virtual machines on ARM64, long runs.
+- **Not possible yet**: web pages an agent serves can be opened by other agents, but not by your browser.
 
 The [implementation records](#documentation) list what was tested and what the limits are. Feedback and contributions are very welcome.
 
@@ -142,7 +169,9 @@ sudo scripts/build-rootfs.sh    # Debian 13 base system → /var/lib/agent-os/im
 sudo scripts/build-vm.sh /usr/lib/agent-os/vm   # only for virtual machines; run on Debian 13
 ```
 
-Then add at least one `[[model_connections]]` entry. `[runtime] isolation = ["kvm", "container"]` limits which ways this machine offers. The [runtime](docs/implementation/runtime.md) and [isolation](docs/implementation/isolation.md) notes have the details.
+Then add at least one `[[model_connections]]` entry and start the service. In the web console, create an instance and turn on admin rights in its settings: that is your manager, and from then on you write to it. Other machines are invited from the nodes page.
+
+`[runtime] isolation = ["kvm", "container"]` limits which ways this machine offers. The [runtime](docs/implementation/runtime.md) and [isolation](docs/implementation/isolation.md) notes have the details.
 
 ### Build a package
 
@@ -192,7 +221,8 @@ On a 1 GiB ARM64 Orange Pi running Main and two local Arch Linux ARM sandboxes, 
 
 ## Roadmap
 
-- Publish a release with virtual machines, containers and device passthrough.
+- Publish a release with virtual machines, containers, device passthrough and the manager described above.
+- Test device passthrough between machines on different networks.
 - Finish testing device passthrough with real USB sticks, cameras and onboard serial ports.
 - Boot virtual machines on ARM64 KVM hosts, then remove gVisor.
 - Exercise the official API-key flow and real rate limits for Codex. Evaluate Claude Code and other backends.

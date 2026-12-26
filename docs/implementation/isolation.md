@@ -1,7 +1,7 @@
 ---
 doc_status: implementation
 doc_owner: agent-os
-status_reviewed: 2026-12-25
+status_reviewed: 2026-12-26
 ---
 
 # 实例运行方式实现 · 容器与虚拟机
@@ -154,6 +154,7 @@ disk_gib = 16
 - Cloud Hypervisor 和 `virtiofsd` 用 `setsid` 启动，不随节点服务退出。没有进程记录为不存在；记录里的进程号不在或启动时间不符为已停止；否则问 API 的 `vm.info`，运行中、暂停或已创建都算运行中，API 暂时不应答也按运行中，交给停止流程处理。
 - 启动后最多等 15 秒，直到 `vm.info` 应答；Cloud Hypervisor 先退出时，失败原因取它日志的最后一行（`logs/cloud-hypervisor.log`，`virtiofsd` 的日志在 `logs/virtiofsd-<标签>.log`）。
 - 节点服务重启后按上述核对接回，不另开一份（A121）。
+- bridge 断开后重新连接 `vsock.sock` 时，每 500 毫秒看一次虚拟机进程，已经退出就立即返回，由宿主开始新一代。原来会一直重试满 10 秒。强行结束 Cloud Hypervisor 实测：1.6 秒发现，约 6 秒后新一代就绪。
 - 用量：CPU 和内存取 cgroup 的 `cpu.stat` 与 `memory.current`，进程数取不到，显示为空。
 - 销毁时结束仍在的进程，拆网络，卸载映射挂载和系统盘的绑定挂载，删除套接字目录、进程记录和 cgroup。
 

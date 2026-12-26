@@ -150,7 +150,19 @@ Main 只读取上报的结果。本机节点读 Main 自己的配置。`allow_re
 
 ### 管理 Agent
 
-`agent admin hardware [--json]` 列出已启用的硬件、节点和授权。`agent admin hardware grant HW ID` 和 `agent admin hardware revoke HW ID` 与页面效果相同，`HW` 是硬件名称或 ID。启用、停用和修改参数不提供，以 77 退出。审计的操作者为 `agent:<实例 ID>`。
+与管理页调用同一套代码，`HW` 是硬件名称或 ID，审计的操作者为 `agent:<实例 ID>`。
+
+| 命令 | 作用 |
+| --- | --- |
+| `agent admin hardware` | 已启用的硬件、所在节点和授权 |
+| `agent admin hardware scan [NODE_ID]` | 各节点识别到的全部硬件，含没有启用的，每项给出启用用的 `KEY` 和状态；另列 GPIO 控制器和 I²C 总线。离线的节点显示最后一次上报的内容并注明 |
+| `agent admin hardware enable NODE_ID KEY --name N` | 启用 USB 设备或串口 |
+| `agent admin hardware enable NODE_ID --gpio C --line N --direction in\|out --name N` | 启用一个 GPIO 引脚，另有 `--active-low`、`--bias`、`--safe` |
+| `agent admin hardware enable NODE_ID --i2c C --address 0x48 --name N` | 启用一个 I²C 地址 |
+| `agent admin hardware disable HW` | 停用，仍有授权时拒绝 |
+| `agent admin hardware grant HW ID`、`agent admin hardware revoke HW ID` | 授权和收回 |
+
+启用经过与管理页相同的检查，宿主在用的设备同样拒绝。没有修改参数的命令（`hardware update`、`hardware set` 以 77 退出），改名称或参数要先停用再启用；也没有添加 USB/IP 来源的命令。启用和停用在 `9d4ce1a` 加入，之前只有管理员能做。
 
 ## 管理页（第 1 批）
 

@@ -1,7 +1,7 @@
 ---
 doc_status: implemented
 doc_owner: agent-os
-status_reviewed: 2026-12-24
+status_reviewed: 2026-12-26
 ---
 
 # 执行节点（18、19、20）
@@ -102,8 +102,10 @@ local = true
 | --- | --- |
 | `GET /api/nodes` | 节点列表：ID、名称、类型、状态、是否可用及原因、架构、版本、可用镜像、所属实例数、最后上报时间 |
 | `GET /api/nodes/{id}` | 同上加所属实例的 ID 和名称 |
-| `agent admin nodes` | 同列表，`--json` 输出原样 JSON |
+| `agent admin nodes` | 名称、架构、处理器、负载、内存、磁盘、延迟和运行中的实例占用的配额，供管理 Agent 选机器。`--json` 是数组，每项在接口字段之外加 `machine`、`latency_ms` 和 `allocated` |
 | `agent admin node info NODE_ID` | 同详情 |
+
+机器的资源在读取时现算，不保存（`machine.rs`）：处理器数、最近一分钟的平均负载、内存总量和可用量、数据目录所在磁盘的总量和余量。本机直接读 `/proc`，远端节点用节点会话的 `machine` 请求取，问两次，较短的一次往返就是显示的延迟，每次最多等 3 秒，各节点同时查询。节点离线、超时或版本太旧不认识这个请求时，这几项为空，其他功能不受影响。
 
 本机节点的架构取当前程序的架构，按 [09](../proposals/09-build-and-release.md) 的写法记为 `x86_64` 或 `arm64`；版本为程序版本；可用表示本机执行已开启且驱动检查通过，否则附原因。普通实例执行这两个管理命令仍以 77 拒绝，和其他 `agent admin` 命令一致（[17](../proposals/17-main-agent.md)）。
 
