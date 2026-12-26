@@ -110,6 +110,8 @@ watch(
   },
 )
 watch(view, () => void scrollToBottom())
+// 执行过程的块出现在最下面：原本就在底部时跟着滚下去。
+watch(liveTurn, () => atBottom.value && void scrollToBottom())
 
 async function scrollToBottom() {
   await nextTick()

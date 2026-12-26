@@ -99,15 +99,14 @@ impl Store {
                         .into_iter()
                         .map(|e| format!("m{e}"))
                         .collect();
-                    let text = if ids.is_empty() {
-                        format!("backend request r{} result unknown", req.id)
-                    } else {
-                        format!(
-                            "backend request r{} result unknown: messages {} were handed to the backend but the outcome could not be confirmed",
-                            req.id,
-                            ids.join(", ")
-                        )
-                    };
+                    // 模型要自己接着做完：查清已经生效的，补上没做的，再回复来信。
+                    let mut text = format!(
+                        "backend request r{} was cut off, result unknown: check what already took effect, then finish what is left without repeating it",
+                        req.id
+                    );
+                    if !ids.is_empty() {
+                        text.push_str(&format!(", and answer {} with agent reply", ids.join(", ")));
+                    }
                     let seq = insert_system(
                         &tx,
                         &req.instance_id,

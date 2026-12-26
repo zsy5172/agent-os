@@ -3,6 +3,7 @@
 import { computed } from 'vue'
 import type { CodexAccount, Meta, NodeSummary } from '@/api/types'
 import CodeEditor from '@/components/CodeEditor.vue'
+import { ACCOUNT_STATUS } from '@/lib/codex'
 import { utf8Length } from '@/lib/format'
 import { ROUTE_NAME, parseRoutes, type InstanceFormState } from '@/lib/instanceForm'
 import { ISOLATION_HINTS, isolationLabel, selectable, unavailableLines } from '@/lib/isolation'
@@ -159,7 +160,7 @@ defineExpose({ valid, onNode })
         <select id="f-account" v-model="form.codex_account" :aria-invalid="!form.codex_account">
           <option value="" disabled>选择账号</option>
           <option v-for="a in accounts" :key="a.id" :value="a.id">
-            {{ a.name || a.id }}（{{ a.status }}）
+            {{ a.name || a.id }}（{{ ACCOUNT_STATUS[a.status] ?? a.status }}）
           </option>
         </select>
         <span v-if="!accounts.length" class="hint">

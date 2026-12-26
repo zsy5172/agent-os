@@ -629,6 +629,30 @@ async fn a78_start_while_node_offline_keeps_the_running_sandbox() {
     serve.abort();
 }
 
+/// Main 重启时节点还没连上：节点上停用的实例保持停用，不报出错。
+#[tokio::test(flavor = "multi_thread")]
+async fn a78_stopped_instance_stays_stopped_when_main_restarts() {
+    let (_fake, base) = fake_model().await;
+    let h = harness(&base).await;
+    let c = h.admin().await;
+    let nd = tempfile::tempdir().unwrap();
+    let l = launcher(nd.path());
+    let env = node_env(nd.path(), l.clone());
+    let nid = join(&h, &c, &env).await;
+    let serve = spawn_serve(nd.path(), l.clone());
+    eventually(|| async { node_view(&c, &nid).await["available"] == true }).await;
+    let id = create_on(&c, &nid).await;
+    assert_eq!(finish(&c, &id, "stop", "stop").await["phase"], "succeeded");
+    serve.abort();
+
+    let (h, c) = restart_main(h, &env).await;
+    h.state.ctl.life.reconcile().await.unwrap();
+    let view = c.get(&format!("/api/instances/{id}")).await.body;
+    assert_eq!(view["state"], "stopped", "{view}");
+    assert!(view["last_error"].is_null(), "{view}");
+    drop(h);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a79_codex_account_shared_by_local_and_remote() {
     use agent_os::backend::codex::env_id;

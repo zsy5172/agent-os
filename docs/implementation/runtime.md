@@ -146,7 +146,8 @@ CLI 连接 `/run/agent-os/cli.sock`，发送一帧请求，读取一帧结果，
 | `agent job read ID [--after N]` | 宿主已确认的块从宿主补读，未确认的块从暂存读取，按序号合并。断线时只显示暂存部分，并注明暂不可读的范围。作业还在运行时，末尾说明结束时会叫醒它，不用反复查看 |
 | `agent job cancel ID` | 本地。作业已经结束时，停掉它留在后台的程序：按进程环境变量 `AGENT_JOB` 找，重定向过输出的也找得到 |
 | `agent reply/progress/ask --to ID` | 宿主。从 stdin 读正文，返回 `[queued r9]` 或 `[delivered r9]`。正文写成参数时以 2 退出，并给出 `<<'EOF'` 的写法：写在双引号里的反引号和 `$` 会先被 Shell 执行 |
-| `agent wait` | 宿主。登记本脚本的等待意向，CLI 立即退出 |
+| `agent wait` | 宿主。登记本脚本的等待意向，CLI 立即退出。主后端是 Codex 时只说明结束回合就是等待，以 0 退出 |
+| `agent notify` | 宿主。从 stdin 读正文（1 字节到 4 KiB，自定），写一条唤醒的系统事件，渲染为 `[notify]` 加正文，正文按程序输出转义。没交给模型的已有 20 条时拒绝（自定），避免写错的循环一直花用量。宿主不可用时 CLI 每 3 秒重试，最多 10 分钟（自定）：后台程序往往只执行一次 |
 | `agent inbox` | 宿主。显示本实例最近 20 条来信（自定），不推进消费位置 |
 | `agent history --after N` | 宿主。逐条显示序号大于 N 的会话记录，每条前加一行 `[seq N]`，一次最多 200 条（自定） |
 | `agent schedule add/list/remove` | 宿主，见[提醒](#提醒) |

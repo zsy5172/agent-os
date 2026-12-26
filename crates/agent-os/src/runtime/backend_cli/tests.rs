@@ -230,6 +230,7 @@ async fn status_shows_retrying() {
     until("完成", || phase(&t, sid) == ["completed"]).await;
     let (_, st, _) = run(&t, &["status", &label], "").await;
     assert!(!st.contains("retrying"), "{st}");
+    assert!(st.contains("request none\nlast r1 completed\n"), "{st}");
 }
 
 /// 执行环境断开：立即结算为 `unknown` 并中断回合，父会话只收到一次通知。

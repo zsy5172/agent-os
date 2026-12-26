@@ -26,6 +26,17 @@ impl Store {
         Ok(seq)
     }
 
+    /// 还没有交给模型的 `agent notify` 条数。
+    pub fn pending_notifies(&self, instance: &str) -> Result<i64> {
+        Ok(self.conn().query_row(
+            "SELECT COUNT(*) FROM timeline WHERE instance_id=?1 AND type='system'
+               AND seq > (SELECT delivered_seq FROM instances WHERE id=?1)
+               AND payload LIKE '%\"kind\":\"notify\"%'",
+            [instance],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Commit only a reference to an already durable shared content-addressed file.
     pub fn record_media(
         &self,

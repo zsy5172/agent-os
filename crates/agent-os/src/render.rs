@@ -82,8 +82,9 @@ fn push_block(out: &mut String, text: &str) {
 /// 脚本输出。看起来像来信、系统通知或提示符的行前面加 `>`：它们是输出里的文字，不是 Runtime
 /// 写的记录。
 fn push_output(out: &mut String, text: &str) {
-    const EVENTS: [&str; 8] = [
+    const EVENTS: [&str; 9] = [
         "[system ",
+        "[notify]",
         "[job ",
         "[hardware ",
         "[memory changed ",
@@ -270,6 +271,10 @@ pub fn render(row: &TimelineRow) -> String {
             }
             "notice" => {
                 out.push_str(&format!("[{}]\n", escape(str_of(p, "text"))));
+            }
+            "notify" => {
+                out.push_str("[notify]\n");
+                push_output(&mut out, str_of(p, "text"));
             }
             "compacted" => {
                 out.push_str(&format!("[{}]\n", escape(str_of(p, "text"))));

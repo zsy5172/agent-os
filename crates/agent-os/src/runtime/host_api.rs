@@ -23,6 +23,10 @@ pub const INBOX_LIMIT: i64 = 20;
 pub const HISTORY_LIMIT: i64 = 200;
 /// `agent job read` 每次从宿主取回的块数上限。
 const READ_BLOCKS: i64 = 1024;
+/// `agent notify` 一条正文的上限，和最多多少条没交给模型（自定）：后台程序写错循环时不会
+/// 一直花用量。
+const NOTIFY_MAX: usize = 4 * 1024;
+const NOTIFY_PENDING: i64 = 20;
 
 struct Upload {
     epoch: i64,
@@ -131,6 +135,32 @@ impl Api {
             ));
         }
         CallReply::ok(out)
+    }
+
+    /// 实例里的后台程序叫醒模型。正文按程序输出显示，不当作来信。
+    fn notify(&self, instance: &str, stdin: &[u8]) -> CallReply {
+        let text = String::from_utf8_lossy(stdin);
+        let text = text.trim();
+        if text.is_empty() || text.len() > NOTIFY_MAX {
+            return CallReply::err(
+                2,
+                format!("agent: 正文不能为空，最多 {} KiB\n", NOTIFY_MAX / 1024),
+            );
+        }
+        match self.store.pending_notifies(instance) {
+            Ok(n) if n >= NOTIFY_PENDING => CallReply::err(
+                1,
+                format!("agent: 还有 {n} 条没有处理，这一条没有发出。请先合并或过滤再发\n"),
+            ),
+            Ok(_) => {
+                let p = json!({"kind": "notify", "text": text});
+                match self.store.record_system(instance, p, true, true) {
+                    Ok(_) => CallReply::ok(""),
+                    Err(e) => CallReply::err(1, format!("agent: {e}\n")),
+                }
+            }
+            Err(e) => CallReply::err(1, format!("agent: {e}\n")),
+        }
     }
 
     fn schedule(&self, instance: &str, args: &[&str]) -> CallReply {
@@ -450,8 +480,19 @@ impl HostApi for Api {
                     ),
                     Err(e) => CallReply::err(1, format!("agent: {e}\n")),
                 },
+                // Codex 的命令不是派发的脚本：结束回合就是等待，不算出错。
+                None if self
+                    .store
+                    .get_instance(instance)
+                    .is_ok_and(|i| i.backend == "codex") =>
+                {
+                    CallReply::ok(
+                        "结束这一回合就是在等：来信、提醒和 agent notify 会开始新的回合，不用循环查看。\n",
+                    )
+                }
                 None => CallReply::err(1, "agent: agent wait 只能在模型派发的脚本里使用\n"),
             },
+            ["notify"] => self.notify(instance, &stdin),
             ["backend", rest @ ..] => match self.backends.get().and_then(Weak::upgrade) {
                 Some(subs) => subs.command(instance, rest, &stdin).await,
                 None if rest == ["list"] => CallReply::ok(""),
