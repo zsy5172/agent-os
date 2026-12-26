@@ -147,7 +147,7 @@ sudoedit /etc/agent-os/agent-os.toml
 sudo systemctl enable --now agent-os
 ```
 
-Three things to change in the config: `[runtime] driver = "real"` (real instances, run as a VM or a container depending on the node; the v0.2.0 package still calls it `"runsc"`), the password hash, and at least one `[[model_connections]]` entry. A machine without KVM doesn't need the virtual machine files; leave out `--vm`.
+Three things to change in the config: `[runtime] driver = "real"` (real instances, run as a VM or a container depending on the node; the v0.2.0 package still calls it `"runsc"`), the password hash, and at least one `[[model_connections]]` entry (put the key in a 0600 file and point `api_key_file` at it). A machine without KVM doesn't need the virtual machine files; leave out `--vm`.
 
 Open `https://<this machine>:7700`. The certificate is self-signed; `sudo agent-os admin tls-fingerprint` prints its fingerprint. Create an instance and turn on admin rights in its settings: that is your manager, and from then on you write to it. Other machines are invited from the nodes page.
 

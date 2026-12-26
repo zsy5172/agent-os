@@ -41,7 +41,8 @@ pub struct RuncLauncher {
     cgroup_root: PathBuf,
     network: Network,
     tools: ToolStore,
-    problem: Option<String>,
+    /// 启动时的检查结果，见 `problem`。
+    problem: Mutex<Option<String>>,
     cpu: Mutex<HashMap<String, (u64, Instant)>>,
     /// 本次运行启动或清理过的容器，见 `clear_leftovers`。
     known: tokio::sync::Mutex<HashSet<String>>,
@@ -195,7 +196,7 @@ impl RuncLauncher {
     }
 
     pub fn with_dirs(cfg: &RuntimeConfig, run_dir: &Path, cgroup_root: &Path) -> Self {
-        let mut me = Self {
+        let me = Self {
             runc: cfg.runc.clone(),
             tools_dir: cfg.tools_dir.clone(),
             images_dir: cfg.images_dir.clone(),
@@ -204,11 +205,11 @@ impl RuncLauncher {
             cgroup_root: cgroup_root.to_path_buf(),
             network: Network::new(&cfg.network, &cfg.data_dir),
             tools: ToolStore::new(&cfg.tools_dir, &cfg.data_dir),
-            problem: None,
+            problem: Mutex::new(None),
             cpu: Mutex::new(HashMap::new()),
             known: Default::default(),
         };
-        me.problem = me.check();
+        *me.problem.lock().unwrap() = me.check();
         me
     }
 
@@ -509,8 +510,13 @@ impl Launcher for RuncLauncher {
         "runc"
     }
 
+    /// 有问题时每次重新检查：装上缺的程序后不用重启服务，与节点上报的可用方式一致。
     fn problem(&self) -> Option<String> {
-        self.problem.clone()
+        let mut p = self.problem.lock().unwrap();
+        if p.is_some() {
+            *p = self.check();
+        }
+        p.clone()
     }
 
     async fn launch(&self, req: &StartRequest) -> Result<Launched, DriverError> {
@@ -1044,6 +1050,28 @@ mod tests {
         assert_eq!(tail.len(), 64 * 1024);
         assert!(tail.ends_with(b"last line\n"));
         assert!(log_since(&d.path().join("missing"), 0).is_empty());
+    }
+
+    #[test]
+    fn problem_clears_once_runc_is_installed() {
+        let d = tempfile::tempdir().unwrap();
+        let exe = |p: PathBuf| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink("/bin/true", &p).unwrap();
+        };
+        exe(d.path().join("tools/bin/agent"));
+        exe(d.path().join("tools/bin/bash"));
+        let cfg = RuntimeConfig {
+            data_dir: d.path().join("data"),
+            tools_dir: d.path().join("tools"),
+            runc: d.path().join("runc"),
+            ..Default::default()
+        };
+        let l = RuncLauncher::with_dirs(&cfg, d.path(), d.path());
+        assert!(l.problem().unwrap().contains("无法执行 runc"));
+        // 服务运行中装上：不用重启。
+        std::os::unix::fs::symlink("/bin/true", &cfg.runc).unwrap();
+        assert_eq!(l.problem(), None);
     }
 
     #[test]

@@ -2,6 +2,7 @@ use std::io::BufRead;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use anyhow::Context;
 use clap::{Parser, Subcommand};
 
 use agent_os::config::DEFAULT_CONFIG_PATH;
@@ -260,7 +261,8 @@ fn hash_password(stdin: bool) -> anyhow::Result<()> {
         std::io::stdin().lock().read_line(&mut line)?;
         line.trim_end_matches(['\n', '\r']).to_string()
     } else {
-        let a = rpassword::prompt_password("新密码：")?;
+        let a = rpassword::prompt_password("新密码：")
+            .context("没有终端可以输入，用 --stdin 从标准输入读一行密码")?;
         let b = rpassword::prompt_password("再输入一次：")?;
         if a != b {
             anyhow::bail!("两次输入不一致");

@@ -529,7 +529,8 @@ pub struct VmLauncher {
     cgroup_root: PathBuf,
     network: Network,
     tools: ToolStore,
-    problem: Option<String>,
+    /// 启动时的检查结果，见 `problem`。
+    problem: Mutex<Option<String>>,
     cpu: Mutex<HashMap<String, (u64, Instant)>>,
 }
 
@@ -577,7 +578,7 @@ fn mkdir_mode(p: &Path, mode: u32) -> io::Result<()> {
 
 impl VmLauncher {
     pub fn new(cfg: &RuntimeConfig) -> Self {
-        let mut me = Self {
+        let me = Self {
             vm: cfg.vm.clone(),
             tools_dir: cfg.tools_dir.clone(),
             images_dir: cfg.images_dir.clone(),
@@ -586,14 +587,18 @@ impl VmLauncher {
             cgroup_root: PathBuf::from("/sys/fs/cgroup"),
             network: Network::new(&cfg.network, &cfg.data_dir),
             tools: ToolStore::new(&cfg.tools_dir, &cfg.data_dir),
-            problem: None,
+            problem: Mutex::new(None),
             cpu: Mutex::new(HashMap::new()),
         };
-        me.problem = super::isolation::vm_files(&me.vm).err().or_else(|| {
-            let bin = me.tools_dir.join("bin/agent");
-            (!bin.exists()).then(|| format!("工具目录缺少 {}", bin.display()))
-        });
+        *me.problem.lock().unwrap() = me.check();
         me
+    }
+
+    fn check(&self) -> Option<String> {
+        super::isolation::vm_files(&self.vm).err().or_else(|| {
+            let bin = self.tools_dir.join("bin/agent");
+            (!bin.exists()).then(|| format!("工具目录缺少 {}", bin.display()))
+        })
     }
 
     fn inst_dir(&self, instance: &str) -> PathBuf {
@@ -976,8 +981,13 @@ impl Launcher for VmLauncher {
         "cloud-hypervisor"
     }
 
+    /// 有问题时每次重新检查，装上缺的文件后不用重启服务。
     fn problem(&self) -> Option<String> {
-        self.problem.clone()
+        let mut p = self.problem.lock().unwrap();
+        if p.is_some() {
+            *p = self.check();
+        }
+        p.clone()
     }
 
     async fn launch(&self, req: &StartRequest) -> Result<Launched, DriverError> {

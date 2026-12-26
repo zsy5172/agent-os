@@ -147,7 +147,7 @@ sudoedit /etc/agent-os/agent-os.toml
 sudo systemctl enable --now agent-os
 ```
 
-配置里要改三处：`[runtime] driver = "real"`（运行真实实例，按节点选用虚拟机或容器；v0.2.0 的包里还叫 `"runsc"`）、密码哈希、至少一个 `[[model_connections]]`。没有 KVM 的机器不需要虚拟机文件，去掉 `--vm`。
+配置里要改三处：`[runtime] driver = "real"`（运行真实实例，按节点选用虚拟机或容器；v0.2.0 的包里还叫 `"runsc"`）、密码哈希、至少一个 `[[model_connections]]`（密钥写进 0600 的文件，用 `api_key_file` 指过去）。没有 KVM 的机器不需要虚拟机文件，去掉 `--vm`。
 
 打开 `https://<这台机器>:7700`，证书是自签名的，`sudo agent-os admin tls-fingerprint` 显示指纹。新建一个实例，在它的设置里开启“管理权”，它就是总管，之后直接给它写信。其他机器在节点页邀请加入。
 

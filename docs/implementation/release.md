@@ -107,6 +107,7 @@ RestartSec=5
 
 - `KillMode=process`：停止或重启服务时只结束 `agent-os` 本身。实例的沙箱和其中的作业继续运行，服务启动后按 [03](../proposals/03-rust-runtime.md) 接回（[Runtime](runtime.md) 的“重连与恢复”）。沙箱的 cgroup 在 `/agent-os/<沙箱 ID>`，不在服务的 cgroup 里。
 - 服务以 root 运行，因为 runc、虚拟机、CNI 和实例目录都需要 root（[06](../proposals/06-system-images.md)）。
+- `ExecReload` 发 `SIGHUP`：改了模型连接或 `[admin]` 后 `systemctl reload agent-os` 即可，其余要重启（[配置](admin-backend.md)）。
 - `After=network-online.target`，`WantedBy=multi-user.target`。
 
 ## 更新
