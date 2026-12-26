@@ -148,8 +148,9 @@ impl CodexLoop {
                     let _ = self.store.resume_paused(&self.id, Some(self.epoch));
                 }
                 Err(Hold::Stop) => break,
-                // 服务正在退出，账号进程是被服务自己关掉的：不暂停、不记录、不唤醒。
-                Err(_) if self.hub.closing() => break,
+                // 服务正在退出，账号进程是被服务自己关掉的；或者实例正在停止，实例里的命令因此
+                // 失败：不暂停、不记录、不唤醒。
+                Err(_) if self.hub.closing() || !self.current() => break,
                 Err(hold @ (Hold::Wait(_) | Hold::Pause(_))) => {
                     let (why, pause) = match hold {
                         Hold::Pause(w) => (w, true),
