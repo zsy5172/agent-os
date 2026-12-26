@@ -176,7 +176,7 @@ async fn init_exit_is_recovered_as_init_crash() {
     let h = harness(&base).await;
     let c = h.admin().await;
     let id = start(&c).await;
-    // 进程启动器以 daemon 代表整个测试实例。真实 systemd 重启服务见 A45。
+    // 进程启动器以 daemon 代表整个测试实例。真实 systemd 见 a122_container。
     *fake.before.lock().unwrap() = "kill -9 $PPID\nsleep 5\n".into();
     let r = c
         .post(

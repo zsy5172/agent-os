@@ -71,8 +71,8 @@ pub struct Runtime {
 /// 打开数据库并建立驱动与生命周期。须在 Tokio 运行时内调用。
 pub fn open_runtime(cfg: &Config) -> Result<Runtime> {
     let sandbox = match cfg.runtime.driver {
-        // 本机执行关闭时不检查也不创建 runsc 启动器（18）。
-        Driver::Runsc => Sandbox::Real(
+        // 本机执行关闭时不检查也不创建启动器（18）。
+        Driver::Real => Sandbox::Real(
             cfg.nodes
                 .local
                 .then(|| Arc::new(MultiLauncher::for_config(&cfg.runtime)) as Arc<dyn Launcher>),

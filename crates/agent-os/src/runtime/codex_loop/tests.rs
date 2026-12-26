@@ -461,7 +461,7 @@ async fn runtime_restart_reconciles_without_replay() {
     .await;
     let thread = main_thread(&t);
     let session = t.fx.store.main_backend_session(&t.fx.id).unwrap().unwrap();
-    // Runtime 退出：循环停止、账号进程随之退出（实例在 runsc 下被接管，代次不变）。
+    // Runtime 退出：循环停止、账号进程随之退出（真实实例会被接管，代次不变）。
     t.task.take().unwrap().abort();
     t.hub.shutdown().await;
     t.fake.crash();

@@ -1,4 +1,4 @@
-//! `agent bridge`：宿主经 `runsc exec` 启动它，它在自己的标准流与
+//! `agent bridge`：容器里由宿主经 `runc exec` 启动，在自己的标准流与
 //! `bridge.sock` 之间双向复制字节，不解析帧。任何一端关闭即退出。
 
 use std::time::{Duration, Instant};

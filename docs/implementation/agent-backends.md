@@ -16,7 +16,7 @@ status_reviewed: 2026-12-24
 | --- | --- |
 | L1 普通程序 | 不需要新代码，原生 Shell 照常运行任何程序 |
 | 账号与宿主权限 | 每账号一个 app-server 进程，独立系统用户、独立 `CODEX_HOME` 和临时目录，生成的配置关闭记忆、插件、技能、hooks、MCP 等，启动后核对生效配置。设备码登录、官方密钥引用、退出、失效与换身份 |
-| 执行环境与中继 | 每个实例代次一个回环 WebSocket 监听和随机令牌，经 `runsc exec` 启动实例内的 `codex-exec-server --listen stdio`，逐条消息转一行 JSON-RPC |
+| 执行环境与中继 | 每个实例代次一个回环 WebSocket 监听和随机令牌，经 `Supervisor::exec` 启动实例内的 `codex-exec-server --listen stdio`，逐条消息转一行 JSON-RPC |
 | 线程绑定与恢复 | 注册、选定、核对、派发四步，L2 与 L3 共用。旧代与已交接线程的迟到事件只归档 |
 | L3 主后端 | 收件、分批、派发、追加、取消、结算、自动回复与抑制，Runtime 与 app-server 重启后的对账 |
 | L2 受管子会话 | `agent backend list/start/status/send/events/interrupt/resume/close`，终态只通知父会话一次 |
@@ -48,9 +48,9 @@ crates/agent-os/src/
   admin/codex.rs    账号与后端相关的管理端接口
 ```
 
-`supervisor::Supervisor` 增加 `exec(instance, epoch, argv)`，返回一条连着实例内新进程标准流的管道（`ExecIo`，与 bridge 的 `BridgeIo` 相同，另带 stderr）。runsc 驱动与 bridge 用同一组全局参数（`--root`、`--platform=systrap`、`--overlay2=none`、`--in-sandbox-cgroup=v2`），实现为 `runsc exec --cwd /workspace <完整 runsc ID> <argv>`，进程以实例 root 运行，环境变量沿用 OCI 模板里的 `PATH`、`HOME`、`LANG`，不经过实例网络。只供测试的宿主进程启动器在实例工作区目录里直接在宿主运行同样的命令。模拟驱动返回不可用。执行前核对实例仍处于该代次的运行状态，否则拒绝。
+`supervisor::Supervisor` 增加 `exec(instance, epoch, argv)`，返回一条连着实例内新进程标准流的管道（`ExecIo`，与 bridge 的 `BridgeIo` 相同，另带 stderr）。虚拟机经 vsock 的执行端口由 daemon 启动程序，容器用 `runc exec`（[命令通道](isolation.md#命令通道)、[调用](isolation.md#调用)）。进程在 `/workspace` 以实例 root 运行，带 `PATH`、`HOME`、`LANG`，不经过实例网络。只供测试的宿主进程启动器在实例工作区目录里直接在宿主运行同样的命令。模拟驱动返回不可用。执行前核对实例仍处于该代次的运行状态，否则拒绝。
 
-实例以 systemd 为 PID 1（见 [Runtime](runtime.md)）。`runsc exec` 启动的进程不属于 `agent.service` 或任何 unit，systemd 不管理它，也不会重启它；它只活到标准流关闭或沙箱停止。Codex 执行的命令是这个执行服务的子进程。需要长期运行的程序由 Codex 自己用普通 Linux 工具安排，宿主不介入。
+实例以 systemd 为 PID 1（见 [Runtime](runtime.md)）。执行服务不是单独的 unit，systemd 不会重启它；它只活到标准流关闭或沙箱停止。Codex 执行的命令是这个执行服务的子进程。需要长期运行的程序由 Codex 自己用普通 Linux 工具安排，宿主不介入。
 
 ### 接口草案如何落地
 
@@ -150,7 +150,7 @@ include_local = false
 
 ## 执行中继
 
-每个实例代次一个绑定，键为（账号、环境 ID、完整 runsc ID、代次），环境 ID 为 `<实例 ID>-e<epoch>`。
+每个实例代次一个绑定，键为（账号、环境 ID、沙箱 ID、代次），环境 ID 为 `<实例 ID>-e<epoch>`。
 
 1. 在 `127.0.0.1:0` 监听，生成 32 字节随机令牌（十六进制）。
 2. `environment/add {environmentId, execServerUrl: "ws://127.0.0.1:<端口>/", authBearerToken}`，随后 `environment/info` 检查可达。
@@ -158,7 +158,7 @@ include_local = false
 4. 每条接受的连接经 `Supervisor::exec` 在实例内启动一个 `env AGENT_OS_RELAY=<连接标记> <exec_server> --listen stdio`（连接标记是每条连接新生成的随机串，用来在实例内找到这个进程，自定）。WebSocket 的一条文本或二进制消息写为一行，消息内含换行时断开连接（一行 JSON-RPC 不能含换行），实例输出的一行发为一条文本消息。入站单条消息上限 16 MiB，出站逻辑上限 64 MiB，出站较大消息使用最多 1 MiB 的 WebSocket 连续帧。每方向最多组装或写入一条消息，无多消息队列。Main 共享 16 条连接槽；单条出站超过 256 KiB 时，先占用最多两个共享响应槽之一（两条合计最多 128 MiB），满额停读 stdout。等待共享槽、组装长行和发送长行合计限时 30 秒，短消息写入也限时 30 秒。stderr 分块记调试日志，每条连接最多 64 KiB。连接断开时结束该进程，残帧丢弃。
 5. 停止、重建、归档或换代时撤销绑定：关闭监听，断开已有连接并结束进程。旧端口和令牌从此无效。
 
-结束执行服务时先关闭它的 stdin（stdio 服务读到 EOF 就退出），5 秒后仍未退出再结束宿主上的 `runsc exec` 进程（自定）。结束宿主上的 `runsc exec` 不一定结束实例内的进程：标准流由沙箱直接持有（见[真实 Codex 验证记录](#真实-codex-验证记录)）。所以每条连接结束后，不论 `runsc exec` 是否已退出，再经 `Supervisor::exec` 在实例内运行一段 `sh` 脚本：找出环境变量带本连接标记、而父进程不带的进程（即执行服务本身，不含它启动的命令），发 `SIGKILL`。执行服务已经退出时脚本什么也不做。脚本最多等 10 秒，失败只记日志（自定）。停机时的关机流程和沙箱删除会结束剩余进程。
+结束执行服务时先关闭它的 stdin（stdio 服务读到 EOF 就退出），5 秒后仍未退出再结束宿主侧的进程或连接（自定）。结束宿主侧不一定结束实例内的进程。所以每条连接结束后，不论宿主侧是否已退出，再经 `Supervisor::exec` 在实例内运行一段 `sh` 脚本：找出环境变量带本连接标记、而父进程不带的进程（即执行服务本身，不含它启动的命令），发 `SIGKILL`。执行服务已经退出时脚本什么也不做。脚本最多等 10 秒，失败只记日志（自定）。停机时的关机流程和沙箱删除会结束剩余进程。
 
 同代断线后 Codex 会用同一地址和令牌重连，中继给新连接新开一个执行服务。原执行会话不能续接，断线时正在执行的命令由实例内进程结束，结果记为 `unknown`，见[结算](#结算)。
 
@@ -335,7 +335,7 @@ Runtime 每次读状态时检查这个路径是不是可执行的普通文件（
 | 设备码验证地址 | 只接受 `https://auth.openai.com/`、`https://chatgpt.com/` |
 | 官方 API 地址 | `https://api.openai.com/v1`，或连接未设置 `base_url` |
 | 中继限额 | 入站 16 MiB，出站逻辑 64 MiB、物理片段 1 MiB，宿主共享 16 条连接及 2 个大出站槽，超限等待 30 秒，stderr 每连接 64 KiB |
-| 执行服务的结束 | 先关 stdin，5 秒后结束 `runsc exec` 进程；再在实例内按连接标记结束执行服务 |
+| 执行服务的结束 | 先关 stdin，5 秒后结束宿主侧的进程；再在实例内按连接标记结束执行服务 |
 | 执行服务的工作目录 | `/workspace` |
 | 输入信头 | `自动回复目标：mN` 或 `自动回复目标：none` |
 | 派发回执等待 | 60 秒 |
@@ -354,10 +354,10 @@ Runtime 每次读状态时检查这个路径是不是可执行的普通文件（
 | 验收 | 测试 |
 | --- | --- |
 | A18 | `tests/a18_backends.rs`：模拟 app-server 验证 L2 的取消、进度、恢复，L3 的唯一主会话与回复去重。真实 Codex 下的子会话见[真实 Codex 验证记录](#真实-codex-验证记录) |
-| A25 | 不在 CI：需要 gVisor 与真实 Codex，见[实现记录](#实现记录) |
+| A25 | 不在 CI：需要真实 Codex，见[实现记录](#实现记录) |
 | A53 | `tests/a53_codex_peers.rs`：两个 Codex 主后端实例，模拟 app-server 给固定回答；委派后自动回复一次即停止，回合中 `ask` 抑制自动回复，对方的回答送回 |
 | A60 | 模拟部分在 `tests/a53_codex_peers.rs`：同账号两实例各自的线程与环境、工作目录、记忆关闭、来信不串；版本核对见 `backend/codex` 的单元测试。真实 Codex 下读各自的 `AGENTS.md` 不在 CI，按[本地验证真实 Codex](#本地验证真实-codex)，结果见[真实 Codex 验证记录](#真实-codex-验证记录) |
-| A61、A62 | `tests/a61_rebind.rs`：换代后新环境、沿用原线程、旧回合中断且不回复新来信；中继断开记 `unknown`、立即中断回合、不重放；app-server 崩溃后进行中的请求记 `unknown`（Runtime 没发过中断），对账并恢复原线程；管理端发过中断后再崩溃仍记 `interrupted`；正常停服务时不暂停、不写系统记录、不唤醒管理 Agent，账号进程真的起不来时照旧记录；重启后账号进程启动慢时只等待，不暂停、不唤醒管理 Agent，就绪后自行回复。Runtime 重启、核对途中进程退出和子会话等待见 `runtime/codex_loop` 与 `runtime/backend_cli` 的单元测试。runsc 下的停启、原地接管、中继断开和断网在[真实 Codex 验证记录](#真实-codex-验证记录)里手工验证；重建、归档恢复与宿主重启不在 CI，也没有手工验证 |
+| A61、A62 | `tests/a61_rebind.rs`：换代后新环境、沿用原线程、旧回合中断且不回复新来信；中继断开记 `unknown`、立即中断回合、不重放；app-server 崩溃后进行中的请求记 `unknown`（Runtime 没发过中断），对账并恢复原线程；管理端发过中断后再崩溃仍记 `interrupted`；正常停服务时不暂停、不写系统记录、不唤醒管理 Agent，账号进程真的起不来时照旧记录；重启后账号进程启动慢时只等待，不暂停、不唤醒管理 Agent，就绪后自行回复。Runtime 重启、核对途中进程退出和子会话等待见 `runtime/codex_loop` 与 `runtime/backend_cli` 的单元测试。真实实例的停启、原地接管、中继断开和断网在[真实 Codex 验证记录](#真实-codex-验证记录)里手工验证；重建、归档恢复与宿主重启不在 CI，也没有手工验证 |
 | A63、A64、A65 | `tests/a63_auto_reply.rs`：同批的 `send`、`progress` 与控制台来信分两回合按原路回复，启动事件和单独的 `reply` 不自动发信；其余细节见 `runtime/codex_loop` 与 `runtime/store_backend` 的单元测试 |
 | A66 | `tests/a66_handoff.rs`：预览、预检失败保留原会话、进行中的请求返回 409、交接摘要、换账号关闭子会话、恢复修订、管理 Agent 新建 Codex 实例；旧线程迟到事件只归档见 `runtime/codex_loop` 的单元测试 |
 | A67 | 中继的分帧、超长消息、断流在 `backend/codex/relay` 的单元测试；arm64 与替代方案对照未做 |
@@ -406,8 +406,8 @@ L2 子会话（第五批，`runtime/backend_cli.rs`）：
 
 - `tests/a18_backends.rs`、`a53_codex_peers.rs`、`a61_rebind.rs`、`a63_auto_reply.rs` 用进程驱动：真实的 `agent` init、bridge 和中继进程，账号进程换成按账号分开的模拟 app-server。实例内的 `codex` 换成测试写的脚本，`--version` 输出固定版本，作为执行服务时原样回显（模拟 app-server 不经中继执行命令）。实例里的 `agent` 命令经宿主接口直接调用。
 - 测试中发现并修正：主循环换代时可能先把子会话标为 `detached`，子会话驱动见到 `detached` 就退出，进行中的回合没有被中断，`resume` 后驱动还沿用旧绑定一直等它。现在 `detached` 与换代同样中断进行中的回合；绑定记下代次，`resume` 换代后重新绑定并对账。
-- 测试环境：Ubuntu 24.04 x86_64 容器，Rust stable，SQLite 与 PostgreSQL 16 各跑一遍全部测试。runsc、真实 Codex 与 OpenAI 不在其中。
-- 验证后的修正（2026-12-18）：测试的 `Harness::restart` 像服务收到 `SIGTERM` 一样先调 `Hub::shutdown`，进程驱动启动时先核对实例（与 `service::run` 相同）。进程驱动不能原地接管，重启后实例重新开机；原地接管只在 runsc 下手工验证。模拟 app-server 没有子进程，测试在关掉账号进程后用 `crash` 让连接断开。缺 `codex-code-mode-host` 的检查见 `backend/codex/account` 的单元测试和 `tests/a68_accounts.rs`。回合中重启记 `unknown`、执行环境断开后中断回合，主会话见 `tests/a61_rebind.rs` 与 `runtime/codex_loop` 的单元测试，子会话见 `runtime/backend_cli` 的单元测试。模拟 app-server 的 `mute_interrupt` 让 `turn/interrupt` 不发终态通知，用来模拟中断后通知送达前进程退出。
+- 测试环境：Ubuntu 24.04 x86_64 容器，Rust stable，SQLite 与 PostgreSQL 16 各跑一遍全部测试。真实实例、真实 Codex 与 OpenAI 不在其中。
+- 验证后的修正（2026-12-18）：测试的 `Harness::restart` 像服务收到 `SIGTERM` 一样先调 `Hub::shutdown`，进程驱动启动时先核对实例（与 `service::run` 相同）。进程驱动不能原地接管，重启后实例重新开机；原地接管只手工验证。模拟 app-server 没有子进程，测试在关掉账号进程后用 `crash` 让连接断开。缺 `codex-code-mode-host` 的检查见 `backend/codex/account` 的单元测试和 `tests/a68_accounts.rs`。回合中重启记 `unknown`、执行环境断开后中断回合，主会话见 `tests/a61_rebind.rs` 与 `runtime/codex_loop` 的单元测试，子会话见 `runtime/backend_cli` 的单元测试。模拟 app-server 的 `mute_interrupt` 让 `turn/interrupt` 不发终态通知，用来模拟中断后通知送达前进程退出。
 
 ### 本地验证真实 Codex
 
@@ -424,7 +424,7 @@ L2 子会话（第五批，`runtime/backend_cli.rs`）：
 
 2026-12-18 在一台 x86_64 宿主上按上面的步骤手工验证，代码为 `16e46ce`。
 
-- 环境：runsc `release-20261207.4`（systrap），Debian 13 基础系统（systemd 257），codex 0.178.0 官方静态二进制，宿主经 HTTP 代理访问 OpenAI（`pass_env` 传代理变量）。
+- 环境：当时的沙箱启动器（后来已移除，虚拟机和容器上还没有复验），Debian 13 基础系统（systemd 257），codex 0.178.0 官方静态二进制，宿主经 HTTP 代理访问 OpenAI（`pass_env` 传代理变量）。
 - 一个设备码登录的 ChatGPT 账号，两个主后端为 `codex` 的实例。服务直接运行调试构建，重启服务即向服务进程发 SIGTERM 后再启动。
 
 | 步骤 | 结果 |
@@ -441,13 +441,13 @@ L2 子会话（第五批，`runtime/backend_cli.rs`）：
 | 6 子会话 | `start` 有进度和最终回答事件；`interrupt` 结算为 `interrupted`，实例内的命令被结束；停启后为 `detached`，`resume` 后沿用原线程 |
 
 - 真实 Codex 0.178.0 会发出 `thread/environment/disconnected`；模型的消息分 `commentary` 和 `final_answer` 两个阶段。两者都与模拟 app-server 的假设一致。
-- 直接结束宿主上执行服务的 `runsc exec` 进程断不开中继：标准流由沙箱持有，回合照常完成。为此连接结束后改为在实例内按连接标记结束执行服务（见[执行中继](#执行中继)）。
+- 只结束宿主上的执行进程可能断不开中继，回合照常完成。为此连接结束后改为在实例内按连接标记结束执行服务（见[执行中继](#执行中继)）。
 - 发现的问题记在[限制](#限制)。其中正常停服务误标 `paused`、缺 `codex-code-mode-host` 不报原因、回合中重启误记 `interrupted`、中继断开后回合继续四项已修正（见[主后端循环](#实现记录)、[配置](#配置)、[结算](#结算)与[执行环境断开](#执行环境断开)），真实宿主上还没有复验。
 
 ## 限制
 
 - 没有对照 `stdio-mux` 和 `environments.toml` 的 `program` 方式（A67 的后半部分）。
-- 已用 ChatGPT 账号验证 [x86_64](#真实-codex-验证记录) 和 [ARM64](arm64-validation.md)。没有验证：官方地址的 `api_key` 账号、真实限流、A25 的逐项能力、重建、归档恢复与宿主重启。
+- 已用 ChatGPT 账号在 x86_64 上[验证](#真实-codex-验证记录)。没有验证：官方地址的 `api_key` 账号、真实限流、A25 的逐项能力、重建、归档恢复与宿主重启。
 - 缺少 `codex-code-mode-host` 时（0.178.0）只在 `/api/meta` 和账号详情里报告，不拒绝启动，账号状态仍按登录情况显示 `ready`（见[配置](#配置)）。`app_server` 是包装脚本又没写 `code_mode_host` 时，检查的是脚本所在目录，可能误报。
 - 执行环境断开后中断回合，靠的是 0.178.0 接受 `turn/interrupt`。中断回执到达前模型已经发出的命令仍可能重跑一次；之后由开发者说明要求先查询。
 - 发行包不含 Codex。执行文件名为 `codex-exec-server` 时直接运行，其他名称按旧 CLI 或包装脚本处理，添加 `exec-server` 子命令。

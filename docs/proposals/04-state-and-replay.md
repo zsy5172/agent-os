@@ -35,7 +35,7 @@ status_reviewed: 2026-12-26
 PRAGMA foreign_keys = ON;
 CREATE TABLE instances (
   id TEXT PRIMARY KEY, epoch INTEGER NOT NULL, decision INTEGER NOT NULL,
-  state TEXT NOT NULL, runsc_id TEXT UNIQUE, workspace_id TEXT NOT NULL UNIQUE,
+  state TEXT NOT NULL, runtime_id TEXT UNIQUE, workspace_id TEXT NOT NULL UNIQUE,
   prompt TEXT NOT NULL, config_rev INTEGER NOT NULL
 );
 CREATE TABLE events (
@@ -73,7 +73,7 @@ WHERE instance_id=:instance AND id=:script AND phase='prepared'
   AND EXISTS (SELECT 1 FROM instances i
               WHERE i.id=scripts.instance_id AND i.epoch=scripts.epoch
                 AND i.decision=scripts.decision AND i.state='running'
-                AND i.runsc_id=:runsc)
+                AND i.runtime_id=:runtime_id)
 RETURNING id;
 ```
 
@@ -82,7 +82,7 @@ RETURNING id;
 | 收件箱、检查点与定时器 | 每实例独立游标。按计划 ID 和到期时刻去重，休眠前再检查未消费事件 |
 | 出站队列 | 先记录回复 ID 和原消息路由，再发送。下游支持幂等时复用该 ID，无法确认时查询或标记未知 |
 | 实例间消息 | 出站记录与对方的入站事件在同一事务写入，按发送实例和幂等键去重，提交即送达。实例对被暂停时只写出站记录，恢复后按原顺序补投并分配新的入站序号，见 [17](17-main-agent.md) |
-| 重置请求 | 保存实例 ID、原代次、请求 ID、旧 runsc ID、目标代次和阶段。每个实例最多一个进行中的请求，见 [14](14-sandboxes.md) |
+| 重置请求 | 保存实例 ID、原代次、请求 ID、旧沙箱 ID、目标代次和阶段。每个实例最多一个进行中的请求，见 [14](14-sandboxes.md) |
 | 后端会话 | 按实例、后端、账号和会话角色关联线程与执行代次。派发前保存本批来信、请求 ID、决策代号、自动回复目标和原路由。回执关联厂商回合，终态与自动回复决定同事务提交，见 [13](13-agent-backends.md) |
 
 ## 输出确认与断线续读
@@ -93,7 +93,7 @@ RETURNING id;
 
 ## 启动通知去重
 
-首次分配目标代次时，持久化启动原因、系统目录处理方式和目标 runsc ID。重试沿用原记录。先结算旧代作业，新一代完成握手后，在同一事务更新就绪状态并写入 `events`。启动事件使用固定的 `source=system.booted` 和代次作为 `external_id`，复用表中按实例的唯一约束。
+首次分配目标代次时，持久化启动原因、系统目录处理方式和目标沙箱 ID。重试沿用原记录。先结算旧代作业，新一代完成握手后，在同一事务更新就绪状态并写入 `events`。启动事件使用固定的 `source=system.booted` 和代次作为 `external_id`，复用表中按实例的唯一约束。
 
 若提交前断线，重连后再提交。若提交后丢失确认，重读已有事件，不重复唤醒模型。旧代的迟到回执只能补记旧作业。事件字段和原因见 [14](14-sandboxes.md)。
 

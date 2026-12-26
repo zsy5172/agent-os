@@ -115,6 +115,23 @@ fn mounts_from(mountinfo: &str, dev: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+/// 日志文件从 `start` 开始的本次输出，最多读 64 KiB（日志一直追加，不整个读进内存）。
+fn log_since(path: &Path, start: u64) -> Vec<u8> {
+    use std::io::{Read, Seek, SeekFrom};
+    const CAP: u64 = 64 * 1024;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    // 太长时只留结尾，失败原因在最后几行。
+    let from = start.max(len.saturating_sub(CAP));
+    let mut buf = Vec::new();
+    if f.seek(SeekFrom::Start(from)).is_ok() {
+        let _ = f.take(CAP).read_to_end(&mut buf);
+    }
+    buf
+}
+
 fn read_u64(p: &str) -> Option<u64> {
     std::fs::read_to_string(p).ok()?.trim().parse().ok()
 }
@@ -430,7 +447,7 @@ impl RuncLauncher {
         if status.success() {
             return Ok(());
         }
-        let text = super::runsc::log_since(log, start);
+        let text = log_since(log, start);
         let tail = String::from_utf8_lossy(&text);
         Err(fail(format!(
             "runc {} 失败：{}",
@@ -954,6 +971,20 @@ impl Launcher for RuncLauncher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_since_reads_only_this_run_and_caps_it() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("runc.log");
+        std::fs::write(&p, b"old run\nnew run failed\n").unwrap();
+        assert_eq!(log_since(&p, 8), b"new run failed\n");
+        let big = vec![b'x'; 200 * 1024];
+        std::fs::write(&p, [&big[..], b"\nlast line\n"].concat()).unwrap();
+        let tail = log_since(&p, 0);
+        assert_eq!(tail.len(), 64 * 1024);
+        assert!(tail.ends_with(b"last line\n"));
+        assert!(log_since(&d.path().join("missing"), 0).is_empty());
+    }
 
     #[test]
     fn sweeps_dangling_links_and_empty_dirs() {

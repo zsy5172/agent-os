@@ -1,5 +1,5 @@
 //! 沙箱启动器：创建、核对、停止沙箱，并为宿主打开一条到 daemon 的 bridge。
-//! 生产只用 runsc（`runsc.rs`）。[`ProcessLauncher`] 把 `agent daemon` 直接作为宿主
+//! 生产用虚拟机和容器（`multi.rs` 按实例的运行方式分派）。[`ProcessLauncher`] 把 `agent daemon` 直接作为宿主
 //! 子进程运行，没有隔离，只供测试使用，配置文件不能选择它（A01）。
 
 use std::collections::HashMap;

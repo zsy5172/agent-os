@@ -485,7 +485,7 @@ pub async fn run_case(case: &Case) -> anyhow::Result<Value> {
         message_grace: Duration::from_secs(10),
     });
 
-    let (epoch, _runsc) = store.begin_boot(&inst.id)?;
+    let (epoch, _id) = store.begin_boot(&inst.id)?;
     store.finish_boot(&inst.id, epoch, json!({"reason": "first_start"}))?;
     let lp = AgentLoop {
         id: inst.id.clone(),

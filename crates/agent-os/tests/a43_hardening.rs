@@ -13,7 +13,7 @@ async fn host_level_fields_are_rejected() {
     for extra in [
         json!({"workspace_path": "/srv/data"}),
         json!({"oci": {"mounts": []}}),
-        json!({"runsc_args": ["--network=host"]}),
+        json!({"runc_args": ["--network=host"]}),
         json!({"runtime": {"mounts": ["/"]}}),
         json!({"runtime": {"privileged": true}}),
     ] {
@@ -31,7 +31,7 @@ async fn host_level_fields_are_rejected() {
         .send(
             c.req(Method::PATCH, &format!("/api/instances/{id}"))
                 .header("if-match", v["config_rev"].to_string())
-                .json(&json!({"runsc_args": ["--debug"]})),
+                .json(&json!({"runc_args": ["--debug"]})),
         )
         .await;
     assert_eq!(r.code(), "invalid_body");

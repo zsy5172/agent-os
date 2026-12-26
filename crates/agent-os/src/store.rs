@@ -76,9 +76,8 @@ pub struct RuntimeSettings {
     pub memory_mb: u64,
     pub pids: u64,
     pub network: Network,
-    /// 运行方式（25）。旧记录没有这一项，按 `gvisor` 处理；为 `gvisor` 时不写出，
-    /// 旧版本节点照常能解析启动请求。
-    #[serde(default, skip_serializing_if = "Isolation::is_gvisor")]
+    /// 运行方式（25）。没有这一项的记录按容器处理。
+    #[serde(default)]
     pub isolation: Isolation,
 }
 
@@ -87,23 +86,18 @@ pub struct RuntimeSettings {
 #[serde(rename_all = "lowercase")]
 pub enum Isolation {
     Kvm,
-    Container,
     #[default]
-    Gvisor,
+    Container,
 }
 
 impl Isolation {
-    pub const ALL: [Isolation; 3] = [Isolation::Kvm, Isolation::Container, Isolation::Gvisor];
-
-    pub fn is_gvisor(&self) -> bool {
-        *self == Isolation::Gvisor
-    }
+    /// 按默认选用的顺序排列。
+    pub const ALL: [Isolation; 2] = [Isolation::Kvm, Isolation::Container];
 
     pub fn as_str(&self) -> &'static str {
         match self {
             Isolation::Kvm => "kvm",
             Isolation::Container => "container",
-            Isolation::Gvisor => "gvisor",
         }
     }
 

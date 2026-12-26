@@ -57,7 +57,7 @@ const node = (
   id: string,
   available: boolean,
   base_systems: string[],
-  isolation: NodeSummary['isolation'] = { available: ['gvisor'], unavailable: [] },
+  isolation: NodeSummary['isolation'] = { available: ['container'], unavailable: [] },
 ): NodeSummary => ({
   id,
   name: id === 'local' ? '本机' : id,

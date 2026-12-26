@@ -4,7 +4,7 @@ import { mergeConflict, parseRoutes, patchInput, type InstanceFormState } from '
 const base: InstanceFormState = {
   name: '日报', description: '', routes: 'mail', backend: 'native', model_connection: 'example', model: 'm1',
   codex_account: '', prompt: 'p', codex_prompt: '', auto_memory: true,
-  runtime: { base_system: 'debian-13', cpu: 2, memory_mb: 4096, pids: 4096, network: 'lan' },
+  runtime: { base_system: 'debian-13', cpu: 2, memory_mb: 4096, pids: 4096, network: 'lan', isolation: 'kvm' },
   node_id: 'local',
 }
 const clone = (f: InstanceFormState): InstanceFormState => ({ ...f, runtime: { ...f.runtime } })

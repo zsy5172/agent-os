@@ -46,7 +46,7 @@ impl Part {
     }
 }
 
-/// 系统部分的格式（25）：虚拟机是一个 ext4 系统盘，容器和 gVisor 是解开的目录。
+/// 系统部分的格式（25）：虚拟机是一个 ext4 系统盘，容器是解开的目录。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SystemFormat {
@@ -58,7 +58,7 @@ impl SystemFormat {
     pub fn of(i: Isolation) -> Self {
         match i {
             Isolation::Kvm => SystemFormat::Ext4Image,
-            Isolation::Container | Isolation::Gvisor => SystemFormat::Directory,
+            Isolation::Container => SystemFormat::Directory,
         }
     }
 
@@ -79,7 +79,7 @@ impl SystemFormat {
 
     fn label(self) -> &'static str {
         match self {
-            SystemFormat::Directory => "容器和 gVisor 用的系统目录",
+            SystemFormat::Directory => "容器用的系统目录",
             SystemFormat::Ext4Image => "虚拟机的系统盘",
         }
     }
@@ -982,7 +982,7 @@ mod sparse_tests {
         assert!(check(Some(Isolation::Kvm), Ext4Image));
         assert!(!check(Some(Isolation::Kvm), Directory));
         assert!(!check(Some(Isolation::Container), Ext4Image));
-        assert!(check(Some(Isolation::Gvisor), Directory));
+        assert!(check(Some(Isolation::Container), Directory));
         assert!(check(None, Ext4Image) && check(None, Directory));
         // 节点没有记录运行方式，但实例目录里已有系统。
         std::fs::create_dir_all(dir.join("system/etc")).unwrap();

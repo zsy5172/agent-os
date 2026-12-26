@@ -718,13 +718,6 @@ impl Control {
         if inst.archived {
             return Err(unprocessable("instance_archived", "实例已归档"));
         }
-        let iso = inst.runtime_applied.isolation;
-        if iso.is_gvisor() && inst.runtime_pending.isolation.is_gvisor() {
-            return Err(unprocessable(
-                "hardware_gvisor",
-                "gVisor 实例不能使用硬件，改为虚拟机或容器后才能授权",
-            ));
-        }
         if inst.node_id != h.node_id
             && self
                 .hardware_catalog(&h.node_id)
@@ -810,8 +803,6 @@ impl Control {
         let items: Vec<Value> = all.iter().map(|h| self.hardware_view(h)).collect();
         Ok(json!({
             "instance": inst.id,
-            "gvisor": inst.runtime_applied.isolation.is_gvisor()
-                && inst.runtime_pending.isolation.is_gvisor(),
             "items": items,
         }))
     }

@@ -83,7 +83,7 @@ pub fn load_runtime(path: &Path) -> Result<RuntimeConfig> {
 pub struct NodeEnv {
     pub rt: RuntimeConfig,
     pub roots: Arc<rustls::RootCertStore>,
-    /// 本机启动器。为空时按配置用 runsc（测试注入进程启动器）。
+    /// 本机启动器。为空时按配置建立（测试注入进程启动器）。
     pub launcher: Option<Arc<dyn crate::supervisor::launcher::Launcher>>,
 }
 
@@ -647,28 +647,6 @@ fn save_endpoints(env: &NodeEnv, list: Vec<String>) -> Result<()> {
 /// 本机检查（19）。
 pub async fn checks(rt: &RuntimeConfig) -> (Vec<Check>, Vec<String>) {
     let mut out = Vec::new();
-    let runsc = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::process::Command::new(&rt.runsc)
-            .arg("--version")
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await;
-    out.push(match runsc {
-        Ok(Ok(o)) if o.status.success() => Check {
-            name: "runsc".into(),
-            ok: true,
-            detail: String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .next()
-                .unwrap_or("")
-                .to_string(),
-        },
-        Ok(Ok(o)) => fail("runsc", format!("runsc --version 以 {} 结束", o.status)),
-        Ok(Err(e)) => fail("runsc", format!("{}：{e}", rt.runsc.display())),
-        Err(_) => fail("runsc", "runsc --version 超时".into()),
-    });
     let tools = ["bin/agent", "bin/bash"]
         .iter()
         .try_for_each(|name| -> Result<()> {
@@ -710,7 +688,7 @@ pub async fn checks(rt: &RuntimeConfig) -> (Vec<Check>, Vec<String>) {
     let rt2 = rt.clone();
     let cs = tokio::task::spawn_blocking(move || match rt2.driver {
         crate::config::Driver::Sim => crate::supervisor::isolation::simulated(&rt2),
-        crate::config::Driver::Runsc => crate::supervisor::isolation::checks(&rt2),
+        crate::config::Driver::Real => crate::supervisor::isolation::checks(&rt2),
     });
     if let Ok(cs) = cs.await {
         out.extend(cs);

@@ -1,7 +1,7 @@
 //! 运行方式的本机检查与可用方式（25，isolation.md 的“节点检查与上报”）。
 //!
-//! 节点把三项检查放进现有的上报，名称为 `isolation:kvm`、`isolation:container`、
-//! `isolation:gvisor`。本机节点由 Main 用同一函数检查。
+//! 节点把两项检查放进现有的上报，名称为 `isolation:kvm` 和 `isolation:container`。
+//! 本机节点由 Main 用同一函数检查。
 
 use std::path::Path;
 use std::time::Duration;
@@ -12,9 +12,6 @@ use serde_json::Value;
 use crate::config::RuntimeConfig;
 use crate::node::wire::Check;
 use crate::store::Isolation;
-
-/// 本版本已实现启动器的方式。尚未实现的方式检查结果记为不通过。
-pub const IMPLEMENTED: &[Isolation] = &[Isolation::Kvm, Isolation::Container, Isolation::Gvisor];
 
 /// 节点所有者没有开放时的原因。
 pub const NOT_ALLOWED: &str = "节点所有者没有开放";
@@ -163,16 +160,6 @@ fn container_probe(rt: &RuntimeConfig) -> Result<String, String> {
     Ok(v)
 }
 
-fn gate(i: Isolation, res: Result<String, String>) -> Result<String, String> {
-    res.and_then(|d| {
-        if IMPLEMENTED.contains(&i) {
-            Ok(d)
-        } else {
-            Err(format!("本版本尚未实现{}", super::multi::label(i)))
-        }
-    })
-}
-
 fn allowed(
     rt: &RuntimeConfig,
     i: Isolation,
@@ -184,23 +171,18 @@ fn allowed(
     }
 }
 
-/// 本机的三项检查。
-/// 会运行 `runc --version` 和 `runsc --version`，在阻塞线程里调用。
+/// 本机的两项检查。会运行 `cloud-hypervisor --version` 和 `runc --version`，在阻塞线程里调用。
 pub fn checks(rt: &RuntimeConfig) -> Vec<Check> {
-    let kvm = gate(Isolation::Kvm, kvm_probe(&rt.vm));
-    let container = gate(Isolation::Container, container_probe(rt));
-    let gvisor = version(&rt.runsc);
     [
-        (Isolation::Kvm, kvm),
-        (Isolation::Container, container),
-        (Isolation::Gvisor, gvisor),
+        (Isolation::Kvm, kvm_probe(&rt.vm)),
+        (Isolation::Container, container_probe(rt)),
     ]
     .into_iter()
     .map(|(i, r)| check(i, allowed(rt, i, r)))
     .collect()
 }
 
-/// 模拟驱动：三种方式都算支持，仍按所有者限制。
+/// 模拟驱动：两种方式都算支持，仍按所有者限制。
 pub fn simulated(rt: &RuntimeConfig) -> Vec<Check> {
     Isolation::ALL
         .into_iter()
@@ -233,66 +215,40 @@ impl Choices {
             .map(|u| u.reason.clone())
             .unwrap_or_else(|| "这个节点不支持".into())
     }
+
+    /// 一种都不可用时的原因，用于节点的可用性。
+    pub fn problem(&self) -> Option<String> {
+        if !self.available.is_empty() {
+            return None;
+        }
+        let why: Vec<String> = self
+            .unavailable
+            .iter()
+            .map(|u| format!("{}：{}", super::multi::label(u.isolation), u.reason))
+            .collect();
+        Some(format!("虚拟机和容器都不能用（{}）", why.join("；")))
+    }
 }
 
-/// 由检查结果得出可用方式。上报里没有 `isolation:*` 的旧版本节点只支持 `gvisor`。
-/// `kvm` 或 `container` 可用时不再允许新建 `gvisor` 实例（25 的迁移）。
+/// 由检查结果得出可用方式，虚拟机优先。
 pub fn choices(checks: &[Value]) -> Choices {
-    let find = |i: Isolation| {
-        checks
-            .iter()
-            .find(|c| c["name"].as_str() == Some(i.check_name().as_str()))
-    };
-    if Isolation::ALL.into_iter().all(|i| find(i).is_none()) {
-        return Choices {
-            available: vec![Isolation::Gvisor],
-            unavailable: vec![
-                Unavailable {
-                    isolation: Isolation::Kvm,
-                    reason: "节点版本较旧".into(),
-                },
-                Unavailable {
-                    isolation: Isolation::Container,
-                    reason: "节点版本较旧".into(),
-                },
-            ],
-        };
-    }
     let mut available = Vec::new();
     let mut unavailable = Vec::new();
-    for i in [Isolation::Kvm, Isolation::Container] {
-        match find(i) {
-            Some(c) if c["ok"].as_bool() == Some(true) => available.push(i),
-            Some(c) => unavailable.push(Unavailable {
-                isolation: i,
-                reason: c["detail"].as_str().unwrap_or("").to_string(),
-            }),
-            None => unavailable.push(Unavailable {
-                isolation: i,
-                reason: "节点没有上报".into(),
-            }),
-        }
-    }
-    if available.is_empty() {
-        match find(Isolation::Gvisor) {
-            Some(c) if c["ok"].as_bool() == Some(false) => {
-                let reason = c["detail"].as_str().unwrap_or("").to_string();
-                if reason == NOT_ALLOWED {
-                    unavailable.push(Unavailable {
-                        isolation: Isolation::Gvisor,
-                        reason,
-                    });
-                } else {
-                    // runsc 本身的问题由节点可用性报告，这里仍列为唯一的方式。
-                    available.push(Isolation::Gvisor);
-                }
+    for i in Isolation::ALL {
+        let c = checks
+            .iter()
+            .find(|c| c["name"].as_str() == Some(i.check_name().as_str()));
+        let reason = match c {
+            Some(c) if c["ok"].as_bool() == Some(true) => {
+                available.push(i);
+                continue;
             }
-            _ => available.push(Isolation::Gvisor),
-        }
-    } else {
+            Some(c) => c["detail"].as_str().unwrap_or("").to_string(),
+            None => "节点没有上报".into(),
+        };
         unavailable.push(Unavailable {
-            isolation: Isolation::Gvisor,
-            reason: "已有虚拟机或容器可用，新实例不再使用 gVisor".into(),
+            isolation: i,
+            reason,
         });
     }
     Choices {
@@ -334,46 +290,35 @@ mod tests {
     }
 
     #[test]
-    fn old_nodes_only_offer_gvisor() {
-        let ch = choices(&[c("runsc", true, "")]);
-        assert_eq!(ch.available, [Isolation::Gvisor]);
-        assert_eq!(ch.reason(Isolation::Kvm), "节点版本较旧");
-    }
-
-    #[test]
-    fn prefers_kvm_then_container_and_retires_gvisor() {
+    fn prefers_kvm_then_container() {
         let ch = choices(&[
             c("isolation:kvm", true, ""),
             c("isolation:container", true, ""),
-            c("isolation:gvisor", true, ""),
         ]);
         assert_eq!(ch.available, [Isolation::Kvm, Isolation::Container]);
         assert_eq!(ch.default_isolation(), Isolation::Kvm);
-        assert!(ch.reason(Isolation::Gvisor).contains("不再使用"));
+        assert_eq!(ch.problem(), None);
 
         let ch = choices(&[
             c("isolation:kvm", false, "没有 /dev/kvm"),
             c("isolation:container", true, ""),
-            c("isolation:gvisor", true, ""),
         ]);
         assert_eq!(ch.available, [Isolation::Container]);
         assert_eq!(ch.reason(Isolation::Kvm), "没有 /dev/kvm");
     }
 
     #[test]
-    fn falls_back_to_gvisor_unless_the_owner_closed_it() {
+    fn says_why_nothing_can_run() {
         let ch = choices(&[
             c("isolation:kvm", false, "没有 /dev/kvm"),
             c("isolation:container", false, NOT_ALLOWED),
-            c("isolation:gvisor", false, "runsc 缺失"),
-        ]);
-        assert_eq!(ch.available, [Isolation::Gvisor]);
-        let ch = choices(&[
-            c("isolation:kvm", false, "没有 /dev/kvm"),
-            c("isolation:container", false, NOT_ALLOWED),
-            c("isolation:gvisor", false, NOT_ALLOWED),
         ]);
         assert!(ch.available.is_empty());
+        assert_eq!(
+            ch.problem().unwrap(),
+            "虚拟机和容器都不能用（虚拟机：没有 /dev/kvm；容器：节点所有者没有开放）"
+        );
+        assert_eq!(choices(&[]).reason(Isolation::Kvm), "节点没有上报");
     }
 
     #[test]
@@ -389,25 +334,5 @@ mod tests {
         let ch = choices(&cs);
         assert_eq!(ch.available, [Isolation::Container]);
         assert_eq!(ch.reason(Isolation::Kvm), NOT_ALLOWED);
-    }
-}
-
-#[cfg(test)]
-mod settings_tests {
-    use crate::store::{Isolation, RuntimeSettings};
-
-    #[test]
-    fn old_records_read_as_gvisor_and_gvisor_is_not_written() {
-        let old = r#"{"base_system":"debian-13","cpu":1.0,"memory_mb":512,"pids":256,"network":"offline"}"#;
-        let r: RuntimeSettings = serde_json::from_str(old).unwrap();
-        assert_eq!(r.isolation, Isolation::Gvisor);
-        assert!(!serde_json::to_string(&r).unwrap().contains("isolation"));
-        let mut r = r;
-        r.isolation = Isolation::Kvm;
-        assert!(
-            serde_json::to_string(&r)
-                .unwrap()
-                .contains(r#""isolation":"kvm""#)
-        );
     }
 }

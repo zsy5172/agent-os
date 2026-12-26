@@ -26,10 +26,6 @@ fn exe(p: &Path, body: &str) {
 }
 
 fn node_env(dir: &Path, launcher: Arc<dyn agent_os::supervisor::launcher::Launcher>) -> NodeEnv {
-    exe(
-        &dir.join("bin/runsc"),
-        "#!/bin/sh\necho 'runsc version test'\n",
-    );
     std::fs::create_dir_all(dir.join("tools/bin")).unwrap();
     for tool in ["agent", "bash"] {
         std::fs::copy("/bin/true", dir.join("tools/bin").join(tool)).unwrap();
@@ -45,10 +41,12 @@ fn node_env(dir: &Path, launcher: Arc<dyn agent_os::supervisor::launcher::Launch
     image.finish().unwrap();
     let mut rt = agent_os::config::RuntimeConfig {
         data_dir: dir.join("data"),
-        runsc: dir.join("bin/runsc"),
         tools_dir: dir.join("tools"),
         images_dir: dir.join("images"),
         base_systems: vec!["debian-13".into()],
+        // 运行方式的检查用模拟结果，与测试机能不能运行容器无关。
+        driver: agent_os::config::Driver::Sim,
+        isolation: Some(vec![agent_os::store::Isolation::Container]),
         ..Default::default()
     };
     rt.network.cni_bin_dir = dir.join("cni");

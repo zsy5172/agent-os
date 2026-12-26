@@ -6,7 +6,7 @@ status_reviewed: 2026-12-15
 
 # 管理端后端实现
 
-本篇记录 [16](../proposals/16-admin-console.md) 管理端后端的实现方式：代码位置、数据表、接口细节、与提案的差别，以及 Runtime 实现前暂用的替身。提交、测试环境、结果和限制记在文末。两个替身（未实现的 runsc 驱动和缺失的模型循环）已由 [Runtime 实现](runtime.md) 替换，下文对应处已注明。前端不在本篇范围内。
+本篇记录 [16](../proposals/16-admin-console.md) 管理端后端的实现方式：代码位置、数据表、接口细节、与提案的差别，以及 Runtime 实现前暂用的替身。提交、测试环境、结果和限制记在文末。两个替身（未实现的沙箱驱动和缺失的模型循环）已由 [Runtime 实现](runtime.md) 替换，下文对应处已注明。前端不在本篇范围内。
 
 ## 范围
 
@@ -34,7 +34,7 @@ crates/agent-os/
   src/render.rs               终端渲染与控制字符转义
   src/memory.rs               工作区记忆文件与记忆快照
   src/prompt.rs               默认系统提示词与记忆说明
-  src/supervisor/             实例驱动接口、模拟驱动、runsc 驱动（见 runtime.md）
+  src/supervisor/             实例驱动接口、模拟驱动、虚拟机和容器（见 runtime.md）
   src/lifecycle.rs            生命周期操作的执行与状态
   src/service.rs              serve：数据目录锁、监听、信号、重新加载、证书更换
   src/admin/                  axum 路由、认证、请求校验、各组接口、静态资源
@@ -53,7 +53,7 @@ configs/agent-os.example.toml 合成示例配置
 ```toml
 [runtime]
 data_dir = "/var/lib/agent-os"
-driver = "runsc"            # runsc 或 sim
+driver = "real"             # real 或 sim
 base_systems = ["debian-13"]
 
 [[model_connections]]
@@ -114,7 +114,7 @@ C0 控制字符（换行和制表符除外）显示为 `^X`，DEL 显示为 `^?`
 接口按 16 的表格实现。以下是表格之外需要确定的细节。
 
 - **未登录与未配置**。`GET /api/session` 总是返回 200，内容含 `configured` 与 `authenticated`。未配置管理员时其他接口返回 503 `admin_not_configured`。未登录返回 401。
-- **请求校验**。每个请求只允许一个 `Host`。HTTP/2 的 `:authority` 与 `Host` 同时存在时必须相同。设置了 `public_origin` 时，`Host` 必须等于其中某一项的主机和端口，修改请求的 `Origin` 必须等于同一项。未设置时 `Host` 必须是 IP 地址，端口与监听端口一致，`Origin` 必须等于本次请求的协议、`Host`。登录以外的修改请求还要求 `X-CSRF-Token`。所有请求体拒绝未知字段，因此宿主路径、OCI 配置和 runsc 参数无法提交。
+- **请求校验**。每个请求只允许一个 `Host`。HTTP/2 的 `:authority` 与 `Host` 同时存在时必须相同。设置了 `public_origin` 时，`Host` 必须等于其中某一项的主机和端口，修改请求的 `Origin` 必须等于同一项。未设置时 `Host` 必须是 IP 地址，端口与监听端口一致，`Origin` 必须等于本次请求的协议、`Host`。登录以外的修改请求还要求 `X-CSRF-Token`。所有请求体拒绝未知字段，因此宿主路径、OCI 配置和运行程序的参数无法提交。
 - **Cookie**。HTTPS（含可信代理转交的 HTTPS）用 `__Host-aos_session` 加 `Secure`，回环地址的明文访问用 `aos_session`。两者都带 `HttpOnly`、`SameSite=Strict`、`Path=/`。
 - **限速**。来源地址和用户名分别计数，都在数据库中，服务重启不清零。同一来源 15 分钟内失败 10 次后，该来源 15 分钟内的登录直接返回 429。同一用户名 15 分钟内第 5 次及以后的失败，记录下次允许时间，间隔从 1 秒起翻倍，上限 30 秒，成功登录清零，不锁定账号。用户名的间隔未到时返回 429 和剩余秒数，不校验密码。
 - **修改配置**。`PATCH` 缺少 `If-Match` 返回 428，修订号不一致返回 409 和当前配置。提示词与模型修改立即产生新的 `config_rev`。基础系统版本、资源和网络存为待应用设置，详情中列出差异，管理员执行“重建系统”时生效。
@@ -146,11 +146,11 @@ C0 控制字符（换行和制表符除外）显示为 `^X`，DEL 显示为 `^?`
 
 ## 实例驱动
 
-Runtime 的 runsc 调用、bridge 和 init 属于 [12](../proposals/12-implementation-plan.md) 的 P0 与 P2，记录在 [Runtime 实现](runtime.md)。管理端通过 `Supervisor` 接口操作实例。
+Runtime 的沙箱启动、bridge 和 init 属于 [12](../proposals/12-implementation-plan.md) 的 P0 与 P2，记录在 [Runtime 实现](runtime.md)。管理端通过 `Supervisor` 接口操作实例。
 
 | 驱动 | 行为 |
 | --- | --- |
-| `runsc` | 默认值。gVisor 沙箱、init、bridge 与原生模型循环，见 [Runtime 实现](runtime.md)。宿主检查失败时启动类操作失败，实例进入 `error`，诊断显示在管理页，不执行任何脚本 |
+| `real` | 默认值。虚拟机或容器、init、bridge 与原生模型循环，见 [Runtime 实现](runtime.md)。宿主检查失败时启动类操作失败，实例进入 `error`，诊断显示在管理页，不执行任何脚本 |
 | `sim` | 进程内模拟，用于开发和测试，不运行模型循环。启动即就绪，记录启动通知。可选回声模式：收到 `console` 消息后写一段 `agent reply` 脚本、观察和已送达的回复，便于前端开发 |
 
 生命周期的持久化部分在管理端实现：启动原因按 [14](../proposals/14-sandboxes.md) 判定，每次新一代递增 `epoch` 并写一条 `system.booted`，重建时递增决策代号并应用待应用设置。服务启动时，对仍启用但驱动报告不存活的实例以 `host_reboot` 重新启动。
@@ -176,7 +176,7 @@ x86_64 Linux 容器，Rust 1.97.0（`rust-toolchain.toml` 固定），`driver = 
 | A40 | `a40_timeline.rs` | ANSI 与控制字符转义、超大输出的首尾与总长度、双向分页、SSE 推送顺序、`Last-Event-ID` 续传不丢不重、作业输出的缺失区间 |
 | A41 | `a41_messages.rs` | console 来信的终端格式、回声驱动的 `agent reply` 与已送达、重复 `client_msg_id`、停用实例收信、字段校验 |
 | A42 | `a42_memory.rs` | 新建与改写的版本校验、条目新建与删除同步索引、符号链接、记忆目录被换成链接、目录与 FIFO、256 KB 上限、快照截断提示、整理请求 |
-| A43 | `a43_hardening.rs` | 宿主路径、OCI 配置与 runsc 参数被拒、未列出的记忆文件名、内容安全策略、审计和数据库不含密码、令牌、正文和文件内容、空闲与最长会话 |
+| A43 | `a43_hardening.rs` | 宿主路径、OCI 配置与运行程序的参数被拒、未列出的记忆文件名、内容安全策略、审计和数据库不含密码、令牌、正文和文件内容、空闲与最长会话 |
 
 另有 11 个单元测试覆盖配置解析、终端渲染和记忆文件辅助函数。全部测试通过。
 
@@ -184,7 +184,7 @@ x86_64 Linux 容器，Rust 1.97.0（`rust-toolchain.toml` 固定），`driver = 
 
 ### 限制
 
-- **runsc 驱动与模型循环**。本篇完成时两者尚未实现，后已在 [Runtime 实现](runtime.md) 中完成：runsc 驱动、init、bridge、作业输出写入、生成记录与记忆窗口快照都有了调用方。`driver = "sim"` 仍保留给开发和前端联调。
+- **沙箱驱动与模型循环**。本篇完成时两者尚未实现，后已在 [Runtime 实现](runtime.md) 中完成：沙箱驱动、init、bridge、作业输出写入、生成记录与记忆窗口快照都有了调用方。`driver = "sim"` 仍保留给开发和前端联调。
 - **前端另见[管理端前端](admin-frontend.md)**。默认构建仍显示说明页，`embed-web` 特性需要先运行 `scripts/build-web.sh`；发行包带前端。
 - **HTTP/2 的 `:authority`**。校验逻辑已实现，测试只覆盖了 HTTP/1.1。
 

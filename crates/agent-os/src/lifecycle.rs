@@ -738,7 +738,7 @@ mod tests {
         frames: Mutex<Option<std::path::PathBuf>>,
         /// Hold state inspection of one sandbox until the test releases it.
         state_gate: Mutex<Option<(String, Arc<tokio::sync::Semaphore>)>>,
-        /// 设置时清理沙箱会删掉这个数据目录里的 bundle，与 runsc 启动器一样。
+        /// 设置时清理沙箱会删掉这个数据目录里的 bundle，与真实启动器一样。
         data_dir: Mutex<Option<std::path::PathBuf>>,
         /// 正在启动的个数、同时启动的最大个数、总次数。启动耗时 100 毫秒，然后失败。
         launches: Mutex<(u32, u32, u32)>,

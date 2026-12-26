@@ -103,7 +103,7 @@ Agent OS 里没有语音助手这个功能，也没有控制灯的代码，这�
  │   ├─ 模型循环  ──► 你的模型接口                │
  │   ├─ 存储      （SQLite 或 PostgreSQL）        │
  │   ├─ 硬件      （节点之间走 USB/IP）           │
- │   └─ 启动器    （虚拟机 · 容器 · gVisor）      │
+ │   └─ 启动器    （虚拟机 · 容器）               │
  │        │                                       │
  │   ┌────┴───────────┐   ┌────────────────┐      │
  │   │ KVM 虚拟机     │   │ runc 容器      │ ...  │
@@ -116,7 +116,7 @@ Agent OS 里没有语音助手这个功能，也没有控制灯的代码，这�
         ▲ 其他机器作为执行节点加入
 ```
 
-每个节点上报自己支持的运行方式，新建实例默认用其中的第一项：**KVM 虚拟机**（Cloud Hypervisor，独立内核，隔离最强，每个约 150 MiB 起），没有 KVM 时用 **runc 容器**（与宿主共用内核，用户命名空间把里面的 root 映射成外面的普通编号，每个约 30 MiB 起）。gVisor 只为已有实例在迁移期间保留，之后的版本移除，管理页会标出仍在用它的实例。切换运行方式要重建系统，工作区和会话保留。见[运行方式实现记录](docs/implementation/isolation.md)。
+每个节点上报自己支持的运行方式，新建实例默认用其中的第一项：**KVM 虚拟机**（Cloud Hypervisor，独立内核，隔离最强，每个约 150 MiB 起），没有 KVM 时用 **runc 容器**（与宿主共用内核，用户命名空间把里面的 root 映射成外面的普通编号，每个约 30 MiB 起）。切换运行方式要重建系统，工作区和会话保留。见[运行方式实现记录](docs/implementation/isolation.md)。
 
 每个 Debian 13 系统由 systemd 启动。用 `systemctl` 管理服务，`journalctl` 查看日志。运行过久或被来信打断的脚本会转到后台，用 `agent job` 查看，结束时会叫醒 Agent。等声音、按键或传感器的变化也用这个办法，没有动静时不调用模型。实例内的 `agent.service` 运行 `agent daemon`，经 bridge 与宿主通信（虚拟机里走 vsock）。它不会被单独重启：daemon 退出时实例关机，宿主开始新一代。
 
@@ -147,7 +147,7 @@ sudoedit /etc/agent-os/agent-os.toml
 sudo systemctl enable --now agent-os
 ```
 
-配置里要改三处：`[runtime] driver = "runsc"`（这个名字早于虚拟机，现在表示运行真实实例，按节点选用虚拟机、容器或 gVisor）、密码哈希、至少一个 `[[model_connections]]`。没有 KVM 的机器不需要虚拟机文件，去掉 `--vm`。
+配置里要改三处：`[runtime] driver = "real"`（运行真实实例，按节点选用虚拟机或容器；v0.2.0 的包里还叫 `"runsc"`）、密码哈希、至少一个 `[[model_connections]]`。没有 KVM 的机器不需要虚拟机文件，去掉 `--vm`。
 
 打开 `https://<这台机器>:7700`，证书是自签名的，`sudo agent-os admin tls-fingerprint` 显示指纹。新建一个实例，在它的设置里开启“管理权”，它就是总管，之后直接给它写信。其他机器在节点页邀请加入。
 
@@ -177,7 +177,7 @@ sudo ./target/release/agent-os                      # 等同于 `agent-os serve`
 
 ### 用自己构建的文件运行真实实例
 
-把 `[runtime] driver` 改为 `"runsc"`，再构建实例需要的文件：
+把 `[runtime] driver` 改为 `"real"`，再构建实例需要的文件：
 
 ```sh
 rustup target add "$(uname -m)-unknown-linux-musl"
@@ -209,7 +209,7 @@ sudo systemctl enable --now agent-os
 
 | 配置节 | 作用 |
 | --- | --- |
-| `[runtime]` | 数据目录、驱动（`sim` 或 `runsc`）、允许的运行方式（`isolation`）、基础系统、超时、实例网络 |
+| `[runtime]` | 数据目录、驱动（`sim` 或 `real`）、允许的运行方式（`isolation`）、基础系统、超时、实例网络 |
 | `[runtime.vm]` | Cloud Hypervisor、virtiofsd、内核、初始内存盘和模块的路径，系统盘大小 |
 | `[nodes]` | 本机是否运行实例、分给各节点的地址池 |
 | `[hardware]` | 开放本机哪些种类的硬件（`allow`）、是否允许其他节点上的实例使用（`allow_remote`）、是否允许添加 USB/IP 来源（`allow_usbip`） |
@@ -225,19 +225,17 @@ Agent OS 以文档驱动开发：设计写成提案，已实现的行为另行�
 
 - [了解 Agent OS](docs/README.md)：管理员和 Agent 分别看到什么、Agent 之间的协作、重启与重置的区别
 - [提案索引](docs/proposals/README.md)：完整设计，从 Bash 协议到沙箱、记忆、管理端和第三方 Agent 后端
-- 实现记录：[管理端后端](docs/implementation/admin-backend.md) · [Runtime](docs/implementation/runtime.md) · [运行方式](docs/implementation/isolation.md) · [执行节点](docs/implementation/nodes.md) · [硬件](docs/implementation/hardware.md) · [即时消息入口](docs/implementation/im-entry.md) · [存储](docs/implementation/storage.md) · [管理 Agent 与实例间消息](docs/implementation/main-agent.md) · [Codex 后端](docs/implementation/agent-backends.md) · [发行包与安装](docs/implementation/release.md) · [备份与恢复](docs/implementation/backup.md) · [确定性回放](docs/implementation/replay.md) · [管理端前端](docs/implementation/admin-frontend.md) · [gVisor 验证记录](docs/implementation/gvisor-systrap.md)
+- 实现记录：[管理端后端](docs/implementation/admin-backend.md) · [Runtime](docs/implementation/runtime.md) · [运行方式](docs/implementation/isolation.md) · [执行节点](docs/implementation/nodes.md) · [硬件](docs/implementation/hardware.md) · [即时消息入口](docs/implementation/im-entry.md) · [存储](docs/implementation/storage.md) · [管理 Agent 与实例间消息](docs/implementation/main-agent.md) · [Codex 后端](docs/implementation/agent-backends.md) · [发行包与安装](docs/implementation/release.md) · [备份与恢复](docs/implementation/backup.md) · [确定性回放](docs/implementation/replay.md) · [管理端前端](docs/implementation/admin-frontend.md)
 
 ## 发布与验证
 
 [GitHub Releases](https://github.com/zsy5172/agent-os/releases) 提供两种架构的 Linux 发行包、Debian 13 基础系统、虚拟机文件及 SHA256SUMS。使用 Codex 时，CLI 和 code-mode 辅助程序留在宿主。每台执行主机安装时传入 `--codex-exec-server /path/to/codex-exec-server`，各组件版本须一致。
 
-在 1 GiB ARM64 香橙派上，Main 与两个 Arch Linux ARM 本地沙箱同时运行。Codex 0.178.0 执行对账脚本，gpt-6.1-terra 独立复核。共享工具快照从 371 MiB 降至 81.5 MiB，全部停机并重启服务后仍可复用。详见[测试条件与限制](docs/implementation/arm64-validation.md)。
-
 ## 路线图
 
 - 在不同网络的机器之间测试设备传递。
 - 用真实的 U 盘、摄像头和板载串口补完设备传递的测试。
-- 在 ARM64 的 KVM 机器上启动虚拟机，之后移除 gVisor。
+- 在 ARM64 的 KVM 机器上启动虚拟机。
 - 验证 Codex 官方 API 密钥登录和真实限流，继续调研 Claude Code 等后端。
 - 用真实接口测试 Anthropic 适配器，扩展双架构沙箱的常规测试范围。
 

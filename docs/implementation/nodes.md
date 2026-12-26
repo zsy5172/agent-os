@@ -28,8 +28,8 @@ status_reviewed: 2026-12-26
 
 新增 `NodeRouter`（`supervisor/nodes.rs`），它本身实现 `Launcher`，按实例所属节点把每次调用交给该节点的启动器：
 
-- **找节点**。带实例 ID 的调用直接按 ID 查。只带 runsc ID 的调用（状态、关机、清理、统计）从 `aos-<实例 ID>-e<代次>` 解出实例 ID（自定：runsc ID 的格式由 Main 生成，见 Runtime 实现）。实例归属创建后不变，查过的结果缓存在内存里。
-- **本机**。`local` 节点的启动器就是原来的 `RunscLauncher`（测试为 `ProcessLauncher`）。本机执行关闭时没有本机启动器。
+- **找节点**。带实例 ID 的调用直接按 ID 查。只带沙箱 ID 的调用（状态、关机、清理、统计）从 `aos-<实例 ID>-e<代次>` 解出实例 ID（自定：沙箱 ID 的格式由 Main 生成，见 Runtime 实现）。实例归属创建后不变，查过的结果缓存在内存里。
+- **本机**。`local` 节点的启动器是按运行方式分派的 `MultiLauncher`（测试为 `ProcessLauncher`）。本机执行关闭时没有本机启动器。
 - **远端**。第 3 批由节点会话注册各节点的启动器。第 1 批没有远端启动器。
 - **节点不可用**。节点没有启动器（本机执行关闭、远端未连接）时：创建、bridge、执行、关机返回 `node_offline`；状态返回新增的 `SandboxState::Unknown`；统计为空；清理不做任何事并记日志。
 
@@ -75,13 +75,13 @@ ALTER TABLE instances ADD COLUMN node_id TEXT NOT NULL DEFAULT 'local' REFERENCE
 
 ```toml
 [nodes]
-# 关闭后 Main 不在本机运行实例，无需 runsc 和 CNI，只管理远端节点。
+# 关闭后 Main 不在本机运行实例，无需 runc、虚拟机文件和 CNI，只管理远端节点。
 local = true
 ```
 
 （自定：节名和项名。）`local = false` 时：
 
-- 不检查和创建本机 runsc 启动器，`[runtime]` 里的 runsc、工具、镜像和网络项不使用。
+- 不检查和创建本机启动器，`[runtime]` 里的 runc、虚拟机、工具、镜像和网络项不使用。
 - 新建实例必须指定节点。未指定时返回 `node_required`。
 - 已属于 `local` 的实例保留数据和历史。启动、重置等需要现场的操作返回 `node_offline`，页面显示原因。
 
@@ -264,24 +264,24 @@ CREATE TABLE main_settings (
 
 ### 节点视图的新字段
 
-`GET /api/nodes` 的每项增加 `online`（Main 是否有它的当前会话；本机节点恒为真）、`endpoints_digest`（节点最后报告的摘要）、`endpoints_synced`、`checks`（最后一次上报的检查项）。远端节点的 `available` 在第 2 批恒为 `false`（第 3 批的条件见“可用性和版本”），`problem` 依次为“节点已撤销”“节点已退出”“节点未连接”“节点缺少：…”“这个版本还不能在远端节点上运行实例”，与第 1 批一样以错误码开头（`node_revoked：`、`node_left：`，其余为 `node_offline：`），页面显示时去掉错误码。检查项的名称为 `runsc`、`tools`、`cni`、`data_dir` 和 `base_system:<名称>`（自定）。
+`GET /api/nodes` 的每项增加 `online`（Main 是否有它的当前会话；本机节点恒为真）、`endpoints_digest`（节点最后报告的摘要）、`endpoints_synced`、`checks`（最后一次上报的检查项）。远端节点的 `available` 在第 2 批恒为 `false`（第 3 批的条件见“可用性和版本”），`problem` 依次为“节点已撤销”“节点已退出”“节点未连接”“节点缺少：…”“虚拟机和容器都不能用（…）”“这个版本还不能在远端节点上运行实例”，与第 1 批一样以错误码开头（`node_revoked：`、`node_left：`，其余为 `node_offline：`），页面显示时去掉错误码。检查项的名称为 `isolation:kvm`、`isolation:container`、`tools`、`cni`、`data_dir` 和 `base_system:<名称>`（自定）。
 
 ### Node 端命令
 
 首次安装可用[节点安装脚本](release.md#安装执行节点)。已安装的机器直接运行 `sudo agent-os node join`。
 
-Node 机器使用同一个程序和同一种配置文件，只读取 `[runtime]`（数据目录、runsc、工具目录、镜像目录、基础系统、CNI 目录），其他节不使用（自定）。同一个数据目录不能同时用于 `agent-os serve`。
+Node 机器使用同一个程序和同一种配置文件，只读取 `[runtime]`（数据目录、runc 和虚拟机文件、工具目录、镜像目录、基础系统、CNI 目录），其他节不使用（自定）。同一个数据目录不能同时用于 `agent-os serve`。
 
 | 命令 | 行为 |
 | --- | --- |
 | `agent-os node join [--stdin] [--no-service]` | 默认以不回显的提示读取邀请；`--stdin` 读取标准输入第一行。不接受含邀请的位置参数。生成或读取身份密钥，按邀请的地址依次尝试，成功后在 `<data_dir>/node/binding.json` 原子保存 `main_key`、`main_id`、`node_id`、地址列表和上次成功的地址（0600）。之后以 root 运行且有 `systemctl` 时执行 `systemctl enable --now agent-os-node.service`，否则提示手动启动；`--no-service` 跳过这一步（自定） |
 | `agent-os node serve` | 读取绑定，按上文拨号和保持会话。没有绑定时报错退出 |
-| `agent-os node leave [--stop] [--no-service]` | 停用节点服务。指定 `--stop` 时，先按绑定逐个正常关闭仍在运行的受管沙箱（虚拟机、容器和 gVisor，见[运行方式](isolation.md#启动器分派)），超时保留绑定。随后最多用 5 秒通知 Main，删除本机绑定和身份，保留实例数据 |
+| `agent-os node leave [--stop] [--no-service]` | 停用节点服务。指定 `--stop` 时，先按绑定逐个正常关闭仍在运行的受管沙箱（虚拟机和容器，见[运行方式](isolation.md#启动器分派)），超时保留绑定。随后最多用 5 秒通知 Main，删除本机绑定和身份，保留实例数据 |
 | `agent-os node set-endpoint ENDPOINT` | 校验后把地址放到已保存列表的最前面（已存在则移到最前），沿用原身份 |
 
 - 已有绑定时再执行 `join`：邀请的 Main 公钥相同则不重新注册，只继续启用服务；不同则拒绝，提示先 `leave`。
 - 身份密钥在第一次连接前写盘，回包丢失后用同一邀请重试会取回同一个节点 ID。
-- `report` 的检查项：runsc 能报告版本；工具目录有可执行的 `bin/agent` 和 `bin/bash`；CNI 目录有 `bridge` 和 `host-local`（第 4 批起为 `bridge` 和 `static`）；数据目录可写；每个基础系统的归档存在。`base_systems` 只列归档存在的项。`instances` 在第 2 批为空。
+- `report` 的检查项：虚拟机和容器能不能用（[运行方式](isolation.md#节点检查与上报)）；工具目录有可执行的 `bin/agent` 和 `bin/bash`；CNI 目录有 `bridge` 和 `host-local`（第 4 批起为 `bridge` 和 `static`）；数据目录可写；每个基础系统的归档存在。`base_systems` 只列归档存在的项。`instances` 在第 2 批为空。
 - 发行包增加 `agent-os-node.service`（`ExecStart=/usr/local/bin/agent-os --config /etc/agent-os/agent-os.toml node serve`，`KillMode=process`，`Restart=on-failure`，`RestartPreventExitStatus=78`），`install.sh` 一并安装，不启用。
 
 ### 管理页
@@ -315,14 +315,14 @@ Node 机器使用同一个程序和同一种配置文件，只读取 `[runtime]`
 
 | `op` | 字段 | 答复 |
 | --- | --- | --- |
-| `launch` | `instance`、`epoch`、`runsc_id`、`workspace_id`、`runtime`、`reset_system` | `lan_address`、`tools` |
-| `state` | `runsc_id` | `state`：`running`、`stopped` 或 `missing` |
-| `kill` | `runsc_id`、`force` | 空 |
-| `destroy` | `instance`、`runsc_id` | 空 |
-| `stats` | `runsc_id` | 统计或空 |
-| `adopt` | `instance`、`runsc_id` | `lan_address`、`tools`，或不能接回时为空 |
-| `bridge` | `instance`、`runsc_id` | 空，之后转为进程流 |
-| `exec` | `instance`、`runsc_id`、`purpose` 及其参数 | 空，之后转为进程流 |
+| `launch` | `instance`、`epoch`、`runtime_id`、`workspace_id`、`runtime`、`reset_system` | `lan_address`、`tools` |
+| `state` | `runtime_id` | `state`：`running`、`stopped` 或 `missing` |
+| `kill` | `runtime_id`、`force` | 空 |
+| `destroy` | `instance`、`runtime_id` | 空 |
+| `stats` | `runtime_id` | 统计或空 |
+| `adopt` | `instance`、`runtime_id` | `lan_address`、`tools`，或不能接回时为空 |
+| `bridge` | `instance`、`runtime_id` | 空，之后转为进程流 |
+| `exec` | `instance`、`runtime_id`、`purpose` 及其参数 | 空，之后转为进程流 |
 | `workspace` | `instance`、`workspace_id`、`action` 及其参数 | 按动作 |
 
 答复是 `{"ok": ...}` 或 `{"error": {"kind": "failed" | "unavailable" | "invalid", "message": ...}}`。`unavailable` 和 `failed` 对应 `DriverError` 的同名变体，`invalid` 是校验失败（按 `failed` 处理，消息以 `invalid_request` 开头）。
@@ -349,11 +349,11 @@ Node 机器使用同一个程序和同一种配置文件，只读取 `[runtime]`
 
 节点把收到的每个请求当作不可信的：
 
-- `instance` 须为 `inst-` 加 12 位小写字母数字，`workspace_id` 须为 `ws-` 加 12 位，`runsc_id` 须为 `aos-<instance>-e<epoch>` 且与请求里的 `instance` 一致（自定，与 Main 的生成规则相同）。
+- `instance` 须为 `inst-` 加 12 位小写字母数字，`workspace_id` 须为 `ws-` 加 12 位，`runtime_id` 须为 `aos-<instance>-e<epoch>` 且与请求里的 `instance` 一致（自定，与 Main 的生成规则相同）。
 - 实例绑定：节点在 `<data_dir>/node/instances.json`（0600，原子写）保存每个实例的工作区 ID 和已用过的最大代次。第一次 `launch` 或 `workspace create` 记下工作区 ID，之后工作区 ID 不同的请求被拒绝。`launch` 的代次不能小于已记录的最大代次。
 - `runtime` 只取基础系统名称、CPU、内存、进程数和网络模式。基础系统须是节点已安装的归档；CPU、内存、进程数须在 [06](../proposals/06-system-images.md) 的范围内；网络只能是 `lan` 或 `offline`。工作区路径由节点从工作区 ID 拼出，Main 不传路径、挂载、OCI、可执行文件或运行时参数。
 - Main 与 Node 均需升级后再切换独立执行端。显式使用旧版 CLI 路径时，节点仍会加入 `exec-server` 子命令。
-- `exec` 只接受三种用途，命令行由节点组装：`codex_version`（`<exec_server> --version`）、`codex_exec`（`env AGENT_OS_RELAY=<tag> <exec_server> --listen stdio`）和 `codex_reap`（结束带标记的执行服务）。`exec_server` 须为实例内的绝对路径，只含字母、数字和 `/._-`；`tag` 只含字母、数字、`-` 和 `_`。命令都在沙箱里通过 `runsc exec` 运行，不在宿主运行。
+- `exec` 只接受三种用途，命令行由节点组装：`codex_version`（`<exec_server> --version`）、`codex_exec`（`env AGENT_OS_RELAY=<tag> <exec_server> --listen stdio`）和 `codex_reap`（结束带标记的执行服务）。`exec_server` 须为实例内的绝对路径，只含字母、数字和 `/._-`；`tag` 只含字母、数字、`-` 和 `_`。命令都在沙箱里运行，不在宿主运行。
 - `bridge` 和 `exec` 只作用于正在运行的、与绑定一致的沙箱。
 
 ### 工作区
@@ -462,7 +462,7 @@ podman 的网桥（如 `10.88.0.0/16`）、公司 VPN 推送的同网段路由�
 - **对接端**（`node/relay.rs`，只在 Main）：核对来源和目标，打开到目标节点的流，在两条流之间搬运字节，按实例登记经过它的流。
 - 本机实例（`local`）的截获和连接在 Main 进程里完成，走同一套核对，只是不经过节点会话（20）。
 
-截获端按数据目录取同一个对象，`Network`（runsc 启动器里）、节点会话和服务启动都能拿到它，不用改启动器的构造（自定）。
+截获端按数据目录取同一个对象，`Network`（启动器里）、节点会话和服务启动都能拿到它，不用改启动器的构造（自定）。
 
 ### 受管子网表
 
@@ -516,13 +516,13 @@ podman 的网桥（如 `10.88.0.0/16`）、公司 VPN 推送的同网段路由�
 
 - `tests/a69_nodes.rs`：
   - 版本 5 的数据库（含归档实例）升级后，`nodes` 只有 `local`，全部实例的 `node_id` 为 `local`，工作区 ID、代次和事件不变。
-  - `local = false`：服务不检查 runsc，`/api/nodes` 显示本机不可用及原因；不带节点新建返回 `node_required`；指定 `local` 返回 `node_offline`；指定不存在的节点返回 `node_not_found`；已有的本机实例启动失败，状态和历史保留。
+  - `local = false`：服务不检查运行方式，`/api/nodes` 显示本机不可用及原因；不带节点新建返回 `node_required`；指定 `local` 返回 `node_offline`；指定不存在的节点返回 `node_not_found`；已有的本机实例启动失败，状态和历史保留。
   - `local = true`：不指定和指定 `local` 都能新建并启动；基础系统不在列表中被拒绝；带幂等键重试返回同一实例；`PATCH` 带 `node_id` 被拒绝。
   - 管理 Agent 执行 `agent admin nodes`、`node info local` 和 `create --node local`；普通实例执行以 77 退出。
-- `NodeRouter` 单元测试：从 runsc ID 解出实例；节点不可用时状态为 `Unknown`、关机返回 `node_offline`。
+- `NodeRouter` 单元测试：从沙箱 ID 解出实例；节点不可用时状态为 `Unknown`、关机返回 `node_offline`。
 - `tests/a70_node_connection.rs`（第 2 批）：
   - 邀请：没有地址时 `no_endpoints`；非法地址列表被拒；网页直接创建的答复带 `Cache-Control: no-store` 且只在这一次含邀请文本，列表不含令牌；管理 Agent 发起待领取的邀请，同一幂等键重试返回原回执，普通实例以 77 退出，没有领取和撤销命令，宿主接口以管理 Agent 身份领取或撤销返回 `admin_only`；网页领取只能一次；撤销后不能再撤销；领取期限已过的不能领取并显示为 `expired`；审计和操作记录里没有令牌和邀请文本；各审计动作都已记录。
-  - 注册和会话（直连，管理页自签名 TLS）：地址列表依次为不可达地址、另一个 Main（公钥不符）和正确地址，`join` 落到正确地址并记为上次成功；两把公钥抢同一邀请，后到的 `invite_used`；删掉绑定后用同一身份重试取回同一个节点 ID；已加入同一个 Main 时不重新注册；未连接时显示“未连接”；`serve` 上线后上报检查项，显示“节点缺少：runsc…”，地址已同步，新建实例返回 `node_offline`；同一端口的浏览器请求照常；修改地址列表后节点保存新列表、摘要同步；`set-endpoint` 放到最前面且上次成功的地址仍优先；撤销后会话以 `node_revoked` 结束，之后的 `hello` 被拒；本机节点不能撤销。
+  - 注册和会话（直连，管理页自签名 TLS）：地址列表依次为不可达地址、另一个 Main（公钥不符）和正确地址，`join` 落到正确地址并记为上次成功；两把公钥抢同一邀请，后到的 `invite_used`；删掉绑定后用同一身份重试取回同一个节点 ID；已加入同一个 Main 时不重新注册；未连接时显示“未连接”；`serve` 上线后上报检查项，显示“节点缺少：tools…”，地址已同步，新建实例返回 `node_offline`；同一端口的浏览器请求照常；修改地址列表后节点保存新列表、摘要同步；`set-endpoint` 放到最前面且上次成功的地址仍优先；撤销后会话以 `node_revoked` 结束，之后的 `hello` 被拒；本机节点不能撤销。
   - 未注册的节点用“已过期”的证书握手成功，`hello` 得到 `node_unknown`。
   - WSS：明文 Main 前加一个只终止 TLS 的反向代理（测试根证书），`join` 和 `serve` 都经 `wss://` 完成；停服务后 `leave` 被 Main 收到，节点记为 `left`，本机绑定和身份删除。
   - 未认证名额拿满时节点握手不能完成，释放后可以。
@@ -581,7 +581,7 @@ podman 的网桥（如 `10.88.0.0/16`）、公司 VPN 推送的同网段路由�
 ### 第 3 批
 
 - 代码：`node/procstream.rs`（进程流）、`node/rpc.rs`（请求和校验）、`node/serve.rs`（节点端执行，`Executor`）、`node/remote.rs`（`RemoteLauncher` 和 `RemoteWs`）；`supervisor/launcher.rs` 的 `Proc`；`memory.rs` 的 `WsOps`、`WorkspaceOpener` 和可传输的错误；`store.rs` 的 `open_workspace`、`begin_boot_after`、`reported_epoch`；`lifecycle.rs` 的 `reconcile_one`、`reconcile_node`；`service.rs` 的 `NodeWiring` 和 `NodeWorkspaces`。
-- 节点端用 `RunscLauncher`（或测试注入的启动器）执行 `launch` 等调用，本机和远端走同一套启动代码。节点在第一次绑定实例时建立工作区目录，之后工作区缺失时报错，不重建。
+- 节点端用 `MultiLauncher`（或测试注入的启动器）执行 `launch` 等调用，本机和远端走同一套启动代码。节点在第一次绑定实例时建立工作区目录，之后工作区缺失时报错，不重建。
 - 远端工作区的阻塞调用用 `block_in_place` 加 `Handle::block_on` 等待，需要多线程运行时（服务和集成测试都是）。
 - 进程启动器的 `adopt` 改为：同一个启动器里 daemon 仍在运行时可以接回（只用于测试，模拟节点重连）。测试夹具的 `restart` 也像服务退出一样关闭节点会话。
 - 结果：`cargo test --locked` 在 SQLite 和 PostgreSQL 上全部通过，含 `tests/a74_remote_execution.rs` 4 项；`cargo fmt --check`、`cargo clippy -D warnings` 通过。
@@ -610,7 +610,7 @@ podman 的网桥（如 `10.88.0.0/16`）、公司 VPN 推送的同网段路由�
 ### 本地验证固定地址
 
 1. 新安装：不写 `subnet`，启动服务后日志里有“本机实例网段：10.90.x.0/24”。升级安装：日志里没有这一行，网段仍是 `10.88.0.0/16`，已有实例的地址不变（`agent peers` 对照升级前）。
-2. 在两台机器上运行 `AGENT_OS_TEST_RUNSC=… cargo test --test a45_runsc`，CNI 目录里要有 `static` 插件。
+2. 在两台机器上运行 `AGENT_OS_TEST_RUNC=… AGENT_OS_TEST_RUNC_CNI=… cargo test --test a122_container`，CNI 目录里要有 `static` 插件。
 3. 新建两个联网实例，停启、重置、归档再恢复后，`agent peers` 显示的地址都不变。
 4. 节点加入后，节点页的检查项 `subnet` 显示分到的网段。在节点上加一条与它重叠的路由（如 `ip route add 10.90.2.0/24 dev lo`），一分钟内检查项变为不通过、节点不可用；删掉路由后恢复。
 
@@ -626,7 +626,7 @@ podman 的网桥（如 `10.88.0.0/16`）、公司 VPN 推送的同网段路由�
 
 ### 本地验证跨节点 TCP
 
-需要两台装好 runsc 和 CNI 插件（`bridge`、`static`）的 Linux 机器，A 跑 Main 和本机实例，B 加入为节点；或者再加一台只跑 Main 的机器（`[nodes] local = false`）。
+需要两台能用虚拟机或容器运行实例、装好 CNI 插件（`bridge`、`static`）的 Linux 机器，A 跑 Main 和本机实例，B 加入为节点；或者再加一台只跑 Main 的机器（`[nodes] local = false`）。
 
 1. 两边都升级后，节点页的“跨节点转发”分别列出对方的网段（最多等 10 秒）。在 A 上 `iptables-save | grep AOS-RELAY`：`AOS-RELAY-FORWARD` 有对 B 网段的 DROP，`AOS-RELAY-INPUT` 有一条带 `--ctstate DNAT --ctorigdst` 的 ACCEPT，nat 表 `AOS-RELAY-PRE` 有一条 REDIRECT 到 7790。B 上对称。`ss -ltn | grep 7790` 看到监听在网桥地址上。
 2. 在 B 的实例里 `python3 -m http.server 8080 --bind 0.0.0.0`，在 A 的实例里 `agent peers` 找到它的地址，`curl http://<地址>:8080/` 成功；反过来也一样。大文件：`dd if=/dev/urandom of=/tmp/big bs=1M count=200` 后用 `curl -o` 取回，比对 `sha256sum`。
@@ -639,16 +639,16 @@ podman 的网桥（如 `10.88.0.0/16`）、公司 VPN 推送的同网段路由�
 
 ## 执行节点实测
 
-2026-12-19，基于 `b12cf70` 的工作区改动。Main 关闭本机执行，Linux 虚拟机各用独立的用户态 NAT 和 systemd。三台 x86_64 虚拟机使用 KVM，另一台使用 QEMU TCG 模拟 ARM64。实例内是 Debian 13 和 systemd。x86_64 的 runsc 为 `release-20261207.4`，ARM64 为 `release-20261214.0`。跨节点测试使用不同网桥，两个节点不能直接访问彼此的实例地址。最初的双向传输在 Main 进程能力集为空时完成。随后给 Main 加上启动独立 Codex 用户需要的权限，全程未授予网络管理权限。
+2026-12-19，基于 `b12cf70` 的工作区改动。Main 关闭本机执行，Linux 虚拟机各用独立的用户态 NAT 和 systemd。三台 x86_64 虚拟机使用 KVM，另一台使用 QEMU TCG 模拟 ARM64。实例内是 Debian 13 和 systemd，当时用的沙箱启动器后来已移除，虚拟机和容器上的跨节点结果见[运行方式](isolation.md#真机验证记录)和[硬件](hardware.md#真机验证记录)。跨节点测试使用不同网桥，两个节点不能直接访问彼此的实例地址。最初的双向传输在 Main 进程能力集为空时完成。随后给 Main 加上启动独立 Codex 用户需要的权限，全程未授予网络管理权限。
 
-`cargo test --locked` 在 SQLite 和 PostgreSQL 上各通过 286 项。另用真实 runsc 执行 `a45_runsc`，两项均通过。第 5 批记录的 A18 偶发失败在本次回归中重现。测试现在等待主线程消费上一条通知，并在子线程收到指定请求的回合 ID 后再中断或重启。PostgreSQL 上连续运行 `a18_backends` 25 轮通过。
+`cargo test --locked` 在 SQLite 和 PostgreSQL 上各通过 286 项。第 5 批记录的 A18 偶发失败在本次回归中重现。测试现在等待主线程消费上一条通知，并在子线程收到指定请求的回合 ID 后再中断或重启。PostgreSQL 上连续运行 `a18_backends` 25 轮通过。
 
 | 项目 | 观察结果 |
 | --- | --- |
-| 安装与退出 | 本地发行目录中的校验清单损坏时，安装前退出。恢复清单后安装成功，节点自动加入并由 systemd 拉起。`leave --stop` 后 runsc 列表为空，节点服务停用，Main 记录 `left`，工作区保留 |
+| 安装与退出 | 本地发行目录中的校验清单损坏时，安装前退出。恢复清单后安装成功，节点自动加入并由 systemd 拉起。`leave --stop` 后没有运行中的沙箱，节点服务停用，Main 记录 `left`，工作区保留 |
 | 远端工作区 | 运行中备份被拒。停止后备份并恢复系统和工作区共 14,503 项、349,862,271 字节。再次启动，两个标记文件与原 IP 均保留 |
 | 固定地址 | 归档地址为 `10.90.0.3` 的实例后，新建实例分到 `10.90.0.4`。恢复归档后原实例仍用 `10.90.0.3` |
-| 进程和系统重启 | 分别重启 Main 和 Node 服务，原连接重置，新连接可以重建，实例代次不变。重启 Node 所在的 Linux，代次由 3 变成 4，启动原因 `host_reboot`。独立的 `a45_runsc` 验证了同一 boot ID 下 daemon 退出为 `init_crash` |
+| 进程和系统重启 | 分别重启 Main 和 Node 服务，原连接重置，新连接可以重建，实例代次不变。重启 Node 所在的 Linux，代次由 3 变成 4，启动原因 `host_reboot`。同一 boot ID 下 daemon 退出为 `init_crash`（`a122_container`） |
 | 重置和撤销 | 重置时长连接断开，工作区文件保留，系统内旧文件消失，原地址恢复可访问。撤销时长连接断开，服务以 78 退出，用原身份重试仍以 78 退出，沙箱仍在运行 |
 | Codex | Main 以单独的系统用户启动 Codex 0.178.0。真实账号在远端实例内创建并读回文件。断开 Node 后投递另一封来信，断线时文件不变，重连后追加一次，并收到对应回复。节点数据目录没有账号凭据和 Main 数据库。本机与远端共用同一账号另有 `a74_remote_execution` 模拟后端测试 |
 | 跨架构 | x86_64 与 ARM64 双向 HTTP 和 24 MiB 文件 SHA-256 一致。每个方向 12 次请求、并发 6，客户端半关闭写端后仍能收到完整回答。模拟 ARM64 的一次重启耗时 94 秒，Main 设置 `[runtime] ready_timeout_secs = 180`。默认值仍为 30 秒 |

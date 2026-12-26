@@ -103,7 +103,7 @@ The [implementation records](#documentation) list what was tested and what the l
  │   ├─ model loop  ──► your model endpoints      │
  │   ├─ storage     (SQLite or PostgreSQL)        │
  │   ├─ hardware    (USB/IP between nodes)        │
- │   └─ launchers   (VM · container · gVisor)     │
+ │   └─ launchers   (VM · container)              │
  │        │                                       │
  │   ┌────┴───────────┐   ┌────────────────┐      │
  │   │ KVM virtual    │   │ runc container │ ...  │
@@ -116,7 +116,7 @@ The [implementation records](#documentation) list what was tested and what the l
         ▲ other machines join as execution nodes
 ```
 
-Each node reports which ways of running it supports, and a new instance uses the first one available: a **KVM virtual machine** (Cloud Hypervisor, its own kernel, the strongest isolation, from about 150 MiB each) or, without KVM, a **runc container** (shares the host kernel, user namespaces map root inside to an unprivileged range outside, from about 30 MiB each). gVisor is kept only for existing instances during the migration and will be removed in a later version; the console points out which instances still use it. Switching takes a system rebuild, which keeps the workspace and conversation. See [instance isolation](docs/implementation/isolation.md).
+Each node reports which ways of running it supports, and a new instance uses the first one available: a **KVM virtual machine** (Cloud Hypervisor, its own kernel, the strongest isolation, from about 150 MiB each) or, without KVM, a **runc container** (shares the host kernel, user namespaces map root inside to an unprivileged range outside, from about 30 MiB each). Switching takes a system rebuild, which keeps the workspace and conversation. See [instance isolation](docs/implementation/isolation.md).
 
 Each Debian 13 system boots systemd as PID 1. Use `systemctl` for services and `journalctl` for their logs. Scripts that run too long or are interrupted by a message move to the background, where `agent job` shows them; when one finishes, it wakes the agent. That is also how an agent waits for a sound, a button or a sensor without any model calls in the meantime. The guest service `agent.service` runs `agent daemon` and connects to the host over the bridge (vsock in a virtual machine). It is never restarted on its own: if the daemon exits, the instance powers off and the host starts a new generation.
 
@@ -147,7 +147,7 @@ sudoedit /etc/agent-os/agent-os.toml
 sudo systemctl enable --now agent-os
 ```
 
-Three things to change in the config: `[runtime] driver = "runsc"` (the name predates virtual machines; it means real instances, run as a VM, container or gVisor sandbox per node), the password hash, and at least one `[[model_connections]]` entry. A machine without KVM doesn't need the virtual machine files; leave out `--vm`.
+Three things to change in the config: `[runtime] driver = "real"` (real instances, run as a VM or a container depending on the node; the v0.2.0 package still calls it `"runsc"`), the password hash, and at least one `[[model_connections]]` entry. A machine without KVM doesn't need the virtual machine files; leave out `--vm`.
 
 Open `https://<this machine>:7700`. The certificate is self-signed; `sudo agent-os admin tls-fingerprint` prints its fingerprint. Create an instance and turn on admin rights in its settings: that is your manager, and from then on you write to it. Other machines are invited from the nodes page.
 
@@ -177,7 +177,7 @@ The admin API and web console listen on port 7700 with a self-signed certificate
 
 ### Run real instances from your own build
 
-Set `[runtime] driver = "runsc"` and build what the instances need:
+Set `[runtime] driver = "real"` and build what the instances need:
 
 ```sh
 rustup target add "$(uname -m)-unknown-linux-musl"
@@ -209,7 +209,7 @@ Everything lives in one TOML file, `/etc/agent-os/agent-os.toml` by default. Sta
 
 | Section | What it controls |
 | --- | --- |
-| `[runtime]` | data directory, driver (`sim` or `runsc`), allowed ways of running (`isolation`), base systems, timeouts, instance networking |
+| `[runtime]` | data directory, driver (`sim` or `real`), allowed ways of running (`isolation`), base systems, timeouts, instance networking |
 | `[runtime.vm]` | Cloud Hypervisor, virtiofsd, kernel, initrd and module paths, system disk size |
 | `[nodes]` | whether this machine runs instances itself, address pool for nodes |
 | `[hardware]` | which kinds of local hardware are offered (`allow`), whether instances on other nodes may use them (`allow_remote`), whether USB/IP sources may be added (`allow_usbip`) |
@@ -225,19 +225,17 @@ Agent OS is developed docs-first: designs are written as proposals, and what has
 
 - [Overview](docs/README.md): what admins and agents see, collaboration, restart vs. reset
 - [Proposals](docs/proposals/README.md): the full design, from the Bash protocol to sandboxes, memory, the admin console and third-party agent backends
-- Implementation records: [admin backend](docs/implementation/admin-backend.md) · [runtime](docs/implementation/runtime.md) · [instance isolation](docs/implementation/isolation.md) · [execution nodes](docs/implementation/nodes.md) · [hardware](docs/implementation/hardware.md) · [chat-app entry](docs/implementation/im-entry.md) · [storage](docs/implementation/storage.md) · [admin agent and messaging](docs/implementation/main-agent.md) · [Codex backend](docs/implementation/agent-backends.md) · [release and install](docs/implementation/release.md) · [backup and restore](docs/implementation/backup.md) · [deterministic replay](docs/implementation/replay.md) · [admin frontend](docs/implementation/admin-frontend.md) · [gVisor validation](docs/implementation/gvisor-systrap.md)
+- Implementation records: [admin backend](docs/implementation/admin-backend.md) · [runtime](docs/implementation/runtime.md) · [instance isolation](docs/implementation/isolation.md) · [execution nodes](docs/implementation/nodes.md) · [hardware](docs/implementation/hardware.md) · [chat-app entry](docs/implementation/im-entry.md) · [storage](docs/implementation/storage.md) · [admin agent and messaging](docs/implementation/main-agent.md) · [Codex backend](docs/implementation/agent-backends.md) · [release and install](docs/implementation/release.md) · [backup and restore](docs/implementation/backup.md) · [deterministic replay](docs/implementation/replay.md) · [admin frontend](docs/implementation/admin-frontend.md)
 
 ## Releases and verification
 
 [GitHub Releases](https://github.com/zsy5172/agent-os/releases) hosts native Linux packages, Debian 13 root filesystems, virtual machine files and SHA256SUMS. For Codex, keep the CLI and code-mode helper on the host. Pass `--codex-exec-server /path/to/codex-exec-server` to the installer on each execution host. Use the same Codex version throughout.
 
-On a 1 GiB ARM64 Orange Pi running Main and two local Arch Linux ARM sandboxes, Codex 0.178.0 ran a reconciliation script and gpt-6.1-terra checked its output. The shared tool snapshot shrank from 371 to 81.5 MiB and survived a full stop and service restart. See the [test setup and limitations](docs/implementation/arm64-validation.md).
-
 ## Roadmap
 
 - Test device passthrough between machines on different networks.
 - Finish testing device passthrough with real USB sticks, cameras and onboard serial ports.
-- Boot virtual machines on ARM64 KVM hosts, then remove gVisor.
+- Boot virtual machines on ARM64 KVM hosts.
 - Exercise the official API-key flow and real rate limits for Codex. Evaluate Claude Code and other backends.
 - Test the Anthropic adapter against a live endpoint and expand routine dual-architecture sandbox coverage.
 

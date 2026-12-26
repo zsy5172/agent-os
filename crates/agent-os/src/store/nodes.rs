@@ -53,7 +53,7 @@ impl Store {
         Some(e)
     }
 
-    /// 节点最后一次上报里某个实例运行中的沙箱：代次和 runsc ID，按代次排序。
+    /// 节点最后一次上报里某个实例运行中的沙箱：代次和沙箱 ID，按代次排序。
     pub fn reported_sandboxes(&self, node: &str, instance: &str) -> Vec<(i64, String)> {
         self.reported_instance(node, instance)
             .map(|i| running_of(instance, &i))

@@ -39,7 +39,7 @@
 
 ### 虚拟机的系统盘
 
-- **清单**。`isolation` 是备份时实例的运行方式，节点没有记录时不写。`system_format` 是系统部分的格式：`directory` 是解开的系统目录（容器和 gVisor），`ext4-image` 是虚拟机的系统盘，这时归档里只有 `system/system.img`。没有系统部分时不写；旧备份没有这个字段，按 `directory` 处理。
+- **清单**。`isolation` 是备份时实例的运行方式，节点没有记录时不写。`system_format` 是系统部分的格式：`directory` 是解开的系统目录（容器），`ext4-image` 是虚拟机的系统盘，这时归档里只有 `system/system.img`。没有系统部分时不写；旧备份没有这个字段，按 `directory` 处理。
 - **格式号**。系统部分为 `ext4-image` 的备份 `format` 为 2，不认识系统盘的旧版本会拒绝，不会恢复到错误的位置。其余仍为 1。
 - **恢复位置**。由 `system_format` 决定，`directory` 写到 `instances/<id>/system`，`ext4-image` 写到 `instances/<id>/disk`。目标机器上不需要有原来的系统，也不需要先启动过一次。
 - **核对**。恢复系统部分前，备份的格式必须与实例的运行方式一致。节点从 `node/instances.json` 读最近一次启动的运行方式，没有记录时以实例目录里现有的系统为准，两者都没有时接受备份的格式。不一致时拒绝，提示加 `--only workspace`，或先改运行方式并重建。
@@ -79,7 +79,7 @@ agent-os restore --instance <ID> --from <文件> [--only workspace|system]
 - **执行节点**。远端实例由 Node 读取 `node/instances.json` 确认实例和工作区绑定。清单的名称字段填实例 ID。取得操作锁后确认没有活动沙箱（见下一条）。启动和远端工作区操作也使用这把锁。Node 无需访问 Main 数据库，Main 也不会跨机器传输归档。
 - **本机实例**。在 Main 上运行，按配置读取数据库里的名称、工作区 ID 和状态。
   本机命令只处理已停用的实例：`enabled = false` 且状态为 `stopped` 或 `error`，或已归档。否则拒绝并说明当前状态。宿主服务可以在运行，管理页先停止实例即可。
-- **活动沙箱**。两种情况都列出本机仍在运行的容器、虚拟机和 gVisor 沙箱，其中有这个实例时拒绝。本机实例也要查：停止超时后状态为 `error`，沙箱可能还在运行。节点只装其中一种运行程序时照常可用，见[运行方式](isolation.md#启动器分派)。
+- **活动沙箱**。两种情况都列出本机仍在运行的容器和虚拟机，其中有这个实例时拒绝。本机实例也要查：停止超时后状态为 `error`，沙箱可能还在运行。节点只能用其中一种时照常可用，见[运行方式](isolation.md#启动器分派)。
 - **互斥**。命令执行期间独占 `instances/<id>/ops.lock`（`flock`）。启动实例时在准备目录前以非阻塞方式取同一把锁，取不到就报错“实例正在备份或恢复”，不会和恢复同时写系统目录。
 - 不带 `--only` 时备份两部分，恢复归档中包含的全部部分。
 - 完成后在标准输出打印一行 JSON：写入或恢复的部分、条目数、字节数和跳过的条目。跳过的条目逐条打到标准错误。
@@ -92,7 +92,7 @@ agent-os restore --instance <ID> --from <文件> [--only workspace|system]
 
 ## 宿主上的 setuid
 
-归档和恢复都保留 setuid 位，它只对实例内有意义。宿主侧靠两点让它无效：恢复出的目录位于 `0700`、root 所有的上级目录之下（数据目录、`workspaces/`、`instances/<id>/`、暂存目录；恢复时把后两者重新设为 `0700`），非 root 用户走不到；实例里通过 `nosuid,nodev` 的绑定挂载使用工作区（见 [runtime](runtime.md#oci-模板)）。
+归档和恢复都保留 setuid 位，它只对实例内有意义。宿主侧靠两点让它无效：恢复出的目录位于 `0700`、root 所有的上级目录之下（数据目录、`workspaces/`、`instances/<id>/`、暂存目录；恢复时把后两者重新设为 `0700`），非 root 用户走不到；实例里通过 `nosuid,nodev` 的绑定挂载使用工作区（见 [runtime](runtime.md#容器的-oci-模板)）。
 
 ## 测试（A21）
 
@@ -108,14 +108,14 @@ agent-os restore --instance <ID> --from <文件> [--only workspace|system]
 - 恢复到同一实例：链接文本一致、外部样本不变、setuid 位保留、普通文件内容一致；构造一个条目名含 `..` 的归档、一个先放链接再放同名下文件的归档，恢复都被拒绝，原目录不变。
 - `remove_tree` 删除工作区时外部样本不变，挂载点内容不变，并报告留下的挂载点。
 - 恢复出的目录的上级目录是 `0700`。
-- 实例未停用时命令拒绝；持锁期间 runsc 启动报错。
+- 实例未停用时命令拒绝；持锁期间启动实例报错。
 - 虚拟机的系统盘：删掉整个实例目录后恢复到 `disk`；实例改为容器后拒绝恢复系统部分，单独恢复工作区成功。
 
 `safefs` 另有单元测试覆盖逐层打开、链接读取和删除。
 
 ## 实现记录
 
-- 代码：`src/safefs.rs`（遍历、链接读取、删除、条目名检查）、`src/backup.rs`（归档、恢复、操作锁、命令）、`src/main.rs`（`backup`、`restore` 子命令）。`rootfs::install` 和 `supervisor/tools.rs` 改用 `safefs::remove_tree`，runsc 驱动启动时取操作锁。
+- 代码：`src/safefs.rs`（遍历、链接读取、删除、条目名检查）、`src/backup.rs`（归档、恢复、操作锁、命令）、`src/main.rs`（`backup`、`restore` 子命令）。`rootfs::install` 和 `supervisor/tools.rs` 改用 `safefs::remove_tree`，启动器启动实例时取操作锁。
 - A21（`tests/a21_backup.rs`）在 root 下运行，包括嵌套绑定挂载：备份跳过挂载点并在清单记录；旧工作区含挂载点时恢复把新目录放好、旧目录留下挂载点并报错，挂载内容不变；链接文本（含 `./a//b/` 这种不规范写法）、setuid 位、外部样本都符合预期；六种恶意归档（`..`、绝对路径、未知部分、硬链接、经链接写入、重复条目）都整次拒绝，原工作区不变，不留暂存目录。SQLite 和 PostgreSQL 各跑一遍。
 - 另用测试环境的 Debian 13 基础系统归档（6740 个条目、约 207 MB）做了一次系统目录往返：除 `/dev` 下 8 个设备节点被跳过外，类型、权限（含 setuid）、属主、链接文本和修改时间全部一致。
 

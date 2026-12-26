@@ -1,7 +1,7 @@
 //! 按运行方式分派的启动器（25，isolation.md 的“启动器分派”）。
 //!
 //! 启动前在 bundle 目录写 `isolation` 文件，其余调用只带 `runtime_id`，按这个文件
-//! 交给对应的启动器。文件不存在时按 `gvisor` 处理，覆盖本功能之前的 bundle。
+//! 交给对应的启动器。读不到时按容器处理，停止和清理都可以重复执行。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,7 +14,6 @@ use crate::store::Isolation;
 
 pub struct MultiLauncher {
     data_dir: PathBuf,
-    gvisor: Option<Arc<dyn Launcher>>,
     container: Option<Arc<dyn Launcher>>,
     kvm: Option<Arc<dyn Launcher>>,
 }
@@ -22,13 +21,11 @@ pub struct MultiLauncher {
 impl MultiLauncher {
     pub fn new(
         data_dir: &Path,
-        gvisor: Option<Arc<dyn Launcher>>,
         container: Option<Arc<dyn Launcher>>,
         kvm: Option<Arc<dyn Launcher>>,
     ) -> Self {
         Self {
             data_dir: data_dir.to_path_buf(),
-            gvisor,
             container,
             kvm,
         }
@@ -36,15 +33,13 @@ impl MultiLauncher {
 
     /// 生产配置：本机检查通过的方式各建一个启动器。
     pub fn for_config(rt: &crate::config::RuntimeConfig) -> Self {
-        let gvisor = Arc::new(super::runsc::RunscLauncher::new(rt)) as Arc<dyn Launcher>;
         let container = Arc::new(super::runc::RuncLauncher::new(rt)) as Arc<dyn Launcher>;
         let kvm = Arc::new(super::vm::VmLauncher::new(rt)) as Arc<dyn Launcher>;
-        Self::new(&rt.data_dir, Some(gvisor), Some(container), Some(kvm))
+        Self::new(&rt.data_dir, Some(container), Some(kvm))
     }
 
     fn slot(&self, i: Isolation) -> Option<&Arc<dyn Launcher>> {
         match i {
-            Isolation::Gvisor => self.gvisor.as_ref(),
             Isolation::Container => self.container.as_ref(),
             Isolation::Kvm => self.kvm.as_ref(),
         }
@@ -58,7 +53,7 @@ impl MultiLauncher {
             .join(runtime_id)
     }
 
-    /// 这一代用的运行方式。读不到时按 `gvisor`。
+    /// 这一代用的运行方式。读不到时按容器。
     pub fn isolation_of(&self, runtime_id: &str) -> Isolation {
         super::nodes::instance_of(runtime_id)
             .and_then(|inst| {
@@ -85,14 +80,10 @@ impl MultiLauncher {
     }
 }
 
-/// 本机三种运行方式里仍在运行的沙箱，与 `Launcher::running` 相同。离线命令不建启动器：
+/// 本机两种运行方式里仍在运行的沙箱，与 `Launcher::running` 相同。离线命令不建启动器：
 /// 建启动器会顺带清理工具版本，可能与正在运行的服务冲突。
 pub fn running(rt: &crate::config::RuntimeConfig) -> std::io::Result<Vec<String>> {
-    let mut v = super::oci::list_running(&rt.runsc, &rt.data_dir.join("runsc"))?;
-    v.extend(super::oci::list_running(
-        &rt.runc,
-        &rt.data_dir.join("runc"),
-    )?);
+    let mut v = super::oci::list_running(&rt.runc, &rt.data_dir.join("runc"))?;
     v.extend(super::vm::running_vms(
         Path::new(super::vm::RUN_DIR),
         &rt.data_dir,
@@ -108,29 +99,27 @@ pub fn label(i: Isolation) -> &'static str {
     match i {
         Isolation::Kvm => "虚拟机",
         Isolation::Container => "容器",
-        Isolation::Gvisor => "gVisor",
     }
 }
 
 #[async_trait]
 impl Launcher for MultiLauncher {
     fn name(&self) -> &'static str {
-        "runsc"
+        "real"
     }
 
     /// 所有方式都不可用时才算驱动不可用。
     fn problem(&self) -> Option<String> {
-        let launchers: Vec<_> = Isolation::ALL
-            .into_iter()
-            .filter_map(|i| self.slot(i))
-            .collect();
-        if launchers.is_empty() {
-            return Some("本机没有可用的运行方式".into());
+        let mut why = Vec::new();
+        for i in Isolation::ALL {
+            let Some(l) = self.slot(i) else { continue };
+            why.push(format!("{}：{}", label(i), l.problem()?));
         }
-        if launchers.iter().any(|l| l.problem().is_none()) {
-            return None;
-        }
-        launchers.first().and_then(|l| l.problem())
+        Some(if why.is_empty() {
+            "本机没有可用的运行方式".into()
+        } else {
+            why.join("；")
+        })
     }
 
     async fn launch(&self, req: &StartRequest) -> Result<Launched, DriverError> {
@@ -317,21 +306,22 @@ mod tests {
     #[tokio::test]
     async fn dispatches_by_the_marker_in_the_bundle() {
         let dir = tempfile::tempdir().unwrap();
-        let g = Arc::new(Probe("g", Default::default()));
         let c = Arc::new(Probe("c", Default::default()));
-        let m = MultiLauncher::new(dir.path(), Some(g.clone()), Some(c.clone()), None);
-        m.launch(&req(Isolation::Container, 2)).await.unwrap();
-        assert_eq!(m.isolation_of("aos-inst-a-e2"), Isolation::Container);
+        let k = Arc::new(Probe("k", Default::default()));
+        let m = MultiLauncher::new(dir.path(), Some(c.clone()), Some(k.clone()));
+        m.launch(&req(Isolation::Kvm, 2)).await.unwrap();
+        assert_eq!(m.isolation_of("aos-inst-a-e2"), Isolation::Kvm);
         assert_eq!(m.state("aos-inst-a-e2").await, SandboxState::Running);
-        // 本功能之前的 bundle 没有标记，按 gVisor。
-        assert_eq!(m.isolation_of("aos-inst-a-e1"), Isolation::Gvisor);
+        // 没有标记时按容器。
+        assert_eq!(m.isolation_of("aos-inst-a-e1"), Isolation::Container);
         m.state("aos-inst-a-e1").await;
         assert_eq!(
-            *c.1.lock().unwrap(),
+            *k.1.lock().unwrap(),
             ["launch aos-inst-a-e2", "state aos-inst-a-e2"]
         );
-        assert_eq!(*g.1.lock().unwrap(), ["state aos-inst-a-e1"]);
-        assert_eq!(m.running().unwrap(), ["aos-inst-c-e1", "aos-inst-g-e1"]);
+        assert_eq!(*c.1.lock().unwrap(), ["state aos-inst-a-e1"]);
+        assert_eq!(m.running().unwrap(), ["aos-inst-k-e1", "aos-inst-c-e1"]);
+        let m = MultiLauncher::new(dir.path(), Some(c), None);
         let e = m.launch(&req(Isolation::Kvm, 3)).await.unwrap_err();
         assert!(e.to_string().contains("虚拟机"), "{e}");
         assert!(

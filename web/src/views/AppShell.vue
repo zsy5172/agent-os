@@ -8,7 +8,6 @@ import { api } from '@/api'
 import { errorText, newKey, request } from '@/api/client'
 import StateBadge from '@/components/StateBadge.vue'
 import { needsAttention } from '@/lib/states'
-import { GVISOR_HINT } from '@/lib/isolation'
 import { savedTheme, setTheme, type ThemeChoice } from '@/lib/theme'
 import { useInstances } from '@/stores/instances'
 import { useSession } from '@/stores/session'
@@ -171,7 +170,6 @@ async function resume(p: { id: number; a: string; b: string }) {
               {{ i.name }}
               <span v-if="i.can_manage" class="tag blue" title="管理 Agent">管理</span>
               <span v-if="i.node_id !== 'local'" class="tag" :title="`所属节点 ${i.node_id}`">{{ i.node_id }}</span>
-              <span v-if="i.gvisor_hint" class="tag yellow" :title="GVISOR_HINT">gVisor</span>
             </span>
             <StateBadge :state="i.state" short />
           </RouterLink>

@@ -119,8 +119,7 @@ fn copy_tree(base: &Path, entries: &[(PathBuf, Entry)], dest: &Path) -> Result<(
 /// 容器 bundle 里记录工具版本目录的注解键（25）。
 pub const TOOLS_ANNOTATION: &str = "io.agent-os.tools";
 
-/// bundle 目录里记录了工具版本的文件：容器和 gVisor 是 `config.json`，虚拟机是
-/// `vm.json`。
+/// bundle 目录里记录了工具版本的文件：容器是 `config.json`，虚拟机是 `vm.json`。
 const BUNDLE_FILES: [&str; 2] = ["config.json", "vm.json"];
 
 /// bundle 的记录文件中 `/opt/agent-os` 挂载的来源；容器和虚拟机取注解里的版本目录。

@@ -1,6 +1,6 @@
 # 确定性回放（04、A20）
 
-本文记录 [04 两种回放](../proposals/04-state-and-replay.md#两种回放) 里“确定性回放”的实现：用合成数据固定输入、记忆快照、模型回答、模型看到的时刻和作业回执，让原生模型循环完整跑一遍，比较下一次上下文、脚本字节、事件顺序、等待状态和出站内容。对应验收项 A20，也是 [09](../proposals/09-build-and-release.md) 里 CI 的“无模型回放”。“执行回放”（真实 Bash）由 `a44_model_loop` 和 `a45_runsc` 承担，不在本篇。
+本文记录 [04 两种回放](../proposals/04-state-and-replay.md#两种回放) 里“确定性回放”的实现：用合成数据固定输入、记忆快照、模型回答、模型看到的时刻和作业回执，让原生模型循环完整跑一遍，比较下一次上下文、脚本字节、事件顺序、等待状态和出站内容。对应验收项 A20，也是 [09](../proposals/09-build-and-release.md) 里 CI 的“无模型回放”。“执行回放”（真实 Bash）由 `a44_model_loop`、`a121_vm` 和 `a122_container` 承担，不在本篇。
 
 提案只规定固定什么、比较什么，没有规定用例格式、命令形式和比较方式。以下凡标“（自定）”的都是实现时的选择。
 
@@ -91,7 +91,7 @@
 | `states` | 启动和每个事件处理完后的实例状态、交付位置和连续轮数 |
 | `outbound` | 出站记录：出站 ID、类型、回复对象、路由、正文、状态 |
 
-易变的值统一替换（自定）：脚本 ID 依次换成 `<s1>`、`<s2>`……，实例 ID、工作区 ID 换成 `<instance>`、`<workspace>`（runsc ID 含实例 ID，随之替换）；记录时间、耗时字段（`at`、`started_at`、`ended_at`、`duration_ms`、`elapsed_ms`）去掉。消息 ID（`m` 加事件序号）、作业号（`j` 加序号）、出站 ID（`r` 加序号）在新数据库里本来就是确定的，保持原样。
+易变的值统一替换（自定）：脚本 ID 依次换成 `<s1>`、`<s2>`……，实例 ID、工作区 ID 换成 `<instance>`、`<workspace>`（沙箱 ID 含实例 ID，随之替换）；记录时间、耗时字段（`at`、`started_at`、`ended_at`、`duration_ms`、`elapsed_ms`）去掉。消息 ID（`m` 加事件序号）、作业号（`j` 加序号）、出站 ID（`r` 加序号）在新数据库里本来就是确定的，保持原样。
 
 比较时逐字段比较两份轨迹，报告第一个不同之处的路径和两边的值。
 
@@ -125,7 +125,7 @@ agent-os replay case.json --write case.trace.json    # 写出轨迹
 - `Store::insert_inbound_at`：与 `insert_inbound` 相同，另把来信时刻写进记录的 `sent_at`；渲染本来就优先用 `sent_at`（实例间消息的原发送时间，17）。
 - `main.rs`：子命令 `replay`。
 - `tests/replay/`：5 个用例和期望轨迹；`tests/a20_replay.rs`：逐个回放两次并与期望比较，另测回答用完、回执用完和回答剩余三种失败。
-- 回放只用 SQLite，并且不需要 runsc、root 或网络，CI 的普通测试步骤就会运行它。
+- 回放只用 SQLite，并且不需要沙箱、root 或网络，CI 的普通测试步骤就会运行它。
 
 ## 限制
 

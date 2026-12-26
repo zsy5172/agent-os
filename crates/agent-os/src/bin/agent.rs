@@ -1,5 +1,5 @@
-//! 实例内程序 `agent`：`agent daemon` 由 systemd 启动，`agent bridge` 是宿主经
-//! `runsc exec` 启动的转发器，其余子命令是 CLI。
+//! 实例内程序 `agent`：`agent daemon` 由 systemd 启动，容器里的 `agent bridge` 是
+//! 宿主经 `runc exec` 启动的转发器，其余子命令是 CLI。
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

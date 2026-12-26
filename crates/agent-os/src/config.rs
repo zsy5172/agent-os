@@ -176,7 +176,7 @@ fn default_max_instances() -> u64 {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodesConfig {
-    /// 是否在本机运行实例（保留节点 `local`）。关闭后 Main 不需要 runsc 和 CNI。
+    /// 是否在本机运行实例（保留节点 `local`）。关闭后 Main 不需要 runc、虚拟机文件和 CNI。
     #[serde(default = "default_true")]
     pub local: bool,
     /// 节点子网的地址池，每个节点分到其中一个 /24（20，自定）。
@@ -403,8 +403,6 @@ pub struct RuntimeConfig {
     /// 仅 `driver = "sim"`：收到 console 消息后自动回复。
     #[serde(default)]
     pub sim_echo: bool,
-    #[serde(default = "default_runsc")]
-    pub runsc: PathBuf,
     /// 容器用的 runc（25）。
     #[serde(default = "default_runc")]
     pub runc: PathBuf,
@@ -514,9 +512,6 @@ impl Default for NetworkConfig {
     }
 }
 
-fn default_runsc() -> PathBuf {
-    PathBuf::from("/usr/local/bin/runsc")
-}
 fn default_runc() -> PathBuf {
     PathBuf::from("/usr/bin/runc")
 }
@@ -554,7 +549,6 @@ impl Default for RuntimeConfig {
             ready_timeout_secs: default_ready_timeout(),
             stop_timeout_secs: default_stop_timeout(),
             sim_echo: false,
-            runsc: default_runsc(),
             runc: default_runc(),
             isolation: None,
             tools_dir: default_tools_dir(),
@@ -584,8 +578,9 @@ fn default_stop_timeout() -> u64 {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Driver {
+    /// 运行真实实例（虚拟机或容器）。
     #[default]
-    Runsc,
+    Real,
     Sim,
 }
 

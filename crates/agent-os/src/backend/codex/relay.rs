@@ -42,7 +42,7 @@ pub struct Limits {
     pub max_inbound: usize,
     pub write_timeout: Duration,
     pub stderr_cap: usize,
-    /// 关闭 stdin 后等执行服务自行退出的时间，超时再结束宿主上的 `runsc exec`。
+    /// 关闭 stdin 后等执行服务自行退出的时间，超时再结束宿主上的进程。
     pub exit_grace: Duration,
 }
 
@@ -558,7 +558,7 @@ async fn pump(socket: Socket, s: &Shared) {
         let _ = child.start_kill();
         let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
     }
-    // 宿主上的 `runsc exec` 退出不代表实例内的执行服务已结束（标准流由沙箱持有）：
+    // 宿主上的进程（容器是 `runc exec`）退出不代表实例内的执行服务已结束：
     // 按标记在实例内结束它，已退出时什么也不做。
     if tokio::time::timeout(REAP_WAIT, (s.reaper)(tag))
         .await
@@ -873,13 +873,13 @@ mod tests {
         assert!(not_text(ws.next().await));
     }
 
-    /// 宿主上的进程（相当于 `runsc exec`）结束后，实例内的执行服务还活着、不读 stdin：
+    /// 宿主上的进程（相当于 `runc exec`）结束后，实例内的执行服务还活着、不读 stdin：
     /// 连接结束时按标记结束它，它启动的命令不动。
     #[tokio::test]
     async fn revoke_reaps_the_exec_server_left_in_the_instance() {
         let opener: Opener = Arc::new(|tag| {
             Box::pin(async move {
-                // 外层 sh 相当于 runsc exec；后台的 sh 相当于实例内的执行服务（不读 stdin），
+                // 外层 sh 相当于 runc exec；后台的 sh 相当于实例内的执行服务（不读 stdin），
                 // 它再启动一个命令。
                 let script =
                     format!("env {TAG_VAR}={tag} sh -c 'sleep 1000 & echo \"$$ $!\"; wait' & wait");

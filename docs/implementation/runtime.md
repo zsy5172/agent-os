@@ -4,9 +4,9 @@ doc_owner: agent-os
 status_reviewed: 2026-12-26
 ---
 
-# Runtime 实现 · systemd、Agent 服务、runsc 驱动与模型循环
+# Runtime 实现 · systemd、Agent 服务、沙箱驱动与模型循环
 
-本篇记录 [12](../proposals/12-implementation-plan.md) 中 P0 到 P2 的 Runtime 部分如何实现：实例内的 `agent`（daemon、bridge 与 CLI）、宿主与 daemon 之间的帧协议、gVisor runsc 驱动、联网、原生模型循环和提醒。它替换 [管理端后端](admin-backend.md) 中的两个替身：未实现的 runsc 驱动和缺失的模型循环。提交、测试环境、结果和限制记在文末。
+本篇记录 [12](../proposals/12-implementation-plan.md) 中 P0 到 P2 的 Runtime 部分如何实现：实例内的 `agent`（daemon、bridge 与 CLI）、宿主与 daemon 之间的帧协议、沙箱驱动、联网、原生模型循环和提醒。它替换 [管理端后端](admin-backend.md) 中的两个替身：未实现的沙箱驱动和缺失的模型循环。虚拟机和容器各自的启动、网络和权限见[实例运行方式](isolation.md)，本篇只写两者相同的部分。验证记录和限制记在文末。
 
 提案没有规定、由本实现自定的细节都标了“自定”，汇总在[自定的默认值](#自定的默认值)。
 
@@ -18,8 +18,8 @@ status_reviewed: 2026-12-26
 | [02](../proposals/02-terminal-events.md) | 收件箱、等待、打断与转后台、作业、提醒、回执，`agent` CLI 的非扩展命令 |
 | [03](../proposals/03-rust-runtime.md) | systemd 作为 PID 1，`agent daemon`、`agent bridge`、帧协议、断线暂存与续读 |
 | [04](../proposals/04-state-and-replay.md) | 生成记录、派发条件、输出确认、启动通知去重、上下文构造、压缩、请求失败处理、轮数上限 |
-| [05](../proposals/05-root-and-gateway.md) | 本机控制 socket 与 `SO_PEERCRED`、runsc 参数、实例网络与宿主访问边界 |
-| [06](../proposals/06-system-images.md) | 宿主检查、基础系统归档解包、三类目录、OCI 模板、CNI 联网、cgroup 限额 |
+| [05](../proposals/05-root-and-gateway.md) | 本机控制 socket 与 `SO_PEERCRED`、实例网络与宿主访问边界 |
+| [06](../proposals/06-system-images.md) | 宿主检查、基础系统归档解包、三类目录、CNI 联网、cgroup 限额 |
 | [14](../proposals/14-sandboxes.md) | 六种启动原因、`agent reset`、沙箱退出后恢复 |
 | [15](../proposals/15-memory.md) | 窗口开头的记忆快照、压缩前提醒、`memory.changed` 随下一批事件交付 |
 
@@ -39,11 +39,13 @@ crates/agent-os/
   src/supervisor/
     mod.rs                    驱动接口
     conn.rs                   宿主侧的 daemon 连接：握手、读写任务、确认、CLI 调用
-    runsc.rs                  runsc 驱动
-    oci.rs                    OCI 模板
+    multi.rs                  按实例的运行方式分派给下面两个启动器
+    vm.rs                     虚拟机（Cloud Hypervisor）
+    runc.rs                   容器（runc）
+    oci.rs                    容器的 OCI 模板
     rootfs.rs                 基础系统归档与系统目录
     network.rs                网络命名空间、CNI 与宿主访问边界
-    launcher.rs               沙箱启动器：runsc，以及只供测试的宿主进程启动器
+    launcher.rs               启动器接口，以及只供测试的宿主进程启动器
     sandbox.rs                真实驱动，负责启动、接回、停止、用量和沙箱退出事件
     sim.rs                    进程内模拟驱动（开发和前端联调）
   src/runtime/
@@ -79,7 +81,7 @@ u32 总长度（大端，不含自身） | u32 头长度 | 头：JSON | 负载�
 
 | 方向 | 消息 | 用途 |
 | --- | --- | --- |
-| 宿主 → daemon | `hello` | 实例 ID、代次、完整 runsc ID、连接编号、协议范围 |
+| 宿主 → daemon | `hello` | 实例 ID、代次、沙箱 ID、连接编号、协议范围 |
 | daemon → 宿主 | `hello_ok`、`hello_err` | 协议版本、实例代次 |
 | 宿主 → daemon | `dispatch` | 作业 ID、代次、决策代号，负载为脚本原文 |
 | daemon → 宿主 | `dispatched` | 已接收或已知作业的当前状态，内容不同时报冲突 |
@@ -100,7 +102,7 @@ u32 总长度（大端，不含自身） | u32 头长度 | 头：JSON | 负载�
 
 ## 实例内：agent
 
-systemd 作为 PID 1 启动 [agent.service](../../scripts/agent.service)。这个 unit 不自动重启，带 `SuccessAction=poweroff` 和 `FailureAction=poweroff`：daemon 无论怎样退出，实例都会关机，宿主看到沙箱停止，按 `init_crash` 开始新一代。所以每一代只有一个 daemon，作业号和暂存都不必跨 daemon 延续。`agent daemon` 运行宿主派发的脚本。`agent bridge` 由宿主经 `runsc exec` 启动，其他子命令是 CLI。
+systemd 作为 PID 1 启动 [agent.service](../../scripts/agent.service)。这个 unit 不自动重启，带 `SuccessAction=poweroff` 和 `FailureAction=poweroff`：daemon 无论怎样退出，实例都会关机，宿主看到沙箱停止，按 `init_crash` 开始新一代。所以每一代只有一个 daemon，作业号和暂存都不必跨 daemon 延续。`agent daemon` 运行宿主派发的脚本。容器里的 `agent bridge` 由宿主经 `runc exec` 启动，虚拟机不需要它，宿主经 vsock 直接连 daemon。其他子命令是 CLI。
 
 ### daemon
 
@@ -152,42 +154,41 @@ CLI 连接 `/run/agent-os/cli.sock`，发送一帧请求，读取一帧结果，
 
 需要宿主的命令在 bridge 未连接时返回“暂时不可用”（退出码 75）；已发出但连接中断、没有收到结果时返回“结果未知”（退出码 76），不自动重试（自定的退出码）。
 
-## 宿主：runsc 驱动
+## 宿主：沙箱驱动
 
 ### 宿主检查
 
-服务启动时检查 `runsc` 能否执行、版本能否读取，工具目录中是否有可执行的 `bin/agent` 和 `bin/bash`，以及数据目录能否创建私有子目录。任何一项失败时，驱动进入不可用状态：启动类操作失败，实例进入 `error`，诊断显示在管理页，不执行任何脚本，也不转到宿主执行（A01）。
+服务启动时检查两种运行方式各自需要的程序（[节点检查与上报](isolation.md#节点检查与上报)）、工具目录中是否有可执行的 `bin/agent` 和 `bin/bash`，以及数据目录能否创建私有子目录。虚拟机和容器都不能用时，驱动进入不可用状态：启动类操作失败，实例进入 `error`，诊断显示在管理页，不执行任何脚本，也不转到宿主执行（A01）。
 
 ### 目录
 
 ```text
 <data_dir>/
-  runsc/                          runsc 的 --root（0700）
+  runc/                           runc 的 --root（0700）
   workspaces/<workspace_id>/      工作区，挂到 /workspace
-  instances/<id>/system/          实例系统目录，挂为根目录
-  instances/<id>/bundles/<runsc_id>/config.json
+  instances/<id>/system/          容器的系统目录，挂为根目录
+  instances/<id>/disk/system.img  虚拟机的系统盘
+  instances/<id>/bundles/<沙箱 ID>/ 本代的启动参数：isolation，容器的 config.json 或虚拟机的 vm.json
   tools.current                     最近一次固定的版本号
   tools/<工具版本>/                 启动时固定的工具目录副本，只读挂到 /opt/agent-os
-  instances/<id>/logs/            runsc 的诊断输出，实例服务日志见 journalctl
+  instances/<id>/logs/            runc、Cloud Hypervisor 和 virtiofsd 的诊断输出，实例服务日志见 journalctl
   instances/<id>/ops.lock         启动准备、备份与恢复互斥的锁
   netns/                          每代实例的网络命名空间挂载点
 ```
 
-- **系统目录**。首次启动和重建时，从 `images_dir` 中对应基础系统的归档（`<名称>.tar.zst` 或 `<名称>.tar`）解包到同级的临时目录，旧沙箱确认停止后改名替换，新一代就绪后删除旧目录。解包保留权限和属主，不跟随链接，不写出归档根目录之外。旧目录和失败的临时目录用 `safefs::remove_tree` 删除：不跟随链接，不进入挂载点（[backup](backup.md#删除)）。普通停启复用原目录。启动准备期间独占 `instances/<id>/ops.lock`，与备份、恢复互斥。
+- **系统目录**。以下以容器为例，虚拟机的系统盘见[文件与配置](isolation.md#文件与配置)。首次启动和重建时，从 `images_dir` 中对应基础系统的归档（`<名称>.tar.zst` 或 `<名称>.tar`）解包到同级的临时目录，旧沙箱确认停止后改名替换，新一代就绪后删除旧目录。解包保留权限和属主，不跟随链接，不写出归档根目录之外。旧目录和失败的临时目录用 `safefs::remove_tree` 删除：不跟随链接，不进入挂载点（[backup](backup.md#删除)）。普通停启复用原目录。启动准备期间独占 `instances/<id>/ops.lock`，与备份、恢复互斥。
 - **系统目录标识**（14）。新系统目录改名到位后、目标代次启动前，在实例目录（沙箱挂载范围之外）写 `instances/<id>/system.id`：目标代次、归档的 SHA-256 和基础系统名。写法是同目录临时文件、刷盘、原子改名，再刷盘实例目录；两次改名之后也刷盘实例目录。普通停启不改标识，旧实例没有标识按代次 0 处理。重建时标识已是目标代次就不再解包，目标可能已经启动过、改过系统目录。
 - **启动前核对**。系统目录和工作区存在、是目录、属于 root；工作区身份不符或缺失时停止并报告（[06](../proposals/06-system-images.md)）。
 - 每次启动前把宿主 `/etc/resolv.conf` 中非回环的名称服务器写入系统目录的 `/etc/resolv.conf`，主机名写为 `device`（自定）。
 
-### OCI 模板
+### 容器的 OCI 模板
 
-宿主按固定模板生成 `config.json`，管理页的任何输入都不能直接进入其中。
+宿主按固定模板生成 `config.json`，管理页的任何输入都不能直接进入其中。用户命名空间、能力集、seccomp 和设备规则见[容器](isolation.md#容器)。
 
 - 进程为 `/sbin/init`，环境变量 `container=agent-os`、`AGENT_OS_INSTANCE`、`AGENT_OS_EPOCH`。unit 接收实例 ID 和代次，启动工具目录中的 `agent daemon`。
-- 能力集：Docker 默认能力去掉 `CAP_NET_RAW`，共 13 项（自定）。原始套接字同时由 runsc 的 `--net-raw=false` 和 `--allow-packet-socket-write=false` 关闭（05）。
 - 根目录：系统目录，可写。
-- 挂载：`/proc`、`/dev`、`/dev/pts`、`/dev/shm`、`/sys`（只读）；`/run` 为 tmpfs（`0755`，上限 64 MiB）；`/tmp` 为 tmpfs（`1777`）；`/workspace` 绑定工作区（`nosuid,nodev`）；`/opt/agent-os` 只读绑定本次启动的工具版本目录（`nosuid,nodev`）。
-- 命名空间包括 pid、ipc、uts、mount、network、cgroup。联网实例的 network 指向本代的命名空间文件。runsc 提供实例私有的可写 cgroup v2，`/run/lock` 单独挂 tmpfs（上限 8 MiB）。`/run` 写满会占用实例内存直到整个实例被 OOM，所以设上限（自定）；`/tmp` 不设，只受实例内存上限约束。
-- 资源：`cgroupsPath` 为 `/agent-os/<runsc ID>`，CPU 配额按核数乘 100 毫秒周期，内存上限，进程数上限。
+- 挂载：`/proc`、`/dev`、`/dev/pts`、`/dev/shm`、`/sys`（只读）；`/run` 为 tmpfs（`0755`，上限 64 MiB）；`/run/lock` 为 tmpfs（上限 8 MiB）；`/tmp` 为 tmpfs（`1777`）；`/workspace` 绑定工作区（`nosuid,nodev`）；`/opt/agent-os` 只读绑定本次启动的工具版本目录（`nosuid,nodev`）。`/run` 写满会占用实例内存直到整个实例被 OOM，所以设上限（自定）；`/tmp` 不设，只受实例内存上限约束。
+- 资源：`cgroupsPath` 为 `/agent-os/<沙箱 ID>`，CPU 配额按核数乘 100 毫秒周期，内存上限，进程数上限。
 
 ### 工具版本
 
@@ -195,33 +196,25 @@ CLI 连接 `/run/agent-os/cli.sock`，发送一帧请求，读取一帧结果，
 
 - **版本号**。每次启动沙箱时，宿主按相对路径排序遍历 `tools_dir`，逐项把路径、类型、权限位和内容（符号链接为目标）写进 SHA-256，取前 16 个十六进制字符作为版本号（自定）。
 - **固定**。`<data_dir>/tools/<版本号>/` 已存在就直接使用；不存在时先复制到同级的临时目录 `.tmp-<版本号>-<随机>`，再改名。只复制普通文件、目录和符号链接，遇到其他类型时启动失败。目录权限 0755，文件保留权限位。
-- **同一版本**。bundle 的 `config.json` 把 `/opt/agent-os` 只读绑定到版本目录。bridge 由 `runsc exec` 运行挂载中的 `/opt/agent-os/bin/agent`，所以同一代的 bridge 与 daemon 必然来自同一版本。
-- **引用**。现存 bundle 的 `config.json` 里 `/opt/agent-os` 的来源就是引用；虚拟机没有 OCI 配置，看 bundle 里的 `vm.json`，它在放开版本锁之前写好。沙箱删除时 bundle 一起删除；服务重启后接回的沙箱 bundle 仍在，引用不断。
-- **清理**。固定新版本时在锁内原子替换 `<data_dir>/tools.current`。切换版本、驱动初始化和删除沙箱时均保留标记指向的版本及所有 bundle 引用的版本，清理其余版本和临时目录。最后一个实例停止后仍占用一份快照。下次启动仍计算摘要，内容相同则复用原文件。见 [ARM64 实测](arm64-validation.md)。
+- **同一版本**。版本目录只读挂到实例的 `/opt/agent-os`，daemon 和 bridge 都从这里运行，所以同一代的两者必然来自同一版本。
+- **引用**。现存 bundle 里记下的版本目录就是引用：容器写在 `config.json` 的注解里，虚拟机写在 `vm.json` 里，都在放开版本锁之前写好。沙箱删除时 bundle 一起删除；服务重启后接回的沙箱 bundle 仍在，引用不断。
+- **清理**。固定新版本时在锁内原子替换 `<data_dir>/tools.current`。切换版本、驱动初始化和删除沙箱时均保留标记指向的版本及所有 bundle 引用的版本，清理其余版本和临时目录。最后一个实例停止后仍占用一份快照。下次启动仍计算摘要，内容相同则复用原文件。
 - **旧沙箱**。本功能之前启动的沙箱直接挂载 `tools_dir`，清理不会动它。安装脚本在这样的沙箱还存在时拒绝更新工具目录，避免删除它们仍在使用的 `/opt/agent-os.prev`（[发行与升级](release.md)）。
 - 实例详情的 `stats` 带本代的工具版本 `tools` 和协商出的协议版本 `protocol`，管理页概览显示。
 
-### runsc 调用
+### 启动与停止
 
-使用私有 `--root`、`--platform=systrap --overlay2=none --in-sandbox-cgroup=v2`。启动时选 `--network=none|sandbox` 并设置 `--net-raw=false --allow-packet-socket-write=false`（05 要求显式关闭，不依赖上游默认值）。所有调用使用参数数组。
+两种方式的具体调用见[容器](isolation.md#调用)和[虚拟机](isolation.md#进程与权限)，相同的部分是：
 
-gVisor 的 `runsc-fd-parking` 进程由 `runsc run` 带出，不进沙箱的 cgroup，而是留在 `agent-os.service` 的 cgroup 里，systemd 每次停止或重启服务都报残留进程。宿主是 cgroup v2 时，每次 `runsc run` 成功后和服务启动接回沙箱时，把本服务 cgroup 里进程名以 `runsc-fd-park` 开头的进程移到 `/agent-os/fd-parking`（不设限额的叶子 cgroup，不存在就建）。只认进程名，不动服务自己和其他子进程；移动失败只记日志（自定）。
-
-| 目的 | 调用 |
-| --- | --- |
-| 启动 | 先记录启动意图（`begin_boot`），准备系统目录、网络和 bundle，再 `runsc run --detach --bundle <绝对路径> <ID>`，标准流接到日志文件。失败时只读本次追加的日志，最多结尾 64 KiB，取最后一行作原因 |
-| 核对 | `runsc state <ID>`，比对状态、完整 ID 和 bundle 路径 |
-| 连接 | `runsc exec <ID> /opt/agent-os/bin/agent bridge`，非 TTY 标准流 |
-| 停止 | `runsc exec <ID> /usr/bin/systemctl --no-block poweroff`，强制时 `runsc kill <ID> KILL`。`runsc kill` 不接受 SIGRTMIN+4（名称和编号 38 都报 unknown signal），所以不用信号关机。确认停止后删除沙箱并清理本代网络 |
-| 用量 | `runsc events --stats <ID>`，取 CPU、内存和进程数。每 5 秒一次；取样期间实例停止或换代时丢弃这次结果 |
-
-启动成功后等待握手，握手成功即完成启动操作。
+- **启动**。先记录启动意图（`begin_boot`），准备系统目录、网络和 bundle，再启动沙箱。标准流接到日志文件，失败时只读本次追加的日志，最多结尾 64 KiB，取最后一行作原因。启动成功后等待握手，握手成功即完成启动操作。
+- **停止**。在实例内执行 `systemctl --no-block poweroff`，由 systemd 按顺序停止服务。超时后可以强制结束。确认停止后删除沙箱并清理本代网络。
+- **用量**。每 5 秒取一次 CPU 和内存；取样期间实例停止或换代时丢弃这次结果。
 
 ### 网络
 
-`network = "lan"` 的实例每代有自己的网络命名空间。宿主在 `<data_dir>/netns/<runsc ID>` 创建命名空间（新线程 `unshare(CLONE_NEWNET)` 后把 `/proc/thread-self/ns/net` 绑定挂载到该文件），调用 CNI 插件 `bridge`（带 `static` 地址分配，地址是实例的固定地址，见 [节点](nodes.md#固定地址第-4-批)；第 4 批之前用 `host-local`）把它接入网桥 `aos0`，runsc 用 `--network=sandbox`。停止后调用 CNI `DEL`，卸载并删除命名空间文件。初始化失败时启动失败，不退回宿主网络（[06](../proposals/06-system-images.md)、A19）。
+`network = "lan"` 的实例每代有自己的网络命名空间。宿主在 `<data_dir>/netns/<沙箱 ID>` 创建命名空间（新线程 `unshare(CLONE_NEWNET)` 后把 `/proc/thread-self/ns/net` 绑定挂载到该文件），调用 CNI 插件 `bridge`（带 `static` 地址分配，地址是实例的固定地址，见 [节点](nodes.md#固定地址第-4-批)；第 4 批之前用 `host-local`）把它接入网桥 `aos0`。容器直接使用里面的网卡，虚拟机经 tap 转接。停止后调用 CNI `DEL`，卸载并删除命名空间文件。初始化失败时启动失败，不退回宿主网络（[06](../proposals/06-system-images.md)、A19）。
 
-插件的 `ipMasq` 关闭。runsc 启动后把命名空间里网卡的地址移进 gVisor，插件的 `DEL` 按网卡上现有的地址删除自己建的地址转换规则，找不到地址就把这一代的规则留在宿主上（见 [Debian 13 验证与地址转换修正](#debian-13-验证与地址转换修正)）。出网地址转换改由下面的 `AOS-POSTROUTING` 按网段做，每代不在宿主上留规则。
+插件的 `ipMasq` 关闭，出网地址转换由下面的 `AOS-POSTROUTING` 按网段做，每代不在宿主上留规则。
 
 宿主访问边界和地址转换用 iptables 实现（[05](../proposals/05-root-and-gateway.md)）：
 
@@ -230,7 +223,7 @@ gVisor 的 `runsc-fd-parking` 进程由 `runsc run` 带出，不进沙箱的 cgr
   去往 Docker 网桥（`docker0`、`br-*`）的包不放行，返回给后面的规则：Docker 容器没有公开的端口靠默认拒绝挡着，不能因为这里放行就让实例连得上。公开的端口仍由 Docker 自己的规则放行。
 - 链 `AOS-POSTROUTING`（挂在 nat 表的 `POSTROUTING`）：来自实例网段的包，目的在网段内的不转换，组播不转换，其余伪装成宿主地址，与插件的 `ipMasq` 相同。
 
-规则在服务内第一次建立实例网络时按固定参数建立，只增删本项目的链，不改动其他规则（自定的实现方式；提案只要求结果）。建好之后删除旧版本留下的插件地址转换规则：`POSTROUTING` 中注释为 `name: "agent-os" id: "aos-…"` 的规则及其跳转的 `CNI-…` 链。`network = "offline"` 的实例用 `--network=none`，仍可经 bridge 使用 CLI。
+规则在服务内第一次建立实例网络时按固定参数建立，只增删本项目的链，不改动其他规则（自定的实现方式；提案只要求结果）。`network = "offline"` 的实例没有网卡，仍可使用 CLI。
 
 ### 重连与恢复
 
@@ -239,7 +232,7 @@ gVisor 的 `runsc-fd-parking` 进程由 `runsc run` 带出，不进沙箱的 cgr
 - **操作与核对轮流**。启动核对、节点会话建立时的核对和管理操作都会启动、停止沙箱，同一实例一次只进行一个：后到的等前一个结束，再按最新的记录判断还要不要做。节点刚连上就点启动时，要么核对先启动，操作返回 `already_running`；要么操作先启动，核对看到沙箱在运行就跳过。节点会话建立时，正在操作的实例放到最后核对，不耽误其他实例。
 - **启动前清理现场**（18）。每次启动新一代之前，先强制停止并清理这个实例留在现场的其他沙箱：本机看实例目录里现存的 bundle，远端看节点最后一次上报。停不掉时启动失败，不占用新代次。
 - **仅连接中断**。宿主退避重建 bridge（1 秒起，上限 30 秒），握手后按[派发](#作业与输出暂存)补发和续读，代次不变。
-- **服务重启**。核对时对每个启用的实例查询 `runsc state`：仍在运行且 bundle 一致就接回（不写启动通知）；已停止或不存在则结算旧作业，按启动原因重新启动。停用的实例也要核对：停机先保存 `enabled = false` 再停止沙箱，服务若在两步之间退出，旧沙箱仍在运行。核对时它仍在运行就强制停止并删除，已停止就删除，不存在就不动；然后结算作业，状态记为 `stopped`。清理失败时实例进入 `error`，不会再被启动成两代共用一个工作区。各实例并行核对，最多同时 8 个（自定），一个实例握手超时不推迟其他实例。
+- **服务重启**。核对时对每个启用的实例查询沙箱状态：仍在运行且与 bundle 一致就接回（不写启动通知）；已停止或不存在则结算旧作业，按启动原因重新启动。停用的实例也要核对：停机先保存 `enabled = false` 再停止沙箱，服务若在两步之间退出，旧沙箱仍在运行。核对时它仍在运行就强制停止并删除，已停止就删除，不存在就不动；然后结算作业，状态记为 `stopped`。清理失败时实例进入 `error`，不会再被启动成两代共用一个工作区。各实例并行核对，最多同时 8 个（自定），一个实例握手超时不推迟其他实例。
 
   | 期望 | 实际 | 处理 |
   | --- | --- | --- |
@@ -300,7 +293,7 @@ gVisor 的 `runsc-fd-parking` 进程由 `runsc run` 带出，不进沙箱的 cgr
 
 ### 派发条件
 
-一次生成完成后，宿主在一个事务里按 [04](../proposals/04-state-and-replay.md) 的条件语句检查代次、决策代号、运行状态和完整 runsc ID 未变，然后在同一事务里写生成记录和脚本（直接记为 `dispatching`）、分配作业号、建立作业记录，并把交付位置 `delivered_seq` 推进到本次请求包含的最后一条记录。事务提交后才经 bridge 派发；模型请求和沙箱执行都不持有事务。
+一次生成完成后，宿主在一个事务里按 [04](../proposals/04-state-and-replay.md) 的条件语句检查代次、决策代号、运行状态和沙箱 ID 未变，然后在同一事务里写生成记录和脚本（直接记为 `dispatching`）、分配作业号、建立作业记录，并把交付位置 `delivered_seq` 推进到本次请求包含的最后一条记录。事务提交后才经 bridge 派发；模型请求和沙箱执行都不持有事务。
 
 - 条件不成立时什么也不写，交付位置不动，脚本不执行；循环按新的代次或决策代号重新判断，来信留给下一次生成。
 - 任一写入失败时整个事务回滚：来信仍是未交付，没有半条生成或脚本。循环按请求重试的退避等待后重新生成。
@@ -413,7 +406,7 @@ agent schedule add --cron "0 9 * * *" --tz Asia/Shanghai --message "生成日报
 ## 工具目录与基础系统
 
 - `scripts/build-tools.sh` 以 `x86_64-unknown-linux-musl` 或 `aarch64-unknown-linux-musl` 构建静态 `agent`，与 Debian `bash-static` 软件包中的静态 Bash 一起放进 `<输出>/bin/`。宿主配置 `tools_dir` 指向这个目录，默认 `/opt/agent-os`。
-- `scripts/build-rootfs.sh` 用 mmdebstrap 构建 Debian 13 和 systemd，启用 `agent.service`。镜像不保留构建时的 `policy-rc.d`，屏蔽对沙箱内核参数的批量写入（`systemd-sysctl.service`）。`udev` 和 `kmod` 供虚拟机使用，容器和 gVisor 里 udevd 不启动（[运行方式](isolation.md#文件与配置)）。
+- `scripts/build-rootfs.sh` 用 mmdebstrap 构建 Debian 13 和 systemd，启用 `agent.service`。镜像不保留构建时的 `policy-rc.d`，屏蔽对沙箱内核参数的批量写入（`systemd-sysctl.service`）。`udev` 和 `kmod` 供虚拟机使用，容器里 udevd 不启动（[运行方式](isolation.md#文件与配置)）。
 
 ## 配置
 
@@ -425,8 +418,7 @@ agent schedule add --cron "0 9 * * *" --tz Asia/Shanghai --message "生成日报
 
 ```toml
 [runtime]
-driver = "runsc"
-runsc = "/usr/local/bin/runsc"
+driver = "real"
 tools_dir = "/opt/agent-os"
 images_dir = "/var/lib/agent-os/images"
 foreground_timeout_secs = 120
@@ -483,83 +475,22 @@ cni_bin_dir = "/usr/lib/cni"
 | 请求重试退避 | 5 秒起翻倍，上限 10 分钟 |
 | 压缩的确定性截断 | 上一份摘要超过 16 KiB 时保留首尾各 8 KiB；最近 10 条来信加最多 20 条尚未回复的来信 |
 
-## 实现记录
+## 验证
 
-以下记录对应原型 v1，保留当时的提交、命令和验证结果。systemd 版见下文的验收记录。
+真实的虚拟机和容器由 `tests/a121_vm.rs` 和 `tests/a122_container.rs` 覆盖，CI 在每次推送时运行（x86_64 两种都测，ARM64 只测容器），环境和结果见[运行方式的真机验证记录](isolation.md#真机验证记录)。下面是与运行方式无关的部分。
 
-### 提交
-
-| 提交 | 内容 |
-| --- | --- |
-| 672a088 | 帧协议、`agent init`、`agent bridge`、CLI、宿主侧连接与记录 |
-| a50d283 | runsc 驱动、OCI 模板、系统目录、CNI 联网、生命周期恢复、宿主接口、模型循环、提醒 |
-| 8c9dd87 | 模型循环端到端测试；修复 init 退出后 bridge 因阻塞读取 stdin 不退出 |
-| 568408b | 真实 runsc 测试；修复 `runsc run --detach` 继承管道导致启动卡住；用量带回实例地址 |
-| fc73e48 | 本篇文档、Debian 基础系统脚本、测试用 busybox 基础系统脚本 |
-| 59be83f | 归档解包测试改用当前用户作属主，非 root 的 CI 也能通过 |
-| f5f963e | 默认分支改名为 `main`，CI 在 `main` 上触发 |
-| fb8328b | 代码审查修复：压缩不丢在途来信、摘要继承上一份摘要；生成记录、脚本与交付位置同一事务；请求退避与 `Retry-After` 生效；单元测试夹具与故障回归测试 |
-| e7022cd | 代码审查修复：作业事件写库失败时不确认并断开连接 |
-| 89f0ee3 | 代码审查修复：服务启动核对时清理停用实例残留的沙箱 |
-
-### 测试环境
-
-- x86_64 Linux 容器，以 root 运行。
-- gVisor runsc release-20261207.4，`--platform=systrap`。
-- CNI 插件 1.1.1（`bridge`、`host-local`），iptables。
-- 工具目录由 `scripts/build-tools.sh` 构建：musl 静态 `agent`（release）与静态 Bash。
-- 基础系统用 `scripts/build-test-rootfs.sh` 构建的 busybox 最小归档。
-- 模型为测试内的假 OpenAI 接口，密钥是合成值。没有使用真实模型和真实密钥。
-
-### 结果
-
-`cargo fmt --check`、`cargo clippy --all-targets --locked -- -D warnings`、`cargo test --locked` 全部通过，以 root 和非 root 用户各跑过一遍；GitHub Actions 的 CI 同样通过。
-
-| 测试 | 驱动 | 内容 | 结果 |
-| --- | --- | --- | --- |
-| 单元测试 | 无 | 帧编解码、渲染一致性、OCI 模板、归档解包安全、配置 | 通过 |
-| 故障回归（单元测试） | 假驱动、假模型、临时目录里的真实 SQLite，故障用临时触发器注入 | 摘要请求在途时到达的来信留在新窗口；第二次压缩的摘要请求含第一份摘要；确定性截断继承上一份摘要；脚本写入回滚时来信不被标为已交付、恢复后重新生成并派发；决策代号已变时不派发也不推进交付位置；输出与顶层退出写入回滚时不确认、恢复后确认；停用实例在核对时清理仍在运行的旧沙箱；退避序列与 `Retry-After` | 通过。除退避外各项先在 fee6c09 上复现了失败 |
-| `a44_model_loop` | 宿主进程启动器（真实 init 与 bridge） | 管理端来信得到模型回复；新来信把长脚本转后台；init 被杀后以 `init_crash` 恢复；`agent reset` 以新代次重建 | 4 项通过 |
-| `a45_runsc` | 真实 runsc | 首次启动并取得局域网地址；来信得到回复；实例内是 gVisor 内核、UID 0；用量含内存和地址；停止后启动为 `admin_restart` 且工作区保留；归档后网络命名空间和沙箱都已清理 | 通过（需设置 `AGENT_OS_TEST_RUNSC` 与 `AGENT_OS_TEST_RUNSC_BIN`，否则跳过） |
-
-另外用 `agent-os serve` 加真实 runsc 和假模型做了手工检查：
-
-| 场景 | 结果 |
-| --- | --- |
-| 管理端来信 | 模型回复，`delivered` |
-| 服务被 `kill -9` 后重启 | 接回运行中的沙箱，代次不变，新来信照常回复 |
-| `runsc kill KILL` 杀掉沙箱 | 自动以 `init_crash` 启动第 2 代 |
-| 模拟宿主重启（删除沙箱、改变 boot id） | 以 `host_reboot` 启动，旧网络命名空间被清理 |
-| 正常停止 | 状态 `stopped`，命名空间与 CNI 地址释放 |
-| 管理端重置 | `admin_reset`，系统目录重建 |
-| `/workspace/.agent/boot` | 启动时运行一次，结果 `ok` |
-| `offline` 实例 | 只有 `lo`，外连报网络不可达 |
-| 局域网实例访问宿主端口 | 被 `AOS-INPUT` 丢弃，连接超时 |
-
-## systemd 版验收
-
-以下是协议 v3 修正之前的记录，当时 daemon 由 systemd 单独重启，并有工作区启动脚本。修正后的行为见下一节。
-
-[双架构测试](https://github.com/zsy5172/agent-os/actions/runs/49970091676) 使用 Ubuntu 24.04 x86_64 和 ARM64 runner、runsc `release-20261207.4`、Debian 13 和静态 musl 工具。复现方法见 [a45_runsc.rs](../../crates/agent-os/tests/a45_runsc.rs) 和[测试工作流](https://github.com/zsy5172/agent-os/blob/ca4994e3e9885aac6a1c34b2a06f64de707a0278/.github/workflows/direct-systemd.yml)。
-
-- 两种架构均通过。宿主直接调用 runsc，沙箱内 PID 1 为 systemd，`agent.service` 处于 active，检查时无失败单元。模型由本地模拟服务代替。
-- 脚本写入工作区后强杀 daemon。独立 unit 继续运行，daemon 恢复后仍为同一代实例。宿主记录结果未知，工作区只有一次写入。
-- 正常停启实例后，工作区保留。再次重启 `agent.service` 没有触发第二次启动脚本。归档后沙箱与网络命名空间清理完毕。
+- 单元测试：帧编解码、渲染一致性、OCI 模板、归档解包安全、配置。
+- 故障回归（假驱动、假模型、临时目录里的真实 SQLite，故障用临时触发器注入）：摘要请求在途时到达的来信留在新窗口；第二次压缩的摘要请求含第一份摘要；确定性截断继承上一份摘要；脚本写入回滚时来信不被标为已交付、恢复后重新生成并派发；决策代号已变时不派发也不推进交付位置；输出与顶层退出写入回滚时不确认、恢复后确认；停用实例在核对时清理仍在运行的旧沙箱；退避序列与 `Retry-After`。
+- `a44_model_loop`（宿主进程启动器，真实的 daemon 与 bridge）：管理端来信得到模型回复；新来信把长脚本转后台；daemon 被杀后以 `init_crash` 恢复；`agent reset` 以新代次重建。
+- `a122_container` 里的 `a24_container_crash_host_reboot_and_archive`：强杀 daemon 后实例关机，宿主以 `init_crash` 启动第 2 代，被打断的脚本记为中断，工作区只有一次写入；停启后为 `admin_restart`；宿主 boot id 变化后为 `host_reboot`；固定地址一直不变；归档后不留沙箱、网络命名空间和每代的地址转换规则。
 
 ## 协议 v3 修正
 
 按 [03](../proposals/03-rust-runtime.md) 的修订，每一代只有一个 daemon：
 
 - `agent.service` 去掉 `Restart=always`，加上 `SuccessAction=poweroff` 和 `FailureAction=poweroff`。握手不再带存活作业和启动脚本状态，宿主不再对账，改为重连后逐个查询、按原作业号补发。
-- 删除工作区启动脚本（含跳过参数和 `AGENT_OS_BOOT`）、本机作业号、`agent job start`、`job_started`、`job_end` 和最终块序号，以及宿主经 `runsc exec` 拉起 `agent.service` 的逻辑。
+- 删除工作区启动脚本（含跳过参数和 `AGENT_OS_BOOT`）、本机作业号、`agent job start`、`job_started`、`job_end` 和最终块序号。
 - 取消在宽限期后检查进程组，组内仍有进程就 `SIGKILL`，不再因为顶层先退出而跳过。
-
-在 runsc `release-20261207.4`（systrap，x86_64）上手工验证，根目录为 Ubuntu 24.04 的 systemd 255（Debian 13 镜像源在验证环境中不可达，所以没有用 Debian 13 的 systemd 257）：
-
-- `runsc kill <ID> 38` 与 `runsc kill <ID> SIGRTMIN+4` 都返回“unknown signal”，`runsc kill` 只接受 1 到 31 的传统信号。因此正常停机保留 `runsc exec <ID> /usr/bin/systemctl --no-block poweroff`。
-- 在实例内向 PID 1 发 `SIGRTMIN+4`，systemd 按顺序停止服务（服务的 `ExecStop` 执行了），沙箱约 2 秒内停止。`systemctl --no-block poweroff` 结果相同。
-- 按上面的 unit 设置，用 `SIGKILL` 杀掉服务主进程（`FailureAction`）和用 `SIGTERM` 让它正常退出（`SuccessAction`），沙箱都在约 2 秒内停止。
-- 用同一根目录按 `build-rootfs.sh` 的步骤装入 `agent.service` 打包成镜像，`a45_runsc` 通过：强杀 daemon 后实例关机，宿主以 `init_crash` 启动第 2 代，被打断的脚本记为中断，工作区只有一次写入；正常停启和归档照常完成。
 
 ## 跨版本协商与工具版本（A23）
 
@@ -569,13 +500,12 @@ cni_bin_dir = "/usr/lib/cni"
 - 宿主核对 daemon 选的协议版本并按连接记下；daemon 选了宿主范围之外的版本时按协议错误断开。暂停原因末尾提示重启实例后换用当前工具。
 - 实例详情的 `stats` 增加 `tools` 和 `protocol`，概览页显示。
 - 安装脚本在仍有直接挂载 `/opt/agent-os` 的旧沙箱时拒绝更新（`--data-dir` 指定数据目录），`check-package.sh` 加了这一步。本环境装不了 `bash-static`，打不出发行包，所以只用模拟的发行包目录手工跑过安装脚本：首次安装、再次安装保留 `.prev`、有旧沙箱时拒绝、只有版本目录引用时照常更新。
-- 测试夹具修正：13 号第六批（50c1d77）起，非进程启动器的测试夹具一律建模拟驱动，`a45_runsc` 实际没有用 runsc，设置环境变量后也会在第一条断言失败。现在按配置的驱动选择启动器。
 
 测试：
 
 - 单元测试：`supervisor::tools` 两个（同内容只复制一次、内容或权限位变化得到新版本、被引用的和非本库的目录保留、临时目录和未引用版本被清理、不支持的文件类型启动失败）；`protocol::negotiation` 补充相隔多个发行版的范围组合；`lifecycle` 新增 daemon 选了宿主不支持的版本时暂停，原有的拒绝握手测试检查协商版本记录和提示文字。
 - `a44_model_loop` 检查详情里的协议版本。
-- `a45_runsc` 新增 `runsc_upgrade_keeps_pinned_tools_until_restart`：在 runsc `release-20261207.4` 上，用本次构建的 musl `agent` 和 Ubuntu 24.04 根目录（打包成 `debian-13.tar`），`AGENT_OS_TEST_RUNSC=/srv/a45 AGENT_OS_TEST_RUNSC_BIN=/opt/gvisor/runsc cargo test --test a45_runsc -- --test-threads=1` 两条都通过，约 17 秒。升级场景依次验证：运行中替换宿主工具目录后实例里仍是旧版本；断开 bridge 后重连照常派发，作业看到的仍是旧版本和系统目录里装的程序；停止后旧版本被清理；再启动后换用新版本，系统目录里装的程序和工作区都在；归档后版本目录清空。
+- `a122_container` 里的 `a23_upgrade_keeps_pinned_tools_until_restart` 在真实容器上依次验证：运行中替换宿主工具目录后实例里仍是旧版本；断开 bridge 后重连照常派发，作业看到的仍是旧版本和系统目录里装的程序；停止后仍保留最近一次固定的版本；再启动后换用新版本并清理旧版本，系统目录里装的程序和工作区都在。
 - 全部测试在 SQLite 与 PostgreSQL 上通过，`cargo fmt`、`clippy -D warnings` 干净；前端类型检查、42 个单元测试和构建通过。
 
 未覆盖：服务重启后接回旧版本沙箱的协商只在单元测试里用假 bridge 验证。真实的服务重启接管与升级已在 A17 中手工验证（[发行包的 A17 验证记录](release.md#a17-验证记录)），但两个版本都只有协议 v3，按版本选择帧的分支还没有实际用处。
@@ -595,55 +525,11 @@ cni_bin_dir = "/usr/lib/cni"
 - 单元测试：Responses 没有阶段字段、带阶段字段两种回答（01 要求两者都测），聚合字段 `output_text` 不读；多个 `final_answer`、没有阶段时多个 `message`、未完成的三种原因、`refusal` 片段、未注册的工具调用；三种接口的工具模式下恰好一次调用、调用旁的文本、没有调用、两次调用、工具名不对、参数不是 JSON、参数多出字段或类型不对；三种接口按开关重放工具调用和阶段；脚本记录到请求消息的转换；`bash_tool_models` 必须列在 `models` 里。
 - `a44_model_loop` 新增三条：`responses` 带阶段回答两条来信，脚本记录有 `message_phase`，生成记录有 `commentary`，第二次请求按阶段重放、不重放 commentary 和推理；`openai` 与 `responses` 的工具模式各两条来信，脚本记录有调用 ID，第二次请求把第一条脚本重放为工具调用和调用结果。
 
-未覆盖：`anthropic` 的工具模式只有单元测试；此阶段使用模拟接口，后续 [ARM64 验证](arm64-validation.md) 覆盖了真实 responses 端点。阶段字段的实际出现比例和模型对工具的适应程度要按 [12](../proposals/12-implementation-plan.md) 用真实模型试验。
+未覆盖：`anthropic` 的工具模式只有单元测试。阶段字段的实际出现比例和模型对工具的适应程度要按 [12](../proposals/12-implementation-plan.md) 用真实模型试验。
 
-## Debian 13 验证与地址转换修正
+## 实例出网的放行规则
 
-2026-12-18 在一台 x86_64 Debian 13 宿主（Linux 6.12，root，装有 Docker）上补做真实 runsc 验证，并修正验证中发现的地址转换规则泄漏（[05](../proposals/05-root-and-gateway.md)、[06](../proposals/06-system-images.md)）。
-
-环境：runsc `release-20261207.4`（systrap）、CNI 插件 1.1.1、`scripts/build-tools.sh` 构建的 musl `agent` 与静态 Bash、`scripts/build-rootfs.sh debian-13` 构建的 Debian 13 根目录（systemd 257.13-1~deb13u1）。上文[协议 v3 修正](#协议-v3-修正)当时只在 Ubuntu 24.04 的 systemd 255 上验证过。
-
-### systemd 257 上的关机
-
-在 6ca11d7 上 `a45_runsc` 两条都通过。另用 `agent-os serve` 加真实 runsc 和不可达的假模型手工检查，实例里的脚本在 `agent.service` 离开 active 时记下单元状态：
-
-| 操作 | systemd 记录 | 结果 |
-| --- | --- | --- |
-| 读取单元 | `Type=exec`、`Restart=no`、`SuccessAction=poweroff`、`FailureAction=poweroff`；系统 `running`，无失败单元 | — |
-| `kill -TERM` daemon | `Result=success`，退出码 0 | `SuccessAction` 关机，沙箱 0.5 秒内停止，宿主以 `init_crash` 启动下一代 |
-| `kill -KILL` daemon | `Result=signal`，信号 9，单元 `failed` | `FailureAction` 关机，沙箱 0.4 秒内停止，`init_crash` |
-| 管理端正常停止（实例内 `systemctl --no-block poweroff`） | daemon 由 systemd 停止，退出码 0 | 操作 0.7 秒内成功，没有改用强制停止 |
-| 实例内 `kill -RTMIN+4 1` | — | systemd 关机，沙箱 0.4 秒内停止 |
-| `runsc kill <ID>` 发 `SIGRTMIN+4`、`RTMIN+4`、`38` | — | 都报 unknown signal，与上文一致 |
-
-### 地址转换规则泄漏
-
-每停一代沙箱，宿主 nat 表就多一条 `POSTROUTING` 规则和一条 `CNI-…` 链（插件 `ipMasq` 所建，注释为 `name: "agent-os" id: "<runsc ID>"`），归档实例后仍在。`a45_runsc` 只检查命名空间和沙箱，没有发现。
-
-原因：runsc `--network=sandbox` 启动后把命名空间里网卡的 IPv4 地址移进 gVisor。运行中的实例，宿主侧命名空间的 `eth0` 没有 IPv4 地址，实例内的 `eth0` 有。插件 1.1.1 的 `DEL` 按网卡上现有的地址删除地址转换规则，找不到地址就不删，仍然返回成功。不经 runsc 单独调用插件复现：
-
-| 调用 `DEL` 前 | 规则 |
-| --- | --- |
-| 不动网卡 | 删除 |
-| 清空网卡地址（与 runsc 相同） | 留下 |
-| 清空网卡地址，`DEL` 的配置带 `prevResult` | 留下 |
-| 删除网卡 | 留下 |
-
-修正：
-
-- CNI 配置关闭 `ipMasq`，出网地址转换由本项目的 `AOS-POSTROUTING` 按网段建立（见[网络](#网络)），每代不在宿主上留规则。
-- 建立规则时删除旧版本留下的插件规则和链。只认注释里的网络名 `agent-os`、以 `aos-` 开头的沙箱 ID 和以 `CNI-` 开头的链，其他程序的规则不动。先建好网段规则再删，从旧版本升级时仍在运行的沙箱出网不中断。
-
-测试：
-
-- 单元测试 `legacy_masq_rules_only_match_this_projects_cni_rules`：别的网络名、别的 ID 前缀、跳转目标不是 `CNI-` 链的规则都不认。
-- `a45_runsc` 在归档后检查 nat 表里没有该实例任何一代的规则，`POSTROUTING` 跳到 `AOS-POSTROUTING`，链里有网段的 `MASQUERADE`。修正前这项检查失败（留下三代的规则）；修正后两条用例都通过，启动时删除了之前几轮测试留下的 12 条旧规则。两条用例并行时会重建同一条链，所以只检查结构，不检查网段。
-- 手工检查升级：修正前的服务启动实例 A（带插件规则）后停止服务，修正后的服务接回 A（代次不变），启动实例 B 时删除了 A 的旧规则。之后 A、B 访问外部 HTTPS 都成功，`MASQUERADE` 计数增加；归档后没有 CNI 规则、链和命名空间文件。
-- `cargo fmt --check`、`cargo clippy --all-targets --locked -- -D warnings`、`cargo test --locked`（SQLite）通过。
-
-这台宿主 `FORWARD` 的默认策略为 `DROP`（Docker 所设），实例访问外部时转发被丢弃，修正前后都一样。上面的出网检查临时在 `AOS-FORWARD` 里放行了测试网段，检查后删除。2026-12-25 起由 `AOS-FORWARD` 自己放行，见下。
-
-2026-12-25 在这台宿主（Docker 29.6，`FORWARD` 默认 `DROP`）上核对放行规则：去掉时实例访问外部和同节点互访都超时，加上后虚拟机和容器都能访问外部 HTTPS、局域网和彼此。访问宿主的 22 端口、Docker 容器的内部地址（宿主自己能连）、`169.254.169.254` 仍超时，从模拟的外部网段主动连实例也超时。清空 `AOS-FORWARD` 后 10 秒内补回。一台 ARM64 节点（默认策略为 `ACCEPT`）上访问外部、拒绝访问宿主，以及与它之间的跨节点 TCP 都正常。
+2026-12-25 在一台 x86_64 Debian 13 宿主（Docker 29.6，`FORWARD` 默认 `DROP`）上核对放行规则：去掉时实例访问外部和同节点互访都超时，加上后虚拟机和容器都能访问外部 HTTPS、局域网和彼此。访问宿主的 22 端口、Docker 容器的内部地址（宿主自己能连）、`169.254.169.254` 仍超时，从模拟的外部网段主动连实例也超时。清空 `AOS-FORWARD` 后 10 秒内补回。一台 ARM64 节点（默认策略为 `ACCEPT`）上访问外部、拒绝访问宿主，以及与它之间的跨节点 TCP 都正常。
 
 ## 提示词缓存与压缩（2026-12-26）
 
@@ -687,12 +573,11 @@ cni_bin_dir = "/usr/lib/cni"
 ## 限制
 
 - 13 号已取消本机模型代理，配置里的开关已删除，见[存储](storage.md)的迁移版本 3。
-- `responses` 适配器已通过 New API 连接 gpt-6.1-terra 运行[双实例对账](arm64-validation.md)，消息阶段的实际出现比例需要开发者的真实模型试验（[12](../proposals/12-implementation-plan.md)）。
-- 主分支常规 CI 跳过 `a45_runsc`，发布工作流使用 root、runsc 和 CNI 插件在双架构实测。
+- `responses` 适配器已通过 New API 接真实模型运行（见[总管的端到端记录](main-agent.md)），消息阶段的实际出现比例需要开发者的真实模型试验（[12](../proposals/12-implementation-plan.md)）。
 - `AOS-FORWARD` 排在宿主其他转发规则前面。管理员在 `FORWARD` 或 `DOCKER-USER` 里另写的、拦截实例出网的规则因此不起作用，要拦就写在上游网关，或在 `mangle` 表的 `FORWARD` 里写。
 - 只管 iptables。`firewalld` 等用独立的 nftables 表拦截转发时，仍要在它那边放行实例网桥。
 - 首次建立网络或接回已有网络时安装宿主规则，之后每 10 秒用一次 `iptables-save` 核对跳转、宿主链和中继链条数。发现链被清空或跳转丢失时重装，截获端口恢复可用时重新监听。复查存在时间窗口，条数相同的规则替换也可能漏检。
-- `AOS-*` 链按固定名称在每个服务里清空重建。同一宿主上的多个服务（或并行的 `a45_runsc` 用例）会互相覆盖，只保留最后建立的网段的访问边界和地址转换。
+- `AOS-*` 链按固定名称在每个服务里清空重建。同一宿主上的多个服务（或并行的真实沙箱用例）会互相覆盖，只保留最后建立的网段的访问边界和地址转换。
 - OpenAI 官方直连未单独验证。`anthropic` 适配器没有对真实接口测试。
 - 宿主进程启动器（`ProcessLauncher`）只供测试，脚本直接在宿主上以当前用户运行，没有隔离，不能用于部署；配置无法选到它。
 - 沙箱意外退出时若已有操作在途，由该操作结束后的核对处理。

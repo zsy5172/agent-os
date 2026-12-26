@@ -891,7 +891,7 @@ fn create(ctl: &Control, actor: &Actor, a: &Args, stdin: &[u8]) -> R {
     }))
 }
 
-/// `--isolation kvm|container`（25）。gVisor 只在迁移期间保留，不能新选。
+/// `--isolation kvm|container`（25）。
 fn isolation_arg(a: &Args) -> Result<Option<crate::store::Isolation>, CallReply> {
     match a.get("--isolation") {
         None => Ok(None),

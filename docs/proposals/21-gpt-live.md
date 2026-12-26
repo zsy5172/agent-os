@@ -16,7 +16,7 @@ status_reviewed: 2026-12-20
 | [Main](18-execution-nodes.md) 上的 Rust 服务 | 验证登录、绑定接听实例、转发双向音频、投递用户来信，把对应的回复送回通话 |
 | 接听实例 | 通过自己的主后端处理来信。普通实例可自己工作或联系其他实例，只有[管理 Agent](17-main-agent.md) 能执行 `agent admin` |
 
-语音是[管理页](16-admin-console.md)的可选消息入口。实例继续使用原生 Shell 或[第三方主后端](13-agent-backends.md)。GPT-Live 的系统提示词、对话上下文和通话寿命都独立于实例。它无需知道 gVisor、执行节点或命令语法。语音转写和 Live 的输出都不能直接交给 Bash、作业的标准输入或管理接口。
+语音是[管理页](16-admin-console.md)的可选消息入口。实例继续使用原生 Shell 或[第三方主后端](13-agent-backends.md)。GPT-Live 的系统提示词、对话上下文和通话寿命都独立于实例。它无需知道运行方式、执行节点或命令语法。语音转写和 Live 的输出都不能直接交给 Bash、作业的标准输入或管理接口。
 
 ## 接通
 

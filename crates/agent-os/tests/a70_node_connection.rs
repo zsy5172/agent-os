@@ -18,7 +18,6 @@ use serde_json::{Value, json};
 fn node_env(dir: &Path) -> NodeEnv {
     let mut rt = agent_os::config::RuntimeConfig {
         data_dir: dir.to_path_buf(),
-        runsc: dir.join("no-runsc"),
         runc: dir.join("no-runc"),
         // 有 KVM 的机器上也要报告“节点缺少”。
         vm: agent_os::config::VmConfig {
@@ -304,7 +303,7 @@ async fn a71_join_session_and_endpoints() {
     assert_eq!(v["available"], false);
     let problem = v["problem"].as_str().unwrap();
     assert!(
-        problem.contains("节点缺少") && problem.contains("runsc"),
+        problem.contains("节点缺少") && problem.contains("tools"),
         "{v}"
     );
     assert_eq!(v["endpoints_synced"], true, "{v}");

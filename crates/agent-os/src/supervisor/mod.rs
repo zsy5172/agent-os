@@ -1,5 +1,5 @@
 //! 实例驱动接口。管理端和模型循环通过它操作实例：`sandbox` 是真实驱动
-//! （runsc 启动器，见 `docs/implementation/runtime.md`），`sim` 是进程内模拟，
+//! （虚拟机和容器，见 `docs/implementation/runtime.md`），`sim` 是进程内模拟，
 //! 供开发和前端联调。
 
 use std::path::PathBuf;
@@ -10,7 +10,6 @@ use serde::Serialize;
 
 use crate::store::{Inbound, RuntimeSettings};
 
-pub mod cgroup;
 pub mod conn;
 pub mod idmap;
 pub mod isolation;
@@ -21,7 +20,6 @@ pub mod nodes;
 pub mod oci;
 pub mod rootfs;
 pub mod runc;
-pub mod runsc;
 mod sandbox;
 mod sim;
 pub mod tools;

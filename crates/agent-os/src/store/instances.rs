@@ -336,7 +336,7 @@ impl Store {
         Ok(())
     }
 
-    /// 分配新一代：递增代次，生成完整 runsc ID，状态置为 `starting`。
+    /// 分配新一代：递增代次，生成沙箱 ID，状态置为 `starting`。
     pub fn begin_boot(&self, id: &str) -> Result<(i64, String)> {
         self.begin_boot_after(id, 0)
     }

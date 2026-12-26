@@ -48,7 +48,7 @@ pub struct Opts {
     pub process: bool,
     /// 追加到配置末尾的内容，例如模型连接。
     pub extra: String,
-    /// 驱动名；`runsc` 时用 `runtime_extra` 给出 runsc、工具目录和镜像目录。
+    /// 驱动名；`real` 时用 `runtime_extra` 给出工具目录和镜像目录。
     pub driver: &'static str,
     /// 追加到 `[runtime]` 的内容。
     pub runtime_extra: String,
@@ -154,7 +154,7 @@ tls = "{tls}"
 {creds}{extra}
 "#,
         database = test_database(),
-        stop_timeout = if o.driver == "runsc" { 20 } else { 1 },
+        stop_timeout = if o.driver == "real" { 20 } else { 1 },
         dir = data_dir.display(),
         echo = o.sim_echo,
         tls = o.tls,
@@ -285,9 +285,9 @@ impl Harness {
             }
             rt
         } else {
-            // 按配置选驱动：`runsc` 用真实启动器（a45），否则是模拟驱动。
+            // 按配置选驱动：`real` 用真实启动器（a121、a122），否则是模拟驱动。
             let launcher = match cfg.runtime.driver {
-                agent_os::config::Driver::Runsc => Some(Arc::new(
+                agent_os::config::Driver::Real => Some(Arc::new(
                     agent_os::supervisor::multi::MultiLauncher::for_config(&cfg.runtime),
                 )
                     as Arc<dyn agent_os::supervisor::launcher::Launcher>),

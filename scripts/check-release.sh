@@ -23,23 +23,9 @@ esac
     test ! -e tools/bin/codex
     tools/bin/codex-exec-server --version | grep -Fx 'codex-exec-server 0.178.0'
     timeout 10 tools/bin/codex-exec-server --listen stdio </dev/null
-    case "$arch" in
-      x86_64) sum=f28c69c5312596b0fcb828158cb95476b58178b0062372f0c0ac3081bb2597316d2341ff2659fcc2c01f89c4d9dfde2e667ca8624af903c25f79fcb8bd2c4bf8 ;;
-      aarch64) sum=f614efefc88fae5f1cf120dc1889df470b2b703a33adc2a5846d29a41d9b6ead39fe56791250b133fb5a9bcda1749d3f22dfd82d91c11b0cd3d10bb7fd26b984 ;;
-    esac
-    curl -fsSL --retry 3 "https://storage.googleapis.com/gvisor/releases/release/20261207.4/$arch/gvisor.tar.zstd" -o gvisor.tar.zstd
-    echo "$sum  gvisor.tar.zstd" | sha512sum -c -
-    tar --zstd -xf gvisor.tar.zstd
-    ./runsc --version
 )
 mkdir -p "$dir/images"
 ln "$RUNNER_TEMP/images/debian-13.tar.zst" "$dir/images/debian-13.tar.zst"
 mkdir -p "$dir/vm"
 tar --zstd -xf "$(dirname "$tarball")/vm-$arch.tar.zst" -C "$dir/vm"
-# 容器和虚拟机，同时装好 gVisor 测试也要用的 CNI 插件。
 "$(dirname "$0")/check-sandbox.sh" "$dir"
-test_bin=$(CARGO_PROFILE_DEV_DEBUG=0 cargo test --locked --test a45_runsc --no-run --message-format=json |
-    jq -r 'select(.target.name == "a45_runsc" and .executable != null) | .executable')
-test -x "$test_bin"
-sudo env AGENT_OS_TEST_RUNSC="$dir" AGENT_OS_TEST_RUNSC_BIN="$dir/runsc" \
-    timeout 480 "$test_bin" --test-threads=1 --nocapture

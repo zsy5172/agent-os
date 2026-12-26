@@ -5,8 +5,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-/// Docker 默认能力去掉 `CAP_NET_RAW` 后的 13 项（05：默认关闭原始套接字）。runsc 另以
-/// `--net-raw=false --allow-packet-socket-write=false` 关闭，两层都关。
+/// Docker 默认能力去掉 `CAP_NET_RAW` 后的 13 项。
 pub const CAPABILITIES: &[&str] = &[
     "CAP_CHOWN",
     "CAP_DAC_OVERRIDE",
@@ -29,8 +28,8 @@ const NET_CAPABILITIES: [&str; 2] = ["CAP_NET_ADMIN", "CAP_NET_RAW"];
 
 pub const TOOLS_MOUNT: &str = "/opt/agent-os";
 
-/// 用 `runsc list` 或 `runc list` 列出没有停止的沙箱，两者的参数和输出格式相同。状态目录
-/// 里没有本项目的沙箱时不要求程序存在，节点可以只装其中一种。
+/// 用 `runc list` 列出没有停止的沙箱。状态目录里没有本项目的沙箱时不要求程序存在，节点可以
+/// 只用虚拟机。
 pub fn list_running(bin: &Path, root: &Path) -> std::io::Result<Vec<String>> {
     #[derive(serde::Deserialize)]
     struct Container {
@@ -144,7 +143,7 @@ pub fn config(p: &OciParams<'_>) -> Value {
              "options": ["nosuid", "noexec", "nodev", "mode=1777", "size=65536k"]},
             {"destination": "/sys", "type": "sysfs", "source": "sysfs",
              "options": ["nosuid", "noexec", "nodev", "ro"]},
-            // runsc 提供的实例内 cgroup v2，绝不绑定宿主 cgroup 树。
+            // 容器自己的 cgroup 命名空间，不绑定宿主的 cgroup 树。
             {"destination": "/sys/fs/cgroup", "type": "cgroup", "source": "cgroup",
              "options": ["nosuid", "noexec", "nodev", "rw"]},
             // /run 与 /run/lock 设大小上限：写满它们会占用实例内存直到整个实例被
@@ -259,7 +258,7 @@ pub fn seccomp(caps: &[&str]) -> Value {
     })
 }
 
-/// runc 容器的模板（25）：在 runsc 模板上加用户命名空间、seccomp、设备规则，以及与 runc
+/// runc 容器的模板（25）：在基本模板上加用户命名空间、seccomp、设备规则，以及与 runc
 /// 默认相同的遮蔽和只读路径。`userns` 是节点建好的用户命名空间，编号映射已经写好，runc
 /// 不接受同时再给映射。`p` 里的系统目录、工作区和工具目录是已经建好的映射挂载点。
 pub fn container(p: &OciParams<'_>, userns: &Path, tools_version_dir: &Path) -> Value {

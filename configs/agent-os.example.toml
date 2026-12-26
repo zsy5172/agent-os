@@ -3,8 +3,7 @@
 
 [runtime]
 data_dir = "/var/lib/agent-os"
-# runsc：运行真实实例，按节点选用虚拟机、容器或（迁移期间的）gVisor，
-#        见 docs/implementation/runtime.md 和 isolation.md。
+# real：运行真实实例，按节点选用虚拟机或容器，见 docs/implementation/isolation.md。
 # sim：进程内模拟，用于开发和前端联调，不运行模型循环。
 driver = "sim"
 # 仅 sim：收到管理端消息后自动回复，便于看到完整的会话。
@@ -12,14 +11,13 @@ sim_echo = true
 base_systems = ["debian-13"]
 stop_timeout_secs = 30
 # ready_timeout_secs = 30   # Main 等待 agent.service 就绪的时间，慢速虚拟机可调大
-# 以下仅 runsc 使用，取值为默认值。
-# runsc = "/usr/local/bin/runsc"
+# 以下仅 real 使用，取值为默认值。
 # tools_dir = "/opt/agent-os"            # scripts/build-tools.sh 的输出
 # images_dir = "/var/lib/agent-os/images" # scripts/build-rootfs.sh 的输出
 # foreground_timeout_secs = 120
 # message_grace_secs = 10
 
-# 本机提供的运行方式（25）。不写时为本机支持的全部，按 kvm、container、gvisor 排列。
+# 本机提供的运行方式（25）。不写时为本机支持的全部，按 kvm、container 排列。
 # isolation = ["kvm", "container"]
 # runc = "/usr/bin/runc"
 
@@ -40,7 +38,7 @@ stop_timeout_secs = 30
 # 跨节点 TCP 的截获端口，只在网桥地址上监听（20）。
 # relay_port = 7790
 
-# 执行节点（18）。关闭本机执行后，Main 不在本机运行实例，无需 runsc 和 CNI，
+# 执行节点（18）。关闭本机执行后，Main 不在本机运行实例，无需 runc、虚拟机文件和 CNI，
 # 新建实例必须指定节点。模拟驱动只模拟本机节点，须保持开启。
 # [nodes]
 # local = true

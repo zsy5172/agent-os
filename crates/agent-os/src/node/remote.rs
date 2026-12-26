@@ -117,7 +117,7 @@ fn launched(v: &Value) -> Launched {
 #[async_trait]
 impl Launcher for RemoteLauncher {
     fn name(&self) -> &'static str {
-        "runsc"
+        "real"
     }
 
     fn problem(&self) -> Option<String> {

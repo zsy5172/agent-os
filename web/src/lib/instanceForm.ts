@@ -41,7 +41,7 @@ export function emptyForm(meta: Meta): InstanceFormState {
     prompt: meta.default_prompt,
     codex_prompt: '',
     auto_memory: true,
-    runtime: { ...meta.default_runtime, isolation: meta.default_runtime.isolation ?? 'gvisor' },
+    runtime: { ...meta.default_runtime },
     node_id: 'local',
   }
 }
@@ -58,7 +58,7 @@ export function formFromDetail(d: InstanceDetail): InstanceFormState {
     prompt: d.prompt,
     codex_prompt: d.codex_prompt,
     auto_memory: d.auto_memory,
-    runtime: { ...d.runtime_pending, isolation: d.runtime_pending.isolation ?? 'gvisor' },
+    runtime: { ...d.runtime_pending },
     node_id: d.node_id,
   }
 }
@@ -126,7 +126,7 @@ export const FIELD_LABELS: Record<Field, string> = {
 }
 
 export function getField(f: InstanceFormState, k: Field): string | number | boolean {
-  if (k.startsWith('runtime.')) return f.runtime[k.slice(8) as keyof RuntimeSettings] ?? 'gvisor'
+  if (k.startsWith('runtime.')) return f.runtime[k.slice(8) as keyof RuntimeSettings]
   if (k === 'routes') return parseRoutes(f.routes).slice().sort().join(' ')
   if (k === 'name' || k === 'description' || k === 'model') return f[k].trim()
   return f[k as Exclude<Field, `runtime.${string}`>] as string | boolean

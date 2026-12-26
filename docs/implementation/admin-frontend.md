@@ -197,7 +197,7 @@ scripts/build-web.sh    pnpm install --frozen-lockfile 与 pnpm build，输出 w
 
 限制：
 
-- 没有在真实的 runsc 实例和真实 Codex 账号上用过页面，只用 `sim` 驱动联调。设备码登录流程只按接口约定实现，未与 OpenAI 实际走通（本环境无法访问）。
+- 本篇完成时没有在真实实例和真实 Codex 账号上用过页面，只用 `sim` 驱动联调。设备码登录流程只按接口约定实现，未与 OpenAI 实际走通（本环境无法访问）。
 - 侧栏状态靠轮询，实例很多时请求量随之增加。
 
 ---

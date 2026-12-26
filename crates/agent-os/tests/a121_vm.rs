@@ -44,11 +44,11 @@ async fn harness(e: &Env, model: &str) -> Harness {
     std::fs::write(&key, "synthetic-test-key\n").unwrap();
     let f = |n: &str| e.vm.join(n).display().to_string();
     Harness::with(Opts {
-        driver: "runsc",
+        driver: "real",
         sim_echo: false,
         base_systems: r#"["debian-13"]"#,
         runtime_extra: format!(
-            "runsc = \"/nonexistent/runsc\"\ntools_dir = \"{}\"\nimages_dir = \"{}\"\n\
+            "tools_dir = \"{}\"\nimages_dir = \"{}\"\n\
              \n[runtime.vm]\ncloud_hypervisor = \"{}\"\nvirtiofsd = \"{}\"\nkernel = \"{}\"\n\
              initrd = \"{}\"\nmodules = \"{}\"\n{}",
             e.dir.join("tools").display(),

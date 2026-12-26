@@ -130,9 +130,9 @@ Main 只读取上报的结果。本机节点读 Main 自己的配置。`allow_re
 | `POST /api/nodes/{id}/hardware` | 启用：`{"key": 硬件 ID, "name": 名称, "params": {...}}`。GPIO 和 I²C 提交 `{"kind": "gpio", "name", "params"}`，ID 由节点算出 |
 | `PATCH /api/hardware/{hw}` | 改名称和参数 |
 | `DELETE /api/hardware/{hw}` | 停用。有授权时返回 409 `hardware_granted`，列出实例 |
-| `PUT /api/hardware/{hw}/grants/{instance}` | 授权。已授权给别的实例返回 409 `hardware_in_use` 和占用者；gVisor 实例返回 422 `hardware_gvisor`；已归档 422 `instance_archived`；`allow_remote = false` 且跨节点时 422 `hardware_remote_closed` |
+| `PUT /api/hardware/{hw}/grants/{instance}` | 授权。已授权给别的实例返回 409 `hardware_in_use` 和占用者；已归档 422 `instance_archived`；`allow_remote = false` 且跨节点时 422 `hardware_remote_closed` |
 | `DELETE /api/hardware/{hw}/grants/{instance}` | 收回 |
-| `GET /api/instances/{id}/hardware` | 全部已启用的硬件和它们的授权，以及实例是否为 gVisor，供设置页使用 |
+| `GET /api/instances/{id}/hardware` | 全部已启用的硬件和它们的授权，供设置页使用 |
 
 - **启用前的检查**。Main 让硬件所在节点重新识别并检查：本机直接调用，远端经 Main 打开的流发 `hardware_check {key, kind, params}`，节点答复规范化后的说明或拒绝原因。拒绝原因见“宿主在用”，另有 `硬件已不在`、`节点未开放`、`本版本尚未支持`。节点离线时返回 `node_offline`。
 - **按插口识别**。启用 `by_port` 的硬件时答复里带 `warning`：“这台设备没有序列号，授权跟着插口走，同型号的设备互换插口时分辨不出”。
@@ -167,7 +167,7 @@ Main 只读取上报的结果。本机节点读 Main 自己的配置。`allow_re
 ## 管理页（第 1 批）
 
 - **节点页**。每个节点的操作里增加“硬件”，打开对话框列出识别结果：名称、硬件说明、状态（未启用、已启用、已授权、已拔出、节点离线、宿主在用、本版本尚未支持）、授权给哪个实例，以及“启用”“停用”。点硬件说明列出 USB 设备的接口。已启用但这次没有识别到的硬件另列在后面。改名和改参数先只在接口里提供。启用对话框填名称。
-- **实例设置页**。增加“硬件”一节，按节点列出已启用的硬件，勾选即授权，取消即收回。已被其他实例占用的显示占用者，不能勾选。gVisor 实例显示“改为虚拟机或容器后才能使用硬件”。
+- **实例设置页**。增加“硬件”一节，按节点列出已启用的硬件，勾选即授权，取消即收回。已被其他实例占用的显示占用者，不能勾选。
 
 ## USB 整台传递（第 2 批）
 
@@ -213,13 +213,13 @@ USB/IP 的导入阶段（`OP_REQ_IMPORT`）不经过网络：A 和 B 各自直�
 | 方向 | `op` | 字段 | 答复 |
 | --- | --- | --- | --- |
 | M→A | `hw_export` | `hardware`（Main 的硬件 ID）、`key`、`instance`、`epoch`、`name`、`params`（启用参数）、`remote`（实例在其他节点） | `device`：`busnum`、`devnum`、`speed`、`vendor`、`product` |
-| M→B | `hw_attach` | `instance`、`epoch`、`runsc_id`（沙箱 ID，沿用旧字段名）、`name`、`device` | 空 |
-| M→节点 | `hw_local` | 同一节点：`key`、`instance`、`epoch`、`runsc_id`、`name`、`params` | 空，流保持打开，关闭即断开 |
+| M→B | `hw_attach` | `instance`、`epoch`、`runtime_id`（沙箱 ID）、`name`、`device` | 空 |
+| M→节点 | `hw_local` | 同一节点：`key`、`instance`、`epoch`、`runtime_id`、`name`、`params` | 空，流保持打开，关闭即断开 |
 | M→节点 | `hw_stop` | `key` | 空，断开本机这个硬件的 `hw_local`；GPIO 输出立即置为安全值（第 3 批） |
 | M→节点 | `hw_activity` | `key` | `connected`、`ops`（第 3 批） |
 
 - 两边都答复成功后 Main 用 `copy_bidirectional` 搬运两条流；任一端出错或关闭时关闭另一端，两端节点各自断开并清理。节点会话断开时，上面的流立即结束（[nodes](nodes.md)），硬件随之归还。
-- 节点在答复前核对：`hw_export` 的硬件在本次识别里、开放了这一类、跨节点时 `allow_remote` 为真；`hw_attach` 和 `hw_local` 的实例已绑定、代次和沙箱与本机记录一致、沙箱在运行、运行方式不是 gVisor。不符时答复 `invalid_request`。
+- 节点在答复前核对：`hw_export` 的硬件在本次识别里、开放了这一类、跨节点时 `allow_remote` 为真；`hw_attach` 和 `hw_local` 的实例已绑定、代次和沙箱与本机记录一致、沙箱在运行。不符时答复 `invalid_request`。
 - 本机节点（Main 所在机器）一端由 Main 进程直接调用同样的函数。
 
 ### 接通与断开
@@ -302,7 +302,7 @@ Main 的接通器（`manage/hwlink.rs`）每 5 秒核对一次，授权、收回
 - **容器**。节点把分区挂到宿主的 `/run/agent-os/media/<沙箱 ID>/<名称>`，选项 `nosuid,nodev,noexec`。`vfat`、`exfat`、`ntfs3` 另加 `uid` 和 `gid` 为实例编号段的起点（容器里的 root），并指定文件名按 UTF-8 转换；其他文件系统（`ext4`、`btrfs`、`xfs` 等）克隆成映射到实例用户命名空间的挂载。再进入容器的挂载命名空间，在 `/media/<名称>` 建目录并 `move_mount` 过去。块设备的主设备号不放行，容器里只能用挂好的目录。只启用来源可信的盘：文件系统由宿主内核解析。
 - **虚拟机**。由实例自己挂载，节点不碰文件系统，`/dev/aos/<名称>` 指向块设备。
 - **拔出和断开**。连接断开时（拔出、收回、实例停止），节点先在容器里卸载 `/media/<名称>`，再卸载宿主上的挂载；设备已经不在时用延迟卸载（`MNT_DETACH`）。
-- **弹出**。`POST /api/hardware/{hw}/eject`：Main 把 `hw_eject {instance, epoch, runsc_id, name}` 发给实例所在的节点，节点在容器里卸载（不用延迟卸载）。仍有程序占用时内核返回 `EBUSY`，节点答复占用，Main 返回 409 `hardware_busy`，什么也不断开。卸载成功后节点卸载宿主上的挂载，Main 记下“已弹出”并断开这条流。
+- **弹出**。`POST /api/hardware/{hw}/eject`：Main 把 `hw_eject {instance, epoch, runtime_id, name}` 发给实例所在的节点，节点在容器里卸载（不用延迟卸载）。仍有程序占用时内核返回 `EBUSY`，节点答复占用，Main 返回 409 `hardware_busy`，什么也不断开。卸载成功后节点卸载宿主上的挂载，Main 记下“已弹出”并断开这条流。
   - 已弹出的硬件在实例换代（重启、重置）、收回后重新授权之前不再接通。页面显示“已弹出”。
   - 只有已接通的容器实例能弹出：没有接通返回 409 `hardware_not_connected`，虚拟机返回 422 `hardware_eject_vm`（在实例里卸载后收回授权即可），不是 U 盘返回 422 `hardware_not_storage`。
 - 模拟驱动的模拟目录增加一个 U 盘；模拟的内核挂入它时给出块设备 `sda`，挂载和卸载只记下事件。
@@ -328,7 +328,7 @@ Main 的接通器（`manage/hwlink.rs`）每 5 秒核对一次，授权、收回
 
 ## 测试计划
 
-- 批 1：模拟目录的识别结果和 ID 规则；宿主在用的原因；`allow` 收紧后只上报开放的种类；启用、重名、按插口的提示、带路径的参数被拒、离线时 `node_offline`；授权的冲突和并发只有一个成功、gVisor 和归档被拒、跨节点在 `allow_remote = false` 时被拒；系统事件不唤醒、提示词附加说明；恢复旧修订不改变授权、归档收回；`agent admin hardware` 的列表、授权、收回和启用被拒；审计的操作者。
+- 批 1：模拟目录的识别结果和 ID 规则；宿主在用的原因；`allow` 收紧后只上报开放的种类；启用、重名、按插口的提示、带路径的参数被拒、离线时 `node_offline`；授权的冲突和并发只有一个成功、归档被拒、跨节点在 `allow_remote = false` 时被拒；系统事件不唤醒、提示词附加说明；恢复旧修订不改变授权、归档收回；`agent admin hardware` 的列表、授权、收回和启用被拒；审计的操作者。
 - 批 2 起：USB/IP 导入阶段的报文编解码、流的对接和关闭、接口过滤规则、描述符改写，用模拟的 sysfs 和套接字测试。真实传递按 A110、A111、A116、A117 在开发板和 KVM 机器上验证。
 - 批 3：三种模拟型号各用一段按内核驱动的请求顺序写成的 USB/IP 报文测试（枚举、驱动探测、读写、错误），背后接模拟的端口、总线和引脚；I²C 的地址限制和写读合并；GPIO 的方向限制、边沿事件、安全值和宽限时间、最近操作；添加 GPIO 引脚和 I²C 地址的接口和检查。真实驱动能否识别要在有 vhci 的机器上验证。
 - 批 4：U 盘的识别、挂载选项、弹出（成功、占用、虚拟机、未接通）、换代后重新接通；声卡的目录。模拟的内核只记下挂载和卸载，真实挂载要在有 U 盘的机器上验证。

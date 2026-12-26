@@ -1,5 +1,5 @@
 //! 按实例所属节点路由启动器调用（18）。`SandboxSupervisor` 只看到一个启动器，
-//! 本路由器把每次调用交给实例所属节点的启动器：`local` 是本机的 runsc 启动器，
+//! 本路由器把每次调用交给实例所属节点的启动器：`local` 是本机的启动器，
 //! 远端节点的启动器由节点会话注册。见 docs/implementation/nodes.md。
 
 use std::collections::HashMap;
@@ -126,7 +126,7 @@ impl NodeRouter {
         self.node(&node)
     }
 
-    fn for_runsc(&self, runtime_id: &str) -> Result<Arc<dyn Launcher>, String> {
+    fn for_sandbox(&self, runtime_id: &str) -> Result<Arc<dyn Launcher>, String> {
         let inst =
             instance_of(runtime_id).ok_or_else(|| format!("无法识别的沙箱 ID {runtime_id}"))?;
         self.for_instance(inst)
@@ -136,7 +136,7 @@ impl NodeRouter {
 #[async_trait]
 impl Launcher for NodeRouter {
     fn name(&self) -> &'static str {
-        self.local.as_ref().map(|l| l.name()).unwrap_or("runsc")
+        self.local.as_ref().map(|l| l.name()).unwrap_or("real")
     }
 
     /// 全局问题：只在本机启动器自身有问题时报告。节点各自的问题见 `problem_for`。
@@ -180,7 +180,7 @@ impl Launcher for NodeRouter {
     }
 
     async fn state(&self, runtime_id: &str) -> SandboxState {
-        match self.for_runsc(runtime_id) {
+        match self.for_sandbox(runtime_id) {
             Ok(l) => l.state(runtime_id).await,
             Err(_) => SandboxState::Unknown,
         }
@@ -189,7 +189,7 @@ impl Launcher for NodeRouter {
     async fn kill(&self, runtime_id: &str, force: bool) -> Result<(), DriverError> {
         self.close_flows(runtime_id, |flow, e| flow == e);
         let l = self
-            .for_runsc(runtime_id)
+            .for_sandbox(runtime_id)
             .map_err(DriverError::Unavailable)?;
         l.kill(runtime_id, force).await
     }
@@ -203,7 +203,7 @@ impl Launcher for NodeRouter {
     }
 
     async fn stats(&self, runtime_id: &str) -> Option<Stats> {
-        self.for_runsc(runtime_id).ok()?.stats(runtime_id).await
+        self.for_sandbox(runtime_id).ok()?.stats(runtime_id).await
     }
 
     async fn adopt(&self, instance: &str, runtime_id: &str) -> Option<Launched> {

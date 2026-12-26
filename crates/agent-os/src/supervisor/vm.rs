@@ -950,7 +950,7 @@ fn build_disk(
     std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o600))?;
     std::fs::rename(&part, img)?;
     crate::safefs::remove_tree(&tmp)?;
-    // 从容器或 gVisor 改过来时，旧的系统目录随重建删除。
+    // 从容器改过来时，旧的系统目录随重建删除。
     let old = inst_dir.join("system");
     if std::fs::symlink_metadata(&old).is_ok() {
         crate::safefs::remove_tree(&old)?;

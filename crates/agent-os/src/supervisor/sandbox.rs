@@ -1,4 +1,4 @@
-//! 真实驱动：启动器负责沙箱本身（生产为 runsc），这里负责每代一条 daemon 连接、
+//! 真实驱动：启动器负责沙箱本身（虚拟机或容器），这里负责每代一条 daemon 连接、
 //! 停止、派发与接回。
 
 use std::collections::HashMap;
@@ -323,7 +323,7 @@ impl Supervisor for SandboxSupervisor {
     }
 
     fn tracks_boot_id(&self) -> bool {
-        self.launcher.name() == "runsc"
+        self.launcher.name() == "real"
     }
 
     fn boot_id(&self, instance: &str) -> Option<String> {

@@ -6,11 +6,11 @@ status_reviewed: 2026-12-18
 
 # 13 · 第三方 Agent 后端
 
-本文是设计提案。当前[管理模块](../implementation/main-agent.md#限制)已实现消息来源和自动回复资格判断，尚未接入 Codex。下文以 [Codex `45b87b45`](https://github.com/openai/codex/tree/45b87b451a4770c15f586c16b14eadedf3765913/codex-rs) 为协议参考，实机验收见 [12](12-implementation-plan.md)。
+本文是设计提案，已实现的部分和限制见[实现文档](../implementation/agent-backends.md)。下文以 [Codex `45b87b45`](https://github.com/openai/codex/tree/45b87b451a4770c15f586c16b14eadedf3765913/codex-rs) 为协议参考，实机验收见 [12](12-implementation-plan.md)。
 
 ## 从两个开发实例看整体形态
 
-管理员在管理页新建一个 Codex 账号，用设备码登录一次。随后新建“后端开发”和“前端开发”两个实例，主后端都选 Codex，账号都选这一个。每个实例有一条 Codex 主线程。Codex 进程、登录状态和线程记录都在宿主，线程里的命令和文件操作分别在两个实例的 gVisor 里执行。
+管理员在管理页新建一个 Codex 账号，用设备码登录一次。随后新建“后端开发”和“前端开发”两个实例，主后端都选 Codex，账号都选这一个。每个实例有一条 Codex 主线程。Codex 进程、登录状态和线程记录都在宿主，线程里的命令和文件操作分别在两个实例里执行。
 
 用户给“后端开发”发消息，Runtime 把来信交给它的主线程，通过投递检查的最终回答按原路发回。管理员重建“后端开发”的系统后，线程仍在宿主，Codex 连上新的执行服务后继续工作。
 
@@ -67,14 +67,14 @@ flowchart LR
     R <-->|JSON-RPC 标准流| A
     A <-->|环境连接| Y
   end
-  subgraph V[gVisor 实例]
+  subgraph V[实例]
     E[codex-exec-server]
     W["/workspace 与 Shell"]
     C[agent CLI]
     E --> W
     W --> C
   end
-  Y <-->|runsc exec 标准流| E
+  Y <-->|执行通道| E
   C -->|bridge| R
 ```
 
@@ -86,7 +86,7 @@ flowchart LR
 - **API Key**。首版只接受直连 OpenAI 官方服务的密钥引用。Runtime 读取该引用，通过标准流交给 `account/login/start`。此调用只传密钥，不能据此设置自定义源站。连接指向其他地址时，在读取密钥前拒绝，不能把第三方密钥交给默认源站。
 - **失效**。退出、过期或账号进程异常时将关联会话标为 `blocked`，暂停新派发，保留来信。恢复后逐线程核对未决回合。重新登录改变账号或工作区身份时，按后端交接处理，不把原线程直接交给新身份。
 
-每个账号使用独立的低权限系统身份或等效的进程隔离。仅授予运行所需的系统文件、自己的私有目录和通信通道。不继承 Runtime 的凭据、额外文件描述符、个人配置或 runsc 权限。数据库、实例目录和其他账号目录均不可见。`CODEX_HOME`、临时目录和凭据存储按账号隔离。
+每个账号使用独立的低权限系统身份或等效的进程隔离。仅授予运行所需的系统文件、自己的私有目录和通信通道。不继承 Runtime 的凭据、额外文件描述符、个人配置或管理沙箱的权限。数据库、实例目录和其他账号目录均不可见。`CODEX_HOME`、临时目录和凭据存储按账号隔离。
 
 首次启动前准备两份配置。`environments.toml` 设置 `include_local = false`，不设默认远程环境。`config.toml` 采用以下设置关闭跨线程记忆。
 
@@ -114,11 +114,11 @@ use_memories = false
 | 环境 ID | 取 `<实例 ID>-e<epoch>`，例如 `inst-news-e6`。同代重连沿用，启动新一代时更换 |
 | 中继令牌、执行会话 ID | 令牌仅对当前绑定有效。执行会话只能由仍持有它的执行服务恢复 |
 
-首版先验证图中的 WebSocket 中继。Runtime 为当前账号、环境 ID、完整 runsc ID 和代次建立回环监听及随机令牌。用 `environment/add` 注册 `environmentId`、`execServerUrl` 和 `authBearerToken`。中继只接受回环连接，建连时再次核对令牌和存活代次。同代断线优先复用原登记。停止或替换绑定时撤销令牌并关闭已有通道，旧地址不能转接到新实例。
+首版先验证图中的 WebSocket 中继。Runtime 为当前账号、环境 ID、沙箱 ID 和代次建立回环监听及随机令牌。用 `environment/add` 注册 `environmentId`、`execServerUrl` 和 `authBearerToken`。中继只接受回环连接，建连时再次核对令牌和存活代次。同代断线优先复用原登记。停止或替换绑定时撤销令牌并关闭已有通道，旧地址不能转接到新实例。
 
-中继经 `runsc exec` 启动 `codex-exec-server --listen stdio`。只转换消息边界，每条完整 WebSocket 数据消息对应一行 JSON-RPC，双向限制消息长度、缓冲和等待时间。stderr 单独处理，断流丢弃残帧。Runtime 不解释或重放工具调用。执行通道不经过实例网络。exec-server 以实例 root 运行，使用[只读工具目录](03-rust-runtime.md#工具目录的版本)中与 app-server 配套的版本。接回旧实例时先核对版本，不能确认兼容时暂停该实例的后端。
+中继在实例里启动 `codex-exec-server --listen stdio`，虚拟机经 vsock，容器用 `runc exec`，见 [25](25-instance-isolation.md#命令怎样进入实例)。只转换消息边界，每条完整 WebSocket 数据消息对应一行 JSON-RPC，双向限制消息长度、缓冲和等待时间。stderr 单独处理，断流丢弃残帧。Runtime 不解释或重放工具调用。执行通道不经过实例网络。exec-server 以实例 root 运行，使用[只读工具目录](03-rust-runtime.md#工具目录的版本)中与 app-server 配套的版本。接回旧实例时先核对版本，不能确认兼容时暂停该实例的后端。
 
-另测 [`environments.toml` 的 `program` 与 `args`](https://github.com/openai/codex/blob/45b87b451a4770c15f586c16b14eadedf3765913/codex-rs/exec-server/src/environment_toml.rs#L39-L57)，让固定的 stdio 辅助程序向 Runtime 请求已授权的执行通道。辅助程序不能指定宿主命令或直接操作 runsc。当前 [`environment/add`](https://github.com/openai/codex/blob/45b87b451a4770c15f586c16b14eadedf3765913/codex-rs/app-server-protocol/src/protocol/v2/environment.rs#L38-L56) 接受 URL。另测 `stdio-mux` 的连接复用，不能假定它能恢复已经退出的进程。只有验证动态增删、换代和其他线程不中断后，才考虑用 stdio 替换中继。
+另测 [`environments.toml` 的 `program` 与 `args`](https://github.com/openai/codex/blob/45b87b451a4770c15f586c16b14eadedf3765913/codex-rs/exec-server/src/environment_toml.rs#L39-L57)，让固定的 stdio 辅助程序向 Runtime 请求已授权的执行通道。辅助程序不能指定宿主命令或直接操作沙箱。当前 [`environment/add`](https://github.com/openai/codex/blob/45b87b451a4770c15f586c16b14eadedf3765913/codex-rs/app-server-protocol/src/protocol/v2/environment.rs#L38-L56) 接受 URL。另测 `stdio-mux` 的连接复用，不能假定它能恢复已经退出的进程。只有验证动态增删、换代和其他线程不中断后，才考虑用 stdio 替换中继。
 
 ### 线程绑定与恢复
 

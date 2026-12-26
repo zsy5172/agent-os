@@ -55,23 +55,22 @@ impl Control {
         if !self.node_hub.get().is_some_and(|h| h.has_reported(&n.id)) {
             return "node_offline：节点还没有上报检查结果".into();
         }
-        // 运行方式的检查只决定可选的方式（25）；有虚拟机或容器可用时不再需要 runsc。
+        // 运行方式的检查决定可选的方式（25），虚拟机和容器有一种可用就行。
         let checks = checks_of(n);
-        let modern = crate::supervisor::isolation::choices(&checks)
-            .available
-            .iter()
-            .any(|i| !i.is_gvisor());
         let missing: Vec<String> = checks
             .iter()
             .filter(|c| c.get("ok") == Some(&Value::Bool(false)))
             .filter(|c| {
                 let name = c.get("name").and_then(Value::as_str).unwrap_or("");
-                !name.starts_with("isolation:") && !(modern && name == "runsc")
+                !name.starts_with("isolation:")
             })
             .filter_map(|c| c.get("name").and_then(Value::as_str).map(str::to_string))
             .collect();
         if !missing.is_empty() {
             return format!("node_offline：节点缺少：{}", missing.join("、"));
+        }
+        if let Some(p) = crate::supervisor::isolation::choices(&checks).problem() {
+            return format!("node_offline：{p}");
         }
         let mine = crate::node::version();
         if n.version.as_deref() != Some(mine) {
@@ -83,7 +82,7 @@ impl Control {
         String::new()
     }
 
-    /// 本机节点的运行方式检查（25），60 秒内复用上次结果。模拟驱动按三种都支持。
+    /// 本机节点的运行方式检查（25），60 秒内复用上次结果。模拟驱动按两种都支持。
     pub(crate) fn local_isolation_checks(&self) -> Vec<Value> {
         let mut g = self
             .local_isolation
@@ -108,7 +107,7 @@ impl Control {
         v
     }
 
-    /// 节点的可用运行方式（25）。旧版本节点只有 `gvisor`。
+    /// 节点的可用运行方式（25）。
     pub fn isolation_choices(&self, node: &str) -> crate::supervisor::isolation::Choices {
         let checks = if node == LOCAL {
             self.local_isolation_checks()
@@ -239,16 +238,6 @@ impl Control {
             "base_systems": self.node_images(n),
             "relay": self.relay_view(n),
             "instances": count,
-            // 25：仍用 gVisor 的实例数（不含已归档）。
-            "gvisor_instances": self
-                .store
-                .list_instances(false)
-                .map(|l| {
-                    l.iter()
-                        .filter(|i| i.node_id == n.id && i.runtime_applied.isolation.is_gvisor())
-                        .count()
-                })
-                .unwrap_or(0),
             "last_seen_at": n.last_seen_at,
             "created_at": n.created_at,
             "revoked_at": n.revoked_at,

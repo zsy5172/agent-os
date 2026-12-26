@@ -407,7 +407,6 @@ impl Endpoint {
             self.isolation_of(instance, runtime_id)
         };
         match iso {
-            Isolation::Gvisor => Err("gVisor 实例不能使用硬件".into()),
             Isolation::Kvm => {
                 let mut ch = self
                     .launcher()?
@@ -621,14 +620,6 @@ impl Endpoint {
         params: &serde_json::Value,
         source: Option<&super::source::Registered>,
     ) -> Result<LocalLink, String> {
-        let iso = if self.sim {
-            Isolation::Container
-        } else {
-            self.isolation_of(instance, runtime_id)
-        };
-        if iso == Isolation::Gvisor {
-            return Err("gVisor 实例不能使用硬件".into());
-        }
         let ex = match source {
             // USB/IP 来源：在本机导入（第 5 批）。
             Some(src) => self.export_source(src, false).await?,

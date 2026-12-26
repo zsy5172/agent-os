@@ -174,8 +174,6 @@ async fn a109_grants_are_exclusive_and_visible_to_the_agent() {
         p["system_prompt"].as_str().unwrap().contains("/dev/aos/"),
         "{p}"
     );
-    let ih = c.get(&format!("/api/instances/{a}/hardware")).await.body;
-    assert_eq!(ih["gvisor"], false);
 
     // 有授权时不能停用；收回后可以。
     let r = c.delete("/api/hardware/meter", None).await;
@@ -340,9 +338,8 @@ async fn a109_admin_agent_scans_enables_and_grants() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a108_owner_limits_and_gvisor() {
+async fn a108_owner_limits() {
     let h = Harness::with(Opts {
-        runtime_extra: "isolation = [\"gvisor\"]".into(),
         extra: "\n[hardware]\nallow = [\"usb\"]\nallow_remote = false\nallow_usbip = false\n"
             .into(),
         ..Default::default()
@@ -368,13 +365,6 @@ async fn a108_owner_limits_and_gvisor() {
         enable(&c, &key, "meter", json!({})).await.status,
         StatusCode::OK
     );
-    let g = c.create("旧式", json!({})).await["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let r = grant(&c, "meter", &g).await;
-    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(r.code(), "hardware_gvisor");
     // 节点所有者关掉了 USB/IP 来源。
     let r = c
         .post(

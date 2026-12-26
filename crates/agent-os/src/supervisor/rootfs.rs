@@ -147,7 +147,7 @@ fn sync_dir(dir: &Path) -> Result<()> {
         .with_context(|| format!("刷盘 {}", dir.display()))
 }
 
-/// 实例目录里现存 bundle 的 runsc ID 和代次。
+/// 实例目录里现存 bundle 的沙箱 ID 和代次。
 pub fn bundles(inst_dir: &Path) -> Vec<(i64, String)> {
     let mut v = Vec::new();
     if let Ok(it) = fs::read_dir(inst_dir.join("bundles")) {
@@ -254,7 +254,7 @@ pub fn check_format(inst_dir: &Path, vm: bool) -> Result<()> {
     let dir = !missing(&inst_dir.join("system"));
     match (vm, image, dir) {
         (true, false, true) => bail!(
-            "实例目录里只有容器或 gVisor 用的系统目录，没有虚拟机的系统盘。请重建系统，或先恢复虚拟机的备份"
+            "实例目录里只有容器用的系统目录，没有虚拟机的系统盘。请重建系统，或先恢复虚拟机的备份"
         ),
         (false, true, false) => {
             bail!("实例目录里只有虚拟机的系统盘，没有系统目录。请重建系统，或把运行方式改回虚拟机")

@@ -13,7 +13,7 @@ use crate::hardware::link::Endpoint;
 use crate::node::hub::NodeHub;
 use crate::node::mux::Stream;
 use crate::node::rpc::{self, Reply, Req};
-use crate::store::{HardwareRow, Instance, Isolation, Store};
+use crate::store::{HardwareRow, Instance, Store};
 use crate::supervisor::nodes::LOCAL;
 
 /// 核对的间隔。
@@ -191,7 +191,6 @@ impl HwLinks {
             };
             if inst.archived
                 || !inst.is_running()
-                || inst.runtime_applied.isolation == Isolation::Gvisor
                 || !self.online(&h.node_id)
                 || !self.online(&inst.node_id)
             {

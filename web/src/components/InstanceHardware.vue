@@ -73,8 +73,7 @@ async function toggle(h: HardwareEnabled) {
     <h2>硬件</h2>
     <p v-if="error" class="banner error" role="alert">{{ error }}</p>
     <template v-if="data">
-      <p v-if="data.gvisor" class="muted">改为虚拟机或容器后才能使用硬件。</p>
-      <p v-else-if="!data.items.length" class="muted">还没有启用的硬件。在节点页启用后再来这里授权。</p>
+      <p v-if="!data.items.length" class="muted">还没有启用的硬件。在节点页启用后再来这里授权。</p>
       <template v-else>
         <div v-for="[node, list] in byNode" :key="node" class="stack">
           <div class="small muted">节点 {{ node }}</div>

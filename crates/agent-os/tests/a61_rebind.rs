@@ -347,7 +347,7 @@ async fn a62_service_stop_does_not_pause() {
         h.auto_replies(&a).iter().any(|(r, _)| *r == Some(seq(&m1)))
     })
     .await;
-    // 进程驱动不能原地接管，重启后实例重新开机（runsc 下原地接管见验证记录）；
+    // 进程驱动不能原地接管，重启后实例重新开机（真实实例的原地接管见验证记录）；
     // 除开机记录外不应有暂停或核对失败的记录。
     for id in &ids {
         let i = h.state.store.get_instance(id).unwrap();

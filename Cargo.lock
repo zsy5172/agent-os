@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "agent-os"
-version = "0.2.0"
+version = "0.3.0-dev"
 dependencies = [
  "aes",
  "anyhow",
