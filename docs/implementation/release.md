@@ -125,9 +125,26 @@ RestartSec=5
 - 新的基础系统归档只给新建实例或管理员改选后重建的实例使用。
 - 硬件（24）：升级后的节点默认开放本机的全部硬件，Main 的管理员可以启用并授权给实例。不想开放的，在 `/etc/agent-os/agent-os.toml` 加 `[hardware]`，用 `allow`、`allow_remote`、`allow_usbip` 收紧后重启服务，见 [hardware](hardware.md)。
 
+## 分支与发布步骤
+
+| 分支 | 内容 |
+| --- | --- |
+| `main` | 最新的正式版，只在发布时更新 |
+| `dev` | 下一版，放还在测试的功能，版本号带 `-dev` |
+| `wip/**` 等功能分支 | 从 `dev` 拉出，CI 通过后快进合并回 `dev` |
+
+发布一版：
+
+1. 在 `dev` 上把 `crates/agent-os/Cargo.toml` 和 README 里的版本改成正式版本号，等 CI 通过。
+2. `main` 快进到这个提交：`git push origin dev:main`。
+3. 从 `main` 运行下面的发布工作流，写发行说明。
+4. `dev` 的版本号改成下一版的 `-dev`。
+
+正式版要紧急修复时，从 `main` 拉分支修好并发布，再把 `main` 合并进 `dev`，下次才能继续快进。
+
 ## 发布工作流
 
-`release.yml` 支持推送版本标签，也可用 `gh workflow run release.yml --ref main -f tag=v0.3.0` 指定新版本。手动发布在测试与构建通过后才为本次提交创建标签，不覆盖已有标签。
+`release.yml` 支持推送版本标签，也可用 `gh workflow run release.yml --ref main -f tag=v0.4.0` 指定新版本，手动运行只接受 `main`。手动发布在测试与构建通过后才为本次提交创建标签，不覆盖已有标签。
 
 | 任务 | 权限 | 内容 |
 | --- | --- | --- |

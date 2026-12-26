@@ -245,7 +245,7 @@ Contributions of every size are welcome: bug reports, questions, docs fixes and 
 
 - **Have a long-running job you'd like an agent to own?** Open an issue and tell us about it. Real use cases shape the design.
 - **Changing behaviour?** Start from the relevant proposal. Code follows the docs, so if an interface changes, update its examples and test cases in the same PR.
-- **Before opening a PR**, run what CI runs:
+- **Open PRs against `dev`.** `main` holds the latest release; new work lands on `dev` first. Before opening one, run what CI runs:
 
   ```sh
   cargo fmt --all --check
