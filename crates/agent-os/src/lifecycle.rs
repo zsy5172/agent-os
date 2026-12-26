@@ -1,6 +1,7 @@
 //! 生命周期操作的持久化部分（14、16）：启动原因、代次、启动通知、停止与重建。
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -34,7 +35,12 @@ pub struct Lifecycle {
     pub store: Arc<Store>,
     pub sup: Arc<dyn Supervisor>,
     stop_timeout: Duration,
+    turns: Mutex<HashMap<String, Turn>>,
 }
+
+/// 一个实例的操作和核对轮流进行：两边都会启动和停止沙箱，同时做会启动两次。后到的等前一个
+/// 结束，再按最新的记录判断还要做什么。操作之间另由数据库保证同时只有一个。
+type Turn = Arc<tokio::sync::Mutex<()>>;
 
 #[derive(Debug, thiserror::Error)]
 enum OpError {
@@ -52,7 +58,13 @@ impl Lifecycle {
             store,
             sup,
             stop_timeout,
+            turns: Mutex::default(),
         })
+    }
+
+    fn turn(&self, instance: &str) -> Turn {
+        let mut g = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        g.entry(instance.to_string()).or_default().clone()
     }
 
     /// 提交操作并在后台执行。返回操作和是否新建。
@@ -78,6 +90,8 @@ impl Lifecycle {
     }
 
     async fn run(&self, op: Operation) {
+        let turn = self.turn(&op.instance_id);
+        let _turn = turn.lock().await;
         let res = self.execute(&op).await;
         let _ = match res {
             Ok(result) => self.store.finish_operation(&op, true, Some(&result), None),
@@ -405,11 +419,19 @@ impl Lifecycle {
         // every slot and delay recovery of healthy instances. Total concurrency stays at 8.
         let (ordinary_slots, reset_slots) = recovery_slots(list.is_empty(), resets.is_empty());
         let ordinary = futures::stream::iter(list)
-            .map(|inst| async move { self.reconcile_local(&inst).await })
+            .map(|inst| async move {
+                let turn = self.turn(&inst.id);
+                let _turn = turn.lock().await;
+                self.reconcile_local(&inst).await
+            })
             .buffer_unordered(ordinary_slots)
             .collect::<Vec<anyhow::Result<()>>>();
         let reset = futures::stream::iter(resets)
-            .map(|op| async move { self.continue_reset(&op).await })
+            .map(|op| async move {
+                let turn = self.turn(&op.instance_id);
+                let _turn = turn.lock().await;
+                self.continue_reset(&op).await
+            })
             .buffer_unordered(reset_slots)
             .collect::<Vec<()>>();
         let (results, _) = futures::future::join(ordinary, reset).await;
@@ -578,8 +600,19 @@ impl Lifecycle {
     /// 节点会话建立、第一次上报入库后核对这个节点上的实例（18）。节点报告的代次高于
     /// 记录时按现场不明暂停，不接回、不清理、不启动。
     pub async fn reconcile_node(self: &Arc<Self>, node: &str) -> anyhow::Result<()> {
-        for inst in self.store.list_instances(false)? {
-            if inst.node_id != node || self.sup.is_alive(&inst.id) {
+        let mut ids = self.store.list_instances(false)?;
+        ids.retain(|i| i.node_id == node);
+        // 正在操作的放到最后，不让其他实例等它。
+        let (free, busy): (Vec<_>, Vec<_>) = ids
+            .into_iter()
+            .map(|i| i.id)
+            .partition(|id| self.turn(id).try_lock().is_ok());
+        for id in free.into_iter().chain(busy) {
+            let turn = self.turn(&id);
+            let _turn = turn.lock().await;
+            // 等待期间操作可能已经启动、停止或归档了它。
+            let inst = self.store.get_instance(&id)?;
+            if inst.archived || inst.node_id != node || self.sup.is_alive(&id) {
                 continue;
             }
             if let Some(e) = self.store.reported_epoch(node, &inst.id)
@@ -697,6 +730,8 @@ mod tests {
         state_gate: Mutex<Option<(String, Arc<tokio::sync::Semaphore>)>>,
         /// 设置时清理沙箱会删掉这个数据目录里的 bundle，与 runsc 启动器一样。
         data_dir: Mutex<Option<std::path::PathBuf>>,
+        /// 正在启动的个数、同时启动的最大个数、总次数。启动耗时 100 毫秒，然后失败。
+        launches: Mutex<(u32, u32, u32)>,
     }
 
     #[async_trait]
@@ -708,6 +743,14 @@ mod tests {
             None
         }
         async fn launch(&self, _req: &StartRequest) -> Result<Launched, DriverError> {
+            {
+                let mut n = self.launches.lock().unwrap();
+                n.0 += 1;
+                n.1 = n.1.max(n.0);
+                n.2 += 1;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            self.launches.lock().unwrap().0 -= 1;
             Err(DriverError::Failed("not in this test".into()))
         }
         async fn bridge(&self, _i: &str, _r: &str) -> Result<BridgeIo, DriverError> {
@@ -808,6 +851,44 @@ mod tests {
             _s: Vec<u8>,
         ) -> CallReply {
             CallReply::err(1, "unused")
+        }
+    }
+
+    /// 节点刚连上时核对要启动实例，管理员同时点了启动：两边不能同时启动。
+    #[tokio::test]
+    async fn reconcile_and_operations_take_turns() {
+        for operation_first in [false, true] {
+            let fx = fixture();
+            let launcher = Arc::new(FakeLauncher::default());
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let sup = SandboxSupervisor::new(
+                fx.store.clone(),
+                launcher.clone(),
+                Arc::new(NoApi),
+                tx,
+                Duration::from_secs(4),
+            );
+            let lc = Lifecycle::new(fx.store.clone(), sup, Duration::from_secs(5));
+            let node = crate::supervisor::nodes::LOCAL;
+            let reconcile = {
+                let lc = lc.clone();
+                async move {
+                    if operation_first {
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                    }
+                    lc.reconcile_node(node).await.unwrap();
+                }
+            };
+            let operation = async {
+                if !operation_first {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+                finished(&lc, &fx.id, "start", "k-start").await
+            };
+            let (_, op) = tokio::join!(reconcile, operation);
+            assert_eq!(op.phase, "failed", "这里的启动总是失败");
+            let (now, most, total) = *launcher.launches.lock().unwrap();
+            assert_eq!((now, most, total), (0, 1, 2), "{operation_first}");
         }
     }
 
