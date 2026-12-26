@@ -6,7 +6,7 @@ status_reviewed: 2026-12-20
 
 # 即时消息入口的实现
 
-本篇记录 [22](../proposals/22-im-entry.md) 如何落到代码：入口和凭据、长连接任务、绑定、来信与附件、出站发送、飞书和企业微信两个适配器、管理端接口和页面。它建立在[管理端后端](admin-backend.md)、[管理 Agent 与实例间消息](main-agent.md)、[Runtime](runtime.md)、[存储](storage.md)和[执行节点](nodes.md)之上。代码尚未开始，提交、测试环境、结果和限制在实现后补到文末。
+本篇记录 [22](../proposals/22-im-entry.md) 如何落到代码：入口和凭据、长连接任务、绑定、来信与附件、出站发送、飞书和企业微信两个适配器、管理端接口和页面。它建立在[管理端后端](admin-backend.md)、[管理 Agent 与实例间消息](main-agent.md)、[Runtime](runtime.md)、[存储](storage.md)和[执行节点](nodes.md)之上。提交、测试结果和限制在文末。
 
 提案没有规定、由本实现自定的细节标了“（自定）”，汇总在[自定的默认值](#自定的默认值)。
 
