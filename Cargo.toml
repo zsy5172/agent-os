@@ -2,6 +2,11 @@
 resolver = "3"
 members = ["crates/agent-os"]
 
+# 每个集成测试都单独链接成一个程序，完整的调试信息让一次重编写盘十几 GB。只留行号，panic
+# 和回溯照样有文件名和行号。要在调试器里看变量时设 CARGO_PROFILE_DEV_DEBUG=full。
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package.argon2]
 opt-level = 3
 
