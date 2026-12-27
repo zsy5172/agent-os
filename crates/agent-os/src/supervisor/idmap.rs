@@ -79,29 +79,39 @@ pub fn slot(data_dir: &Path, instance: &str) -> io::Result<u64> {
     Ok(free)
 }
 
-/// 短暂承载命名空间的子进程：`enter` 在 `exec` 之前运行，只能用异步信号安全的调用。
-fn holder(
-    enter: impl FnMut() -> io::Result<()> + Send + Sync + 'static,
-) -> io::Result<std::process::Child> {
+/// holder 只能执行这两种预先定义的操作，不接受任意回调。
+enum Namespace {
+    User(thread::Uid),
+    Network(OwnedFd),
+}
+
+/// 短暂承载命名空间的子进程。
+fn holder(namespace: Namespace) -> io::Result<std::process::Child> {
     use std::os::unix::process::CommandExt;
     let mut cmd = std::process::Command::new("/bin/sleep");
     cmd.arg("30")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    // SAFETY: 由调用方保证 `enter` 不分配内存，只做系统调用。
+    // SAFETY: 两个分支都只调用异步信号安全的系统调用，不分配内存或获取锁。
+    // 网络分支从闭包持有的 OwnedFd 借用用户命名空间，直到 exec 或退出。
     unsafe {
-        cmd.pre_exec(enter);
+        cmd.pre_exec(move || match &namespace {
+            Namespace::User(uid) => enter_userns(*uid),
+            Namespace::Network(ns) => enter_netns(ns.as_fd()),
+        });
     }
     cmd.spawn()
 }
 
 /// 把有效用户换成 `uid`，能力保留。换有效用户会清空生效能力，从许可集里取回。
-fn become_owner(uid: thread::Uid) -> io::Result<()> {
+fn enter_userns(uid: thread::Uid) -> io::Result<()> {
     thread::set_thread_res_uid(None, uid, None)?;
     let mut caps = thread::capabilities(None)?;
     caps.effective = caps.permitted;
     thread::set_capabilities(None, caps)?;
+    // SAFETY: 子进程只新建用户命名空间，不影响文件描述符表。
+    unsafe { thread::unshare_unsafe(UnshareFlags::NEWUSER) }?;
     Ok(())
 }
 
@@ -115,12 +125,7 @@ pub fn userns(base: u64) -> io::Result<OwnedFd> {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let uid = thread::Uid::from_raw(base as u32);
-    let mut child = holder(move || {
-        become_owner(uid)?;
-        // SAFETY: 子进程只新建用户命名空间，不解除文件描述符表的共享。
-        unsafe { thread::unshare_unsafe(UnshareFlags::NEWUSER) }?;
-        Ok(())
-    })?;
+    let mut child = holder(Namespace::User(uid))?;
     let res = (|| -> io::Result<OwnedFd> {
         let pid = child.id();
         let map = format!("0 {base} {SIZE}\n");
@@ -134,34 +139,31 @@ pub fn userns(base: u64) -> io::Result<OwnedFd> {
     res
 }
 
+/// 在 holder 子进程中建立网络命名空间并启用环回网卡。
+fn enter_netns(ns: BorrowedFd<'_>) -> io::Result<()> {
+    use rustix::net::{AddressFamily, SocketFlags, SocketType, socket_with};
+    thread::move_into_link_name_space(ns, Some(LinkNameSpaceType::User))?;
+    // SAFETY: 只新建网络命名空间，不影响文件描述符表。
+    unsafe { thread::unshare_unsafe(UnshareFlags::NEWNET) }?;
+    let s = socket_with(
+        AddressFamily::INET,
+        SocketType::DGRAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )?;
+    let req = super::network::IfReq::new("lo", libc::IFF_UP);
+    // SAFETY: SIOCSIFFLAGS 读取完整的 ifreq，套接字和参数在调用期间有效。
+    if unsafe { libc::ioctl(s.as_raw_fd(), libc::SIOCSIFFLAGS as _, &req) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// 在 `userns` 里建一个网络命名空间，绑定挂载到已存在的文件 `path`，环回网卡已启用。
 /// 先加入用户命名空间再加入网络命名空间的 runc（1.1）要求后者归前者所有。进入用户命名
 /// 空间要求单线程，所以在子进程里做。
 pub fn netns_in(userns: BorrowedFd<'_>, path: &Path) -> io::Result<()> {
-    let ns = userns.try_clone_to_owned()?;
-    let mut child = holder(move || {
-        use rustix::net::{AddressFamily, SocketFlags, SocketType, socket_with};
-        thread::move_into_link_name_space(ns.as_fd(), Some(LinkNameSpaceType::User))?;
-        // SAFETY: 只新建网络命名空间，不影响文件描述符表。
-        unsafe { thread::unshare_unsafe(UnshareFlags::NEWNET) }?;
-        // 容器里没有 CAP_NET_ADMIN，环回网卡在这里启用。
-        let s = socket_with(
-            AddressFamily::INET,
-            SocketType::DGRAM,
-            SocketFlags::CLOEXEC,
-            None,
-        )?;
-        // SAFETY: ifreq 及其 union 允许全零位模式，接口名保留结尾的 NUL。
-        let mut req: libc::ifreq = unsafe { std::mem::zeroed() };
-        req.ifr_name[0] = b'l' as libc::c_char;
-        req.ifr_name[1] = b'o' as libc::c_char;
-        req.ifr_ifru.ifru_flags = libc::IFF_UP as libc::c_short;
-        // SAFETY: SIOCSIFFLAGS 读取完整的 ifreq，套接字和参数在调用期间有效。
-        if unsafe { libc::ioctl(s.as_raw_fd(), libc::SIOCSIFFLAGS as _, &req) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    })?;
+    let mut child = holder(Namespace::Network(userns.try_clone_to_owned()?))?;
     let res = rustix::mount::mount_bind(format!("/proc/{}/ns/net", child.id()), path);
     let _ = child.kill();
     let _ = child.wait();

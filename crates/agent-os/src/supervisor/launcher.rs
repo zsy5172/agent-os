@@ -291,7 +291,7 @@ fn spawn_tied(mut cmd: Command) -> std::io::Result<Child> {
         std::thread::spawn(move || rx.into_iter().for_each(|job| job()));
         tx
     });
-    // SAFETY：只有一次系统调用，不分配内存。
+    // SAFETY: 只用 prctl 设置父进程退出信号，不分配内存或获取锁。
     unsafe {
         cmd.pre_exec(|| Ok(set_parent_process_death_signal(Some(Signal::TERM))?));
     }

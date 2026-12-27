@@ -17,6 +17,31 @@ use ipnet::IpNet;
 /// CNI 网络名。旧版本由插件建立的地址转换规则在注释里带着它。
 const CNI_NAME: &str = "agent-os";
 
+/// Linux ifreq 的接口名和 flags 视图，供 SIOCSIFFLAGS 和 TUNSETIFF 使用。
+/// 用全零字节填充 union 其余部分。pre_exec 也会调用，不能分配内存。
+#[repr(C)]
+pub(super) struct IfReq {
+    name: [u8; libc::IFNAMSIZ],
+    flags: libc::c_short,
+    padding: [u8; IFREQ_PADDING],
+}
+
+const IFREQ_PADDING: usize = size_of::<libc::ifreq>() - libc::IFNAMSIZ - size_of::<libc::c_short>();
+const _: () = assert!(size_of::<IfReq>() == size_of::<libc::ifreq>());
+
+impl IfReq {
+    pub(super) fn new(name: &str, flags: libc::c_int) -> Self {
+        let mut req = Self {
+            name: [0; libc::IFNAMSIZ],
+            flags: flags as libc::c_short,
+            padding: [0; IFREQ_PADDING],
+        };
+        let n = name.len().min(libc::IFNAMSIZ - 1);
+        req.name[..n].copy_from_slice(&name.as_bytes()[..n]);
+        req
+    }
+}
+
 pub struct Network {
     cfg: NetworkConfig,
     netns_dir: PathBuf,

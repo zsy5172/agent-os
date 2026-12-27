@@ -446,19 +446,8 @@ fn open_tap(netns: &Path, name: &str) -> io::Result<OwnedFd> {
             .read(true)
             .write(true)
             .open("/dev/net/tun")?;
-        #[repr(C)]
-        struct IfReq {
-            name: [u8; 16],
-            flags: libc::c_short,
-            _pad: [u8; 22],
-        }
-        let mut req = IfReq {
-            name: [0; 16],
-            flags: (libc::IFF_TAP | libc::IFF_NO_PI | libc::IFF_VNET_HDR) as libc::c_short,
-            _pad: [0; 22],
-        };
-        req.name[..name.len().min(15)].copy_from_slice(&name.as_bytes()[..name.len().min(15)]);
-        const _: () = assert!(size_of::<IfReq>() == size_of::<libc::ifreq>());
+        let mut req =
+            network::IfReq::new(&name, libc::IFF_TAP | libc::IFF_NO_PI | libc::IFF_VNET_HDR);
         // SAFETY: TUNSETIFF 读写 ifreq；名称以 NUL 结尾，剩余字段全部初始化。
         if unsafe { libc::ioctl(tun.as_raw_fd(), libc::TUNSETIFF as _, &mut req) } < 0 {
             return Err(io::Error::last_os_error());

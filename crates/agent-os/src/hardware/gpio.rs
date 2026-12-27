@@ -286,10 +286,9 @@ impl SysLine {
         if req.fd < 0 {
             return Err(io::Error::other("内核没有给出引脚的文件描述符"));
         }
-        // SAFETY: 内核刚给出的描述符，归我们所有。
-        Ok(Self {
-            fd: unsafe { OwnedFd::from_raw_fd(req.fd) },
-        })
+        // SAFETY: GET_LINE 成功返回的非负描述符是新申请的引脚，所有权只转移一次。
+        let fd = unsafe { OwnedFd::from_raw_fd(req.fd) };
+        Ok(Self { fd })
     }
 }
 
