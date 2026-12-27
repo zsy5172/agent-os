@@ -196,7 +196,7 @@ pub enum WsAction {
     Snapshot {
         auto_memory: bool,
     },
-    /// 即时消息附件的一块（22）。`data` 为 Base64，每块最多 4 MiB 原始字节。
+    /// 即时消息附件的一块（22）。`data` 为 Base64，发送端每帧最多放 512 KiB 原始字节。
     InboxPut {
         message_id: String,
         name: String,

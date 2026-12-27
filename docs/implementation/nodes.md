@@ -339,7 +339,7 @@ Node 机器使用同一个程序和同一种配置文件，只读取 `[runtime]`
 
 答复是 `{"ok": ...}` 或 `{"error": {"kind": "failed" | "unavailable" | "invalid", "message": ...}}`。`unavailable` 和 `failed` 对应 `DriverError` 的同名变体，`invalid` 是校验失败（按 `failed` 处理，消息以 `invalid_request` 开头）。
 
-`state` 在会话不存在、流打不开或超时时由 Main 记为 `Unknown`（18：连接失败不能折算成 `Missing`）。其余调用在节点离线时返回 `node_offline`。答复的等待时间：`launch` 10 分钟（首次解包可能较慢，自定），`workspace` 30 秒，其余 30 秒（自定）。
+`state` 在会话不存在、流打不开或超时时由 Main 记为 `Unknown`（18：连接失败不能折算成 `Missing`）。其余调用在节点离线时返回 `node_offline`。开流、发送请求和读到答复共用一个期限。`launch` 为 10 分钟（首次解包可能较慢，自定），`machine` 每次为 3 秒，`workspace` 及其余调用为 30 秒（自定）。
 
 ### 进程流
 

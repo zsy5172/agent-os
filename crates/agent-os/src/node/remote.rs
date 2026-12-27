@@ -41,15 +41,16 @@ impl RemoteLauncher {
 
     /// 打开一个流，发请求，读答复。
     async fn open(&self, req: &Req, timeout: Duration) -> Result<(Stream, Reply), DriverError> {
-        let mut s = self.mux.open().await.map_err(|e| self.offline(e))?;
-        rpc::write_json(&mut s, req)
-            .await
-            .map_err(|e| self.offline(e))?;
-        let reply: Reply = tokio::time::timeout(timeout, rpc::read_json(&mut s))
-            .await
-            .map_err(|_| self.offline("等待答复超时"))?
-            .map_err(|e| self.offline(e))?;
-        Ok((s, reply))
+        // 对端不再收包时，开流或写入也会一直等待。
+        tokio::time::timeout(timeout, async {
+            let mut s = self.mux.open().await?;
+            rpc::write_json(&mut s, req).await?;
+            let reply = rpc::read_json(&mut s).await?;
+            Ok::<_, std::io::Error>((s, reply))
+        })
+        .await
+        .map_err(|_| self.offline("等待答复超时"))?
+        .map_err(|e| self.offline(e))
     }
 
     async fn call(&self, req: Req, timeout: Duration) -> Result<Value, DriverError> {
@@ -355,15 +356,64 @@ impl WsOps for RemoteWs {
         last: bool,
     ) -> Result<Option<String>, MemoryError> {
         use base64::Engine as _;
-        Self::parse(self.run(WsAction::InboxPut {
-            message_id: message_id.to_string(),
-            name: name.to_string(),
-            offset,
-            data: base64::engine::general_purpose::STANDARD.encode(data),
-            last,
-        })?)
+        // 上层每块最多 4 MiB。编码并带上 JSON 字段后，单个请求仍须放进 1 MiB 帧。
+        const PART: usize = super::wire::MAX_FRAME / 2;
+        let mut sent = 0;
+        loop {
+            let end = (sent + PART).min(data.len());
+            let result = self.run(WsAction::InboxPut {
+                message_id: message_id.to_string(),
+                name: name.to_string(),
+                offset: offset
+                    .checked_add(sent as u64)
+                    .ok_or(MemoryError::TooLarge)?,
+                data: base64::engine::general_purpose::STANDARD.encode(&data[sent..end]),
+                last: last && end == data.len(),
+            })?;
+            // 空附件也需发一次，节点才能创建文件。
+            if end == data.len() {
+                return Self::parse(result);
+            }
+            sent = end;
+        }
     }
     fn usage(&self) -> Result<crate::workspace_usage::Usage, MemoryError> {
         Self::parse(self.run(WsAction::Usage)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::node::mux::Mode;
+    use tokio_util::compat::TokioAsyncReadCompatExt;
+
+    #[tokio::test]
+    async fn timeout_includes_writing_to_a_stalled_node() {
+        let (io, _stalled_peer) = tokio::io::duplex(256);
+        let (mux, _incoming, _driver) = Mux::spawn(io.compat(), Mode::Client);
+        let remote = RemoteLauncher::new("test", mux, Arc::new(Mutex::new(None)));
+        let req = Req::Workspace {
+            instance: "test".into(),
+            workspace_id: "ws-test".into(),
+            action: WsAction::InboxPut {
+                message_id: "m1".into(),
+                name: "test.bin".into(),
+                offset: 0,
+                data: "A".repeat(650_000),
+                last: true,
+            },
+        };
+        let err = tokio::time::timeout(
+            Duration::from_secs(3),
+            remote.call(req, Duration::from_millis(100)),
+        )
+        .await
+        .expect("写入没有在调用期限内结束")
+        .unwrap_err();
+        assert!(
+            err.is_node_offline() && err.to_string().contains("超时"),
+            "{err}"
+        );
     }
 }

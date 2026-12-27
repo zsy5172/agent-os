@@ -235,6 +235,46 @@ async fn a74_remote_lifecycle_messages_and_memory() {
     assert!(!h.state.store.workspace_path(&ws).exists());
     let _ = ws_id;
 
+    // 大于节点帧上限的附件必须分块。非最后一块只写临时文件，偏移量跨上层块累加。
+    let inbox = nd
+        .path()
+        .join("data/workspaces")
+        .join(&ws)
+        .join("inbox/m17");
+    let bytes: Vec<u8> = (0..(4 * 1024 * 1024 + 37))
+        .map(|i| (i % 251) as u8)
+        .collect();
+    let data = bytes.clone();
+    h.state
+        .ctl
+        .with_ws(&id, move |w| {
+            let split = 4 * 1024 * 1024;
+            assert_eq!(
+                w.inbox_put("m17", "report.bin", 0, &data[..split], false)
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                w.inbox_put("m17", "report.bin", split as u64, &data[split..], true)
+                    .unwrap()
+                    .as_deref(),
+                Some("report.bin")
+            );
+            assert_eq!(
+                w.inbox_put("m17", "empty", 0, &[], true)
+                    .unwrap()
+                    .as_deref(),
+                Some("empty")
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let received = std::fs::read(inbox.join("report.bin")).unwrap();
+    assert!(received == bytes, "分块写入后内容不同");
+    assert!(std::fs::read(inbox.join("empty")).unwrap().is_empty());
+    assert!(!inbox.join(".report.bin.part").exists());
+
     // 记忆：条件写入在节点上完成，Main 看到同样的内容和版本。
     let mem = format!("/api/instances/{id}/memory");
     let r = c
