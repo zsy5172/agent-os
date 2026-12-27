@@ -61,7 +61,7 @@ status_reviewed: 2026-12-27
 - `instances`：另外的实例，名字到 `prompt`、`workspace`、`responses`、`receipts` 的映射。每个实例各有自己的回答和回执，同时运行时互不影响顺序。它们用同样的连接。
 - `connection` 和 `connections` 可以写 `context_tokens`（默认 128000），写小后触发压缩。摘要请求也按顺序取一条回答，见[压缩](#压缩)。
 - `responses`：模型的回答，按请求顺序使用，用量记为 0。`text` 按收到请求的接口包装成普通文本回答。`script` 按接口和传送方式包装成可执行的回答：请求带工具时是一次 `bash` 调用，否则是正文；`openai` 和 `responses` 的调用 ID 带 `:`，用来检查换到 `anthropic` 时的替换。`script` 旁边写 `think` 时附上只有这家认得的推理：`reasoning_content`、带签名的 `thinking` 块或 `encrypted_content`（自定）。`raw` 原样作为响应正文，用来构造截断、拒绝、消息阶段、工具调用等回答。
-- `receipts`：作业回执，按派发顺序使用。`attachments` 是这条脚本附带的合成附件（路径和 Base64），见[原生媒体输入](native-media.md#回放)。`calls` 是脚本里依次执行的 `agent` 子命令（参数和标准输入），由宿主接口真实处理；它们的输出依次进入观察，后面接 `stdout`、`stderr`；`exit` 不写时取最后一个调用的退出码，没有调用时为 0，和 Bash 一样（自定）。
+- `receipts`：作业回执，按派发顺序使用。`attachments` 是这条脚本附带的合成附件（路径和 Base64），见[原生媒体输入](native-media.md#回放)。回放服务接受的请求正文上限为 20 MiB，覆盖含附件的完整模型请求。`calls` 是脚本里依次执行的 `agent` 子命令（参数和标准输入），由宿主接口真实处理；它们的输出依次进入观察，后面接 `stdout`、`stderr`；`exit` 不写时取最后一个调用的退出码，没有调用时为 0，和 Bash 一样（自定）。
 
 文本里的 `{m1}`、`{m2}`……代表第 1、2 条来信的消息 ID（按整个用例计数），`{t1}`、`{t2}`……代表这个实例设置的第 1、2 个提醒的 ID，在回答和回执里替换。消息 ID 是 `m` 加事件序号，启动通知占第一个事件序号，所以第 1 条来信的 ID 是 `m2`。
 

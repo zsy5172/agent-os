@@ -902,6 +902,10 @@ pub async fn run_case(case: &Case) -> anyhow::Result<Value> {
             .chain(case.connections.iter().map(|(n, c)| (n.as_str(), c)));
         conns.extend(all.map(|(name, c)| c.config(&a.connection(name), &base_url, &key)));
     }
+    // 合成附件转为 Base64 后可能超过 Axum 默认的 2 MiB。与生产请求的媒体预算一致。
+    let app = app.layer(axum::extract::DefaultBodyLimit::max(
+        crate::media::REQUEST_MAX,
+    ));
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
@@ -1300,6 +1304,31 @@ mod tests {
             rename("delivered r5\\n r1,r15 xr1", &map),
             "delivered r1\\n r2,r15 xr1"
         );
+    }
+
+    #[tokio::test]
+    async fn media_request_can_exceed_the_default_json_body_limit() {
+        let mut bytes = b"%PDF-1.7\n".to_vec();
+        bytes.resize(1600 * 1024, b'x');
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        assert!(encoded.len() > 2 * 1024 * 1024);
+        let case: Case = serde_json::from_value(json!({
+            "name": "large-pdf",
+            "connection": {"kind": "openai", "media": ["pdf"]},
+            "responses": [{"script": "agent attach example.pdf"}, {"script": "agent wait"}],
+            "receipts": [
+                {"attachments": [{"path": "example.pdf", "base64": encoded}]},
+                {"calls": [{"args": ["wait"]}]}
+            ]
+        }))
+        .unwrap();
+        let trace = run_case(&case).await.unwrap();
+        assert_eq!(trace["model_calls"], 2);
+        let request = trace["requests"][1].to_string();
+        assert!(request.contains(&format!(
+            "data:application/pdf;sha256,{}",
+            crate::util::sha256_hex(&bytes)
+        )));
     }
 
     #[test]
