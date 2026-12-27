@@ -575,8 +575,8 @@ impl Jobs {
 
     /// 取消作业：向进程组发 `SIGTERM`，宽限期后组内仍有进程就发 `SIGKILL`。
     /// 顶层 Bash 先退出不影响补发：忽略 TERM 的后台子进程同样被杀掉。
-    /// 作业已经结束、留下的后台程序又没有占着输出管道时，进程组号可能已被别人用上，改为按环境变量
-    /// `AGENT_JOB` 找它留下的进程。
+    /// 作业已经结束时，再按环境变量 `AGENT_JOB` 找它留下的进程：用 `setsid` 启动的不在进程组里；
+    /// 输出管道都关闭后，进程组号可能已被别人用上，也不能再用。
     pub fn cancel(&self, id: &str) -> Option<JobInfo> {
         let st = self.lock();
         let j = st.jobs.get(id)?;
@@ -588,7 +588,8 @@ impl Jobs {
                     kill_group(pg, rustix::process::Signal::KILL);
                 }
             });
-        } else if j.phase == Phase::Exited {
+        }
+        if j.phase == Phase::Exited {
             let left = Left::of(id, &self.env.vars);
             if left.kill(rustix::process::Signal::TERM) {
                 tokio::spawn(async move {
@@ -752,6 +753,7 @@ mod tests {
         assert_eq!(first_line(b"\n  # hi\nx\n"), "# hi");
     }
 
+    /// `Z` 是退出后等待回收，`X` 是正在回收。
     fn alive(pid: i32) -> bool {
         match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
             Ok(stat) => !stat
@@ -759,7 +761,7 @@ mod tests {
                 .next()
                 .unwrap_or("")
                 .trim_start()
-                .starts_with('Z'),
+                .starts_with(['Z', 'X']),
             Err(_) => false,
         }
     }
@@ -778,6 +780,7 @@ mod tests {
     }
 
     /// 作业结束后留下的后台程序把输出重定向走了，仍能按作业号停掉；别的作业不受影响。
+    /// a 另有一个程序占着输出管道，这时进程组还在用，不在组里的也要停。
     #[tokio::test]
     async fn cancel_finds_redirected_leftovers() {
         let dir = tempfile::tempdir().unwrap();
@@ -792,8 +795,8 @@ mod tests {
         // 作业号写得特别，免得碰到同时运行的其他测试。
         let me = std::process::id();
         let (a, b) = (format!("jt{me}a"), format!("jt{me}b"));
-        for (id, f) in [(&a, "a"), (&b, "b")] {
-            let s = format!("setsid sleep 60 > log 2>&1 &\necho $! > {f}\n");
+        for (id, f, more) in [(&a, "a", "sleep 60 &\n"), (&b, "b", "")] {
+            let s = format!("{more}setsid sleep 60 > log 2>&1 &\necho $! > {f}\n");
             jobs.dispatch(id, s.into_bytes()).unwrap();
         }
         let ended = |id: &str| jobs.info(id).is_some_and(|j| j.state == "exited");
@@ -808,15 +811,17 @@ mod tests {
             s.trim().parse().unwrap()
         };
         assert!(alive(pid("a")) && alive(pid("b")));
-        jobs.cancel(&a).unwrap();
-        for _ in 0..100 {
-            if !alive(pid("a")) {
-                break;
+        for (id, f) in [(&a, "a"), (&b, "b")] {
+            assert!(alive(pid("b")));
+            jobs.cancel(id).unwrap();
+            for _ in 0..100 {
+                if !alive(pid(f)) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(!alive(pid(f)), "{f}");
         }
-        assert!(!alive(pid("a")) && alive(pid("b")));
-        jobs.cancel(&b).unwrap();
     }
 
     /// 03：顶层 Bash 先退出，组内忽略 TERM 的后台进程仍被宽限期后的 KILL 结束；
