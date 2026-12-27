@@ -88,7 +88,7 @@ status_reviewed: 2026-12-28
 | A106 | `tests/a105_push_sources.rs`、`src/admin/push.rs`、`web/tests/e2e/pwa.spec.ts` | |
 | A107 | 不在 CI | 缺：全部 |
 | A108–A110、A112、A114、A118 | `tests/a108_hardware.rs`、`tests/a74_remote_execution.rs`、`src/hardware/emul/tests.rs`、`src/hardware/usbip.rs`、`src/hardware/storage.rs` | [硬件记录](hardware.md#真机验证记录)。缺：真实的 U 盘 |
-| A111 | `src/hardware/emul/tests.rs` | [硬件记录](hardware.md#真机验证记录)。缺：板载串口、RS232 的接收 |
+| A111 | `src/hardware/emul/tests.rs` | [硬件记录](hardware.md#真机验证记录)。缺：RS232 的接收 |
 | A113 | 不在 CI | 声卡见[硬件记录](hardware.md#真机验证记录)。缺：摄像头 |
 | A115 | 不在 CI | [硬件记录](hardware.md#真机验证记录)。缺：摄像头和真实的 U 盘 |
 | A116 | `src/hardware/usbip.rs`、`src/hardware/host.rs`、`src/hardware/nic.rs` | [硬件记录](hardware.md#真机验证记录) |
