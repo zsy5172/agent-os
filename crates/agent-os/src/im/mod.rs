@@ -128,11 +128,10 @@ pub struct Shared {
     /// 恢复待处理来信时，不与已经持有平台临时附件地址的任务重复写入工作区。
     active_inbound: Active,
     /// 入口任务切换和补发积压时也维持同一会话串行。
-    chat_locks: std::sync::Mutex<
-        std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>,
-    >,
+    chat_locks: std::sync::Mutex<ChatLocks>,
 }
 
+type ChatLocks = std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>;
 type Active = Arc<std::sync::Mutex<std::collections::HashSet<i64>>>;
 
 struct Claim {

@@ -157,6 +157,16 @@ async fn editable_platform_replies_merges_progress_and_retries() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(mock.sent().iter().filter(|s| s.text == "第二条").count(), 1);
 
+    // 未识别的适配器原始错误不能进入会话，可能带有请求细节。
+    mock.push(Err(AdapterError::Permanent {
+        code: "unfiltered-adapter-detail".into(),
+    }));
+    let (opaque, _) = st.record_outbound(&id, "reply", &m, "其他失败").unwrap();
+    wait_status(&h, &opaque, "failed").await;
+    let timeline = c.get(&format!("/api/instances/{id}/timeline")).await;
+    assert_eq!(timeline.status, reqwest::StatusCode::OK);
+    assert!(!timeline.text.contains("unfiltered-adapter-detail"));
+
     // 超长回复截断并注明。
     let long = "长".repeat(200);
     let (r3, _) = st.record_outbound(&id, "reply", &m, &long).unwrap();

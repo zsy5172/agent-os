@@ -559,6 +559,12 @@ impl Outbox {
                    attempt_mode = NULL",
                 params![row.id, platform_msg_id, mode, error],
             )?;
+            if error == Some("update_exhausted") {
+                tx.execute(
+                    "UPDATE im_deliveries SET update_exhausted=1 WHERE outbox_id=?1",
+                    [row.id],
+                )?;
+            }
             tx.execute(
                 "UPDATE outbox SET status=?2 WHERE id=?1",
                 params![row.id, status],
