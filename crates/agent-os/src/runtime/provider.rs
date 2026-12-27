@@ -349,12 +349,37 @@ pub enum ProviderError {
     /// 其他错误：写失败记录，不重发。
     #[error("{0}")]
     Fatal(String),
-    /// 提供方因为附件拒绝请求（23），带上原因。
-    #[error("提供方拒绝附件：{0}")]
-    MediaRejected(String),
+    /// 提供方因为附件拒绝请求（23）。
+    #[error("提供方拒绝附件：{}", .0.reason)]
+    MediaRejected(MediaRejection),
     /// 原样重放的推理被拒：换过密钥，中转换了上游账户，或者对话的前文变过。
     #[error("提供方不接受带回的推理")]
     NativeRejected,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaRejection {
+    pub reason: String,
+    /// 该去掉哪几类。说明里看不出来时为空。
+    pub kinds: Vec<MediaKind>,
+    /// 说明里提到了附件。否则只是带着附件时失败，去掉后成功才算附件的问题。
+    pub sure: bool,
+}
+
+impl MediaRejection {
+    /// 从 `set` 里选出这一次要去掉的：说明里点名的类型；没有点名时去掉一类，
+    /// 从支持的型号最少的开始。
+    pub fn pick(&self, set: &[(i64, MediaKind)]) -> Vec<i64> {
+        let of = |kinds: &[MediaKind]| -> Vec<i64> {
+            let hit = set.iter().filter(|(_, k)| kinds.contains(k));
+            hit.map(|(seq, _)| *seq).collect()
+        };
+        let one_by_one = [MediaKind::Audio, MediaKind::Pdf, MediaKind::Image];
+        std::iter::once(of(&self.kinds))
+            .chain(one_by_one.iter().map(|k| of(&[*k])))
+            .find(|ids| !ids.is_empty())
+            .unwrap_or_default()
+    }
 }
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
@@ -478,8 +503,8 @@ impl Client {
         if !status.is_success() {
             let kinds: Vec<MediaKind> = req.included_media().map(|i| i.kind).collect();
             let used_media = !kinds.is_empty();
-            if let Some(reason) = media_rejection(status.as_u16(), &text, &kinds) {
-                return Err(ProviderError::MediaRejected(reason));
+            if let Some(why) = media_rejection(status.as_u16(), &text, &kinds) {
+                return Err(ProviderError::MediaRejected(why));
             }
             if matches!(status.as_u16(), 400 | 422)
                 && req.messages.iter().any(|m| m.native.is_some())
@@ -501,7 +526,7 @@ impl Client {
             // A provider can quote part of the request in its error reply; do not record
             // transformed file bytes or any portion of an image data URL in host logs.
             let detail: String = if used_media {
-                "媒体请求失败".into()
+                error_reason(status.as_u16(), &text)
             } else {
                 text.chars().take(500).collect()
             };
@@ -514,6 +539,13 @@ impl Client {
             let lower = text.chars().take(500).collect::<String>().to_lowercase();
             if context_too_long(&lower) {
                 return Err(ProviderError::ContextTooLong(format!("HTTP {status}")));
+            }
+            if used_media && matches!(status.as_u16(), 400 | 404 | 415 | 422) {
+                return Err(ProviderError::MediaRejected(MediaRejection {
+                    reason: format!("HTTP {status}: {detail}"),
+                    kinds,
+                    sure: false,
+                }));
             }
             return Err(ProviderError::Fatal(format!("HTTP {status}: {detail}")));
         }
@@ -534,50 +566,24 @@ impl Client {
 /// 被拒的附件（会话记录序号）和原因。
 pub type Rejected = HashMap<i64, String>;
 
-/// 提供方是不是因为附件拒绝了请求；是的话返回原因。`kinds` 是本次附带的类型。
-fn media_rejection(status: u16, body: &str, kinds: &[MediaKind]) -> Option<String> {
-    if kinds.is_empty() || !matches!(status, 400 | 413 | 415 | 422) {
-        return None;
-    }
+/// 错误回应里的说明，去掉可能引用的文件内容。
+fn error_reason(status: u16, body: &str) -> String {
     let v: Value = serde_json::from_str(body).unwrap_or_default();
     let error = &v["error"];
-    let message = error["message"].as_str().unwrap_or("");
-    let reason = || {
-        let why = [message, error["code"].as_str().unwrap_or("")]
-            .into_iter()
-            .find(|s| !s.trim().is_empty());
-        why.map_or(format!("HTTP {status}"), without_base64)
-    };
-    if status == 413 {
-        return Some(reason());
-    }
-    let known = matches!(
-        error["code"].as_str(),
-        Some(
-            "invalid_image"
-                | "invalid_image_format"
-                | "invalid_image_url"
-                | "image_parse_error"
-                | "image_too_large"
-                | "image_too_small"
-                | "image_codec_error"
-                | "unsupported_image_media_type"
-                | "invalid_base64_image"
-                | "audio_too_large"
-        )
-    );
-    if known {
-        return Some(reason());
-    }
-    let m = message.to_ascii_lowercase();
-    // 上下文超长由压缩处理。
-    if error["type"] != "invalid_request_error" || context_too_long(&m) {
-        return None;
-    }
-    // 按整词比较：错误里常带文档链接，`documentation` 不是 `document`。
+    [&error["message"], error, &v["message"], &error["code"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .find(|s| !s.trim().is_empty())
+        .map_or(format!("HTTP {status}"), without_base64)
+}
+
+/// 小写的说明里提到了 `kinds` 中的哪几类。按整词比较：错误里常带文档链接，
+/// `documentation` 不是 `document`。
+fn named_kinds(m: &str, kinds: &[MediaKind]) -> Vec<MediaKind> {
     let words: std::collections::HashSet<&str> =
         m.split(|c: char| !c.is_ascii_alphanumeric()).collect();
-    let about = kinds.iter().any(|k| {
+    let mut named = kinds.to_vec();
+    named.retain(|k| {
         let names: &[&str] = match k {
             MediaKind::Image => &["image", "images"],
             MediaKind::Audio => &["audio"],
@@ -585,6 +591,63 @@ fn media_rejection(status: u16, body: &str, kinds: &[MediaKind]) -> Option<Strin
         };
         names.iter().any(|n| words.contains(n))
     });
+    named
+}
+
+/// 提供方是不是因为附件拒绝了请求。`kinds` 是本次附带的类型。
+fn media_rejection(status: u16, body: &str, kinds: &[MediaKind]) -> Option<MediaRejection> {
+    let client = matches!(status, 400 | 413 | 415 | 422);
+    if kinds.is_empty() || !(client || status >= 500) {
+        return None;
+    }
+    let found = |kinds| {
+        Some(MediaRejection {
+            reason: error_reason(status, body),
+            kinds,
+            sure: true,
+        })
+    };
+    if status == 413 {
+        return found(kinds.to_vec());
+    }
+    let v: Value = serde_json::from_str(body).unwrap_or_default();
+    let error = &v["error"];
+    let m = error["message"].as_str().unwrap_or("").to_ascii_lowercase();
+    let about = !named_kinds(&m, kinds).is_empty();
+    // “expected …”“supported values are …”后面列的是可以用的类型，不是出错的。
+    let blamed = || {
+        let ends = ["expected", "supported values", "supported types"];
+        let end = ends.iter().filter_map(|w| m.find(w)).min();
+        named_kinds(&m[..end.unwrap_or(m.len())], kinds)
+    };
+    if !client {
+        // 有的本地服务对不支持的附件返回 500，重试没有用。
+        let unsupported = m.contains("not support") || m.contains("unsupported");
+        return if about && unsupported {
+            found(blamed())
+        } else {
+            None
+        };
+    }
+    match error["code"].as_str() {
+        Some(
+            "invalid_image"
+            | "invalid_image_format"
+            | "invalid_image_url"
+            | "image_parse_error"
+            | "image_too_large"
+            | "image_too_small"
+            | "image_codec_error"
+            | "unsupported_image_media_type"
+            | "invalid_base64_image",
+        ) => return found(vec![MediaKind::Image]),
+        Some("audio_too_large") => return found(vec![MediaKind::Audio]),
+        _ => {}
+    }
+    // 上下文超长由压缩处理。
+    if error["type"] != "invalid_request_error" || context_too_long(&m) {
+        return None;
+    }
     let why = [
         "dimension",
         "media type",
@@ -605,7 +668,11 @@ fn media_rejection(status: u16, body: &str, kinds: &[MediaKind]) -> Option<Strin
         "unsupported",
         "not support",
     ];
-    (about && why.iter().any(|w| m.contains(w))).then(reason)
+    if about && why.iter().any(|w| m.contains(w)) {
+        found(blamed())
+    } else {
+        None
+    }
 }
 
 /// 错误说明的小写文字是不是在说上下文超长。
@@ -1422,7 +1489,7 @@ mod tests {
     fn which_errors_reject_media() {
         use MediaKind::{Audio, Image, Pdf};
         let of = |status, body: Value, kinds: &[MediaKind]| {
-            media_rejection(status, &body.to_string(), kinds)
+            media_rejection(status, &body.to_string(), kinds).map(|r| r.reason)
         };
         let msg = |m: &str| json!({"error": {"type": "invalid_request_error", "message": m}});
         for (m, kind) in [
@@ -1476,6 +1543,70 @@ mod tests {
         );
         assert!(why.ends_with("rest"));
         assert_eq!(without_base64(&"页 ".repeat(300)).chars().count(), 200);
+    }
+
+    /// 三类一起附带时只去掉说明里点名的；没有点名时一类一类去掉。
+    #[test]
+    fn which_media_to_drop() {
+        use MediaKind::{Audio, Image, Pdf};
+        let set = [(1, Pdf), (2, Image), (3, Audio), (4, Image)];
+        let all = [Pdf, Image, Audio];
+        let of = |status, m: &str| {
+            let e = json!({"error": {"type": "invalid_request_error", "message": m}});
+            media_rejection(status, &e.to_string(), &all).map(|r| r.pick(&set))
+        };
+        for (status, m, ids) in [
+            (400, "Audio input is not supported by this model.", vec![3]),
+            (400, "A maximum of 100 PDF pages may be provided.", vec![1]),
+            (400, "Image and audio: unsupported", vec![2, 3, 4]),
+            // “expected”后面是可以用的类型。
+            (
+                400,
+                "Invalid value: 'file'. Supported values are: 'text', 'image_url'.",
+                vec![1],
+            ),
+            (
+                400,
+                "Invalid 'messages 23'. Content blocks are expected to be either text or image_url type.",
+                vec![3],
+            ),
+            (413, "", vec![1, 2, 3, 4]),
+            (
+                500,
+                "image input is not supported - hint: mmproj",
+                vec![2, 4],
+            ),
+        ] {
+            assert_eq!(of(status, m), Some(ids), "{m}");
+        }
+        for (status, m) in [
+            (500, "The server had an error processing the image"),
+            (503, "Overloaded"),
+            (400, "unknown variant `image_url`, expected `text`"),
+        ] {
+            assert_eq!(of(status, m), None, "{m}");
+        }
+        // 依次去掉录音、PDF、图片。
+        let why = MediaRejection {
+            reason: String::new(),
+            kinds: vec![],
+            sure: true,
+        };
+        assert_eq!(why.pick(&set), [3]);
+        assert_eq!(why.pick(&set[..2]), [1]);
+        assert_eq!(why.pick(&set[1..2]), [2]);
+        assert!(why.pick(&[]).is_empty());
+
+        for (body, reason) in [
+            (
+                r#"{"message": "x is not a multimodal model"}"#,
+                "x is not a multimodal model",
+            ),
+            (r#"{"error": "no image"}"#, "no image"),
+            ("<html>", "HTTP 400"),
+        ] {
+            assert_eq!(error_reason(400, body), reason);
+        }
     }
 
     /// 只附带型号接受的类型，按个数和大小从最新的取，按类型估算 token。
@@ -1563,7 +1694,7 @@ mod tests {
         assert_eq!(fx.store.native_media(&digest).unwrap(), Some(png));
         assert_eq!(
             fx.store
-                .native_media_mime("another-instance", &digest)
+                .native_media_info("another-instance", &digest)
                 .unwrap(),
             None
         );

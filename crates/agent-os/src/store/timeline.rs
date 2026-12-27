@@ -138,14 +138,20 @@ impl Store {
         Ok(Some(data))
     }
 
-    pub fn native_media_mime(&self, instance: &str, digest: &str) -> Result<Option<String>> {
+    /// 这个实例附带过的附件：类型和最近一次附带的路径。
+    pub fn native_media_info(
+        &self,
+        instance: &str,
+        digest: &str,
+    ) -> Result<Option<(String, String)>> {
         Ok(self
             .conn()
             .query_row(
-                "SELECT json_extract(payload,'$.mime') FROM timeline WHERE instance_id=?1
-                AND type='attachment' AND json_extract(payload,'$.digest')=?2 LIMIT 1",
+                "SELECT json_extract(payload,'$.mime'), COALESCE(json_extract(payload,'$.path'),'')
+                 FROM timeline WHERE instance_id=?1 AND type='attachment'
+                   AND json_extract(payload,'$.digest')=?2 ORDER BY seq DESC LIMIT 1",
                 params![instance, digest],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?)
     }

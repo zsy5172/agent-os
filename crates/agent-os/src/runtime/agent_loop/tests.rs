@@ -522,6 +522,81 @@ async fn records_written_while_generating_follow_the_result() {
     assert!(rows.windows(2).all(|w| w[0].seq < w[1].seq));
 }
 
+/// 附件被拒时一类一类去掉，留下能用的；看不出原因的 400 去掉附件后成功才算附件的问题。
+#[tokio::test]
+async fn rejected_media_goes_one_kind_at_a_time() {
+    use crate::media::Kind::{Audio, Image, Pdf};
+    use serde_json::Value;
+    let mut e = env().await;
+    let all = vec![Image, Audio, Pdf];
+    e.conn.media.insert("fake-model".into(), all);
+    *e.lp.settings.models.write().unwrap() = vec![e.conn.clone()];
+    e.fx.message("a", "看这三个文件。");
+    let attach = |mime: &str, bytes: &[u8]| {
+        let digest = crate::util::sha256_hex(bytes);
+        let p = json!({"digest": digest, "path": "f", "mime": mime, "bytes": bytes.len(), "seconds": 1});
+        let (store, id) = (&e.fx.store, &e.fx.id);
+        store
+            .record_media(id, e.fx.epoch, &digest, Some(bytes), p)
+            .unwrap()
+            .seq
+    };
+    let has = |r: &Value| {
+        let r = r.to_string();
+        ["image_url", "input_audio", "file"].map(|t| r.contains(&format!("\"type\":\"{t}\"")))
+    };
+    let step = async || {
+        let mut rx = e.fx.store.subscribe();
+        let before = e.model.requests.lock().unwrap().len();
+        e.lp.think(&mut rx).await;
+        let all = e.model.requests.lock().unwrap();
+        all[before..].iter().map(has).collect::<Vec<_>>()
+    };
+    let refuse = |f: fn([bool; 3]) -> Option<(u16, &'static str)>| {
+        *e.model.refuse.lock().unwrap() = Some(Box::new(move |r| f(has(r))));
+    };
+    let rejected = || {
+        let start = e.st().window_start;
+        let mut ids: Vec<i64> = (e.fx.store)
+            .rejected_media(&e.fx.id, start, "fake", "fake-model")
+            .unwrap()
+            .into_keys()
+            .collect();
+        ids.sort();
+        ids
+    };
+
+    // 点名录音：只去掉录音。
+    let image = attach("image/png", b"image");
+    let audio = attach("audio/wav", b"audio");
+    let pdf = attach("application/pdf", b"pdf");
+    refuse(|[_, audio, _]| audio.then_some((400, "Audio input is not supported by this model.")));
+    assert_eq!(step().await, [[true, true, true], [true, false, true]]);
+    assert_eq!(rejected(), [audio]);
+
+    // 说明看不出原因：新的一起去掉，成功后记为被拒，带过的留着。
+    let more = attach("audio/wav", b"more");
+    e.fx.message("b", "再听一段。");
+    refuse(|[_, audio, _]| audio.then_some((400, "Bad request")));
+    assert_eq!(step().await, [[true, true, true], [true, false, true]]);
+    assert_eq!(rejected(), [audio, more]);
+
+    // 去掉后照样失败：不是附件的问题，不记为被拒。
+    attach("audio/wav", b"other");
+    e.fx.message("c", "还有一段。");
+    refuse(|_| Some((400, "Invalid value for temperature.")));
+    assert_eq!(step().await, [[true, true, true], [true, false, true]]);
+    assert_eq!(rejected(), [audio, more]);
+    let failed =
+        e.fx.store
+            .timeline_page(&e.fx.id, None, Some(0), 200)
+            .unwrap();
+    let last = failed.iter().rfind(|r| r.kind == "generation").unwrap();
+    assert_eq!(last.payload["status"], "error");
+    assert!(last.payload["error"].to_string().contains("temperature"));
+    assert!(image < audio && audio < pdf);
+}
+
 fn text(s: &str) -> Outcome {
     Outcome::plain(s, Usage::default())
 }

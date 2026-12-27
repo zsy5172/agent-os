@@ -113,20 +113,23 @@ bytes_per_token = 100
 带附件的请求返回 400、413、415 或 422，并且错误是下面之一时，算作因附件被拒：
 
 - 413，请求太大；
-- 错误码是已知的图片错误码；
+- 错误码是已知的图片或音频错误码；
 - `invalid_request_error` 的说明里提到本次附带的类型（`image`、`audio`、`pdf`、`document`、`file`）以及格式、尺寸、时长、页数、解码、大小一类的词。提到上下文长度的按[上下文超长](runtime.md#请求失败)处理。
+
+说明里提到附带的类型并且写着不支持时，5xx 也算（自定）：有的本地服务这样回答，退避重试没有用。
 
 处理办法：
 
-1. 去掉上次成功请求之后新附带的附件，重试一次。同一个连接和型号之前成功带过的附件不在此列；换过型号、没有成功记录时，窗口里的附件都算新的。
-2. 仍因附件被拒时，去掉全部附件再试一次（自定）。之后的请求里没有附件，不会再因此失败。
-3. 被拒的附件在这个窗口里不再发给这个连接和型号。请求里的说明行后加一行 `[a9 未附带（提供方拒绝：原因），重新附带: agent attach --id a9]`。预算省略的附件不在重试里补上来。
+1. 从新附带的附件里去掉说明点名的类型，再重试（自定）。说明没有点名时每次去掉一类，按音频、PDF、图片的顺序：支持的型号越少，越可能是原因。“expected …”“supported values are …”后面列的是可以用的类型，不算点名。这样一起附带的几个文件里有一个不能用时，其余的仍能读到。413 是请求整体太大，新附带的一次全部去掉。
+2. 同一个连接和型号之前成功带过的附件不算新的；换过型号、没有成功记录时，窗口里的附件都算新的。新的都去掉后仍因附件被拒，再按同样的顺序去掉带过的（自定）。每次重试至少少一个附件，最后的请求里没有附件，不会再因此失败。
+3. 其他的 400、404、415、422 看不出是不是附件的问题：有新附带的附件时，把它们一起去掉再试一次（自定）。成功了才记为被拒；仍然失败就照常报告错误，附件不受影响。各家服务对不支持的附件写法不一，不试这一次，实例会停在同一个错误上。
+4. 被拒的附件在这个窗口里不再发给这个连接和型号。请求里的说明行后加一行 `[a9 未附带（提供方拒绝：原因），重新附带: agent attach --id a9]`。预算省略的附件不在重试里补上来。
 
 原因取提供方错误的说明，最多 200 个字符，去掉换行和 40 个字符以上的连续 Base64 片段，免得把文件内容写进记录（自定）。
 
 ## 管理页
 
-会话的对话视图显示图片缩略图、音频播放控件和 PDF 的下载链接，下面是说明行；终端视图只有说明行。内容从 `GET /api/instances/{id}/attachments/{digest}` 读取，只能读到属于这个实例的附件。响应带固定的 MIME、`X-Content-Type-Options: nosniff`、`Content-Security-Policy: sandbox` 和 `Cache-Control: private, no-store`。图片和音频内联返回；PDF 用 `Content-Disposition: attachment`，浏览器不会在管理页的来源里打开它。
+会话的对话视图显示图片缩略图、音频播放控件和 PDF 的下载链接，下面是说明行；终端视图只有说明行。内容从 `GET /api/instances/{id}/attachments/{digest}` 读取，只能读到属于这个实例的附件。响应带固定的 MIME、`X-Content-Type-Options: nosniff`、`Content-Security-Policy: sandbox` 和 `Cache-Control: private, no-store`。图片和音频内联返回；PDF 用 `Content-Disposition: attachment`，文件名取最近一次附带的路径，浏览器不会在管理页的来源里打开它。
 
 ## 回放
 
@@ -137,14 +140,26 @@ bytes_per_token = 100
 | 用例 | 覆盖 |
 | --- | --- |
 | `media.rs` 单元测试 | 各文件头的判断；WAV 普通和未写长度的文件、MP3 固定与可变码率、带 ID3 标签和夹带杂项数据的时长；截断、超长、伪造的头被拒绝；视频、其他音频和文本的说明 |
-| `provider.rs` 单元测试 | 三种接口的三类媒体段、工具模式的位置、个数与大小预算、按类型估算 token、哪些错误算附件被拒、原因去掉 Base64 |
+| `provider.rs` 单元测试 | 三种接口的三类媒体段、工具模式的位置、个数与大小预算、按类型估算 token、哪些错误算附件被拒、该去掉哪一类、原因去掉 Base64 |
+| `agent_loop` 单元测试 | 点名录音时只去掉录音；看不出原因的 400 去掉新附带的后成功，才记为被拒；去掉后照样失败时报告原来的错误，不记为被拒 |
 | `config.rs` 单元测试 | 接口不能携带的类型、上限只能调低、带单位的字节数 |
 | `a97_media` | 真实 CLI、bridge、入库和请求。图片的预算与拒绝；音频和 PDF 经 `openai` 附带、PDF 因页数被拒后去掉重试并给出原因；型号不接受的类型不读完就报错；上传限制、管理页响应头和实例隔离 |
 | `a20_replay` | 三类附件的请求与期望轨迹按摘要比较 |
 
-2026-12-27 在 SQLite 与 PostgreSQL 16 上全部测试通过，`cargo fmt`、`clippy -D warnings` 干净，前端单元测试、类型检查和构建通过。对话视图里的播放控件和下载链接没有在真实浏览器里看过。
+2026-12-27 在 SQLite 与 PostgreSQL 16 上全部测试通过，`cargo fmt`、`clippy -D warnings` 干净，前端单元测试、类型检查和构建通过。
 
-接口的字段按 2026-12 的官方文档核对：[OpenAI 文件输入](https://developers.openai.com/api/docs/guides/file-inputs)、[Responses 的音频](https://developers.openai.com/api/docs/guides/audio-understanding)、[Chat Completions 的音频](https://developers.openai.com/api/docs/guides/audio-chat-completions)、[Claude 的 PDF](https://platform.claude.com/docs/en/build-with-claude/pdf-support)。没有用真实模型验证音频和 PDF。
+同一天用真实的 gpt-6-luna 核对，三个合成文件（中文 PDF、PNG、英文语音 WAV）一起附带：
+
+| 接口 | 图片 | PDF | 音频 |
+| --- | --- | --- | --- |
+| `openai` | 读对 | 读对 | 这个型号不接受，中转的说明是“expected to be either text or image_url type” |
+| `responses` | 读对 | 读对 | 这个型号不接受，说明是“Audio input is not supported by this model” |
+
+当时的做法是一次去掉全部新附带的附件，录音被拒后图片和 PDF 也读不到，再附带一次还是一样。改为按类型去掉后，两种接口都只重试一次，Agent 正确回复了 PDF 和图片的内容，并说明录音为什么读不到。还没有用接受音频的型号试过。
+
+在 Chromium 里看了对话视图，宽屏和手机宽度各一次：缩略图、播放控件和下载链接都正常，录音能播放，下载的 PDF 与原文件逐字节相同。下载的文件名原来是一段摘要，已改为原来的文件名。
+
+接口的字段按 2026-12 的官方文档核对：[OpenAI 文件输入](https://developers.openai.com/api/docs/guides/file-inputs)、[Responses 的音频](https://developers.openai.com/api/docs/guides/audio-understanding)、[Chat Completions 的音频](https://developers.openai.com/api/docs/guides/audio-chat-completions)、[Claude 的 PDF](https://platform.claude.com/docs/en/build-with-claude/pdf-support)。
 
 ---
 

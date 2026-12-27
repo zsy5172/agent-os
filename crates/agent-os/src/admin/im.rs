@@ -137,6 +137,31 @@ pub async fn set_names(
     )?))
 }
 
+/// 以 `name` 下载的 `Content-Disposition`。
+fn download(name: &str) -> String {
+    let ascii: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || ".-_".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let encoded: String = name
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b".-_".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
+    format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
+}
+
 /// `GET /api/instances/{id}/attachments/{digest}`：读取附件原件。来信的附件按文件头判断为
 /// 四种图片的以固定 MIME 内联返回，其他类型以下载返回（22）；`agent attach` 的附件，图片和
 /// 音频内联，PDF 下载（23）。
@@ -148,10 +173,12 @@ pub async fn attachment(
     use axum::http::header;
     use axum::response::IntoResponse;
     // Access is scoped to an attachment referenced by this exact instance.
-    if let Some(mime) = s.store.native_media_mime(&id, &digest)? {
+    if let Some((mime, path)) = s.store.native_media_info(&id, &digest)? {
         let disposition = match crate::media::Kind::of_mime(&mime) {
             Some(crate::media::Kind::Pdf) => {
-                format!("attachment; filename=\"{}.pdf\"", &digest[..12])
+                let name = path.rsplit('/').next().unwrap_or_default();
+                let pdf = name.to_ascii_lowercase().ends_with(".pdf");
+                download(&format!("{name}{}", if pdf { "" } else { ".pdf" }))
             }
             Some(_) => "inline".to_string(),
             None => return Err(super::ApiError::not_found()),
@@ -189,27 +216,7 @@ pub async fn attachment(
     let disposition = if thumb {
         "inline".to_string()
     } else {
-        let ascii: String = name
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || ".-_".contains(c) {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let encoded: String = name
-            .bytes()
-            .map(|b| {
-                if b.is_ascii_alphanumeric() || b".-_".contains(&b) {
-                    (b as char).to_string()
-                } else {
-                    format!("%{b:02X}")
-                }
-            })
-            .collect();
-        format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
+        download(&name)
     };
     Ok((
         [

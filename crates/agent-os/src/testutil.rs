@@ -262,6 +262,9 @@ pub struct FakeModel {
     pub summary_delay: Arc<Mutex<Duration>>,
     #[allow(clippy::type_complexity)]
     pub on_summary: Arc<Mutex<Option<Box<dyn FnMut() + Send>>>>,
+    /// 看过主请求后决定要不要拒绝：状态码和 `error.message`。
+    #[allow(clippy::type_complexity)]
+    pub refuse: Arc<Mutex<Option<Box<dyn FnMut(&Value) -> Option<(u16, &'static str)> + Send>>>>,
 }
 
 impl FakeModel {
@@ -302,7 +305,18 @@ async fn chat(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     let summary = is_summary(&req);
+    let refused = match f.refuse.lock().unwrap().as_mut() {
+        Some(refuse) if !summary => refuse(&req),
+        _ => None,
+    };
     f.requests.lock().unwrap().push(req);
+    if let Some((status, message)) = refused {
+        return (
+            axum::http::StatusCode::from_u16(status).unwrap(),
+            axum::Json(json!({"error": {"type": "invalid_request_error", "message": message}})),
+        )
+            .into_response();
+    }
     let content = if summary {
         if let Some(cb) = f.on_summary.lock().unwrap().as_mut() {
             cb();

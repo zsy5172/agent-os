@@ -380,7 +380,8 @@ impl AgentLoop {
             let _ = self.store.set_compact_warn(&self.id, 1);
         }
         let mut compacted_once = false;
-        let mut media_retry = false;
+        // 不能确定是不是附件的问题：去掉后成功了才记为被拒。
+        let mut suspects = Vec::new();
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -426,34 +427,43 @@ impl AgentLoop {
                         .project_media(&self.store, &conn, &inst.model, &rejected);
                     continue;
                 }
-                Gen::Done(Err(ProviderError::MediaRejected(reason))) => {
-                    // 先去掉没有成功带过的；仍被拒就全部去掉，之后不会再因附件失败。
+                Gen::Done(Err(ProviderError::MediaRejected(why))) => {
+                    // 先从没有成功带过的里去掉，每次一类；都去掉了仍被拒，再轮到带过的。
+                    // 每次至少去掉一个，不会反复重试。
                     let (start, model) = (st.window_start, inst.model.as_str());
-                    let known = if media_retry {
-                        Ok(Default::default())
-                    } else {
-                        self.store
-                            .delivered_media(&self.id, start, &conn.name, model)
-                    };
-                    let Ok(known) = known else {
+                    let Ok(known) = self
+                        .store
+                        .delivered_media(&self.id, start, &conn.name, model)
+                    else {
                         return Some(Retry::BACKOFF);
                     };
-                    let all: Vec<i64> = built.request.included_media().map(|i| i.seq).collect();
-                    let new = all.iter().copied().filter(|i| !known.contains(i));
-                    let mut ids: Vec<i64> = new.collect();
+                    let all: Vec<_> = built
+                        .request
+                        .included_media()
+                        .map(|i| (i.seq, i.kind))
+                        .collect();
+                    let mut new = all.clone();
+                    new.retain(|(seq, _)| !known.contains(seq));
+                    let mut ids = why.pick(&new);
+                    if ids.is_empty() && why.sure {
+                        ids = why.pick(&all);
+                    }
+                    let reason = why.reason;
                     if ids.is_empty() {
-                        ids = all;
+                        self.fail_generation(&inst, &st, "error", &reason, Some(&built));
+                        return None;
                     }
                     tracing::info!(instance = %self.id, "提供方拒绝附件 {ids:?}：{reason}");
                     let row = json!({
                         "decision": decision, "attempt": attempt, "connection": conn.name,
                         "model": model, "rejected": ids, "reason": reason,
                     });
-                    if self.store.record_media_attempt(&self.id, row).is_err() {
+                    if !why.sure {
+                        suspects.push(row);
+                    } else if self.store.record_media_attempt(&self.id, row).is_err() {
                         return Some(Retry::BACKOFF);
                     }
                     rejected.extend(ids.into_iter().map(|i| (i, reason.clone())));
-                    media_retry = true;
                     built.request.reject_media(&rejected);
                     continue;
                 }
@@ -479,6 +489,11 @@ impl AgentLoop {
                     return None;
                 }
                 Gen::Done(Ok(outcome)) => {
+                    for row in suspects {
+                        if self.store.record_media_attempt(&self.id, row).is_err() {
+                            return Some(Retry::BACKOFF);
+                        }
+                    }
                     return self.finish(&inst, &conn, decision, &built, outcome).await;
                 }
             }

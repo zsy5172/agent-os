@@ -372,7 +372,11 @@ async fn a97_audio_and_pdf_reach_the_model() {
     // 管理页：音频内联播放，PDF 只能下载，都不能在管理页的来源里执行。
     for (bytes, mime, disposition) in [
         (&wav, "audio/wav", "inline"),
-        (&pdf, "application/pdf", "attachment; filename="),
+        (
+            &pdf,
+            "application/pdf",
+            "attachment; filename=\"__.pdf\"; filename*=UTF-8''%E5%90%88%E5%90%8C.pdf",
+        ),
     ] {
         let digest = agent_os::util::sha256_hex(bytes);
         let r = c
