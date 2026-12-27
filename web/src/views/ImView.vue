@@ -338,6 +338,5 @@ label { display: grid; gap: .25rem; min-width: 0; }
 input:not([type='checkbox']), select, textarea { min-width: 0; width: 100%; box-sizing: border-box; }
 .im-toggle { display: flex; align-items: center; }
 @media (max-width: 767px) {
-  .im-page button, .im-page select, .im-page input:not([type='checkbox']) { min-height: 2.75rem; }
 }
 </style>

@@ -344,10 +344,7 @@ async function resume(p: { id: number; a: string; b: string }) {
     border: 1px solid var(--border); background: var(--surface); border-radius: var(--radius);
     box-shadow: var(--shadow);
   }
-  .device-options select { width: 100%; min-height: 44px; }
-  .topbar .btn, .inst {
-    min-height: 44px;
-  }
+  .device-options select { width: 100%; }
   .main {
     padding-bottom: env(safe-area-inset-bottom);
   }

@@ -357,9 +357,52 @@ table.data tr.selected {
   }
 }
 
+/* 触控目标不小于 44×44（16 的“窄屏与触屏”）：窄屏，以及用手指操作的平板。正文里的链接
+   随文字排，编辑器内部不改。 */
+@media (max-width: 767px), (pointer: coarse) {
+  .btn,
+  button:not(.cm-editor *),
+  summary,
+  select,
+  textarea,
+  input:not([type='checkbox'], [type='radio'], .cm-editor *),
+  nav a,
+  .brand,
+  tr.clickable {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .btn,
+  .menu-btn {
+    justify-content: center;
+  }
+  .tabs a,
+  .side-links a,
+  .brand {
+    display: flex;
+    align-items: center;
+  }
+  .tabs a {
+    justify-content: center;
+  }
+  .inst {
+    justify-content: center;
+  }
+  label:has(> input[type='checkbox'], > input[type='radio']) {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+
 @media (max-width: 767px) {
   .page { padding-inline: 10px; min-width: 0; }
-  .page .btn { min-height: 44px; }
+}
+
+/* 表格每行一张卡片：窄屏，以及竖放的平板（旁边还有侧栏）。 */
+@media (max-width: 767px), (max-width: 1023px) and (pointer: coarse) {
   .data[data-mobile="cards"], .data[data-mobile="cards"] tbody { display: block; max-width: 100%; }
   .data[data-mobile="cards"] thead {
     position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%);

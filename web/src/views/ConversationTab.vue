@@ -490,7 +490,6 @@ function genText(g: Extract<TimelineItem, { type: 'generation' }>): string {
 @media (max-width: 767px) {
   .conv-bar, .scroll { padding-inline: 10px; }
   .conv-bar { flex-wrap: wrap; }
-  .seg button { min-height: 44px; }
   .term { white-space: pre; word-break: normal; }
   .bubble :deep(pre) { max-width: 100%; overflow-x: auto; }
 }

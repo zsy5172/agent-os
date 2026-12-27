@@ -44,7 +44,7 @@ test('合成 Push 事件交给浏览器的内容仅是通知摘要', async ({ pa
   const worker = await workerFound
   // Chromium headless 尚无设备通知中心；在真实 worker 中注入事件并替换
   // showNotification，核对传给浏览器的参数，不声称设备收到。
-  const shown = await worker.evaluate(async (payload) => {
+  const show = (payload: unknown) => worker.evaluate(async (payload) => {
     // The project TS libs describe pages, not the service worker realm.
     const registration = (self as unknown as { registration: ServiceWorkerRegistration }).registration
     const original = registration.showNotification
@@ -64,14 +64,20 @@ test('合成 Push 事件交给浏览器的内容仅是通知摘要', async ({ pa
     } finally {
       registration.showNotification = original
     }
-  }, {
-    v: 1, kind: 'ask', instance_id: 'inst-abcdefghijkm', instance_name: '构建',
+  }, payload)
+  const id = 'inst-abcdefghijkm'
+  expect(await show({
+    v: 1, kind: 'ask', instance_id: id, instance_name: '构建',
     body: '不得出现在锁屏的正文', url: 'https://irrelevant.invalid/',
-  })
-  expect(shown).toEqual({
-    title: '构建 向你提问', body: '打开管理页查看。',
-    data: { kind: 'ask', id: 'inst-abcdefghijkm' },
-  })
+  })).toEqual({ title: '构建 向你提问', body: '打开管理页查看。', data: { kind: 'ask', id } })
+  expect(await show({ v: 1, kind: 'reply', instance_id: id, instance_name: '构建', count: 3 }))
+    .toEqual({ title: '构建 有 3 条新回复', body: '有 3 条提醒，打开查看。', data: { kind: 'reply', id } })
+  // detail = "none"：不带实例名。
+  expect(await show({ v: 1, kind: 'ask', instance_id: id }))
+    .toEqual({ title: 'Agent OS 有新通知', body: '打开管理页查看。', data: { kind: 'ask', id } })
+  // 一小时超过 30 条后的汇总。
+  expect(await show({ v: 1, kind: 'summary', instance_id: null, count: 12 }))
+    .toEqual({ title: 'Agent OS 有新通知', body: '还有 12 条通知，打开查看。', data: { kind: 'summary', id: '' } })
 })
 
 test('360px 管理页：顶栏菜单、窄屏节点卡片和记忆编辑返回', async ({ page }) => {

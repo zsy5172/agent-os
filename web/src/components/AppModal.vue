@@ -87,6 +87,5 @@ onMounted(sync)
   .modal-head { padding-top: max(12px, env(safe-area-inset-top)); }
   .modal-body { flex: 1; min-height: 0; max-height: none; }
   .modal-foot { padding-bottom: max(12px, env(safe-area-inset-bottom)); flex-wrap: wrap; }
-  .modal .btn { min-height: 44px; }
 }
 </style>

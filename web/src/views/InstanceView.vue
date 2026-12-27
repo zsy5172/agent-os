@@ -23,6 +23,13 @@ const notFound = ref(false)
 const dirty = ref(false)
 const menu = ref(false)
 const confirm = ref<null | 'reset' | 'archive'>(null)
+const more = ref<HTMLButtonElement | null>(null)
+/** 菜单收起后菜单项不在了：先把焦点放回“更多”，对话框关闭时回到那里。 */
+function ask(what: 'reset' | 'archive') {
+  more.value?.focus()
+  menu.value = false
+  confirm.value = what
+}
 const confirmName = ref('')
 const timedOut = ref(false)
 
@@ -171,8 +178,9 @@ const opText = computed(() => {
           >
             启动
           </button>
-          <div class="menu-wrap">
+          <div class="menu-wrap" @keydown.esc="menu = false">
             <button
+              ref="more"
               type="button"
               class="btn"
               aria-haspopup="menu"
@@ -181,7 +189,7 @@ const opText = computed(() => {
             >
               更多 ▾
             </button>
-            <div v-if="menu" class="menu" role="menu" @keydown.esc="menu = false">
+            <div v-if="menu" class="menu" role="menu">
               <button role="menuitem" type="button" :disabled="inFlight" @click="run('restart')">
                 重启
               </button>
@@ -198,7 +206,7 @@ const opText = computed(() => {
                 type="button"
                 class="danger"
                 :disabled="inFlight"
-                @click="((menu = false), (confirm = 'reset'))"
+                @click="ask('reset')"
               >
                 重建系统…
               </button>
@@ -207,7 +215,7 @@ const opText = computed(() => {
                 type="button"
                 class="danger"
                 :disabled="inFlight"
-                @click="((menu = false), (confirm = 'archive'))"
+                @click="ask('archive')"
               >
                 归档…
               </button>
@@ -377,6 +385,6 @@ const opText = computed(() => {
 }
 @media (max-width: 767px) {
   .tabs { padding-inline: 8px; overflow-x: auto; }
-  .tabs a { flex: none; display: flex; align-items: center; min-height: 44px; white-space: nowrap; }
+  .tabs a { flex: none; display: flex; align-items: center; white-space: nowrap; }
 }
 </style>

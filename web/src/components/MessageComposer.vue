@@ -109,6 +109,5 @@ textarea {
 @media (max-width: 767px) {
   .composer { padding: 6px 10px 8px; }
   textarea { font-size: 16px; }
-  .composer .btn { min-height: 44px; }
 }
 </style>

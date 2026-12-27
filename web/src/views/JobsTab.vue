@@ -110,7 +110,7 @@ function stateText(j: Job): string {
             :class="{ selected: selected === j.job_id }"
             tabindex="0"
             @click="selected = j.job_id"
-            @keydown.enter="selected = j.job_id"
+            @keydown.enter.self="selected = j.job_id"
           >
             <td data-label="作业" class="mono">{{ j.job_id }}</td>
             <td data-label="命令" class="mono cmd">{{ j.command }}</td>
@@ -216,6 +216,5 @@ function stateText(j: Job): string {
     border-left: none;
     padding-inline: 10px;
   }
-  .drawer .btn { min-height: 44px; }
 }
 </style>

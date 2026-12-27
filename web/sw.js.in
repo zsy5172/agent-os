@@ -53,7 +53,9 @@ const kinds = Object.freeze({
   node_invite: '有待领取的节点邀请',
   im_disconnected: '有消息入口断开',
   test: '测试通知',
+  summary: '还有更多通知',
 })
+const many = Object.freeze({ reply: '条新回复', ask: '个问题', progress: '条新进度' })
 const instancePattern = /^inst-[a-z0-9]{12}$/
 
 self.addEventListener('push', (event) => {
@@ -62,11 +64,13 @@ self.addEventListener('push', (event) => {
   const kind = data?.v === 1 && Object.hasOwn(kinds, data.kind) ? data.kind : ''
   const id = typeof data?.instance_id === 'string' && instancePattern.test(data.instance_id) ? data.instance_id : ''
   const name = typeof data?.instance_name === 'string' ? data.instance_name.slice(0, 100) : ''
-  const title = name && kind ? name + ' ' + kinds[kind] : 'Agent OS 有新通知'
   const count = Number.isSafeInteger(data?.count) && data.count > 1 ? data.count : 1
+  const what = count > 1 && Object.hasOwn(many, kind) ? '有 ' + count + ' ' + many[kind] : kinds[kind]
+  const title = name && kind ? name + ' ' + what : 'Agent OS 有新通知'
   event.waitUntil((async () => {
     await self.registration.showNotification(title, {
-      body: kind === 'test' ? '此设备可以接收通知。' : count > 1 ? '有 ' + count + ' 条提醒，打开查看。' : '打开管理页查看。',
+      body: kind === 'test' ? '此设备可以接收通知。'
+        : kind === 'summary' ? '还有 ' + count + ' 条通知，打开查看。' : count > 1 ? '有 ' + count + ' 条提醒，打开查看。' : '打开管理页查看。',
       icon: '/icons/icon-192.png',
       tag: 'agent-os:' + kind + ':' + id,
       data: { kind, id },
@@ -83,7 +87,7 @@ self.addEventListener('notificationclick', (event) => {
   const path = typeof id === 'string' && instancePattern.test(id) ? '/i/' + id
     : kind === 'node_offline' || kind === 'node_invite' ? '/nodes'
     : kind === 'codex_blocked' ? '/accounts'
-    : kind === 'im_disconnected' ? '/im' : '/notifications'
+    : kind === 'im_disconnected' ? '/im' : kind === 'summary' ? '/' : '/notifications'
   const target = new URL(path, self.location.origin).href
   event.waitUntil((async () => {
     const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true })

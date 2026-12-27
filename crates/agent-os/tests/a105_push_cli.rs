@@ -68,4 +68,15 @@ fn rotates_vapid_without_printing_or_removing_other_data() {
     assert!(!String::from_utf8_lossy(&second.stderr).contains(&after));
     assert_eq!(fs::read(data.join("untouched")).unwrap(), b"sentinel");
     assert_eq!(fs::read_dir(data.join("admin-push")).unwrap().count(), 1);
+
+    // 每次成功的轮换各一条审计，不含密钥。
+    let db = agent_os::db::open_sqlite(&data.join("agent-os.db")).unwrap();
+    let rows: Vec<(String, String)> = db
+        .prepare("SELECT actor, detail FROM admin_audit WHERE action='push.rotate_keys'")
+        .unwrap()
+        .query_map((), |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(rows, vec![("cli".into(), "{}".into()); 2]);
 }

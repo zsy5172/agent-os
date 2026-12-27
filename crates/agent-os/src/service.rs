@@ -295,8 +295,15 @@ pub fn rotate_push_keys(config_path: &Path) -> Result<()> {
         .mode(0o700)
         .create(&cfg.runtime.data_dir)?;
     let _lock = lock_data_dir(&cfg.runtime.data_dir)?;
-    let _db_lock = db::lock(&cfg.database.target(&cfg.runtime.data_dir)?)?;
-    crate::admin::push::rotate_key(&cfg.runtime.data_dir)
+    let target = cfg.database.target(&cfg.runtime.data_dir)?;
+    let _db_lock = db::lock(&target)?;
+    crate::admin::push::rotate_key(&cfg.runtime.data_dir)?;
+    db::open(&target)?.execute(
+        "INSERT INTO admin_audit (at, source_addr, action, result, detail, actor)
+         VALUES (?1, 'local', 'push.rotate_keys', 'success', '{}', 'cli')",
+        [crate::util::now()],
+    )?;
+    Ok(())
 }
 
 pub async fn run(config_path: &Path) -> Result<()> {

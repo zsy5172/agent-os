@@ -156,5 +156,4 @@ function testSend(device: Device) {
 .device-list li { margin-top: 12px; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius); }
 .device-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 fieldset { display: flex; flex-wrap: wrap; gap: 12px; margin: 12px 0; }
-@media (max-width: 767px) { .notifications .btn { min-height: 44px; } }
 </style>

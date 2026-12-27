@@ -91,6 +91,10 @@ fn watching(s: &AppState, instance: &str) -> bool {
         .any(|(id, when)| id == instance && when.elapsed() < Duration::from_secs(45))
 }
 const MAX_DEVICES: i64 = 32;
+/// 每台设备滚动一小时的条数上限，超过后改发一条汇总。
+const HOURLY: i64 = 30;
+/// 汇总通知的类型，不在可选事件里。
+const SUMMARY: &str = "summary";
 
 fn ts(seconds: i64) -> String {
     (Utc::now() + chrono::Duration::seconds(seconds)).to_rfc3339_opts(SecondsFormat::Millis, true)
@@ -637,38 +641,42 @@ fn claim_queue(
     let now = ts(0);
     tx.execute("DELETE FROM admin_push_queue WHERE expires_at<=?1", [&now])?;
     // New rows for the same device/instance/kind aggregate behind the one-minute
-    // send window. A separate rolling device cap prevents notification floods.
+    // send window. Past the rolling device cap everything queued becomes one summary
+    // an hour; later rows wait for a free slot.
     let mut next = tx.query_row(
-        "SELECT q.device_id,q.event_key,q.kind,q.instance_id,q.at,q.expires_at,q.attempts,d.secret,d.subject,q.count
+        &format!("SELECT q.device_id,q.event_key,q.kind,q.instance_id,q.at,q.expires_at,q.attempts,d.secret,d.subject,q.count,
+           {SENT}
          FROM admin_push_queue q JOIN admin_push_devices d ON d.id=q.device_id
          WHERE q.state='queued' AND q.due_at<=?1 AND d.secret LIKE ?4
-           AND (q.kind='test' OR (',' || d.events || ',') LIKE ('%,' || q.kind || ',%'))
-           AND (SELECT COUNT(*) FROM admin_push_queue sent
-                WHERE sent.device_id=q.device_id AND sent.last_attempt_at>?2) < 30
+           AND (q.kind IN ('test','{SUMMARY}') OR (',' || d.events || ',') LIKE ('%,' || q.kind || ',%'))
+           AND (q.kind='test' OR q.attempts>0 OR {SENT} < {HOURLY} OR NOT EXISTS (
+                SELECT 1 FROM admin_push_queue sent WHERE sent.device_id=q.device_id
+                  AND sent.kind='{SUMMARY}' AND sent.last_attempt_at>?2))
            AND (q.kind='test' OR q.attempts>0 OR NOT EXISTS (
                 SELECT 1 FROM admin_push_queue sent WHERE sent.device_id=q.device_id
                   AND sent.kind=q.kind AND COALESCE(sent.instance_id,'')=COALESCE(q.instance_id,'')
                   AND sent.last_attempt_at>?3))
-         ORDER BY q.due_at,q.event_key LIMIT 1",
+         ORDER BY q.due_at,q.event_key LIMIT 1"),
         params![now,ts(-3600),ts(-60),format!("{}%", stamp.unwrap_or(""))],
-        |r| Ok(Row { dev:r.get(0)?, item:r.get(1)?, kind:r.get(2)?, instance:r.get(3)?,
-            at:r.get(4)?, expiry:r.get(5)?, attempts:r.get(6)?, sealed:r.get(7)?, subject:r.get(8)?,count:r.get(9)? }),
+        |r| Ok((Row { dev:r.get(0)?, item:r.get(1)?, kind:r.get(2)?, instance:r.get(3)?,
+            at:r.get(4)?, expiry:r.get(5)?, attempts:r.get(6)?, sealed:r.get(7)?, subject:r.get(8)?,count:r.get(9)? },
+            r.get::<i64>(10)?)),
     ).optional()?;
+    if let Some((r, sent)) = &next
+        && *sent >= HOURLY
+        && r.attempts == 0
+        && r.kind != "test"
+    {
+        let row = summarize(&tx, r, &now, &watched)?;
+        tx.commit()?;
+        return Ok(row);
+    }
+    let mut next = next.take().map(|(r, _)| r);
     if let Some(r) = next.as_mut() {
         // “实例需要处理”在发送前再看一次：实例已离开 error 和 paused 时不发。
-        let resolved = r.kind == "attention"
-            && match r.instance.as_deref() {
-                Some(id) => !matches!(
-                    tx.query_row("SELECT state FROM instances WHERE id=?1", [id], |x| {
-                        x.get::<String>(0)
-                    })
-                    .optional()?
-                    .as_deref(),
-                    Some("error" | "paused")
-                ),
-                None => false,
-            };
-        if resolved || r.instance.as_deref().is_some_and(watched) {
+        if stale(&tx, &r.kind, r.instance.as_deref())?
+            || r.instance.as_deref().is_some_and(&watched)
+        {
             tx.execute("UPDATE admin_push_queue SET state='suppressed' WHERE device_id=?1 AND event_key=?2",params![r.dev,r.item])?;
             tx.commit()?;
             return Ok(None);
@@ -697,11 +705,80 @@ fn claim_queue(
     Ok(next)
 }
 
+/// `?2` 之后发给这台设备的条数，不含汇总。
+const SENT: &str = "(SELECT COUNT(*) FROM admin_push_queue sent WHERE sent.device_id=q.device_id
+                AND sent.kind<>'summary' AND sent.last_attempt_at>?2)";
+
+/// “实例需要处理”排队后实例已离开 `error` 和 `paused`。
+fn stale(tx: &Conn, kind: &str, instance: Option<&str>) -> crate::db::Result<bool> {
+    let Some(id) = instance.filter(|_| kind == "attention") else {
+        return Ok(false);
+    };
+    let state: Option<String> = tx
+        .query_row("SELECT state FROM instances WHERE id=?1", [id], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    Ok(!matches!(state.as_deref(), Some("error" | "paused")))
+}
+
+/// 把 `r` 那台设备排队的全部事件并成一条汇总，直接进入发送中。没有剩下要通知的事件时
+/// 返回 `None`。
+fn summarize(
+    tx: &Conn,
+    r: &Row,
+    now: &str,
+    watched: impl Fn(&str) -> bool,
+) -> crate::db::Result<Option<Row>> {
+    let rows: Vec<(String, String, Option<String>, i64)> = tx
+        .prepare(
+            "SELECT event_key, kind, instance_id, count FROM admin_push_queue
+             WHERE device_id=?1 AND state='queued' AND attempts=0 AND kind<>'test'",
+        )?
+        .query_map([&r.dev], |x| {
+            Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?))
+        })?
+        .collect::<crate::db::Result<_>>()?;
+    let mut count = 0;
+    for (key, kind, instance, n) in rows {
+        let skip =
+            stale(tx, &kind, instance.as_deref())? || instance.as_deref().is_some_and(&watched);
+        if !skip {
+            count += n;
+        }
+        tx.execute(
+            "UPDATE admin_push_queue SET state=?3 WHERE device_id=?1 AND event_key=?2",
+            params![r.dev, key, if skip { "suppressed" } else { "merged" }],
+        )?;
+    }
+    if count == 0 {
+        return Ok(None);
+    }
+    let row = Row {
+        dev: r.dev.clone(),
+        item: format!("{SUMMARY}:{}", random_token(12)),
+        kind: SUMMARY.into(),
+        instance: None,
+        at: now.into(),
+        expiry: ts(86_400),
+        attempts: 0,
+        sealed: r.sealed.clone(),
+        subject: r.subject.clone(),
+        count,
+    };
+    tx.execute(
+        "INSERT INTO admin_push_queue(device_id,event_key,kind,at,due_at,expires_at,state,count,
+           last_attempt_at) VALUES (?1,?2,?3,?4,?4,?5,'sending',?6,?4)",
+        params![row.dev, row.item, row.kind, row.at, row.expiry, row.count],
+    )?;
+    Ok(Some(row))
+}
+
 enum Outcome {
     Accepted,
     Removed,
     Retry(u64),
-    NoRetry(&'static str),
+    NoRetry(String),
 }
 
 async fn transmit(s: &AppState, r: &Row) -> anyhow::Result<Outcome> {
@@ -745,7 +822,7 @@ async fn transmit(s: &AppState, r: &Row) -> anyhow::Result<Outcome> {
     let ttl =
         (chrono::DateTime::parse_from_rfc3339(&r.expiry)?.to_utc() - Utc::now()).num_seconds();
     if ttl <= 0 {
-        return Ok(Outcome::NoRetry("推送已过期"));
+        return Ok(Outcome::NoRetry("推送已过期".into()));
     }
     let client = Client::new(vapid, &r.subject)?
         .with_ttl(Duration::from_secs(ttl as u64))
@@ -790,10 +867,10 @@ async fn transmit(s: &AppState, r: &Row) -> anyhow::Result<Outcome> {
         .timeout(Duration::from_secs(10))
         .resolve_to_addrs(url.host_str().expect("validated"), &addrs)
         .build()?;
-    let resp = match http.execute(request.try_into()?).await {
+    let mut resp = match http.execute(request.try_into()?).await {
         Ok(r) => r,
         Err(e) if e.is_connect() => return Ok(Outcome::Retry(0)),
-        Err(_) => return Ok(Outcome::NoRetry("推送回执未知")),
+        Err(_) => return Ok(Outcome::NoRetry("推送回执未知".into())),
     };
     Ok(match resp.status().as_u16() {
         201 => Outcome::Accepted,
@@ -806,8 +883,32 @@ async fn transmit(s: &AppState, r: &Row) -> anyhow::Result<Outcome> {
                 .unwrap_or(60),
         ),
         500..=599 => Outcome::Retry(0),
-        _ => Outcome::NoRetry("推送服务拒绝请求"),
+        status => {
+            let mut body = Vec::new();
+            while body.len() < 4096
+                && let Ok(Some(part)) = resp.chunk().await
+            {
+                body.extend_from_slice(&part);
+            }
+            body.truncate(4096);
+            rejected(status, &String::from_utf8_lossy(&body))
+        }
     })
+}
+
+/// 不重试的拒绝。公钥与订阅时的不一致时，旧订阅不可能再用，删除。
+fn rejected(status: u16, body: &str) -> Outcome {
+    // Apple 的 reason，与 FCM 的说明文字。
+    let mismatch = body.contains("VapidPkHashMismatch")
+        || (body.contains("credentials")
+            && body.contains("do not correspond to the credentials used to create"));
+    match status {
+        400 | 401 | 403 if mismatch => Outcome::Removed,
+        400 => Outcome::NoRetry("推送服务认为请求无效（400）".into()),
+        401 | 403 => Outcome::NoRetry(format!("推送服务没有通过本机的身份（{status}）")),
+        413 => Outcome::NoRetry("推送内容过大（413）".into()),
+        _ => Outcome::NoRetry(format!("推送服务拒绝请求（{status}）")),
+    }
 }
 
 async fn send_next(s: &AppState) -> crate::db::Result<bool> {
@@ -816,7 +917,7 @@ async fn send_next(s: &AppState) -> crate::db::Result<bool> {
     };
     let outcome = transmit(s, &r)
         .await
-        .unwrap_or(Outcome::NoRetry("无法生成或发送推送"));
+        .unwrap_or_else(|_| Outcome::NoRetry("无法生成或发送推送".into()));
     settle_send(&mut s.store.conn(), &r, outcome)?;
     Ok(true)
 }
@@ -1036,6 +1137,121 @@ mod tests {
         let r = claim_queue(&mut db, None, |_| false).unwrap().unwrap();
         settle_send(&mut db, &r, Outcome::Retry(60)).unwrap();
         assert!(claim_queue(&mut db, None, |_| false).unwrap().is_none());
+    }
+
+    /// 一小时里发满 30 条后，排队的事件并成一条汇总；每小时一条，之后的事件等名额。
+    #[test]
+    fn past_the_hourly_cap_one_summary_goes_out() {
+        let fx = crate::testutil::fixture();
+        let mut db = fx.store.conn();
+        for dev in ["a", "b"] {
+            db.execute(
+                "INSERT INTO admin_push_devices(id,username,password_fp,device_name,endpoint_host,secret,subject,created_at,events)
+                 VALUES (?1,'admin','fp','phone','test.invalid','sealed','mailto:test@example.invalid',?2,'reply,ask,attention')",
+                params![dev, ts(0)],
+            )
+            .unwrap();
+        }
+        let states = |db: &Conn, state: &str| -> i64 {
+            db.query_row(
+                "SELECT COUNT(*) FROM admin_push_queue WHERE device_id='a' AND state=?1",
+                [state],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        for i in 0..29 {
+            queue_console(&db, i, &format!("inst-{i}"), "reply").unwrap();
+        }
+        db.execute("DELETE FROM admin_push_queue WHERE device_id='b'", ())
+            .unwrap();
+        while let Some(r) = claim_queue(&mut db, None, |_| false).unwrap() {
+            assert_eq!((r.kind.as_str(), r.count), ("reply", 1));
+            settle_send(&mut db, &r, Outcome::Accepted).unwrap();
+        }
+        assert_eq!(states(&db, "accepted"), 29);
+
+        // 第 30 条照常发，其余 5 条里正在看的和已恢复的不算，剩 3 条并成汇总。
+        queue_console(&db, 100, "inst-x", "ask").unwrap();
+        db.execute("DELETE FROM admin_push_queue WHERE device_id='b'", ())
+            .unwrap();
+        let r = claim_queue(&mut db, None, |_| false).unwrap().unwrap();
+        assert_eq!((r.dev.as_str(), r.kind.as_str()), ("a", "ask"));
+        settle_send(&mut db, &r, Outcome::Accepted).unwrap();
+        for (out, inst, kind) in [
+            (101, "inst-x", "ask"),
+            (102, "inst-y", "reply"),
+            (103, "inst-z", "ask"),
+            (104, "inst-watched", "reply"),
+        ] {
+            queue_console(&db, out, inst, kind).unwrap();
+        }
+        queue_event(&db, "attention:gone", Some("inst-gone"), "attention").unwrap();
+        db.execute("DELETE FROM admin_push_queue WHERE device_id='b'", ())
+            .unwrap();
+        let r = claim_queue(&mut db, None, |id| id == "inst-watched")
+            .unwrap()
+            .unwrap();
+        assert_eq!((r.kind.as_str(), r.count, &r.instance), (SUMMARY, 3, &None));
+        assert_eq!((states(&db, "merged"), states(&db, "suppressed")), (3, 2));
+        // 暂时失败时重试的还是这一条。
+        settle_send(&mut db, &r, Outcome::Retry(0)).unwrap();
+        db.execute(
+            "UPDATE admin_push_queue SET due_at=?1 WHERE kind='summary'",
+            [ts(-1)],
+        )
+        .unwrap();
+        let again = claim_queue(&mut db, None, |_| false).unwrap().unwrap();
+        assert_eq!((&again.item, again.count, again.attempts), (&r.item, 3, 1));
+        settle_send(&mut db, &again, Outcome::Accepted).unwrap();
+
+        // 之后的事件等着，别的设备和测试通知不受影响。
+        queue_console(&db, 105, "inst-w", "reply").unwrap();
+        let r = claim_queue(&mut db, None, |_| false).unwrap().unwrap();
+        assert_eq!(r.dev, "b");
+        assert!(claim_queue(&mut db, None, |_| false).unwrap().is_none());
+        db.execute(
+            "INSERT INTO admin_push_queue(device_id,event_key,kind,at,due_at,expires_at)
+             VALUES ('a','test:1','test',?1,?1,?2)",
+            [ts(0), ts(60)],
+        )
+        .unwrap();
+        let r = claim_queue(&mut db, None, |_| false).unwrap().unwrap();
+        assert_eq!((r.dev.as_str(), r.kind.as_str()), ("a", "test"));
+
+        // 一小时前的不再计数，空出名额后照常发送。
+        db.execute(
+            "UPDATE admin_push_queue SET last_attempt_at=?1 WHERE last_attempt_at IS NOT NULL",
+            [ts(-3601)],
+        )
+        .unwrap();
+        let r = claim_queue(&mut db, None, |_| false).unwrap().unwrap();
+        assert_eq!((r.item.as_str(), r.kind.as_str()), ("console:105", "reply"));
+    }
+
+    #[test]
+    fn rejections_say_why_and_a_changed_key_removes_the_device() {
+        let apple = r#"{"reason":"VapidPkHashMismatch"}"#;
+        let fcm = "the VAPID credentials in the authorization header do not correspond to \
+                   the credentials used to create the subscriptions.";
+        for (status, body) in [(400, apple), (403, apple), (401, fcm), (403, fcm)] {
+            assert!(
+                matches!(rejected(status, body), Outcome::Removed),
+                "{status}"
+            );
+        }
+        for (status, body) in [
+            (400, r#"{"reason":"BadWebPushTopic"}"#),
+            (403, r#"{"reason":"BadJwtToken"}"#),
+            (401, "invalid credentials"),
+            (413, apple),
+            (302, ""),
+        ] {
+            match rejected(status, body) {
+                Outcome::NoRetry(why) => assert!(why.contains(&status.to_string()), "{why}"),
+                _ => panic!("{status} {body}"),
+            }
+        }
     }
 
     #[test]
