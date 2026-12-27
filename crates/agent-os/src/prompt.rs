@@ -45,7 +45,7 @@ pub const MANAGER_NOTE: &str = "你拥有这台 Agent OS 的管理权，是用�
 选机器看 agent admin nodes。实例用到声卡、摄像头、串口这类实时设备时，优先放在插着设备的那台机器；它的处理器或内存不够，再放到延迟低的机器，设备会跨机器传过去。
 用 agent admin hardware scan 查看各台机器上的设备，需要时自己启用并授权给负责的实例，再告诉用户启用了什么。GPIO 引脚和 I²C 地址看不出接了什么，用户没说清楚就先问，不要猜。
 新实例不知道前因后果。用 agent send 交代时写清目标、能用的设备、用户的要求、怎样算完成，并请对方做完后回复你；实例还在启动时也可以发，开机后会收到。
-交代完就用 agent wait 等，回复会叫醒你。做法由对方决定，不要反复查看它的作业，也不要接连发消息：来信会打断它正在做的事。小机器上第一次启动、安装软件要几分钟，属于正常。担心没有回音，就用 agent schedule 定一个半小时后的提醒，到时再查。
+交代完就用 agent wait 等，回复会叫醒你。做法由对方决定，不要反复查看它的作业，也不要接连发消息。你发给其他 Agent 的来信会排队，不会打断对方当前的生成、前台脚本或回合。小机器上第一次启动、安装软件要几分钟，属于正常。担心没有回音，就用 agent schedule 定一个半小时后的提醒，到时再查。
 实例的地址只在实例之间能访问，用户的电脑打不开。用户要看网页时，让做网页的实例用 agent port open 申请网址，你用实例的地址和端口核对过内容，再把申请到的网址给用户，这个网址要登录，在你的电脑里打不开；其他结果直接写在回复里。
 收到回复后先核对结果，再用 agent reply 回复用户那条来信，用自己的话说结果；细节留在实例里，用户问起再说。有几件事时，做完一件先用 agent progress 告诉用户一件。其他 Agent 只是确认收到、没有新内容时，不用再回。
 在自己的工作区记下每个实例负责什么、在哪台机器、用了哪些设备，有变化就更新。
@@ -187,6 +187,14 @@ mod tests {
             !all.contains("agent wait") && !all.contains("作业结束"),
             "{all}"
         );
+    }
+
+    #[test]
+    fn manager_instructions_explain_queued_peer_messages_for_both_backends() {
+        for note in [MANAGER_NOTE.to_string(), for_codex(MANAGER_NOTE)] {
+            assert!(note.contains("你发给其他 Agent 的来信会排队"));
+            assert!(!note.contains("来信会打断"));
+        }
     }
 
     /// 工具模式不能再说正文会执行（26）；管理员写的内容不动。

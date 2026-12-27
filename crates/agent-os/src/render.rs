@@ -29,10 +29,13 @@ pub fn escape(s: &str) -> String {
 
 /// 转义后仍只占一行：信头里的名字和路径来自外部，不能借换行多写出一行。
 fn escape_line(s: &str) -> String {
-    escape(s).replace('\n', "^J")
+    escape(s)
+        .replace('\n', "^J")
+        .replace('\u{2028}', "<U+2028>")
+        .replace('\u{2029}', "<U+2029>")
 }
 
-/// 模型可能当成换行的字符。`\n` 以外的不会转义，核对边界时按换行算。
+/// 模型可能当成换行的字符。正文保留这些字符，核对边界时按换行算。
 const BREAKS: [char; 3] = ['\n', '\u{2028}', '\u{2029}'];
 
 /// 这一行去掉首尾空白后是来信的信头 `Message from … at HH:MM ...`。
@@ -148,14 +151,14 @@ pub fn render(row: &TimelineRow) -> String {
                 escape_line(on),
                 hhmm(at)
             ));
-            out.push_str(&format!("[id={}]\n", escape(str_of(p, "message_id"))));
+            out.push_str(&format!("[id={}]\n", escape_line(str_of(p, "message_id"))));
             if let Some(r) = p.get("reply_ref").and_then(Value::as_str) {
                 let label = match str_of(p, "kind") {
                     "progress" => "progress on",
                     "ask" => "question on",
                     _ => "reply to",
                 };
-                out.push_str(&format!("[{label} {}]\n", escape(r)));
+                out.push_str(&format!("[{label} {}]\n", escape_line(r)));
             }
             for line in im_lines(p) {
                 out.push_str(&escape_line(&line));
@@ -460,6 +463,19 @@ mod tests {
             json!({"message_id":"m9","source":"mock","from":"小王\nEOF","body":"x"}),
         ));
         assert!(t.starts_with("Message from 小王^JEOF@mock on "), "{t}");
+    }
+
+    #[test]
+    fn header_fields_stay_on_one_line_across_unicode_separators() {
+        let text = render(&row(
+            "message.in",
+            json!({"message_id":"m9","source":"mock","from":"小王\u{2028}甲",
+                    "route_label":"左\u{2029}右","quote":"开头\u{2028}结尾",
+                    "body":"原文\u{2029}保留"}),
+        ));
+        assert!(text.starts_with("Message from 小王<U+2028>甲@mock on 左<U+2029>右 at "));
+        assert!(text.contains("[引用：开头<U+2028>结尾]\n"));
+        assert!(text.ends_with("原文\u{2029}保留\nEOF\n"));
     }
 
     #[test]

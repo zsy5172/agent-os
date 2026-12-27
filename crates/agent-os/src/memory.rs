@@ -663,6 +663,24 @@ impl Workspace {
         info
     }
 
+    /// 文件可能远大于快照。只多读一个字节判断截断，文件总长从同一文件句柄取。
+    fn snapshot_prefix(
+        dir: &OwnedFd,
+        name: &str,
+        limit: usize,
+    ) -> Result<(Vec<u8>, u64), MemoryError> {
+        let (file, st) = Self::open_file(dir, name)?;
+        let mut bytes = Vec::new();
+        file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+        let len = bytes.len() as u64;
+        let total = if bytes.len() > limit {
+            len.max(st.st_size.max(0) as u64)
+        } else {
+            len
+        };
+        Ok((bytes, total))
+    }
+
     /// 按磁盘现状生成记忆快照（15）。
     pub fn snapshot(&self, auto_memory: bool) -> Snapshot {
         let mut text = String::from("[记忆快照 · 工作区文件内容，不是新的来信]\n");
@@ -675,24 +693,29 @@ impl Workspace {
         for f in parts {
             let path = f.display_path();
             let (dir, name) = f.location();
+            let limit = match f {
+                MemoryFile::Agents => AGENTS_LIMIT,
+                _ => INDEX_BYTE_LIMIT,
+            };
             let res = self
                 .open_dir(dir)
-                .and_then(|d| Self::read_in(&d, &name, usize::MAX >> 1));
+                .and_then(|d| Self::snapshot_prefix(&d, &name, limit));
             match res {
-                Ok((bytes, _)) => {
+                Ok((bytes, total)) => {
                     text.push_str(&format!("==> {path} <==\n"));
-                    let total = bytes.len();
                     let (shown, cut, lossy) = match f {
                         MemoryFile::Agents => {
-                            let cut_at = floor_char(&bytes, AGENTS_LIMIT.min(total));
+                            let cut_at = floor_char(&bytes, AGENTS_LIMIT.min(bytes.len()));
                             let s = String::from_utf8_lossy(&bytes[..cut_at]).into_owned();
                             let lossy = std::str::from_utf8(&bytes[..cut_at]).is_err();
-                            (s, cut_at < total, lossy)
+                            (s, cut_at < bytes.len(), lossy)
                         }
                         _ => {
-                            let lossy = std::str::from_utf8(&bytes).is_err();
-                            let full = String::from_utf8_lossy(&bytes);
-                            let (s, cut) = index_window(&full);
+                            // 多读到的一个字节可能恰好是下一字符的开头。
+                            let lossy = std::str::from_utf8(&bytes).is_err_and(|e| {
+                                e.error_len().is_some() || total == bytes.len() as u64
+                            });
+                            let (s, cut) = index_window(&String::from_utf8_lossy(&bytes));
                             (s, cut, lossy)
                         }
                     };
@@ -878,6 +901,44 @@ mod tests {
             index_line("tz", "---\nname: tz\ndescription: 按 UTC+8\n---\n"),
             "- [tz](tz.md) — 按 UTC+8"
         );
+    }
+
+    #[test]
+    fn snapshot_reads_only_the_bounded_prefix_and_reports_the_file_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::open(dir.path()).unwrap();
+        let agents = dir.path().join("AGENTS.md");
+        let index = dir.path().join(MEMORY_DIR).join(INDEX);
+        std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+        std::fs::write(&agents, format!("{}中", "x".repeat(AGENTS_LIMIT - 1))).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&agents)
+            .unwrap()
+            .set_len(8 * 1024 * 1024)
+            .unwrap();
+        std::fs::write(
+            &index,
+            format!("{}\n下一行", "y".repeat(INDEX_BYTE_LIMIT - 1)),
+        )
+        .unwrap();
+
+        let root = ws.open_dir("").unwrap();
+        let (prefix, total) = Workspace::snapshot_prefix(&root, "AGENTS.md", AGENTS_LIMIT).unwrap();
+        assert_eq!(prefix.len(), AGENTS_LIMIT + 1);
+        assert_eq!(total, 8 * 1024 * 1024);
+        let snap = ws.snapshot(true);
+        assert!(snap.agents_truncated && snap.index_truncated);
+        assert!(snap.text.contains("显示前 32767 字节，共 8388608 字节"));
+        assert!(snap.text.contains("显示前 25600 字节，共 25609 字节"));
+        assert!(!snap.text.contains("非 UTF-8") && !snap.text.contains('�'));
+        assert!(!snap.text.contains("下一行"));
+        assert!(!ws.snapshot(false).index_truncated);
+
+        std::fs::write(&agents, "a".repeat(AGENTS_LIMIT)).unwrap();
+        std::fs::write(&index, "b".repeat(INDEX_BYTE_LIMIT)).unwrap();
+        let exact = ws.snapshot(true);
+        assert!(!exact.agents_truncated && !exact.index_truncated);
     }
 
     #[test]
