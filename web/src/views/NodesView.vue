@@ -18,6 +18,7 @@ const error = ref<string | null>(null)
 const busy = ref<string | null>(null)
 const hardwareNode = ref<NodeSummary | null>(null)
 let timer: ReturnType<typeof setInterval> | null = null
+let disposed = false
 
 async function load() {
   try {
@@ -40,9 +41,12 @@ async function loadEndpoints() {
 
 onMounted(async () => {
   await Promise.all([load(), loadEndpoints()])
-  timer = setInterval(() => void load(), 5000)
+  if (!disposed) timer = setInterval(() => void load(), 5000)
 })
-onBeforeUnmount(() => timer && clearInterval(timer))
+onBeforeUnmount(() => {
+  disposed = true
+  if (timer) clearInterval(timer)
+})
 
 // Main 地址
 const endpointText = ref('')

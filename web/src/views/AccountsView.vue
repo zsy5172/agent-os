@@ -15,6 +15,7 @@ const error = ref<string | null>(null)
 const busy = ref<string | null>(null)
 const device = ref<{ account: string; url: string; code: string } | null>(null)
 let timer: ReturnType<typeof setInterval> | null = null
+let disposed = false
 
 async function load() {
   try {
@@ -30,10 +31,14 @@ onMounted(async () => {
   } catch (e) {
     error.value = errorText(e)
   }
+  if (disposed) return
   await load()
-  timer = setInterval(() => void load(), 5000)
+  if (!disposed) timer = setInterval(() => void load(), 5000)
 })
-onBeforeUnmount(() => timer && clearInterval(timer))
+onBeforeUnmount(() => {
+  disposed = true
+  if (timer) clearInterval(timer)
+})
 
 // 新建
 const showNew = ref(false)

@@ -17,7 +17,9 @@ const outputError = ref<string | null>(null)
 const confirmCancel = ref<Job | null>(null)
 const cancelling = ref(false)
 let after: number | undefined
-let fetching = false
+const fetching = ref(false)
+const more = ref(false)
+let selection = 0
 let timer: ReturnType<typeof setInterval> | null = null
 
 const current = computed(() => jobs.value.find((j) => j.job_id === selected.value) ?? null)
@@ -33,27 +35,32 @@ async function loadJobs() {
 
 async function loadOutput() {
   const job = selected.value
-  if (!job || fetching) return
-  fetching = true
+  if (!job || fetching.value) return
+  const token = selection
+  fetching.value = true
   try {
     for (let i = 0; i < 50; i++) {
       const page = await api.jobOutput(ctx.id.value, job, after, 500)
-      if (job !== selected.value) return
+      if (token !== selection) return
       output.value = output.value.concat(page.blocks)
       gaps.value = page.gaps
       if (page.next_after !== null) after = page.next_after
-      if (page.blocks.length < 500) break
+      more.value = page.blocks.length === 500 && page.next_after !== null
+      if (!more.value) break
     }
     outputError.value = null
   } catch (e) {
-    outputError.value = errorText(e)
+    if (token === selection) outputError.value = errorText(e)
   } finally {
-    fetching = false
+    if (token === selection) fetching.value = false
   }
 }
 
 watch(selected, () => {
-  fetching = false
+  selection++
+  fetching.value = false
+  more.value = false
+  outputError.value = null
   output.value = []
   gaps.value = []
   after = undefined
@@ -67,7 +74,10 @@ onMounted(() => {
     if (current.value?.state === 'running') void loadOutput()
   }, 2000)
 })
-onBeforeUnmount(() => timer && clearInterval(timer))
+onBeforeUnmount(() => {
+  selection++
+  if (timer) clearInterval(timer)
+})
 
 async function cancel() {
   const j = confirmCancel.value
@@ -146,7 +156,11 @@ function stateText(j: Job): string {
         有 {{ gaps.length }} 段输出未保存（块
         <template v-for="(g, i) in gaps" :key="i">{{ i ? '、' : '' }}{{ g.from }}–{{ g.to }}</template>）
       </p>
-      <pre class="out"><template v-for="b in output" :key="b.block"><span :class="{ err: b.stream === 'stderr' }">{{ b.data }}</span></template></pre>
+      <pre class="out"><template v-for="b in output" :key="b.block"><span :class="{ err: b.stream === 'stderr' }">{{ b.terminal }}</span></template></pre>
+      <p v-if="!output.length && !fetching && !outputError" class="muted">暂无可读取的输出。</p>
+      <button v-if="more || outputError" type="button" class="btn small" :disabled="fetching" @click="loadOutput">
+        {{ outputError ? '重试读取' : '继续加载' }}
+      </button>
     </aside>
 
     <AppModal :open="!!confirmCancel" title="取消作业" @close="confirmCancel = null">
