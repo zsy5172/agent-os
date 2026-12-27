@@ -12,7 +12,7 @@ use crate::lifecycle::Lifecycle;
 use crate::manage::Control;
 use crate::media::{Accept, Kind, Meta};
 use crate::render::render;
-use crate::store::{Store, StoreError};
+use crate::store::{ResetGate, Store, StoreError};
 use crate::supervisor::{CallReply, HostApi};
 use crate::util::{fmt_time, random_id};
 
@@ -488,6 +488,41 @@ impl Api {
         let Some(life) = self.life.get().and_then(Weak::upgrade) else {
             return CallReply::err(75, "agent: 宿主暂时不可用\n");
         };
+        match self.store.reset_gate(instance, self.now()) {
+            Ok(ResetGate::Open) => {}
+            Ok(ResetGate::Wait(secs)) => {
+                return CallReply::err(
+                    1,
+                    format!(
+                        "agent: 刚重置过，{} 分钟后才能再次重置。先找出重置没有解决的原因\n",
+                        (secs + 59) / 60
+                    ),
+                );
+            }
+            Ok(ResetGate::Paused(last)) => {
+                let why = "30 分钟内重置了 5 次，已暂停 agent reset";
+                match self.store.note_reset_paused(instance, &last, why) {
+                    Ok(true) => {
+                        let name = self.store.get_instance(instance).map(|i| i.name);
+                        self.store.manager_notice(
+                            Some(instance),
+                            &format!(
+                                "instance {} {instance} reset 5 times in 30 minutes: agent reset paused until an admin restarts or resets it",
+                                name.unwrap_or_default()
+                            ),
+                            true,
+                        );
+                    }
+                    Ok(false) => {}
+                    Err(e) => tracing::warn!(instance = %instance, "记录重置暂停失败：{e}"),
+                }
+                return CallReply::err(
+                    1,
+                    format!("agent: {why}。告诉用户，由管理员在管理页重启或重建后恢复\n"),
+                );
+            }
+            Err(e) => return CallReply::err(1, format!("agent: {e}\n")),
+        }
         match life.submit(
             instance,
             "reset",

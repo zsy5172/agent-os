@@ -93,7 +93,10 @@ impl Store {
                        AND json_extract(payload,'$.event_seq')=?2",
                     params![instance, event_seq],
                     |r| r.get(0),
-                )?
+                )
+                .optional()?
+                // 会话记录已过保留期清理，来信仍按重复处理。
+                .unwrap_or(0)
             };
             tx.commit()?;
             Inbound {

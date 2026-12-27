@@ -244,7 +244,7 @@ fn observation(
     })
 }
 
-fn merge_gaps(mut v: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+pub(crate) fn merge_gaps(mut v: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
     v.sort();
     let mut out: Vec<(i64, i64)> = Vec::new();
     for (a, b) in v {

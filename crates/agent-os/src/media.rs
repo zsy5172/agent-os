@@ -51,7 +51,7 @@ impl Kind {
 }
 
 /// 字节数：整数，或带 `KiB`、`MiB` 的字符串。
-fn size<'de, D: Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
+pub(crate) fn size<'de, D: Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Raw {

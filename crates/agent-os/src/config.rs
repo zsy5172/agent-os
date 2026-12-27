@@ -25,6 +25,7 @@ pub struct Config {
     pub admin: AdminConfig,
     pub database: DatabaseConfig,
     pub messages: MessagesConfig,
+    pub retention: RetentionConfig,
     pub manager: ManagerConfig,
     /// `[nodes]`：执行节点（18）。
     pub nodes: NodesConfig,
@@ -168,6 +169,40 @@ impl Default for MessagesConfig {
 
 fn default_peer_per_hour() -> u64 {
     60
+}
+
+/// `[retention]`：记录的保留（04，docs/implementation/retention.md）。天数为 0 表示不按
+/// 时间清理。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RetentionConfig {
+    pub job_output_days: u32,
+    /// 每个实例的作业输出合计。
+    #[serde(deserialize_with = "crate::media::size")]
+    pub job_output_bytes: usize,
+    pub history_days: u32,
+}
+
+impl Default for RetentionConfig {
+    fn default() -> Self {
+        Self {
+            job_output_days: 30,
+            job_output_bytes: 256 << 20,
+            history_days: 0,
+        }
+    }
+}
+
+impl RetentionConfig {
+    fn validate(&self) -> Result<()> {
+        if self.job_output_bytes < 16 << 20 {
+            bail!("[retention] job_output_bytes 至少 16MiB");
+        }
+        if (1..7).contains(&self.history_days) {
+            bail!("[retention] history_days 为 0 或至少 7");
+        }
+        Ok(())
+    }
 }
 
 /// `[manager]`：管理 Agent（17）。节名为自定，见 docs/implementation/main-agent.md。
@@ -1057,6 +1092,8 @@ struct RawFile {
     #[serde(default)]
     messages: MessagesConfig,
     #[serde(default)]
+    retention: RetentionConfig,
+    #[serde(default)]
     manager: ManagerConfig,
     #[serde(default)]
     nodes: NodesConfig,
@@ -1111,6 +1148,7 @@ impl Config {
         if raw.runtime.ready_timeout_secs == 0 {
             bail!("[runtime] ready_timeout_secs 必须大于零");
         }
+        raw.retention.validate()?;
         if let Some(c) = &raw.codex {
             c.validate()?;
         }
@@ -1182,6 +1220,7 @@ impl Config {
             admin,
             database: raw.database,
             messages: raw.messages,
+            retention: raw.retention,
             manager: raw.manager,
             nodes: {
                 check_address_pool(&raw.nodes.address_pool)?;
@@ -1387,6 +1426,25 @@ mod tests {
         }
         // 只用于 PostgreSQL。
         assert!(Config::parse("[database]\nstatement_timeout_secs = 5\n").is_err());
+    }
+
+    #[test]
+    fn retention_defaults_and_bounds() {
+        let parse = |body: &str| Config::parse(&format!("[runtime]\ndata_dir='/tmp/x'\n{body}"));
+        assert_eq!(parse("").unwrap().retention, RetentionConfig::default());
+        let c = parse("[retention]\njob_output_bytes = \"64MiB\"\nhistory_days = 90\n").unwrap();
+        assert_eq!(c.retention.job_output_bytes, 64 << 20);
+        assert_eq!(
+            (c.retention.job_output_days, c.retention.history_days),
+            (30, 90)
+        );
+        for bad in [
+            "job_output_bytes = \"8MiB\"",
+            "history_days = 3",
+            "days = 1",
+        ] {
+            assert!(parse(&format!("[retention]\n{bad}\n")).is_err(), "{bad}");
+        }
     }
 
     #[test]

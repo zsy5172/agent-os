@@ -322,6 +322,7 @@ pub async fn run(config_path: &Path) -> Result<()> {
     }
     let state = AppState::new(rt.ctl.clone());
     crate::admin::push::start(&state);
+    spawn_purge(rt.ctl.clone());
 
     let mut handles = Vec::new();
     let mut listening = Vec::new();
@@ -403,6 +404,34 @@ pub async fn run(config_path: &Path) -> Result<()> {
         h.graceful_shutdown(Some(Duration::from_secs(10)));
     }
     Ok(())
+}
+
+/// 启动 5 分钟后和之后每小时清理一次旧记录（docs/implementation/retention.md）。
+fn spawn_purge(ctl: Arc<Control>) {
+    tokio::spawn(async move {
+        let first = tokio::time::Instant::now() + Duration::from_secs(300);
+        let mut tick = tokio::time::interval_at(first, Duration::from_secs(3600));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let ctl = ctl.clone();
+            let run = move || {
+                let cfg = ctl.config().retention.clone();
+                ctl.store.purge(&cfg, chrono::Utc::now())
+            };
+            match tokio::task::spawn_blocking(run).await {
+                Ok(Ok(p)) if p != Default::default() => tracing::info!(
+                    "已清理旧记录：作业输出 {} 字节，会话记录 {} 条，附件 {} 个",
+                    p.bytes,
+                    p.rows,
+                    p.files
+                ),
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => tracing::warn!("清理旧记录失败：{e}"),
+                Err(e) => tracing::warn!("清理旧记录中断：{e}"),
+            }
+        }
+    });
 }
 
 /// `SIGHUP`：重新读取配置，模型连接立即生效。`listen`、`tls`、`[runtime]` 与

@@ -19,8 +19,11 @@ mod memory;
 mod messages;
 mod nodes;
 mod operations;
+pub use operations::ResetGate;
 mod ports;
 pub use ports::PortRow;
+mod retention;
+pub use retention::Purged;
 mod timeline;
 
 /// `console` 是每个实例固定的消息入口，不进入可配置路由表。

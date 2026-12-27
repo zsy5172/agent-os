@@ -292,7 +292,7 @@ pub fn render(row: &TimelineRow) -> String {
                 out.push_str("[notify]\n");
                 push_output(&mut out, str_of(p, "text"));
             }
-            "compacted" => {
+            "compacted" | "purged" => {
                 out.push_str(&format!("[{}]\n", escape(str_of(p, "text"))));
             }
             other => {

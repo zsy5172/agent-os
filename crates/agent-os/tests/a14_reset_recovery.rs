@@ -134,3 +134,97 @@ async fn newer_local_state_pauses_and_epochs_are_not_reused() {
     assert_eq!(c.wait_op(&op).await["phase"], "succeeded");
     assert!(h.epoch(&id) > e1 + 5);
 }
+
+/// 实例自己反复 `agent reset`：先退避，30 分钟内满 5 次后暂停；管理员重启后恢复。
+#[tokio::test(flavor = "multi_thread")]
+async fn repeated_agent_resets_back_off_and_pause() {
+    let h = Harness::with(Opts::default()).await;
+    let c = h.admin().await;
+    let boss = c.running("总管").await;
+    assert!(c.set_manager(&boss, true).await.status.is_success());
+    let id = c.running("x").await;
+    let store = h.state.store.clone();
+    // 把已有的操作整体往前推，代替等待。
+    let pass = |minutes: i64| {
+        let conn = store.conn();
+        let rows: Vec<(String, String)> = conn
+            .prepare("SELECT id, started_at FROM operations WHERE instance_id=?1")
+            .unwrap()
+            .query_map([&id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        for (op, at) in rows {
+            let at = agent_os::util::parse_time(&at).unwrap() - chrono::Duration::minutes(minutes);
+            conn.execute(
+                "UPDATE operations SET started_at=?2 WHERE id=?1",
+                [op, agent_os::util::fmt_time(at)],
+            )
+            .unwrap();
+        }
+    };
+    let settled = || async {
+        eventually(|| async {
+            store
+                .recent_operations(&id, 20)
+                .unwrap()
+                .iter()
+                .all(|o| matches!(o.phase.as_str(), "succeeded" | "failed"))
+        })
+        .await;
+    };
+    let notices = || {
+        let conn = store.conn();
+        conn.query_row(
+            "SELECT COUNT(*) FROM timeline WHERE instance_id=?1 AND wake=1
+               AND payload LIKE '%agent reset paused%'",
+            [&boss],
+            |r| r.get::<i64>(0),
+        )
+        .unwrap()
+    };
+
+    pass(1);
+    for wait in [1, 2, 4, 8] {
+        let r = h.cli(&id, &["reset"], "").await;
+        assert_eq!(r.code, 0, "{r:?}");
+        settled().await;
+        let e = h.epoch(&id);
+        let r = h.cli(&id, &["reset"], "").await;
+        assert_eq!(r.code, 1);
+        assert!(r.err.contains(&format!("{wait} 分钟后")), "{r:?}");
+        assert_eq!(h.epoch(&id), e, "没有重置");
+        pass(wait);
+    }
+    assert_eq!(h.cli(&id, &["reset"], "").await.code, 0);
+    settled().await;
+    let e = h.epoch(&id);
+    for _ in 0..2 {
+        let r = h.cli(&id, &["reset"], "").await;
+        assert_eq!(r.code, 1);
+        assert!(r.err.contains("已暂停 agent reset"), "{r:?}");
+    }
+    assert_eq!(notices(), 1);
+    let ops = store.recent_operations(&id, 20).unwrap();
+    let failed: Vec<_> = ops.iter().filter(|o| o.phase == "failed").collect();
+    assert_eq!(failed.len(), 1);
+    assert!(failed[0].error.as_deref().unwrap().contains("5 次"));
+    // 时间过去不自动恢复，实例照常运行。
+    pass(24 * 60);
+    assert_eq!(h.cli(&id, &["reset"], "").await.code, 1);
+    assert_eq!(h.epoch(&id), e);
+    assert_eq!(store.get_instance(&id).unwrap().state, "waiting");
+
+    let r = c.operate(&id, "again", json!({"kind": "restart"})).await;
+    let op = r.body["id"].as_str().unwrap().to_string();
+    assert_eq!(c.wait_op(&op).await["phase"], "succeeded");
+    assert_eq!(h.cli(&id, &["reset"], "").await.code, 0);
+    settled().await;
+
+    // 隔得开的重置不累计。
+    for _ in 0..6 {
+        pass(31);
+        assert_eq!(h.cli(&id, &["reset"], "").await.code, 0);
+        settled().await;
+    }
+}

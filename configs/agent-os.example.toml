@@ -86,6 +86,12 @@ models = ["example-model"]
 # connect_timeout_secs = 10
 # statement_timeout_secs = 30            # 单条语句的上限；客户端最多再多等 5 秒
 
+# 记录的保留（04）。每小时清理一次，仍被当前对话或未决操作引用的不动。
+# [retention]
+# job_output_days = 30          # 作业输出保留多少天，0 表示不按时间清理
+# job_output_bytes = "256MiB"   # 每个实例的作业输出合计
+# history_days = 0              # 会话记录保留多少天，0 表示一直保留
+
 [admin]
 # 默认监听所有地址的 7700 端口，并启用自签名 TLS。
 # listen = ["0.0.0.0:7700", "[::]:7700"]

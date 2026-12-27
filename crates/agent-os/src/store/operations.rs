@@ -2,7 +2,107 @@
 
 use super::*;
 
+/// 实例自己的 `agent reset`（14，docs/implementation/runtime.md 的“反复重置”）：30 分钟内
+/// 第 n 次之后至少隔 2ⁿ⁻¹ 分钟，满 5 次后暂停，等管理员处理。
+const RESET_LIMIT: usize = 5;
+const RESET_WINDOW_SECS: i64 = 30 * 60;
+const RESET_WAIT_SECS: i64 = 60;
+
+/// 现在能不能接受 `agent reset`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResetGate {
+    Open,
+    /// 还要等多少秒。
+    Wait(i64),
+    /// 已暂停；带最近一次重置的操作 ID。
+    Paused(String),
+}
+
 impl Store {
+    /// 管理员或管理 Agent 最近一次启动、重启或重建之后，实例自己重置得是否过于频繁。
+    pub fn reset_gate(
+        &self,
+        instance: &str,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<ResetGate> {
+        let own = format!("agent:{instance}");
+        let rows: Vec<(String, String)> = self
+            .conn()
+            .prepare(
+                "SELECT id, started_at FROM operations o WHERE instance_id=?1 AND actor=?2
+                   AND kind='reset' AND idempotency_key NOT LIKE 'reset-paused:%'
+                   AND NOT EXISTS (SELECT 1 FROM operations a WHERE a.instance_id=?1
+                     AND a.actor<>?2 AND a.kind IN ('start','restart','reset')
+                     AND a.phase<>'failed' AND a.started_at>=o.started_at)
+                 ORDER BY started_at DESC, id LIMIT ?3",
+            )?
+            .query_map(params![instance, own, RESET_LIMIT as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<db::Result<_>>()?;
+        let times: Vec<_> = rows
+            .iter()
+            .filter_map(|(_, t)| crate::util::parse_time(t))
+            .collect();
+        let (Some((last, _)), Some(newest), Some(oldest)) =
+            (rows.first(), times.first(), times.last())
+        else {
+            return Ok(ResetGate::Open);
+        };
+        if times.len() == RESET_LIMIT && (*newest - *oldest).num_seconds() <= RESET_WINDOW_SECS {
+            return Ok(ResetGate::Paused(last.clone()));
+        }
+        let near = times
+            .iter()
+            .filter(|t| (at - **t).num_seconds() < RESET_WINDOW_SECS)
+            .count();
+        if near == 0 {
+            return Ok(ResetGate::Open);
+        }
+        let left = (RESET_WAIT_SECS << (near - 1)) - (at - *newest).num_seconds();
+        Ok(if left > 0 {
+            ResetGate::Wait(left)
+        } else {
+            ResetGate::Open
+        })
+    }
+
+    /// 暂停后第一次拒绝：留一条失败的重建操作。同一次暂停再拒绝时返回 `false`。
+    pub fn note_reset_paused(&self, instance: &str, last: &str, why: &str) -> Result<bool> {
+        let actor = format!("agent:{instance}");
+        let key = format!("reset-paused:{last}");
+        {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            if find_op_by_key(&tx, &actor, &key)?.is_some() {
+                return Ok(false);
+            }
+            let params = json!({"reason": "agent_reset"});
+            let id = insert_operation(
+                &tx,
+                &NewOp {
+                    actor: &actor,
+                    instance: Some(instance),
+                    kind: "reset",
+                    key: &key,
+                    digest: "",
+                    params: &params,
+                    phase: "failed",
+                    result: None,
+                },
+            )?;
+            tx.execute(
+                "UPDATE operations SET error=?2 WHERE id=?1",
+                params![id, why],
+            )?;
+            tx.commit()?;
+        }
+        self.notify(Notice::State {
+            instance: instance.into(),
+        });
+        Ok(true)
+    }
+
     /// 新建生命周期操作。同一操作者同一幂等键：请求摘要相同返回原操作，不同返回
     /// `KeyReused`；同一实例已有在途的生命周期操作时返回 `InFlight`（17）。
     pub fn create_operation(

@@ -347,13 +347,20 @@ pub async fn fake_model(dir: &std::path::Path) -> (FakeModel, ModelConnection) {
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
     let key = dir.join("model.key");
     std::fs::write(&key, "synthetic-test-key").unwrap();
-    let conn = ModelConnection {
+    let mut conn = connection(&format!("http://{addr}/v1"));
+    conn.api_key_file = Some(key);
+    (f, conn)
+}
+
+/// 指向 `base_url` 的模型连接，没有密钥。
+pub fn connection(base_url: &str) -> ModelConnection {
+    ModelConnection {
         name: "fake".into(),
         models: vec!["fake-model".into()],
         kind: ProviderKind::Openai,
-        base_url: Some(format!("http://{addr}/v1")),
+        base_url: Some(base_url.into()),
         api_key_env: None,
-        api_key_file: Some(key),
+        api_key_file: None,
         http_proxy: None,
         context_tokens: 128_000,
         max_output_tokens: 1024,
@@ -363,8 +370,7 @@ pub async fn fake_model(dir: &std::path::Path) -> (FakeModel, ModelConnection) {
         media_limits: Default::default(),
         max_request_attachments: None,
         max_request_attachment_bytes: None,
-    };
-    (f, conn)
+    }
 }
 
 /// 测试用的运行设置。

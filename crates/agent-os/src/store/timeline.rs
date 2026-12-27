@@ -93,6 +93,10 @@ impl Store {
             let mut conn = self.conn();
             let tx = conn.transaction()?;
             check(&load_instance(&tx, instance)?.ok_or(StoreError::NotFound)?)?;
+            // 过期清理在持有连接时删除无人引用的文件：写好之后、引用之前可能刚被删掉。
+            if !path.is_file() {
+                return Err(StoreError::Conflict("附件刚被清理，请重试".into()));
+            }
             let seq = insert_timeline(&tx, instance, "attachment", &at, &payload)?;
             tx.commit()?;
             seq
@@ -110,7 +114,7 @@ impl Store {
         })
     }
 
-    fn native_media_path(&self, digest: &str) -> Result<PathBuf> {
+    pub(super) fn native_media_path(&self, digest: &str) -> Result<PathBuf> {
         if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(StoreError::Invalid("invalid media digest".into()));
         }
