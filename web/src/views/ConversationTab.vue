@@ -161,7 +161,7 @@ function genText(g: Extract<TimelineItem, { type: 'generation' }>): string {
     <div class="conv-bar">
       <h2 class="visually-hidden">会话</h2>
       <LiveCall v-if="session.info?.live && ctx.detail.value" entry="instance" :target="ctx.detail.value" />
-      <span v-if="!tl.connected.value && !tl.loading.value" class="muted small">实时更新已断开，正在重连…</span>
+      <span v-if="!tl.connected.value && !tl.loading.value && !tl.error.value" class="muted small">实时更新已断开，正在重连…</span>
       <span class="spacer" />
       <div class="seg" role="group" aria-label="视图">
         <button type="button" :aria-pressed="view === 'chat'" @click="view = 'chat'">对话</button>
@@ -177,7 +177,11 @@ function genText(g: Extract<TimelineItem, { type: 'generation' }>): string {
       aria-relevant="additions"
       @scroll="onScroll"
     >
-      <p v-if="tl.error.value" class="banner error">{{ tl.error.value }}</p>
+      <p v-if="tl.error.value" class="banner error" role="alert">
+        {{ tl.error.value }}
+        <button v-if="tl.hasMore.value" type="button" class="btn" @click="tl.loadOlder">重试读取更早的记录</button>
+        <button v-else type="button" class="btn" @click="tl.reload">重新读取会话</button>
+      </p>
       <p v-if="tl.loadingOlder.value" class="muted center small">正在加载更早的记录…</p>
       <p v-else-if="!tl.hasMore.value && tl.items.value.length" class="muted center small">没有更早的记录</p>
       <p v-if="tl.loading.value" class="muted center">正在读取会话…</p>

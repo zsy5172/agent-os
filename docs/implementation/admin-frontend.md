@@ -121,14 +121,14 @@ scripts/build-web.sh    pnpm install --frozen-lockfile 与 pnpm build，输出 w
 ### 发消息
 
 - 输入框 `Ctrl+Enter` 或 `⌘+Enter` 发送，`Enter` 换行。超过 `limits.message_bytes` 时禁止发送并提示。
-- 发送前生成 `client_msg_id`，失败后“重试”沿用同一个值。服务返回 `duplicate: true` 时视为已发送。
+- 发送前生成 `client_msg_id`，失败后“重试”沿用同一个值。服务返回 `duplicate: true` 时视为已发送。等待响应时编辑的下一条草稿会保留，发送时使用新的 `client_msg_id`。
 - 输入框上方的状态条按实例状态说明实际行为：等待中“立即唤醒”，生成中“会取消当前生成”，执行中“宽限期后打断前台脚本”，已停止“启动后送达”，Codex 主后端忙时“排队，当前回合结束后处理”。
 - 不在底部时，新内容到达显示“有新内容，跳到最新”，不自动滚动。时间线容器带 `aria-live="polite"`。
 
 ## 记忆页
 
 - 左侧列出 `AGENTS.md`、`MEMORY.md` 和按 `type` 分组的条目，读不出类型的归入“未分类”，组内按修改时间倒序。`problem` 不为空的文件显示原因，不可编辑。
-- 右侧是 CodeMirror 编辑器，Markdown 高亮。有未保存的修改时，切换文件、切换标签页或离开页面前确认。
+- 右侧是 CodeMirror 编辑器，Markdown 高亮。有未保存的修改时，切换文件、载入旧版本、切换标签页或离开页面前确认。保存时继续输入的内容保留为未保存的修改。
 - 保存带 `If-Match`。返回 409 时编辑器上方出现黄色横幅，下方切换为 `@codemirror/merge` 的左右对比：左侧是磁盘上的当前内容（只读），右侧是管理员的修改。合并后以当前内容的 `sha256` 再次保存。
 - `AGENTS.md` 超过 32 KB、索引超过 200 行或 25 KB 的部分，用浅色背景标出，提示快照中会被截断。上限取自 `limits`。
 - 新建条目：名称只允许小写字母、数字和连字符，编辑器填入 frontmatter 模板，用 `If-None-Match: *` 保存。删除条目确认后带 `If-Match` 删除。

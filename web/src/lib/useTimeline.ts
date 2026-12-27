@@ -108,6 +108,7 @@ export function useTimeline(id: Ref<string>, opts: TimelineOptions = {}) {
     close()
     items.value = []
     hasMore.value = false
+    loadingOlder.value = false
     error.value = null
     loading.value = true
     try {
@@ -133,9 +134,13 @@ export function useTimeline(id: Ref<string>, opts: TimelineOptions = {}) {
       if (gen !== generation) return 0
       add(page.items)
       hasMore.value = page.has_more
+      error.value = null
       return page.items.length
+    } catch (e) {
+      if (gen === generation) error.value = e instanceof Error ? e.message : String(e)
+      return 0
     } finally {
-      loadingOlder.value = false
+      if (gen === generation) loadingOlder.value = false
     }
   }
 

@@ -31,11 +31,14 @@ async function send() {
   try {
     const r = await api.send(props.instanceId, pendingId.value, body)
     // duplicate=true 表示这条消息此前已入库，同样视为已发送。
-    text.value = ''
+    // 网络往返期间可能已经在写下一条，只有原来的草稿可以清空。
+    if (pendingId.value) text.value = ''
     pendingId.value = null
     emit('sent', r)
   } catch (e) {
-    error.value = `${errorText(e)}。可以重试，不会重复发送。`
+    error.value = pendingId.value
+      ? `${errorText(e)}。可以重试，不会重复发送。`
+      : `上一条消息未确认送达：${errorText(e)}。当前输入将作为新消息发送。`
   } finally {
     busy.value = false
   }
@@ -43,10 +46,8 @@ async function send() {
 
 function onInput() {
   // 正文改动后视为新消息，换一个 client_msg_id；未改动的重试沿用原值。
-  if (!busy.value) {
-    pendingId.value = null
-    error.value = null
-  }
+  pendingId.value = null
+  error.value = null
 }
 
 function onKey(e: KeyboardEvent) {
@@ -78,7 +79,7 @@ function onKey(e: KeyboardEvent) {
       <span v-if="error" class="error" role="alert">{{ error }}</span>
       <span class="spacer" />
       <button type="submit" class="btn primary" :disabled="!canSend">
-        {{ busy ? '正在发送…' : error ? '重试' : '发送' }}
+        {{ busy ? '正在发送…' : error && pendingId ? '重试' : '发送' }}
       </button>
     </div>
   </form>

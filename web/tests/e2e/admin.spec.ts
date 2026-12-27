@@ -155,6 +155,7 @@ test('终端视图与 timeline 拼接一致', async ({ page, baseURL }) => {
 test('记忆条目新建、修改、冲突与删除', async ({ page, baseURL }) => {
   const problems = watch(page, baseURL!)
   await login(page)
+  await page.setViewportSize({ width: 360, height: 740 })
   await page.goto(`/i/${instanceId}/memory`)
   await page.getByRole('button', { name: '新建条目' }).click()
   await page.getByLabel('名称').fill('Bad_Name')
@@ -163,11 +164,28 @@ test('记忆条目新建、修改、冲突与删除', async ({ page, baseURL }) 
   await page.getByRole('button', { name: '创建', exact: true }).click()
 
   const editor = page.getByLabel('e2e-note.md 内容')
+  await expect(editor).toBeVisible()
+  await page.setViewportSize({ width: 1280, height: 800 })
   await editor.click()
   await page.keyboard.press('ControlOrMeta+End')
   await page.keyboard.type('第一版')
-  await page.getByRole('button', { name: '保存', exact: true }).click()
+  // 延迟一次写入响应，保存期间继续键入的内容仍为未保存的草稿。
+  let release!: () => void
+  const hold = new Promise<void>(resolve => { release = resolve })
+  await page.route(`**/api/instances/${instanceId}/memory/entries/e2e-note`, async route => {
+    const response = await route.fetch()
+    await hold
+    await route.fulfill({ response })
+  }, { times: 1 })
+  const save = page.getByRole('button', { name: '保存', exact: true })
+  await save.click()
+  await editor.click()
+  await page.keyboard.press('ControlOrMeta+End')
+  await page.keyboard.type('新增草稿')
+  release()
   await expect(page.getByRole('status').filter({ hasText: '已创建 e2e-note.md' })).toBeVisible()
+  await expect(editor).toContainText('新增草稿')
+  await expect(save).toBeEnabled()
 
   // 另一方通过接口改写文件
   const headers = await apiHeaders(page.request, baseURL!)

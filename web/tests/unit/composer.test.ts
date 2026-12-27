@@ -49,6 +49,26 @@ describe('MessageComposer', () => {
     expect(bodyOf(fn, 0).client_msg_id).toBe(bodyOf(fn, 1).client_msg_id)
   })
 
+  it.each([true, false])('发送期间修改的草稿会保留，独立发送（上次成功：%s）', async (success) => {
+    let finish!: () => void
+    const response = new Promise<Response>((resolve, reject) => {
+      finish = () => success ? resolve(ok()) : reject(new TypeError('net'))
+    })
+    const { w, fn } = setup([() => response, ok])
+    const ta = w.get('textarea')
+    await ta.setValue('first')
+    await w.get('form').trigger('submit')
+    await ta.setValue('second')
+    finish()
+    await flushPromises()
+    expect(ta.element.value).toBe('second')
+    expect(w.get('button[type=submit]').text()).toBe('发送')
+    await w.get('form').trigger('submit')
+    await flushPromises()
+    expect(bodyOf(fn, 1).body).toBe('second')
+    expect(bodyOf(fn, 1).client_msg_id).not.toBe(bodyOf(fn, 0).client_msg_id)
+  })
+
   it('超过上限不能发送', async () => {
     const { w } = setup([ok])
     await w.get('textarea').setValue('一二三四')

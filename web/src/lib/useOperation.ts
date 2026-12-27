@@ -1,6 +1,6 @@
 // 生命周期操作：每次点击一个幂等键，202 后每秒读取进度直到结束（16、A39）。
 
-import { ref } from 'vue'
+import { onScopeDispose, ref } from 'vue'
 import { api, newKey } from '@/api'
 import { ApiError } from '@/api/client'
 import { operationDone, type Operation } from '@/api/types'
@@ -11,11 +11,14 @@ export function useOperation(onFinished?: (op: Operation) => void) {
   const current = ref<Operation | null>(null)
   const error = ref<string | null>(null)
   const running = ref(false)
+  let disposed = false
+  onScopeDispose(() => { disposed = true })
 
   async function track(op: Operation): Promise<Operation> {
     current.value = op
-    while (!operationDone(op)) {
+    while (!disposed && !operationDone(op)) {
       await new Promise((r) => setTimeout(r, POLL_MS))
+      if (disposed) break
       op = await api.operation(op.id)
       current.value = op
     }
@@ -33,17 +36,20 @@ export function useOperation(onFinished?: (op: Operation) => void) {
     try {
       let op: Operation
       try {
-        op = await api.operate(id, kind, key, extra)
+        op = await api.operate(id, kind, key, extra).catch((e: unknown) => {
+          // 网络错误时用同一个键重试一次，两次响应都可能返回在途操作。
+          if (e instanceof ApiError && e.status === 0) return api.operate(id, kind, key, extra)
+          throw e
+        })
       } catch (e) {
-        // 网络错误时用同一个键重试一次，服务端按幂等键去重。
-        if (e instanceof ApiError && e.status === 0) op = await api.operate(id, kind, key, extra)
-        else if (e instanceof ApiError && e.status === 409 && e.body.operation) {
+        if (e instanceof ApiError && e.status === 409 && e.body.operation) {
           op = e.body.operation as Operation
           error.value = '已有操作在进行，正在跟踪该操作'
         } else throw e
       }
       const done = await track(op)
-      if (done.phase === 'failed') error.value = failureText(done)
+      if (disposed) return null
+      error.value = done.phase === 'failed' ? failureText(done) : null
       onFinished?.(done)
       return done
     } catch (e) {

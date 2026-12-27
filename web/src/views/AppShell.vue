@@ -201,7 +201,8 @@ async function resume(p: { id: number; a: string; b: string }) {
         </span>
         <span v-if="pauseError" class="error">{{ pauseError }}</span>
       </div>
-      <RouterView />
+      <!-- 不同实例的详情、操作和编辑器各自持有独立状态，迟到的响应只更新旧页面。 -->
+      <RouterView :key="currentId ?? undefined" />
     </main>
   </div>
 </template>

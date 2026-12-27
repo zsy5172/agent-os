@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api } from '@/api'
 import { ApiError, errorText } from '@/api/client'
 import type {
@@ -29,13 +29,18 @@ const file = ref<MemoryFileName | null>(null)
 const content = ref('')
 const original = ref('')
 const version = ref<string | null>(null)
+// 同一文件也可能被重新打开，旧请求即使文件名相同也不能改写新的编辑器。
+let selection = 0
 const loading = ref(false)
+const readFailed = ref(false)
 const saving = ref(false)
 const editError = ref<string | null>(null)
 const warning = ref<string | null>(null)
 const conflict = ref<{ current: MemoryFile | null } | null>(null)
 
 const dirty = computed(() => file.value !== null && content.value !== original.value)
+
+watch(dirty, ctx.setDirty, { flush: 'sync' })
 
 const groups = computed(() => groupEntries(listing.value?.entries ?? []))
 
@@ -58,7 +63,7 @@ const fileProblem = computed(() => {
 
 const editable = computed(() => {
   const f = file.value
-  if (!f || fileProblem.value) return false
+  if (!f || fileProblem.value || loading.value || readFailed.value) return false
   if (f === 'agents' || f === 'index') return true
   const e = listing.value?.entries.find((x) => x.file === f)
   return e ? e.editable : true
@@ -92,8 +97,10 @@ function confirmDiscard(): boolean {
 }
 
 async function open(f: MemoryFileName) {
-  if (f === file.value) { mobileEditing.value = true; return }
+  if (f === file.value && !readFailed.value) { mobileEditing.value = true; return }
   if (!confirmDiscard()) return
+  const current = ++selection
+  readFailed.value = false
   mobileEditing.value = true
   mobileDiff.value = 'mine'
   conflict.value = null
@@ -101,50 +108,50 @@ async function open(f: MemoryFileName) {
   editError.value = null
   file.value = f
   loading.value = true
+  version.value = null
+  original.value = ''
+  content.value = ''
   try {
     const r = await api.readMemory(ctx.id.value, f)
-    if (file.value !== f) return
+    if (current !== selection) return
     content.value = r.content
     original.value = r.content
     version.value = r.sha256
     if (r.lossy) warning.value = '文件含有无效的 UTF-8，已按替换字符显示。保存会改写这些字节。'
   } catch (e) {
-    if (file.value !== f) return
-    if (e instanceof ApiError && e.status === 404) {
-      content.value = ''
-      original.value = ''
-      version.value = null
-    } else {
+    if (current !== selection) return
+    if (!(e instanceof ApiError && e.status === 404)) {
+      readFailed.value = true
       editError.value = errorText(e)
-      content.value = ''
-      original.value = ''
     }
   } finally {
-    loading.value = false
-    ctx.setDirty(dirty.value)
+    if (current === selection) loading.value = false
   }
 }
 
 function onInput(v: string) {
   content.value = v
-  ctx.setDirty(dirty.value)
 }
 
 async function save(base: string | null = version.value) {
   const f = file.value
-  if (!f) return
+  if (!f || !editable.value || overLimit.value || saving.value) return
+  const current = selection
+  const submitted = content.value
   saving.value = true
   editError.value = null
   try {
-    const r = await api.writeMemory(ctx.id.value, f, content.value, base)
+    const r = await api.writeMemory(ctx.id.value, f, submitted, base)
+    void loadListing()
+    if (current !== selection) return
     version.value = r.sha256
     original.value = r.content
-    content.value = r.content
+    if (content.value === submitted) content.value = r.content
     conflict.value = null
     warning.value = r.snapshot_warning
     notice.value = r.created ? `已创建 ${fileLabel.value}` : `已保存 ${fileLabel.value}`
-    await loadListing()
   } catch (e) {
+    if (current !== selection) return
     if (e instanceof ApiError && e.status === 409) {
       conflict.value = { current: (e.body?.current as MemoryFile | null) ?? null }
     } else {
@@ -152,7 +159,6 @@ async function save(base: string | null = version.value) {
     }
   } finally {
     saving.value = false
-    ctx.setDirty(dirty.value)
   }
 }
 
@@ -167,7 +173,6 @@ function useCurrent() {
   original.value = content.value
   version.value = cur?.sha256 ?? null
   conflict.value = null
-  ctx.setDirty(false)
 }
 
 // 新建条目
@@ -192,6 +197,11 @@ function openNew() {
 function createEntry() {
   if (!newName.value || newError.value) return
   showNew.value = false
+  selection++
+  readFailed.value = false
+  loading.value = false
+  mobileEditing.value = true
+  mobileDiff.value = 'mine'
   conflict.value = null
   warning.value = null
   editError.value = null
@@ -199,7 +209,6 @@ function createEntry() {
   content.value = entryTemplate(newName.value, newType.value)
   original.value = ''
   version.value = null
-  ctx.setDirty(true)
 }
 
 // 删除条目
@@ -207,19 +216,25 @@ const confirmDelete = ref(false)
 async function removeEntry() {
   confirmDelete.value = false
   const f = file.value
-  if (!f || !version.value) return
+  if (!f || !version.value || saving.value) return
+  const current = selection
+  saving.value = true
   try {
     await api.deleteMemory(ctx.id.value, f, version.value)
+    void loadListing()
+    if (current !== selection) return
     notice.value = `已删除 ${fileLabel.value}`
     file.value = null
     content.value = ''
     original.value = ''
     version.value = null
-    ctx.setDirty(false)
-    await loadListing()
+    conflict.value = null
   } catch (e) {
+    if (current !== selection) return
     editError.value =
       e instanceof ApiError && e.status === 409 ? '文件在你打开后被修改过，请重新打开后再删除。' : errorText(e)
+  } finally {
+    saving.value = false
   }
 }
 
@@ -289,9 +304,12 @@ async function loadVersion(v: MemoryVersion) {
   if (target !== file.value) {
     await open(target)
     if (file.value !== target) return
-  }
+  } else if (!confirmDiscard()) return
+  if (!editable.value) return
+  mobileEditing.value = true
+  mobileDiff.value = 'mine'
+  conflict.value = null
   content.value = v.content
-  ctx.setDirty(dirty.value)
   notice.value = `已载入 ${dateTime(v.created_at)} 的旧版本，确认后保存。`
 }
 
@@ -301,7 +319,10 @@ function entryTitle(e: MemoryEntryInfo): string {
 
 // 离开标签页和关闭页面前的确认由实例页统一处理（setDirty）。
 onMounted(() => void loadListing())
-onBeforeUnmount(() => ctx.setDirty(false))
+onBeforeUnmount(() => {
+  selection++
+  ctx.setDirty(false)
+})
 </script>
 
 <template>
@@ -382,6 +403,7 @@ onBeforeUnmount(() => ctx.setDirty(false))
             v-if="file.startsWith('entries/') && version"
             type="button"
             class="btn small danger"
+            :disabled="saving"
             @click="confirmDelete = true"
           >
             删除条目
@@ -410,8 +432,8 @@ onBeforeUnmount(() => ctx.setDirty(false))
           <div class="banner" role="alert">
             文件在你打开后被修改过。左侧是磁盘上的当前内容，右侧是你的修改，合并后保存。
             <span class="spacer" />
-            <button type="button" class="btn small" @click="useCurrent">放弃我的修改</button>
-            <button type="button" class="btn small primary" :disabled="saving" @click="saveMerged">
+            <button type="button" class="btn small" :disabled="saving" @click="useCurrent">放弃我的修改</button>
+            <button type="button" class="btn small primary" :disabled="saving || !editable || overLimit" @click="saveMerged">
               保存合并结果
             </button>
           </div>
@@ -432,6 +454,7 @@ onBeforeUnmount(() => ctx.setDirty(false))
           </div>
         </template>
         <p v-else-if="loading" class="muted">读取中…</p>
+        <button v-else-if="readFailed" type="button" class="btn" @click="open(file)">重新读取</button>
         <CodeEditor
           v-else
           :key="file"

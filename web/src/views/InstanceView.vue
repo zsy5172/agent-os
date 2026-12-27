@@ -94,7 +94,9 @@ const op = useOperation(async (done) => {
   timedOut.value = done.phase === 'failed' && done.error === 'stop_timed_out'
   await reload()
   await store.refresh()
-  if (done.kind === 'archive' && done.phase === 'succeeded') await router.push('/')
+  if (done.kind === 'archive' && done.phase === 'succeeded' && router.currentRoute.value.params.id === done.instance_id) {
+    await router.push('/')
+  }
 })
 
 const running = computed(() => (detail.value ? isRunning(detail.value.state) : false))
