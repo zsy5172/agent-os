@@ -342,9 +342,10 @@ async fn responses_phases_are_recorded_and_replayed() {
     );
     // 整段回答原样重放：推理、说明文字、脚本，依次放在一起，不带 ID。加密内容不进时间线。
     let first = input.iter().position(|i| i["type"] == "reasoning").unwrap();
+    let enc = first_answer(&rows, &reqs);
     assert_eq!(
         input[first],
-        json!({"type": "reasoning", "summary": [], "encrypted_content": "enc_1"})
+        json!({"type": "reasoning", "summary": [], "encrypted_content": enc})
     );
     assert_eq!(input[first + 1]["phase"], "commentary");
     assert_eq!(input[first + 2]["phase"], "final_answer");
@@ -359,16 +360,29 @@ fn reasoning(req: &serde_json::Value) -> Vec<&str> {
         .collect()
 }
 
+/// 第一条脚本所在回答的推理。来信到得早时会打断启动后的第一次生成，那次回答作废，编号
+/// 因此可能不从 1 开始。
+fn first_answer(rows: &[serde_json::Value], reqs: &[serde_json::Value]) -> String {
+    let enc = reqs.iter().find_map(|r| reasoning(r).first().copied());
+    let n: usize = enc.unwrap().strip_prefix("enc_").unwrap().parse().unwrap();
+    let gens = of(rows, "generation");
+    let dropped = gens.iter().take_while(|g| g["status"] == "cancelled");
+    // 被打断的那次可能还没有发到模型服务。
+    assert!(n <= dropped.count() + 1, "{gens:?}");
+    format!("enc_{n}")
+}
+
 /// 带回的推理被拒绝（换过密钥、网关换了组织）：去掉后重试，被拒的以后也不再带。
 #[tokio::test(flavor = "multi_thread")]
 async fn rejected_reasoning_is_dropped() {
     let (rows, reqs) = two_messages("responses", "plain-model", true).await;
     let i = reqs.iter().position(|r| !reasoning(r).is_empty()).unwrap();
-    assert_eq!(reasoning(&reqs[i]), ["enc_1"]);
+    let enc = first_answer(&rows, &reqs);
+    assert_eq!(reasoning(&reqs[i]), [enc.as_str()]);
     assert!(reasoning(&reqs[i + 1]).is_empty());
     assert_eq!(reqs[i]["instructions"], reqs[i + 1]["instructions"]);
     let mut later = reqs[i + 1..].iter();
-    assert!(later.all(|r| !reasoning(r).contains(&"enc_1")));
+    assert!(later.all(|r| !reasoning(r).contains(&enc.as_str())));
     // 被拒不算失败：没有出错的生成记录（来信打断的记为取消）。
     let gens = of(&rows, "generation");
     assert!(gens.iter().all(|g| g["error"].is_null()), "{gens:?}");

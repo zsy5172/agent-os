@@ -25,7 +25,10 @@ pub fn fake_key() -> std::path::PathBuf {
     KEY.get_or_init(|| {
         let p = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
             .join(concat!("fake-key-", env!("CARGO_CRATE_NAME")));
-        std::fs::write(&p, "synthetic-test-key\n").unwrap();
+        // 同一个测试程序可能同时跑两份（两种数据库），改名使另一份读不到写了一半的文件。
+        let tmp = p.with_extension(std::process::id().to_string());
+        std::fs::write(&tmp, "synthetic-test-key\n").unwrap();
+        std::fs::rename(&tmp, &p).unwrap();
         p
     })
     .clone()
