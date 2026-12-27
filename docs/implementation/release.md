@@ -1,7 +1,7 @@
 ---
 doc_status: implemented
 doc_owner: agent-os
-status_reviewed: 2026-12-26
+status_reviewed: 2026-12-28
 ---
 
 # 发行包、安装与更新
@@ -102,11 +102,13 @@ sudo bash install-node.sh v1.2.3
 [Service]
 ExecStart=/usr/local/bin/agent-os --config /etc/agent-os/agent-os.toml serve
 KillMode=process
+TimeoutStopSec=90
 Restart=on-failure
 RestartSec=5
 ```
 
 - `KillMode=process`：停止或重启服务时只结束 `agent-os` 本身。实例的沙箱和其中的作业继续运行，服务启动后按 [03](../proposals/03-rust-runtime.md) 接回（[Runtime](runtime.md) 的“重连与恢复”）。沙箱的 cgroup 在 `/agent-os/<沙箱 ID>`，不在服务的 cgroup 里。
+- `TimeoutStopSec=90`：宿主关机时服务先让本机的实例正常关机，再退出（[Runtime](runtime.md#启动与停止) 的“宿主关机”）。节点的 unit 相同。
 - 服务以 root 运行，因为 runc、虚拟机、CNI 和实例目录都需要 root（[06](../proposals/06-system-images.md)）。
 - `ExecReload` 发 `SIGHUP`：改了模型连接或管理员凭据后执行 `systemctl reload agent-os` 即可，监听地址、TLS 设置、运行时和数据库配置的变更需要重启（[配置](admin-backend.md)）。
 - `After=network-online.target`，`WantedBy=multi-user.target`。
@@ -188,10 +190,18 @@ RestartSec=5
 
 - 构建带管理页的 x86_64 发行包 `v0.1.0-lab`，通过包检查和 6 项 Chromium 端到端测试。在独立虚拟机完成[节点安装、加入和退出](nodes.md#执行节点实测)。使用本地发行目录，未发布到 GitHub。
 
+### 宿主重启（2026-12-28）
+
+在一台装了完整 Main 的 Debian 13 虚拟机里（只用容器、SQLite、服务已启用），从 v0.3.0 发行包升级后整机重启：
+
+- **升级**。配置是符号链接，归档和数据目录都不在默认位置。替换发行包、重启服务后，运行中的脚本没有中断，60 块输出和退出码 5 都收齐。v0.3.0 写的备份用新版恢复，属主、链接和系统目录都对；截断的备份、失效的配置链接、不完整的虚拟机文件归档和同名不同内容的归档都被拒绝，原文件没动。
+- **重启后恢复**。服务和两个实例自动启动，每个实例只有一条 `host_reboot`，实例里已启用的服务也回来了，被打断的脚本记为中断。
+- **关机**。原来没有人通知实例：容器里的 systemd 不理会 `SIGTERM`，宿主多等 90 秒才强杀它；虚拟机进程则立即退出，等于断电。现在服务先让实例正常关机（[Runtime](runtime.md#启动与停止)）。两个容器用 3.8 秒，停止时要 3 秒收尾的服务也跑完了。ARM64 开发板作为节点重启，结果相同，发出命令 9 秒后断开。虚拟机没有在真实重启中验证，是让 `systemctl` 固定答复 `stopping` 再停服务，三台虚拟机和一个容器共用 4.7 秒，都正常关机。
+
 ## 限制
 
 - 版本的实际发布状态以 [Releases](https://github.com/zsy5172/agent-os/releases) 和 [工作流](https://github.com/zsy5172/agent-os/actions/workflows/release.yml) 为准。
-- A17 只在一台 x86_64 宿主上、用 SQLite 手工验证过（[A17 验证记录](#a17-验证记录)）。没有验证：启用 unit 后的宿主重启、PostgreSQL、aarch64，以及跨协议版本的升级（两个版本都只有协议 v3）。
+- A17 只在 x86_64 上、用 SQLite 手工验证过（[A17 验证记录](#a17-验证记录)）。没有验证：PostgreSQL、aarch64 上的 Main，以及跨协议版本的升级（两个版本都只有协议 v3）。
 - 发行包不含 Codex 二进制。
 - 安装脚本只处理 systemd；没有 deb、rpm 包。
 

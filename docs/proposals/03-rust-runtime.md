@@ -34,7 +34,7 @@ flowchart TD
 | 启动 | 记录启动意图，按固定模板启动虚拟机或容器，PID 1 为 `/sbin/init` |
 | 核对 | 比对运行状态、沙箱 ID 和本地记录。容器用 `runc state`，虚拟机核对进程记录并询问 Cloud Hypervisor。查询失败时暂停该实例，不另开写入者 |
 | 连接 | 容器用 `runc exec <ID> /opt/agent-os/bin/agent bridge`，虚拟机经 vsock，与 daemon 双向通信，握手成功后才派发 |
-| 停止 | 先记录停机意图并停止派发，再在实例里执行 `/usr/bin/systemctl --no-block poweroff` 请求 systemd 关机。超时后强制停止。确认退出后清理沙箱 |
+| 停止 | 先记录停机意图并停止派发，再在实例里执行 `/usr/bin/systemctl --no-block poweroff` 请求 systemd 关机。超时后强制停止。确认退出后清理沙箱。所在机器关机或重启时，管理服务在退出前同样请求本机所有实例关机，只重启管理服务时不停实例 |
 
 宿主以参数数组调用 `runc` 和 Cloud Hypervisor，模型正文不进入宿主 Shell。各项调用见[实现文档](../implementation/isolation.md)。
 

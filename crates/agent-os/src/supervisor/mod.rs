@@ -18,6 +18,7 @@ pub mod multi;
 pub mod network;
 pub mod nodes;
 pub mod oci;
+pub mod poweroff;
 pub mod rootfs;
 pub mod runc;
 mod sandbox;

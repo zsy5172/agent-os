@@ -9,6 +9,8 @@ Type=simple
 ExecStart=/usr/local/bin/agent-os --config /etc/agent-os/agent-os.toml node serve
 # 停止或重启节点服务时只结束 agent-os 本身。
 KillMode=process
+# 宿主关机时先让本机的实例正常关机，最多等 60 秒，再留时间强制停止。
+TimeoutStopSec=90
 Restart=on-failure
 RestartSec=5
 # Main 明确拒绝（节点已撤销、已退出等）时以 78 退出，不再重启。

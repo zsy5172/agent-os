@@ -182,7 +182,15 @@ fn main() -> ExitCode {
 
 fn serve(config: PathBuf) -> anyhow::Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(agent_os::service::run(&config))
+    let runtime = rt.block_on(agent_os::service::run(&config))?;
+    stopped(rt, &runtime);
+    Ok(())
+}
+
+/// 收到停止信号后：先结束服务自己的任务，让它们看不到实例关机，再处理宿主关机的情况。
+fn stopped(rt: tokio::runtime::Runtime, cfg: &agent_os::config::RuntimeConfig) {
+    rt.shutdown_timeout(std::time::Duration::from_secs(5));
+    agent_os::supervisor::poweroff::on_exit(cfg);
 }
 
 fn node(config: &std::path::Path, cmd: NodeCmd) -> anyhow::Result<()> {
@@ -210,23 +218,23 @@ fn node(config: &std::path::Path, cmd: NodeCmd) -> anyhow::Result<()> {
             }
             Ok(())
         }
-        NodeCmd::Serve => rt.block_on(async {
-            use tokio::signal::unix::{SignalKind, signal};
-            let mut term = signal(SignalKind::terminate())?;
-            let mut int = signal(SignalKind::interrupt())?;
-            tokio::select! {
-                r = node::serve(&env) => r,
+        NodeCmd::Serve => {
+            rt.block_on(async {
+                use tokio::signal::unix::{SignalKind, signal};
+                let mut term = signal(SignalKind::terminate())?;
+                let mut int = signal(SignalKind::interrupt())?;
+                tokio::select! {
+                    r = node::serve(&env) => return r,
+                    _ = term.recv() => {}
+                    _ = int.recv() => {}
+                }
                 // 正常退出：GPIO 输出先置为安全值（24）。
-                _ = term.recv() => {
-                    agent_os::hardware::gpio::make_all_safe();
-                    Ok(())
-                }
-                _ = int.recv() => {
-                    agent_os::hardware::gpio::make_all_safe();
-                    Ok(())
-                }
-            }
-        }),
+                agent_os::hardware::gpio::make_all_safe();
+                Ok(())
+            })?;
+            stopped(rt, &env.rt);
+            Ok(())
+        }
         NodeCmd::Leave { stop, no_service } => {
             if env.binding()?.is_none() {
                 anyhow::bail!("这台机器没有加入 Main");

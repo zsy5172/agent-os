@@ -14,7 +14,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use crate::admin::{self, AppState};
 use crate::backend::codex::account::{ProcessSpawner, Spawner};
 use crate::backend::codex::{Backoff, Hub};
-use crate::config::{Config, Driver, TlsMode};
+use crate::config::{Config, Driver, RuntimeConfig, TlsMode};
 use crate::db;
 use crate::lifecycle::Lifecycle;
 use crate::manage::Control;
@@ -307,7 +307,8 @@ pub fn rotate_push_keys(config_path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub async fn run(config_path: &Path) -> Result<()> {
+/// 运行宿主服务，直到收到停止信号。返回启动时的 `[runtime]`，供退出后处理本机的实例。
+pub async fn run(config_path: &Path) -> Result<RuntimeConfig> {
     let cfg = Config::load(config_path)?;
     let _lock = {
         std::fs::DirBuilder::new()
@@ -411,7 +412,7 @@ pub async fn run(config_path: &Path) -> Result<()> {
     for h in handles {
         h.graceful_shutdown(Some(Duration::from_secs(10)));
     }
-    Ok(())
+    Ok(cfg.runtime)
 }
 
 /// 启动 5 分钟后和之后每小时清理一次旧记录（docs/implementation/retention.md）。

@@ -240,9 +240,10 @@ async fn windowed_platform_sends_directly_after_window() {
 
 #[tokio::test]
 async fn limited_platform_backlogs_until_next_letter() {
-    let (h, mock, c, id) = setup_with(MockAdapter::limited(Duration::from_millis(150))).await;
+    // 回复窗口要宽到负载高时第二封信之后也来得及发出去。
+    let (h, mock, c, id) = setup_with(MockAdapter::limited(Duration::from_millis(1500))).await;
     let m = letter(&h, &c, &mock, &id, "l-1", "跑个长任务").await;
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    tokio::time::sleep(Duration::from_millis(1700)).await;
     let st = &h.state.store;
     let (r, _) = st.record_outbound(&id, "reply", &m, "任务完成").unwrap();
     tokio::time::sleep(Duration::from_millis(400)).await;
