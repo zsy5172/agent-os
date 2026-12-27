@@ -16,7 +16,7 @@
       "max_tokens": 1024,
       "messages": [
         {
-          "content": "sha256:f9f800136dff2cf16a6dd4f0458dc60e5fb481205fb5520fd3ca62caa2ef0988",
+          "content": "sha256:f1bf54d5a98e674c5378e5a687b7fb672a916e759956d5df66ec22f81988b86b",
           "role": "system"
         },
         {
@@ -55,7 +55,7 @@
       "max_tokens": 1024,
       "messages": [
         {
-          "content": "sha256:f9f800136dff2cf16a6dd4f0458dc60e5fb481205fb5520fd3ca62caa2ef0988",
+          "content": "sha256:f1bf54d5a98e674c5378e5a687b7fb672a916e759956d5df66ec22f81988b86b",
           "role": "system"
         },
         {
@@ -113,7 +113,7 @@
       "max_tokens": 1024,
       "messages": [
         {
-          "content": "sha256:f9f800136dff2cf16a6dd4f0458dc60e5fb481205fb5520fd3ca62caa2ef0988",
+          "content": "sha256:f1bf54d5a98e674c5378e5a687b7fb672a916e759956d5df66ec22f81988b86b",
           "role": "system"
         },
         {
@@ -267,7 +267,7 @@
         "config_rev": 1,
         "connection": "replay",
         "decision": 0,
-        "estimated_tokens": 807,
+        "estimated_tokens": 878,
         "model": "replay-model",
         "provider": "openai",
         "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
@@ -328,7 +328,7 @@
         "config_rev": 1,
         "connection": "replay",
         "decision": 0,
-        "estimated_tokens": 849,
+        "estimated_tokens": 919,
         "model": "replay-model",
         "provider": "openai",
         "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
@@ -377,7 +377,7 @@
         "config_rev": 1,
         "connection": "replay",
         "decision": 0,
-        "estimated_tokens": 867,
+        "estimated_tokens": 938,
         "model": "replay-model",
         "provider": "openai",
         "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",

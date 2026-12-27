@@ -15,8 +15,11 @@ mod boot;
 mod context;
 mod dispatch;
 mod jobs;
+mod replies;
 mod schedules;
 mod timeline;
+
+pub(super) use replies::{AutoReply, NativeReply};
 
 /// 观察里每条流保留的字节数：超过 16 KiB 时保留首尾各 8 KiB。
 pub const OBS_KEEP: usize = 8 * 1024;

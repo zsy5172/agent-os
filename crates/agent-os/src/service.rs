@@ -223,6 +223,7 @@ fn open_runtime_inner(
     ctl.set_node_hub(node_hub);
     api.set_control(&ctl);
     life.listen(events_rx);
+    let peer_limit = i64::try_from(cfg.messages.peer_per_hour).unwrap_or(i64::MAX);
     let manager = Manager::new(
         store.clone(),
         sup.clone(),
@@ -230,6 +231,7 @@ fn open_runtime_inner(
             models: std::sync::RwLock::new(cfg.model_connections.clone()),
             foreground_timeout: Duration::from_secs(cfg.runtime.foreground_timeout_secs),
             message_grace: Duration::from_secs(cfg.runtime.message_grace_secs),
+            peer_limit,
         },
     )?;
     let (hub, subs) = match (&cfg.codex, spawner) {
@@ -246,7 +248,6 @@ fn open_runtime_inner(
             } else if let Some(p) = hub.problem() {
                 tracing::warn!("Codex 后端有问题：{p}");
             }
-            let peer_limit = i64::try_from(cfg.messages.peer_per_hour).unwrap_or(i64::MAX);
             manager.set_codex(hub.clone(), peer_limit);
             let subs = Subs::new(store.clone(), hub.clone(), peer_limit);
             api.set_backends(&subs);

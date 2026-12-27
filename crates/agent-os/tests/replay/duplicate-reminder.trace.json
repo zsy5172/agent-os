@@ -9,7 +9,7 @@
           "max_tokens": 1024,
           "messages": [
             {
-              "content": "sha256:102af56b57b59d139b63815596012debb40fc6a6463d351a196a1274149e5c59",
+              "content": "sha256:f1bf54d5a98e674c5378e5a687b7fb672a916e759956d5df66ec22f81988b86b",
               "role": "system"
             },
             {
@@ -19,13 +19,36 @@
           ],
           "model": "周报/replay-model",
           "n": 1,
-          "stream": false
+          "parallel_tool_calls": false,
+          "stream": false,
+          "tool_choice": "auto",
+          "tools": [
+            {
+              "function": {
+                "description": "在终端执行一段 Bash 脚本。script 是脚本原文，不加 Markdown 围栏。",
+                "name": "bash",
+                "parameters": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "script": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "script"
+                  ],
+                  "type": "object"
+                }
+              },
+              "type": "function"
+            }
+          ]
         },
         {
           "max_tokens": 1024,
           "messages": [
             {
-              "content": "sha256:102af56b57b59d139b63815596012debb40fc6a6463d351a196a1274149e5c59",
+              "content": "sha256:f1bf54d5a98e674c5378e5a687b7fb672a916e759956d5df66ec22f81988b86b",
               "role": "system"
             },
             {
@@ -33,23 +56,57 @@
               "role": "user"
             },
             {
-              "content": "agent schedule add --cron '0 9 * * *' --tz Asia/Shanghai --message 生成周报\nagent wait",
-              "role": "assistant"
+              "content": null,
+              "role": "assistant",
+              "tool_calls": [
+                {
+                  "function": {
+                    "arguments": "{\"script\":\"agent schedule add --cron '0 9 * * *' --tz Asia/Shanghai --message 生成周报\\nagent wait\"}",
+                    "name": "bash"
+                  },
+                  "id": "call:1",
+                  "type": "function"
+                }
+              ]
             },
             {
               "content": "<t1> next 2026-12-16T01:00:00.000Z\n[exit 0]\n[system schedule: 生成周报]\nroot@device:/workspace# ",
-              "role": "user"
+              "role": "tool",
+              "tool_call_id": "call:1"
             }
           ],
           "model": "周报/replay-model",
           "n": 1,
-          "stream": false
+          "parallel_tool_calls": false,
+          "stream": false,
+          "tool_choice": "auto",
+          "tools": [
+            {
+              "function": {
+                "description": "在终端执行一段 Bash 脚本。script 是脚本原文，不加 Markdown 围栏。",
+                "name": "bash",
+                "parameters": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "script": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "script"
+                  ],
+                  "type": "object"
+                }
+              },
+              "type": "function"
+            }
+          ]
         },
         {
           "max_tokens": 1024,
           "messages": [
             {
-              "content": "sha256:102af56b57b59d139b63815596012debb40fc6a6463d351a196a1274149e5c59",
+              "content": "sha256:f1bf54d5a98e674c5378e5a687b7fb672a916e759956d5df66ec22f81988b86b",
               "role": "system"
             },
             {
@@ -57,31 +114,76 @@
               "role": "user"
             },
             {
-              "content": "agent schedule add --cron '0 9 * * *' --tz Asia/Shanghai --message 生成周报\nagent wait",
-              "role": "assistant"
+              "content": null,
+              "role": "assistant",
+              "tool_calls": [
+                {
+                  "function": {
+                    "arguments": "{\"script\":\"agent schedule add --cron '0 9 * * *' --tz Asia/Shanghai --message 生成周报\\nagent wait\"}",
+                    "name": "bash"
+                  },
+                  "id": "call:1",
+                  "type": "function"
+                }
+              ]
             },
             {
               "content": "<t1> next 2026-12-16T01:00:00.000Z\n[exit 0]\n[system schedule: 生成周报]\nroot@device:/workspace# ",
-              "role": "user"
+              "role": "tool",
+              "tool_call_id": "call:1"
             },
             {
-              "content": "echo 第 1 份周报 >> 周报.txt\nagent wait",
-              "role": "assistant"
+              "content": null,
+              "role": "assistant",
+              "tool_calls": [
+                {
+                  "function": {
+                    "arguments": "{\"script\":\"echo 第 1 份周报 >> 周报.txt\\nagent wait\"}",
+                    "name": "bash"
+                  },
+                  "id": "call:2",
+                  "type": "function"
+                }
+              ]
             },
             {
               "content": "[exit 0]\n[system schedule: 生成周报]\nroot@device:/workspace# ",
-              "role": "user"
+              "role": "tool",
+              "tool_call_id": "call:2"
             }
           ],
           "model": "周报/replay-model",
           "n": 1,
-          "stream": false
+          "parallel_tool_calls": false,
+          "stream": false,
+          "tool_choice": "auto",
+          "tools": [
+            {
+              "function": {
+                "description": "在终端执行一段 Bash 脚本。script 是脚本原文，不加 Markdown 围栏。",
+                "name": "bash",
+                "parameters": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "script": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "script"
+                  ],
+                  "type": "object"
+                }
+              },
+              "type": "function"
+            }
+          ]
         },
         {
           "max_tokens": 1024,
           "messages": [
             {
-              "content": "sha256:102af56b57b59d139b63815596012debb40fc6a6463d351a196a1274149e5c59",
+              "content": "sha256:f1bf54d5a98e674c5378e5a687b7fb672a916e759956d5df66ec22f81988b86b",
               "role": "system"
             },
             {
@@ -89,39 +191,95 @@
               "role": "user"
             },
             {
-              "content": "agent schedule add --cron '0 9 * * *' --tz Asia/Shanghai --message 生成周报\nagent wait",
-              "role": "assistant"
+              "content": null,
+              "role": "assistant",
+              "tool_calls": [
+                {
+                  "function": {
+                    "arguments": "{\"script\":\"agent schedule add --cron '0 9 * * *' --tz Asia/Shanghai --message 生成周报\\nagent wait\"}",
+                    "name": "bash"
+                  },
+                  "id": "call:1",
+                  "type": "function"
+                }
+              ]
             },
             {
               "content": "<t1> next 2026-12-16T01:00:00.000Z\n[exit 0]\n[system schedule: 生成周报]\nroot@device:/workspace# ",
-              "role": "user"
+              "role": "tool",
+              "tool_call_id": "call:1"
             },
             {
-              "content": "echo 第 1 份周报 >> 周报.txt\nagent wait",
-              "role": "assistant"
+              "content": null,
+              "role": "assistant",
+              "tool_calls": [
+                {
+                  "function": {
+                    "arguments": "{\"script\":\"echo 第 1 份周报 >> 周报.txt\\nagent wait\"}",
+                    "name": "bash"
+                  },
+                  "id": "call:2",
+                  "type": "function"
+                }
+              ]
             },
             {
               "content": "[exit 0]\n[system schedule: 生成周报]\nroot@device:/workspace# ",
-              "role": "user"
+              "role": "tool",
+              "tool_call_id": "call:2"
             },
             {
-              "content": "echo 第 2 份周报 >> 周报.txt\nagent wait",
-              "role": "assistant"
+              "content": null,
+              "role": "assistant",
+              "tool_calls": [
+                {
+                  "function": {
+                    "arguments": "{\"script\":\"echo 第 2 份周报 >> 周报.txt\\nagent wait\"}",
+                    "name": "bash"
+                  },
+                  "id": "call:3",
+                  "type": "function"
+                }
+              ]
             },
             {
               "content": "[exit 0]\n[system booted: epoch 2, reason start]\nroot@device:/workspace# ",
-              "role": "user"
+              "role": "tool",
+              "tool_call_id": "call:3"
             }
           ],
           "model": "周报/replay-model",
           "n": 1,
-          "stream": false
+          "parallel_tool_calls": false,
+          "stream": false,
+          "tool_choice": "auto",
+          "tools": [
+            {
+              "function": {
+                "description": "在终端执行一段 Bash 脚本。script 是脚本原文，不加 Markdown 围栏。",
+                "name": "bash",
+                "parameters": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "script": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "script"
+                  ],
+                  "type": "object"
+                }
+              },
+              "type": "function"
+            }
+          ]
         },
         {
           "max_tokens": 1024,
           "messages": [
             {
-              "content": "sha256:102af56b57b59d139b63815596012debb40fc6a6463d351a196a1274149e5c59",
+              "content": "sha256:f1bf54d5a98e674c5378e5a687b7fb672a916e759956d5df66ec22f81988b86b",
               "role": "system"
             },
             {
@@ -129,41 +287,108 @@
               "role": "user"
             },
             {
-              "content": "agent schedule add --cron '0 9 * * *' --tz Asia/Shanghai --message 生成周报\nagent wait",
-              "role": "assistant"
+              "content": null,
+              "role": "assistant",
+              "tool_calls": [
+                {
+                  "function": {
+                    "arguments": "{\"script\":\"agent schedule add --cron '0 9 * * *' --tz Asia/Shanghai --message 生成周报\\nagent wait\"}",
+                    "name": "bash"
+                  },
+                  "id": "call:1",
+                  "type": "function"
+                }
+              ]
             },
             {
               "content": "<t1> next 2026-12-16T01:00:00.000Z\n[exit 0]\n[system schedule: 生成周报]\nroot@device:/workspace# ",
-              "role": "user"
+              "role": "tool",
+              "tool_call_id": "call:1"
             },
             {
-              "content": "echo 第 1 份周报 >> 周报.txt\nagent wait",
-              "role": "assistant"
+              "content": null,
+              "role": "assistant",
+              "tool_calls": [
+                {
+                  "function": {
+                    "arguments": "{\"script\":\"echo 第 1 份周报 >> 周报.txt\\nagent wait\"}",
+                    "name": "bash"
+                  },
+                  "id": "call:2",
+                  "type": "function"
+                }
+              ]
             },
             {
               "content": "[exit 0]\n[system schedule: 生成周报]\nroot@device:/workspace# ",
-              "role": "user"
+              "role": "tool",
+              "tool_call_id": "call:2"
             },
             {
-              "content": "echo 第 2 份周报 >> 周报.txt\nagent wait",
-              "role": "assistant"
+              "content": null,
+              "role": "assistant",
+              "tool_calls": [
+                {
+                  "function": {
+                    "arguments": "{\"script\":\"echo 第 2 份周报 >> 周报.txt\\nagent wait\"}",
+                    "name": "bash"
+                  },
+                  "id": "call:3",
+                  "type": "function"
+                }
+              ]
             },
             {
               "content": "[exit 0]\n[system booted: epoch 2, reason start]\nroot@device:/workspace# ",
-              "role": "user"
+              "role": "tool",
+              "tool_call_id": "call:3"
             },
             {
-              "content": "agent wait",
-              "role": "assistant"
+              "content": null,
+              "role": "assistant",
+              "tool_calls": [
+                {
+                  "function": {
+                    "arguments": "{\"script\":\"agent wait\"}",
+                    "name": "bash"
+                  },
+                  "id": "call:4",
+                  "type": "function"
+                }
+              ]
             },
             {
               "content": "[exit 0]\n[system schedule: 生成周报]\nroot@device:/workspace# ",
-              "role": "user"
+              "role": "tool",
+              "tool_call_id": "call:4"
             }
           ],
           "model": "周报/replay-model",
           "n": 1,
-          "stream": false
+          "parallel_tool_calls": false,
+          "stream": false,
+          "tool_choice": "auto",
+          "tools": [
+            {
+              "function": {
+                "description": "在终端执行一段 Bash 脚本。script 是脚本原文，不加 Markdown 围栏。",
+                "name": "bash",
+                "parameters": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "script": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "script"
+                  ],
+                  "type": "object"
+                }
+              },
+              "type": "function"
+            }
+          ]
         }
       ],
       "schedules": [
@@ -351,7 +576,7 @@
             "config_rev": 1,
             "connection": "周报/replay",
             "decision": 0,
-            "estimated_tokens": 787,
+            "estimated_tokens": 878,
             "model": "周报/replay-model",
             "provider": "openai",
             "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
@@ -374,7 +599,8 @@
             "epoch": 1,
             "job_id": "j1",
             "phase": "dispatching",
-            "script_id": "<s1>"
+            "script_id": "<s1>",
+            "tool_call": "call:1"
           },
           "seq": 3,
           "type": "script"
@@ -409,7 +635,7 @@
             "config_rev": 1,
             "connection": "周报/replay",
             "decision": 0,
-            "estimated_tokens": 853,
+            "estimated_tokens": 944,
             "model": "周报/replay-model",
             "provider": "openai",
             "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
@@ -432,7 +658,8 @@
             "epoch": 1,
             "job_id": "j2",
             "phase": "dispatching",
-            "script_id": "<s2>"
+            "script_id": "<s2>",
+            "tool_call": "call:2"
           },
           "seq": 7,
           "type": "script"
@@ -467,7 +694,7 @@
             "config_rev": 1,
             "connection": "周报/replay",
             "decision": 0,
-            "estimated_tokens": 890,
+            "estimated_tokens": 981,
             "model": "周报/replay-model",
             "provider": "openai",
             "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
@@ -490,7 +717,8 @@
             "epoch": 1,
             "job_id": "j3",
             "phase": "dispatching",
-            "script_id": "<s3>"
+            "script_id": "<s3>",
+            "tool_call": "call:3"
           },
           "seq": 11,
           "type": "script"
@@ -523,7 +751,7 @@
             "config_rev": 1,
             "connection": "周报/replay",
             "decision": 0,
-            "estimated_tokens": 929,
+            "estimated_tokens": 1020,
             "model": "周报/replay-model",
             "provider": "openai",
             "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
@@ -546,7 +774,8 @@
             "epoch": 2,
             "job_id": "j4",
             "phase": "dispatching",
-            "script_id": "<s4>"
+            "script_id": "<s4>",
+            "tool_call": "call:4"
           },
           "seq": 15,
           "type": "script"
@@ -581,7 +810,7 @@
             "config_rev": 1,
             "connection": "周报/replay",
             "decision": 0,
-            "estimated_tokens": 954,
+            "estimated_tokens": 1045,
             "model": "周报/replay-model",
             "provider": "openai",
             "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
@@ -604,7 +833,8 @@
             "epoch": 2,
             "job_id": "j5",
             "phase": "dispatching",
-            "script_id": "<s5>"
+            "script_id": "<s5>",
+            "tool_call": "call:5"
           },
           "seq": 19,
           "type": "script"
@@ -633,7 +863,7 @@
       "max_tokens": 1024,
       "messages": [
         {
-          "content": "sha256:102af56b57b59d139b63815596012debb40fc6a6463d351a196a1274149e5c59",
+          "content": "sha256:f1bf54d5a98e674c5378e5a687b7fb672a916e759956d5df66ec22f81988b86b",
           "role": "system"
         },
         {
@@ -643,13 +873,36 @@
       ],
       "model": "replay-model",
       "n": 1,
-      "stream": false
+      "parallel_tool_calls": false,
+      "stream": false,
+      "tool_choice": "auto",
+      "tools": [
+        {
+          "function": {
+            "description": "在终端执行一段 Bash 脚本。script 是脚本原文，不加 Markdown 围栏。",
+            "name": "bash",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "script": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "script"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ]
     },
     {
       "max_tokens": 1024,
       "messages": [
         {
-          "content": "sha256:102af56b57b59d139b63815596012debb40fc6a6463d351a196a1274149e5c59",
+          "content": "sha256:f1bf54d5a98e674c5378e5a687b7fb672a916e759956d5df66ec22f81988b86b",
           "role": "system"
         },
         {
@@ -657,23 +910,57 @@
           "role": "user"
         },
         {
-          "content": "agent schedule add --cron '0 9 * * *' --tz Asia/Shanghai --message 生成日报\nagent wait",
-          "role": "assistant"
+          "content": null,
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"script\":\"agent schedule add --cron '0 9 * * *' --tz Asia/Shanghai --message 生成日报\\nagent wait\"}",
+                "name": "bash"
+              },
+              "id": "call:1",
+              "type": "function"
+            }
+          ]
         },
         {
           "content": "<t1> next 2026-12-16T01:00:00.000Z\n[exit 0]\n[system schedule: 生成日报]\nroot@device:/workspace# ",
-          "role": "user"
+          "role": "tool",
+          "tool_call_id": "call:1"
         }
       ],
       "model": "replay-model",
       "n": 1,
-      "stream": false
+      "parallel_tool_calls": false,
+      "stream": false,
+      "tool_choice": "auto",
+      "tools": [
+        {
+          "function": {
+            "description": "在终端执行一段 Bash 脚本。script 是脚本原文，不加 Markdown 围栏。",
+            "name": "bash",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "script": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "script"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ]
     },
     {
       "max_tokens": 1024,
       "messages": [
         {
-          "content": "sha256:102af56b57b59d139b63815596012debb40fc6a6463d351a196a1274149e5c59",
+          "content": "sha256:f1bf54d5a98e674c5378e5a687b7fb672a916e759956d5df66ec22f81988b86b",
           "role": "system"
         },
         {
@@ -681,31 +968,76 @@
           "role": "user"
         },
         {
-          "content": "agent schedule add --cron '0 9 * * *' --tz Asia/Shanghai --message 生成日报\nagent wait",
-          "role": "assistant"
+          "content": null,
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"script\":\"agent schedule add --cron '0 9 * * *' --tz Asia/Shanghai --message 生成日报\\nagent wait\"}",
+                "name": "bash"
+              },
+              "id": "call:1",
+              "type": "function"
+            }
+          ]
         },
         {
           "content": "<t1> next 2026-12-16T01:00:00.000Z\n[exit 0]\n[system schedule: 生成日报]\nroot@device:/workspace# ",
-          "role": "user"
+          "role": "tool",
+          "tool_call_id": "call:1"
         },
         {
-          "content": "echo 第 1 份日报 >> 日报.txt\nagent wait",
-          "role": "assistant"
+          "content": null,
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"script\":\"echo 第 1 份日报 >> 日报.txt\\nagent wait\"}",
+                "name": "bash"
+              },
+              "id": "call:2",
+              "type": "function"
+            }
+          ]
         },
         {
           "content": "[exit 0]\n[system schedule: 生成日报]\nroot@device:/workspace# ",
-          "role": "user"
+          "role": "tool",
+          "tool_call_id": "call:2"
         }
       ],
       "model": "replay-model",
       "n": 1,
-      "stream": false
+      "parallel_tool_calls": false,
+      "stream": false,
+      "tool_choice": "auto",
+      "tools": [
+        {
+          "function": {
+            "description": "在终端执行一段 Bash 脚本。script 是脚本原文，不加 Markdown 围栏。",
+            "name": "bash",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "script": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "script"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ]
     },
     {
       "max_tokens": 1024,
       "messages": [
         {
-          "content": "sha256:102af56b57b59d139b63815596012debb40fc6a6463d351a196a1274149e5c59",
+          "content": "sha256:f1bf54d5a98e674c5378e5a687b7fb672a916e759956d5df66ec22f81988b86b",
           "role": "system"
         },
         {
@@ -713,39 +1045,95 @@
           "role": "user"
         },
         {
-          "content": "agent schedule add --cron '0 9 * * *' --tz Asia/Shanghai --message 生成日报\nagent wait",
-          "role": "assistant"
+          "content": null,
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"script\":\"agent schedule add --cron '0 9 * * *' --tz Asia/Shanghai --message 生成日报\\nagent wait\"}",
+                "name": "bash"
+              },
+              "id": "call:1",
+              "type": "function"
+            }
+          ]
         },
         {
           "content": "<t1> next 2026-12-16T01:00:00.000Z\n[exit 0]\n[system schedule: 生成日报]\nroot@device:/workspace# ",
-          "role": "user"
+          "role": "tool",
+          "tool_call_id": "call:1"
         },
         {
-          "content": "echo 第 1 份日报 >> 日报.txt\nagent wait",
-          "role": "assistant"
+          "content": null,
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"script\":\"echo 第 1 份日报 >> 日报.txt\\nagent wait\"}",
+                "name": "bash"
+              },
+              "id": "call:2",
+              "type": "function"
+            }
+          ]
         },
         {
           "content": "[exit 0]\n[system schedule: 生成日报]\nroot@device:/workspace# ",
-          "role": "user"
+          "role": "tool",
+          "tool_call_id": "call:2"
         },
         {
-          "content": "echo 第 2 份日报 >> 日报.txt\nagent wait",
-          "role": "assistant"
+          "content": null,
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"script\":\"echo 第 2 份日报 >> 日报.txt\\nagent wait\"}",
+                "name": "bash"
+              },
+              "id": "call:3",
+              "type": "function"
+            }
+          ]
         },
         {
           "content": "[exit 0]\n[system schedule: 生成日报]\nroot@device:/workspace# ",
-          "role": "user"
+          "role": "tool",
+          "tool_call_id": "call:3"
         }
       ],
       "model": "replay-model",
       "n": 1,
-      "stream": false
+      "parallel_tool_calls": false,
+      "stream": false,
+      "tool_choice": "auto",
+      "tools": [
+        {
+          "function": {
+            "description": "在终端执行一段 Bash 脚本。script 是脚本原文，不加 Markdown 围栏。",
+            "name": "bash",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "script": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "script"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ]
     },
     {
       "max_tokens": 1024,
       "messages": [
         {
-          "content": "sha256:102af56b57b59d139b63815596012debb40fc6a6463d351a196a1274149e5c59",
+          "content": "sha256:f1bf54d5a98e674c5378e5a687b7fb672a916e759956d5df66ec22f81988b86b",
           "role": "system"
         },
         {
@@ -753,41 +1141,108 @@
           "role": "user"
         },
         {
-          "content": "agent schedule add --cron '0 9 * * *' --tz Asia/Shanghai --message 生成日报\nagent wait",
-          "role": "assistant"
+          "content": null,
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"script\":\"agent schedule add --cron '0 9 * * *' --tz Asia/Shanghai --message 生成日报\\nagent wait\"}",
+                "name": "bash"
+              },
+              "id": "call:1",
+              "type": "function"
+            }
+          ]
         },
         {
           "content": "<t1> next 2026-12-16T01:00:00.000Z\n[exit 0]\n[system schedule: 生成日报]\nroot@device:/workspace# ",
-          "role": "user"
+          "role": "tool",
+          "tool_call_id": "call:1"
         },
         {
-          "content": "echo 第 1 份日报 >> 日报.txt\nagent wait",
-          "role": "assistant"
-        },
-        {
-          "content": "[exit 0]\n[system schedule: 生成日报]\nroot@device:/workspace# ",
-          "role": "user"
-        },
-        {
-          "content": "echo 第 2 份日报 >> 日报.txt\nagent wait",
-          "role": "assistant"
-        },
-        {
-          "content": "[exit 0]\n[system schedule: 生成日报]\nroot@device:/workspace# ",
-          "role": "user"
-        },
-        {
-          "content": "echo 第 3 份日报 >> 日报.txt\nagent wait",
-          "role": "assistant"
+          "content": null,
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"script\":\"echo 第 1 份日报 >> 日报.txt\\nagent wait\"}",
+                "name": "bash"
+              },
+              "id": "call:2",
+              "type": "function"
+            }
+          ]
         },
         {
           "content": "[exit 0]\n[system schedule: 生成日报]\nroot@device:/workspace# ",
-          "role": "user"
+          "role": "tool",
+          "tool_call_id": "call:2"
+        },
+        {
+          "content": null,
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"script\":\"echo 第 2 份日报 >> 日报.txt\\nagent wait\"}",
+                "name": "bash"
+              },
+              "id": "call:3",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "[exit 0]\n[system schedule: 生成日报]\nroot@device:/workspace# ",
+          "role": "tool",
+          "tool_call_id": "call:3"
+        },
+        {
+          "content": null,
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"script\":\"echo 第 3 份日报 >> 日报.txt\\nagent wait\"}",
+                "name": "bash"
+              },
+              "id": "call:4",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "[exit 0]\n[system schedule: 生成日报]\nroot@device:/workspace# ",
+          "role": "tool",
+          "tool_call_id": "call:4"
         }
       ],
       "model": "replay-model",
       "n": 1,
-      "stream": false
+      "parallel_tool_calls": false,
+      "stream": false,
+      "tool_choice": "auto",
+      "tools": [
+        {
+          "function": {
+            "description": "在终端执行一段 Bash 脚本。script 是脚本原文，不加 Markdown 围栏。",
+            "name": "bash",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "script": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "script"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ]
     }
   ],
   "schedules": [
@@ -975,7 +1430,7 @@
         "config_rev": 1,
         "connection": "replay",
         "decision": 0,
-        "estimated_tokens": 787,
+        "estimated_tokens": 878,
         "model": "replay-model",
         "provider": "openai",
         "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
@@ -998,7 +1453,8 @@
         "epoch": 1,
         "job_id": "j1",
         "phase": "dispatching",
-        "script_id": "<s1>"
+        "script_id": "<s1>",
+        "tool_call": "call:1"
       },
       "seq": 3,
       "type": "script"
@@ -1033,7 +1489,7 @@
         "config_rev": 1,
         "connection": "replay",
         "decision": 0,
-        "estimated_tokens": 853,
+        "estimated_tokens": 944,
         "model": "replay-model",
         "provider": "openai",
         "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
@@ -1056,7 +1512,8 @@
         "epoch": 1,
         "job_id": "j2",
         "phase": "dispatching",
-        "script_id": "<s2>"
+        "script_id": "<s2>",
+        "tool_call": "call:2"
       },
       "seq": 7,
       "type": "script"
@@ -1091,7 +1548,7 @@
         "config_rev": 1,
         "connection": "replay",
         "decision": 0,
-        "estimated_tokens": 890,
+        "estimated_tokens": 981,
         "model": "replay-model",
         "provider": "openai",
         "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
@@ -1114,7 +1571,8 @@
         "epoch": 1,
         "job_id": "j3",
         "phase": "dispatching",
-        "script_id": "<s3>"
+        "script_id": "<s3>",
+        "tool_call": "call:3"
       },
       "seq": 11,
       "type": "script"
@@ -1149,7 +1607,7 @@
         "config_rev": 1,
         "connection": "replay",
         "decision": 0,
-        "estimated_tokens": 927,
+        "estimated_tokens": 1017,
         "model": "replay-model",
         "provider": "openai",
         "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
@@ -1172,7 +1630,8 @@
         "epoch": 1,
         "job_id": "j4",
         "phase": "dispatching",
-        "script_id": "<s4>"
+        "script_id": "<s4>",
+        "tool_call": "call:4"
       },
       "seq": 15,
       "type": "script"
@@ -1207,7 +1666,7 @@
         "config_rev": 1,
         "connection": "replay",
         "decision": 0,
-        "estimated_tokens": 963,
+        "estimated_tokens": 1054,
         "model": "replay-model",
         "provider": "openai",
         "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
@@ -1230,7 +1689,8 @@
         "epoch": 1,
         "job_id": "j5",
         "phase": "dispatching",
-        "script_id": "<s5>"
+        "script_id": "<s5>",
+        "tool_call": "call:5"
       },
       "seq": 19,
       "type": "script"

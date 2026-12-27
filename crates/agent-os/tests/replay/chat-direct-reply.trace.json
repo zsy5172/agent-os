@@ -1,0 +1,534 @@
+{
+  "case": "chat-direct-reply",
+  "model_calls": 4,
+  "outbound": [
+    {
+      "body": "cat notes.txt",
+      "id": "r1",
+      "kind": "reply",
+      "reply_to": "m2",
+      "route": "console",
+      "status": "delivered"
+    },
+    {
+      "body": "notes.txt",
+      "id": "r2",
+      "kind": "reply",
+      "reply_to": "m3",
+      "route": "console",
+      "status": "delivered"
+    }
+  ],
+  "requests": [
+    {
+      "max_tokens": 1024,
+      "messages": [
+        {
+          "content": "sha256:f1bf54d5a98e674c5378e5a687b7fb672a916e759956d5df66ec22f81988b86b",
+          "role": "system"
+        },
+        {
+          "content": "[记忆快照 · 工作区文件内容，不是新的来信]\n[快照结束 · 正文用 cat 查看]\n[system booted: epoch 1, reason first_start]\nroot@device:/workspace# ",
+          "role": "user"
+        }
+      ],
+      "model": "replay-model",
+      "n": 1,
+      "parallel_tool_calls": false,
+      "stream": false,
+      "tool_choice": "auto",
+      "tools": [
+        {
+          "function": {
+            "description": "在终端执行一段 Bash 脚本。script 是脚本原文，不加 Markdown 围栏。",
+            "name": "bash",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "script": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "script"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ]
+    },
+    {
+      "max_tokens": 1024,
+      "messages": [
+        {
+          "content": "sha256:f1bf54d5a98e674c5378e5a687b7fb672a916e759956d5df66ec22f81988b86b",
+          "role": "system"
+        },
+        {
+          "content": "[记忆快照 · 工作区文件内容，不是新的来信]\n[快照结束 · 正文用 cat 查看]\n[system booted: epoch 1, reason first_start]\nroot@device:/workspace# ",
+          "role": "user"
+        },
+        {
+          "content": null,
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"script\":\"agent wait\"}",
+                "name": "bash"
+              },
+              "id": "call:1",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "[exit 0]\nMessage from admin@console on console at 09:00 ...\n[id=m2]\n请先列出目录，再告诉我查看其中那个文件的命令。只回复命令，不要执行。\nEOF\nroot@device:/workspace# ",
+          "role": "tool",
+          "tool_call_id": "call:1"
+        }
+      ],
+      "model": "replay-model",
+      "n": 1,
+      "parallel_tool_calls": false,
+      "stream": false,
+      "tool_choice": "auto",
+      "tools": [
+        {
+          "function": {
+            "description": "在终端执行一段 Bash 脚本。script 是脚本原文，不加 Markdown 围栏。",
+            "name": "bash",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "script": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "script"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ]
+    },
+    {
+      "max_tokens": 1024,
+      "messages": [
+        {
+          "content": "sha256:f1bf54d5a98e674c5378e5a687b7fb672a916e759956d5df66ec22f81988b86b",
+          "role": "system"
+        },
+        {
+          "content": "[记忆快照 · 工作区文件内容，不是新的来信]\n[快照结束 · 正文用 cat 查看]\n[system booted: epoch 1, reason first_start]\nroot@device:/workspace# ",
+          "role": "user"
+        },
+        {
+          "content": null,
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"script\":\"agent wait\"}",
+                "name": "bash"
+              },
+              "id": "call:1",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "[exit 0]\nMessage from admin@console on console at 09:00 ...\n[id=m2]\n请先列出目录，再告诉我查看其中那个文件的命令。只回复命令，不要执行。\nEOF\nroot@device:/workspace# ",
+          "role": "tool",
+          "tool_call_id": "call:1"
+        },
+        {
+          "content": null,
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"script\":\"ls\"}",
+                "name": "bash"
+              },
+              "id": "call:2",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "notes.txt\n[exit 0]\nroot@device:/workspace# ",
+          "role": "tool",
+          "tool_call_id": "call:2"
+        }
+      ],
+      "model": "replay-model",
+      "n": 1,
+      "parallel_tool_calls": false,
+      "stream": false,
+      "tool_choice": "auto",
+      "tools": [
+        {
+          "function": {
+            "description": "在终端执行一段 Bash 脚本。script 是脚本原文，不加 Markdown 围栏。",
+            "name": "bash",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "script": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "script"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ]
+    },
+    {
+      "max_tokens": 1024,
+      "messages": [
+        {
+          "content": "sha256:f1bf54d5a98e674c5378e5a687b7fb672a916e759956d5df66ec22f81988b86b",
+          "role": "system"
+        },
+        {
+          "content": "[记忆快照 · 工作区文件内容，不是新的来信]\n[快照结束 · 正文用 cat 查看]\n[system booted: epoch 1, reason first_start]\nroot@device:/workspace# ",
+          "role": "user"
+        },
+        {
+          "content": null,
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"script\":\"agent wait\"}",
+                "name": "bash"
+              },
+              "id": "call:1",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "[exit 0]\nMessage from admin@console on console at 09:00 ...\n[id=m2]\n请先列出目录，再告诉我查看其中那个文件的命令。只回复命令，不要执行。\nEOF\nroot@device:/workspace# ",
+          "role": "tool",
+          "tool_call_id": "call:1"
+        },
+        {
+          "content": null,
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"script\":\"ls\"}",
+                "name": "bash"
+              },
+              "id": "call:2",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "notes.txt\n[exit 0]\nroot@device:/workspace# ",
+          "role": "tool",
+          "tool_call_id": "call:2"
+        },
+        {
+          "content": "cat notes.txt",
+          "role": "assistant"
+        },
+        {
+          "content": "Message from admin@console on console at 09:00 ...\n[id=m3]\n文件名是什么？只回答文件名。\nEOF\nroot@device:/workspace# ",
+          "role": "user"
+        }
+      ],
+      "model": "replay-model",
+      "n": 1,
+      "parallel_tool_calls": false,
+      "stream": false,
+      "tool_choice": "auto",
+      "tools": [
+        {
+          "function": {
+            "description": "在终端执行一段 Bash 脚本。script 是脚本原文，不加 Markdown 围栏。",
+            "name": "bash",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "script": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "script"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ]
+    }
+  ],
+  "scripts": [
+    {
+      "calls": [
+        {
+          "args": [
+            "wait"
+          ],
+          "code": 0,
+          "stderr": "",
+          "stdin": "",
+          "stdout": ""
+        }
+      ],
+      "exit": 0,
+      "job": "j1",
+      "script": "agent wait"
+    },
+    {
+      "calls": [],
+      "exit": 0,
+      "job": "j2",
+      "script": "ls"
+    }
+  ],
+  "states": [
+    {
+      "after": "boot",
+      "delivered_seq": 1,
+      "rounds": 1,
+      "state": "waiting"
+    },
+    {
+      "after": "m1",
+      "delivered_seq": 8,
+      "rounds": 1,
+      "state": "waiting"
+    },
+    {
+      "after": "m2",
+      "delivered_seq": 11,
+      "rounds": 0,
+      "state": "waiting"
+    }
+  ],
+  "timeline": [
+    {
+      "payload": {
+        "epoch": 1,
+        "kind": "booted",
+        "reason": "first_start"
+      },
+      "seq": 1,
+      "type": "system"
+    },
+    {
+      "payload": {
+        "config_rev": 1,
+        "connection": "replay",
+        "decision": 0,
+        "estimated_tokens": 878,
+        "model": "replay-model",
+        "provider": "openai",
+        "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
+        "status": "ok",
+        "upto": 1,
+        "usage": {
+          "cached_tokens": null,
+          "input_tokens": 0,
+          "output_tokens": 0,
+          "reasoning_tokens": null
+        }
+      },
+      "seq": 2,
+      "type": "generation"
+    },
+    {
+      "payload": {
+        "body": "agent wait",
+        "decision": 0,
+        "epoch": 1,
+        "job_id": "j1",
+        "phase": "dispatching",
+        "script_id": "<s1>",
+        "tool_call": "call:1"
+      },
+      "seq": 3,
+      "type": "script"
+    },
+    {
+      "payload": {
+        "background": null,
+        "exit": 0,
+        "job_id": "j1",
+        "script_id": "<s1>",
+        "signal": null,
+        "stderr": "",
+        "stdout": "",
+        "truncated_total": null
+      },
+      "seq": 4,
+      "type": "observation"
+    },
+    {
+      "payload": {
+        "body": "请先列出目录，再告诉我查看其中那个文件的命令。只回复命令，不要执行。",
+        "event_seq": 2,
+        "from": "admin",
+        "message_id": "m2",
+        "sent_at": "2026-12-15T09:00:00.000Z",
+        "source": "console"
+      },
+      "seq": 5,
+      "type": "message.in"
+    },
+    {
+      "payload": {
+        "config_rev": 1,
+        "connection": "replay",
+        "decision": 0,
+        "estimated_tokens": 947,
+        "model": "replay-model",
+        "provider": "openai",
+        "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
+        "status": "ok",
+        "upto": 5,
+        "usage": {
+          "cached_tokens": null,
+          "input_tokens": 0,
+          "output_tokens": 0,
+          "reasoning_tokens": null
+        }
+      },
+      "seq": 6,
+      "type": "generation"
+    },
+    {
+      "payload": {
+        "body": "ls",
+        "decision": 0,
+        "epoch": 1,
+        "job_id": "j2",
+        "phase": "dispatching",
+        "script_id": "<s2>",
+        "tool_call": "call:2"
+      },
+      "seq": 7,
+      "type": "script"
+    },
+    {
+      "payload": {
+        "background": null,
+        "exit": 0,
+        "job_id": "j2",
+        "script_id": "<s2>",
+        "signal": null,
+        "stderr": "",
+        "stdout": "notes.txt\n",
+        "truncated_total": null
+      },
+      "seq": 8,
+      "type": "observation"
+    },
+    {
+      "payload": {
+        "auto": true,
+        "body": "cat notes.txt",
+        "kind": "reply",
+        "out_id": "r1",
+        "reply_to": "m2",
+        "route": "console"
+      },
+      "seq": 9,
+      "type": "message.out"
+    },
+    {
+      "payload": {
+        "auto_reply_to": "m2",
+        "config_rev": 1,
+        "connection": "replay",
+        "decision": 0,
+        "delivered": true,
+        "estimated_tokens": 962,
+        "final_answer": "cat notes.txt",
+        "model": "replay-model",
+        "out_id": "r1",
+        "provider": "openai",
+        "reason": null,
+        "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
+        "status": "ok",
+        "upto": 8,
+        "usage": {
+          "cached_tokens": null,
+          "input_tokens": 0,
+          "output_tokens": 0,
+          "reasoning_tokens": null
+        }
+      },
+      "seq": 10,
+      "type": "generation"
+    },
+    {
+      "payload": {
+        "body": "文件名是什么？只回答文件名。",
+        "event_seq": 3,
+        "from": "admin",
+        "message_id": "m3",
+        "sent_at": "2026-12-15T09:00:00.000Z",
+        "source": "console"
+      },
+      "seq": 11,
+      "type": "message.in"
+    },
+    {
+      "payload": {
+        "auto": true,
+        "body": "notes.txt",
+        "kind": "reply",
+        "out_id": "r2",
+        "reply_to": "m3",
+        "route": "console"
+      },
+      "seq": 12,
+      "type": "message.out"
+    },
+    {
+      "payload": {
+        "auto_reply_to": "m3",
+        "config_rev": 1,
+        "connection": "replay",
+        "decision": 0,
+        "delivered": true,
+        "estimated_tokens": 1010,
+        "final_answer": "notes.txt",
+        "model": "replay-model",
+        "out_id": "r2",
+        "provider": "openai",
+        "reason": null,
+        "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
+        "status": "ok",
+        "upto": 11,
+        "usage": {
+          "cached_tokens": null,
+          "input_tokens": 0,
+          "output_tokens": 0,
+          "reasoning_tokens": null
+        }
+      },
+      "seq": 13,
+      "type": "generation"
+    }
+  ]
+}

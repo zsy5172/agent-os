@@ -414,7 +414,10 @@ pub(crate) const LIFECYCLE_FILTER: &str =
 
 /// 请求摘要：规范化 JSON 的 SHA-256。
 pub fn request_digest(v: &Value) -> String {
-    crate::util::sha256_hex(v.to_string().as_bytes())
+    // SDK 可能为 serde_json 启用 preserve_order。与历史摘要一致，对象键始终递归排序。
+    let mut canonical = v.clone();
+    canonical.sort_all_objects();
+    crate::util::sha256_hex(canonical.to_string().as_bytes())
 }
 
 pub(crate) struct NewOp<'a> {
@@ -560,6 +563,32 @@ pub(crate) fn insert_system(
     Ok(seq)
 }
 
+/// 自动回复和显式发送共用出站路径。只有 Codex 后端关联本地请求。
+#[derive(Clone, Copy)]
+pub(crate) enum OutboundOrigin {
+    Explicit,
+    Native,
+    Codex(i64),
+}
+
+impl OutboundOrigin {
+    pub(crate) fn request_id(self) -> Option<i64> {
+        match self {
+            Self::Codex(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn mark(self, payload: &mut Value) {
+        if !matches!(self, Self::Explicit) {
+            payload["auto"] = json!(true);
+        }
+        if let Self::Codex(id) = self {
+            payload["request_id"] = json!(id);
+        }
+    }
+}
+
 /// 回复来信的一条出站记录（按原消息的入口路由，`console` 提交即送达）。
 pub(crate) struct OutboundRow<'a> {
     pub instance: &'a str,
@@ -569,8 +598,7 @@ pub(crate) struct OutboundRow<'a> {
     pub body: &'a str,
     pub key: Option<&'a str>,
     pub digest: Option<&'a str>,
-    /// 自动回复对应的本地请求（13）。
-    pub request_id: Option<i64>,
+    pub origin: OutboundOrigin,
     pub at: &'a str,
 }
 
@@ -603,7 +631,7 @@ pub(crate) fn insert_outbound(tx: &Conn, o: &OutboundRow<'_>) -> Result<(i64, i6
             o.at,
             o.key,
             o.digest,
-            o.request_id
+            o.origin.request_id()
         ],
         |r| r.get(0),
     )?;
@@ -627,10 +655,7 @@ pub(crate) fn insert_outbound(tx: &Conn, o: &OutboundRow<'_>) -> Result<(i64, i6
         "route": route,
         "body": o.body,
     });
-    if let Some(r) = o.request_id {
-        payload["auto"] = json!(true);
-        payload["request_id"] = json!(r);
-    }
+    o.origin.mark(&mut payload);
     let seq = insert_timeline(tx, o.instance, "message.out", o.at, &payload)?;
     tx.execute(
         "UPDATE outbox SET timeline_seq=?2 WHERE id=?1",
@@ -809,4 +834,13 @@ fn row_to_op(r: &db::Row) -> db::Result<Operation> {
         started_at: r.get(7)?,
         finished_at: r.get(8)?,
     })
+}
+
+#[test]
+fn request_digest_sorts_nested_object_keys() {
+    let a = json!({"z":[{"b":2,"a":1}],"a":{"d":4,"c":3}});
+    let b = json!({"a":{"c":3,"d":4},"z":[{"a":1,"b":2}]});
+    let old = crate::util::sha256_hex(br#"{"a":{"c":3,"d":4},"z":[{"a":1,"b":2}]}"#);
+    assert_eq!(request_digest(&a), old);
+    assert_eq!(request_digest(&b), old);
 }

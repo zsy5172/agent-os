@@ -297,9 +297,9 @@ impl Api {
                     .collect();
                 CallReply {
                     code: 0,
-                    meta: Some(
+                    meta: Some(Box::new(
                         json!({"blocks": blocks, "gaps": gaps, "state": state, "more": more}),
-                    ),
+                    )),
                     ..Default::default()
                 }
             }

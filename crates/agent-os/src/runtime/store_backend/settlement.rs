@@ -6,7 +6,7 @@ impl Store {
     /// 结算一个请求（见实现文档“结算”）。已是终态的请求不再改变，返回 `None`。
     pub fn settle(&self, s: &Settle) -> Result<Option<Settled>> {
         let mut notify: Vec<(String, i64)> = Vec::new();
-        let mut peer: Option<(String, String, crate::manage::peers::Written)> = None;
+        let mut reply = AutoReply::default();
         let settled = {
             let mut conn = self.conn();
             let tx = conn.transaction()?;
@@ -65,18 +65,11 @@ impl Store {
             let mut out_id = None;
             let mut reason = None;
             if session.role == "main" {
-                let (oid, why) = self.auto_reply(
-                    &tx,
-                    &req,
-                    &session,
-                    phase,
-                    answer.as_deref(),
-                    s.peer_limit,
-                    &mut notify,
-                    &mut peer,
-                )?;
-                out_id = oid;
-                reason = why;
+                let auto =
+                    self.auto_reply(&tx, &req, &session, phase, answer.as_deref(), s.peer_limit)?;
+                out_id = auto.out_id.clone();
+                reason = auto.reason.clone();
+                reply = auto;
                 let ts = now();
                 let payload = json!({
                     "request_id": req.id,
@@ -155,10 +148,7 @@ impl Store {
                 reason,
             }
         };
-        self.notify_items(&notify);
-        if let Some((from, target, w)) = &peer {
-            after_deliver(self, from, target, w);
-        }
+        reply.notify(self, &settled.request.instance_id, notify);
         Ok(Some(settled))
     }
 
@@ -185,7 +175,6 @@ impl Store {
     }
 
     /// 自动回复（见实现文档“结算”第 4 步）。返回 (出站编号, 不投递的原因)。
-    #[allow(clippy::too_many_arguments)]
     fn auto_reply(
         &self,
         tx: &Conn,
@@ -194,10 +183,8 @@ impl Store {
         phase: &str,
         answer: Option<&str>,
         peer_limit: i64,
-        notify: &mut Vec<(String, i64)>,
-        peer: &mut Option<(String, String, crate::manage::peers::Written)>,
-    ) -> Result<(Option<String>, Option<String>)> {
-        let no = |why: &str| Ok((None, Some(why.to_string())));
+    ) -> Result<AutoReply> {
+        let no = |why: &str| Ok(AutoReply::skipped(why));
         if phase != "completed" {
             return no(phase);
         }
@@ -221,81 +208,14 @@ impl Store {
             None => return no("instance_missing"),
             _ => {}
         }
-        // 只看目标来信有没有显式回复过。回合中追加的来信可能各自显式回复，最终回答仍是给目标的
-        // 那一份，这时不发就丢了。
-        let explicit = tx
-            .query_row(
-                "SELECT 1 FROM outbox WHERE instance_id=?1 AND reply_to=?2
-                   AND kind IN ('reply','ask') AND request_id IS NULL LIMIT 1",
-                params![req.instance_id, target],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some();
-        if explicit {
-            return no("explicit_reply");
-        }
-        let key = format!("auto:r{}", req.id);
-        let route = req.route.clone().unwrap_or_default();
-        if let Some(target_instance) = route.strip_prefix("agent:") {
-            let m = Outgoing {
-                from: &req.instance_id,
-                target: target_instance,
-                kind: "reply",
-                reply_to: Some(target),
-                body: answer,
-                key: &key,
-            };
-            match deliver_tx(tx, &m, peer_limit, Some(req.id)) {
-                Ok(w) => {
-                    let id = w.delivered.out_id.clone();
-                    if w.delivered.duplicate {
-                        return Ok((Some(id), None));
-                    }
-                    *peer = Some((req.instance_id.clone(), target_instance.to_string(), w));
-                    Ok((Some(id), None))
-                }
-                Err(e) if e.status.is_server_error() => Err(StoreError::Invalid(format!(
-                    "自动回复写入失败：{}",
-                    e.message
-                ))),
-                Err(e) => {
-                    tracing::info!(instance = %req.instance_id, request = req.id, "自动回复未投递：{}", e.message);
-                    Ok((None, Some(format!("peer: {}", e.code))))
-                }
-            }
-        } else {
-            let prev: Option<i64> = tx
-                .query_row(
-                    "SELECT id FROM outbox WHERE instance_id=?1 AND idem_key=?2",
-                    params![req.instance_id, key],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(id) = prev {
-                return Ok((Some(format!("r{id}")), None));
-            }
-            let ts = now();
-            match insert_outbound(
-                tx,
-                &OutboundRow {
-                    instance: &req.instance_id,
-                    kind: "reply",
-                    event_seq: target,
-                    body: answer,
-                    key: Some(&key),
-                    digest: None,
-                    request_id: Some(req.id),
-                    at: &ts,
-                },
-            ) {
-                Ok((id, seq)) => {
-                    notify.push((req.instance_id.clone(), seq));
-                    Ok((Some(format!("r{id}")), None))
-                }
-                Err(StoreError::NotFound) => no("message_missing"),
-                Err(e) => Err(e),
-            }
-        }
+        AutoReply::send(
+            tx,
+            &req.instance_id,
+            target,
+            req.route.as_deref().and_then(|s| s.strip_prefix("agent:")),
+            answer,
+            peer_limit,
+            Some(req.id),
+        )
     }
 }

@@ -66,7 +66,7 @@ Agent OS 是一个装在你自己 Linux 机器上的 Rust 服务。云服务器�
 **每个 Agent 的电脑**
 
 - **一人一台。** 有 KVM 的机器上是虚拟机（Cloud Hypervisor），没有时是容器（runc 加用户命名空间）。里面有 root、自己的 `/workspace`、后台作业和提醒。
-- **纯 Bash。** 模型的回答就是脚本。新消息像一封终端来信，不打断正在运行的程序，Agent 用 `agent reply` 回复。
+- **用 Bash 做事。** Chat Completions 和 Responses 默认用一个 `bash` 工具运行脚本。模型直接写出的最终答案会回给用户或派发任务的 Agent。要回复指定来信，可用 `agent reply`。
 - **长期记忆。** 偏好和纠正记在工作区的 `AGENTS.md` 和 `MEMORY.md` 里，上下文压缩或系统重置后仍然有效，你可以查看和修改。
 - **不怕重启和重置。** 重启宿主服务不会停止正在运行的程序。`agent reset` 从干净的系统重建电脑，工作区、消息和记忆会留下。
 

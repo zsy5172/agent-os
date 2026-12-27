@@ -29,6 +29,7 @@ async fn env() -> Env {
             models: RwLock::new(vec![conn.clone()]),
             foreground_timeout: Duration::from_secs(120),
             message_grace: Duration::from_secs(10),
+            peer_limit: 60,
         }),
         native_rejected: Default::default(),
     };
@@ -230,7 +231,9 @@ async fn summary_continues_the_main_request_then_falls_back() {
 /// 原样输出只给产生它的路由重放，换了型号用中性内容；计入长度估计，压缩后清掉。
 #[tokio::test]
 async fn native_output_stays_with_its_route_and_window() {
-    let e = env().await;
+    let mut e = env().await;
+    // 比较附件的 token 开销，两条路由须使用同一种提示词。
+    e.conn.bash_text_models.push("another-model".into());
     e.fx.message("a", "请整理示例日志。");
     let output =
         serde_json::json!({"role": "assistant", "content": "ls", "reasoning_content": "想"});
@@ -397,13 +400,12 @@ async fn unsent_reply_is_reminded_again() {
 #[tokio::test]
 async fn unexecuted_answer_is_reminded_once() {
     let e = env().await;
-    let answer = async |commentary: Option<&str>, prose: Option<&str>| {
+    let answer = async |commentary: Option<&str>| {
         let st = e.st();
         let b = context::build(&e.fx.store, &e.inst(), &st, &e.conn).unwrap();
         let mut o = text("");
         o.kind = Kind::Empty;
         o.commentary = commentary.map(str::to_string);
-        o.text = prose.map(str::to_string);
         e.lp.finish(&e.inst(), &e.conn, st.decision, &b, o).await
     };
     let has_wake = || {
@@ -411,12 +413,12 @@ async fn unexecuted_answer_is_reminded_once() {
             .has_wake_after(&e.fx.id, e.st().delivered_seq)
             .unwrap()
     };
-    // 工具模式只写了正文。
+    // 没有正文和工具调用。
     let m = e.fx.message("a", "示例端口是多少？");
-    assert!(answer(None, Some("端口是 8080。")).await.is_none());
+    assert!(answer(None).await.is_none());
     let t = e.request_text();
     let want = format!(
-        "[{} 还没有回复。刚才的回答没有可执行的内容，正文和说明文字都不会执行",
+        "[{} 还没有回复。刚才的回答没有可执行的内容，也没有发出最终回复",
         m.message_id
     );
     assert!(t.contains(&want), "{t}");
@@ -425,13 +427,13 @@ async fn unexecuted_answer_is_reminded_once() {
         "{t}"
     );
     assert!(has_wake());
-    assert!(answer(None, Some("端口是 8080。")).await.is_none());
+    assert!(answer(None).await.is_none());
     assert!(!has_wake(), "同一封来信只提醒一次");
     assert_eq!(e.st().state, "waiting");
 
     // 文本模式只有说明文字：注明没有执行，也提醒。
     e.fx.message("b", "记到文件里。");
-    assert!(answer(Some("echo 8080 > port"), None).await.is_none());
+    assert!(answer(Some("echo 8080 > port")).await.is_none());
     let t = e.request_text();
     assert_eq!(t.matches(COMMENTARY_NOTE).count(), 1, "{t}");
     assert_eq!(t.matches("没有可执行的内容").count(), 2, "{t}");
@@ -464,7 +466,7 @@ async fn commentary_is_noted_after_the_script() {
     let note = format!("[{COMMENTARY_NOTE}]\n");
     assert!(!run(&e.conn, " \n").await.contains(&note));
     let mut tool = e.conn.clone();
-    tool.bash_tool_models = tool.models.clone();
+    tool.bash_text_models.clear();
     assert!(!run(&tool, "先看看目录").await.contains(&note));
     let last = run(&e.conn, "先看看目录").await;
     assert!(last.starts_with(&note), "{last}");
@@ -823,4 +825,249 @@ async fn second_overflow_keeps_original_letters_and_job_cursors_without_another_
     assert!(!summary.contains("摘要过长"));
     assert_eq!(e.st().state, "waiting");
     assert!(e.sup.dispatched.lock().unwrap().is_empty());
+}
+
+async fn tool_env() -> Env {
+    let mut e = env().await;
+    e.conn.bash_text_models.clear();
+    *e.lp.settings.models.write().unwrap() = vec![e.conn.clone()];
+    e
+}
+
+impl Env {
+    async fn reply(&self, b: &Built, decision: i64) -> Option<Retry> {
+        let mut o = text("");
+        o.kind = Kind::Reply("cat result".into());
+        self.lp
+            .finish(&self.inst(), &self.conn, decision, b, o)
+            .await
+    }
+
+    fn out_count(&self) -> i64 {
+        self.fx
+            .count("SELECT COUNT(*) FROM outbox WHERE instance_id=?1")
+    }
+
+    fn generation(&self) -> serde_json::Value {
+        self.fx
+            .store
+            .window_rows(&self.fx.id, 0, i64::MAX)
+            .unwrap()
+            .into_iter()
+            .rfind(|r| r.kind == "generation")
+            .unwrap()
+            .payload
+    }
+
+    fn receive_from_peer(&self, from: &str, kind: &str) -> crate::manage::peers::Delivered {
+        use crate::manage::peers::{Outgoing, deliver_tx};
+        let mut conn = self.fx.store.conn();
+        let tx = conn.transaction().unwrap();
+        let m = Outgoing {
+            from,
+            target: &self.fx.id,
+            kind,
+            reply_to: None,
+            body: "看看结果。",
+            key: kind,
+        };
+        let w = deliver_tx(&tx, &m, 0, crate::store::OutboundOrigin::Explicit).unwrap();
+        tx.commit().unwrap();
+        w.delivered
+    }
+}
+
+/// 假模型的完整回答恰好是一条命令，工具模式下只能原文发送，随后等新事件。
+#[tokio::test]
+async fn native_reply_is_text_and_waits_after_sending() {
+    let e = tool_env().await;
+    let m = e.fx.message("a", "写一下等待命令");
+    let mut rx = e.fx.store.subscribe();
+    assert!(e.lp.think(&mut rx).await.is_none());
+    assert!(e.sup.dispatched.lock().unwrap().is_empty());
+    let st = e.st();
+    assert_eq!(st.state, "waiting");
+    assert!(
+        !e.fx
+            .store
+            .has_wake_after(&e.fx.id, st.delivered_seq)
+            .unwrap()
+    );
+    let rows =
+        e.fx.store
+            .window_rows(&e.fx.id, m.timeline_seq, i64::MAX)
+            .unwrap();
+    let out = &rows
+        .iter()
+        .find(|r| r.kind == "message.out")
+        .unwrap()
+        .payload;
+    assert_eq!(out["body"], "agent wait");
+    assert_eq!(out["auto"], true);
+    assert!(out.get("request_id").is_none());
+    assert_eq!(out["reply_to"], m.message_id);
+    assert_eq!(out["route"], "console");
+    let g = e.generation();
+    assert_eq!(g["status"], "ok");
+    assert_eq!(g["final_answer"], out["body"]);
+    assert_eq!(g["auto_reply_to"], m.message_id);
+    assert_eq!(g["out_id"], out["out_id"]);
+    assert_eq!(g["delivered"], true);
+    assert_eq!(e.out_count(), 1);
+}
+
+#[tokio::test]
+async fn native_reply_resumes_after_tool_and_preserves_gateway_route() {
+    let e = tool_env().await;
+    let (s, id) = (&e.fx.store, &e.fx.id);
+    let m = s
+        .insert_inbound(id, "gateway", "visitor", "abc", "查看文件")
+        .unwrap();
+    let mut tool = text("ls");
+    if let Kind::Script(script) = &mut tool.kind {
+        script.call = Some("tool-1".into());
+    }
+    tool.text = Some("先看看".into());
+    e.lp.finish(&e.inst(), &e.conn, e.st().decision, &e.built(), tool)
+        .await;
+    assert_eq!(e.out_count(), 0);
+    s.job_top_exit(id, "j1", Some(0), None, 0, false).unwrap();
+    let b = e.built();
+    assert!(!b.had_wake);
+    assert!(e.reply(&b, e.st().decision).await.is_none());
+    assert_eq!(e.generation()["auto_reply_to"], m.message_id);
+    assert_eq!(e.fx.count("SELECT COUNT(*) FROM outbox WHERE instance_id=?1 AND route='gateway' AND status='queued'"), 1);
+}
+
+#[tokio::test]
+async fn native_reply_targets_only_the_latest_letter_and_respects_asks() {
+    let e = tool_env().await;
+    e.fx.message("old", "前一位用户");
+    for kind in ["reply", "ask", "progress"] {
+        let m = e.fx.message(kind, "最新来信");
+        let b = e.built();
+        e.fx.store
+            .record_outbound(&e.fx.id, kind, &m.message_id, "显式发送")
+            .unwrap();
+        assert!(e.reply(&b, e.st().decision).await.is_none());
+        let g = e.generation();
+        assert_eq!(g["auto_reply_to"], m.message_id);
+        assert_eq!(g["delivered"], kind == "progress");
+        if kind != "progress" {
+            assert_eq!(g["reason"], "explicit_reply");
+        }
+    }
+    assert_eq!(e.out_count(), 4);
+}
+
+#[tokio::test]
+async fn native_reply_after_empty_reminder_keeps_target_but_other_wakes_clear_it() {
+    let e = tool_env().await;
+    let (s, id) = (&e.fx.store, &e.fx.id);
+    let m = e.fx.message("a", "请回答");
+    let mut empty = text("");
+    empty.kind = Kind::Empty;
+    e.lp.finish(&e.inst(), &e.conn, e.st().decision, &e.built(), empty)
+        .await;
+    assert!(e.built().had_wake);
+    e.reply(&e.built(), e.st().decision).await;
+    assert_eq!(e.generation()["auto_reply_to"], m.message_id);
+    assert_eq!(e.out_count(), 1);
+    e.fx.message("b", "另一封来信");
+    for kind in ["schedule", "notice", "booted", "job"] {
+        if kind == "job" {
+            s.job_started(id, "j1", "script", "ls").unwrap();
+            s.job_top_exit(id, "j1", Some(0), None, 0, false).unwrap();
+        } else {
+            s.record_system(id, json!({"kind":kind,"text":"到时间"}), true, true)
+                .unwrap();
+        }
+        assert!(e.reply(&e.built(), e.st().decision).await.is_none());
+        assert_eq!(e.generation()["reason"], "no_target");
+        assert_eq!(e.out_count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn native_reply_transaction_retries_and_ignores_stale_results() {
+    let e = tool_env().await;
+    let (s, id) = (&e.fx.store, &e.fx.id);
+    let m = e.fx.message("a", "第一条");
+    let (b, d) = (e.built(), e.st().decision);
+    e.fx.fail_inserts("outbox");
+    assert!(e.reply(&b, d).await.is_some());
+    e.fx.heal("outbox");
+    assert!(e.st().delivered_seq < m.timeline_seq);
+    assert_eq!(s.latest_timeline_seq(id).unwrap(), b.upto);
+    e.fx.message("b", "第二条");
+    assert!(e.reply(&b, d).await.is_none());
+    assert_eq!(e.generation()["status"], "cancelled");
+    assert!(e.generation().get("final_answer").is_none());
+    assert_eq!(e.st().decision, d + 1);
+    let fresh = e.built();
+    assert!(e.reply(&fresh, d).await.is_none());
+    assert_eq!(e.out_count(), 0);
+    assert!(e.st().delivered_seq < m.timeline_seq);
+    assert!(e.reply(&fresh, d + 1).await.is_none());
+    assert!(e.reply(&fresh, d + 1).await.is_none());
+    assert_eq!(e.out_count(), 1);
+    assert_eq!(e.st().delivered_seq, fresh.upto);
+    e.fx.message("c", "停机");
+    assert!(e.reply(&fresh, d + 1).await.is_none());
+    assert_eq!(e.st().decision, d + 1, "重到的结果不能取消下一轮");
+    let b = e.built();
+    s.conn()
+        .execute("UPDATE instances SET enabled=0 WHERE id=?1", [id])
+        .unwrap();
+    e.reply(&b, d + 1).await;
+    assert_eq!(e.st().delivered_seq, fresh.upto);
+    assert_eq!(e.out_count(), 1);
+}
+
+#[tokio::test]
+async fn native_reply_peer_during_generation_remains_for_next_turn() {
+    let e = tool_env().await;
+    let boss = e.fx.manager();
+    let user = e.fx.message("a", "先回复用户");
+    let b = e.built();
+    let task = e.receive_from_peer(&boss, "send");
+    let d = e.st().decision;
+    assert!(e.reply(&b, d).await.is_none());
+    assert_eq!(e.generation()["auto_reply_to"], user.message_id);
+    assert!(e.built().had_wake);
+    assert!(e.reply(&e.built(), d).await.is_none());
+    assert_eq!(e.generation()["auto_reply_to"], task.message_id.unwrap());
+    let incoming = e.fx.store.recent_messages(&boss, 5).unwrap();
+    assert_eq!(incoming.len(), 1);
+    assert_eq!(incoming[0].payload["reply_ref"], task.out_id);
+    assert_eq!(incoming[0].payload["body"], "cat result");
+    e.fx.message("b", "另一条");
+    e.receive_from_peer(&boss, "reply");
+    e.reply(&e.built(), d).await;
+    assert_eq!(e.generation()["reason"], "no_target");
+    assert_eq!(e.out_count(), 2);
+}
+
+#[tokio::test]
+async fn native_reply_obeys_peer_limit() {
+    let mut e = tool_env().await;
+    Arc::get_mut(&mut e.lp.settings).unwrap().peer_limit = 1;
+    let boss = e.fx.manager();
+    e.receive_from_peer(&boss, "ask");
+    let mut rx = e.fx.store.subscribe();
+    assert!(e.reply(&e.built(), e.st().decision).await.is_none());
+    let g = e.generation();
+    assert_eq!(g["delivered"], true);
+    let out = g["out_id"].as_str().unwrap();
+    assert_eq!(e.fx.store.outbound_status(&e.fx.id, out).unwrap(), "held");
+    assert!(e.fx.store.recent_messages(&boss, 5).unwrap().is_empty());
+    let mut seqs = vec![];
+    while let Ok(notice) = rx.try_recv() {
+        if let Notice::Item { instance, seq } = notice
+            && instance == e.fx.id
+        {
+            seqs.push(seq);
+        }
+    }
+    assert!(seqs.len() >= 3 && seqs.is_sorted(), "{seqs:?}");
 }

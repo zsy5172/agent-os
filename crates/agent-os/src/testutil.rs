@@ -363,6 +363,8 @@ pub async fn fake_model(dir: &std::path::Path) -> (FakeModel, ModelConnection) {
     std::fs::write(&key, "synthetic-test-key").unwrap();
     let mut conn = connection(&format!("http://{addr}/v1"));
     conn.api_key_file = Some(key);
+    // 这个假服务始终返回正文脚本。
+    conn.bash_text_models = conn.models.clone();
     (f, conn)
 }
 

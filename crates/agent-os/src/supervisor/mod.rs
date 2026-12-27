@@ -41,7 +41,7 @@ pub struct CallReply {
     pub code: i32,
     pub stdout: Vec<u8>,
     pub stderr: String,
-    pub meta: Option<serde_json::Value>,
+    pub meta: Option<Box<serde_json::Value>>,
 }
 
 impl CallReply {

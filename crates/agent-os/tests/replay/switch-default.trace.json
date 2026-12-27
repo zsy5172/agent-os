@@ -64,7 +64,7 @@
       "max_tokens": 1024,
       "messages": [
         {
-          "content": "sha256:102af56b57b59d139b63815596012debb40fc6a6463d351a196a1274149e5c59",
+          "content": "sha256:f1bf54d5a98e674c5378e5a687b7fb672a916e759956d5df66ec22f81988b86b",
           "role": "system"
         },
         {
@@ -74,13 +74,36 @@
       ],
       "model": "replay-model",
       "n": 1,
-      "stream": false
+      "parallel_tool_calls": false,
+      "stream": false,
+      "tool_choice": "auto",
+      "tools": [
+        {
+          "function": {
+            "description": "在终端执行一段 Bash 脚本。script 是脚本原文，不加 Markdown 围栏。",
+            "name": "bash",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "script": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "script"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ]
     },
     {
       "max_tokens": 1024,
       "messages": [
         {
-          "content": "sha256:102af56b57b59d139b63815596012debb40fc6a6463d351a196a1274149e5c59",
+          "content": "sha256:f1bf54d5a98e674c5378e5a687b7fb672a916e759956d5df66ec22f81988b86b",
           "role": "system"
         },
         {
@@ -88,18 +111,51 @@
           "role": "user"
         },
         {
-          "content": "agent wait",
           "reasoning_content": "synthetic-replay-0",
-          "role": "assistant"
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"script\":\"agent wait\"}",
+                "name": "bash"
+              },
+              "id": "call:1",
+              "type": "function"
+            }
+          ]
         },
         {
           "content": "[exit 0]\nMessage from admin@console on console at 10:01 ...\n[id=m2]\n第 1 件示例任务\nEOF\nroot@device:/workspace# ",
-          "role": "user"
+          "role": "tool",
+          "tool_call_id": "call:1"
         }
       ],
       "model": "replay-model",
       "n": 1,
-      "stream": false
+      "parallel_tool_calls": false,
+      "stream": false,
+      "tool_choice": "auto",
+      "tools": [
+        {
+          "function": {
+            "description": "在终端执行一段 Bash 脚本。script 是脚本原文，不加 Markdown 围栏。",
+            "name": "bash",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "script": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "script"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ]
     },
     {
       "max_tokens": 1024,
@@ -157,44 +213,26 @@
           "type": "message"
         },
         {
-          "content": [
-            {
-              "text": "agent wait",
-              "type": "output_text"
-            }
-          ],
-          "role": "assistant",
-          "type": "message"
+          "arguments": "{\"script\":\"agent wait\"}",
+          "call_id": "call:1",
+          "name": "bash",
+          "type": "function_call"
         },
         {
-          "content": [
-            {
-              "text": "[exit 0]\nMessage from admin@console on console at 10:01 ...\n[id=m2]\n第 1 件示例任务\nEOF\nroot@device:/workspace# ",
-              "type": "input_text"
-            }
-          ],
-          "role": "user",
-          "type": "message"
+          "call_id": "call:1",
+          "output": "[exit 0]\nMessage from admin@console on console at 10:01 ...\n[id=m2]\n第 1 件示例任务\nEOF\nroot@device:/workspace# ",
+          "type": "function_call_output"
         },
         {
-          "content": [
-            {
-              "text": "agent reply --to m2 <<'EOF'\n第 1 件完成\nEOF\nagent wait",
-              "type": "output_text"
-            }
-          ],
-          "role": "assistant",
-          "type": "message"
+          "arguments": "{\"script\":\"agent reply --to m2 <<'EOF'\\n第 1 件完成\\nEOF\\nagent wait\"}",
+          "call_id": "call:2",
+          "name": "bash",
+          "type": "function_call"
         },
         {
-          "content": [
-            {
-              "text": "delivered r1\n[exit 0]\nMessage from admin@console on console at 10:02 ...\n[id=m3]\n第 2 件示例任务\nEOF\nroot@device:/workspace# ",
-              "type": "input_text"
-            }
-          ],
-          "role": "user",
-          "type": "message"
+          "call_id": "call:2",
+          "output": "delivered r1\n[exit 0]\nMessage from admin@console on console at 10:02 ...\n[id=m3]\n第 2 件示例任务\nEOF\nroot@device:/workspace# ",
+          "type": "function_call_output"
         },
         {
           "content": [
@@ -217,7 +255,7 @@
           "type": "message"
         }
       ],
-      "instructions": "sha256:f9f800136dff2cf16a6dd4f0458dc60e5fb481205fb5520fd3ca62caa2ef0988",
+      "instructions": "sha256:f1bf54d5a98e674c5378e5a687b7fb672a916e759956d5df66ec22f81988b86b",
       "max_output_tokens": 1024,
       "model": "luna-model",
       "parallel_tool_calls": false,
@@ -317,7 +355,7 @@
       "max_tokens": 1024,
       "messages": [
         {
-          "content": "sha256:102af56b57b59d139b63815596012debb40fc6a6463d351a196a1274149e5c59",
+          "content": "sha256:f1bf54d5a98e674c5378e5a687b7fb672a916e759956d5df66ec22f81988b86b",
           "role": "system"
         },
         {
@@ -325,22 +363,42 @@
           "role": "user"
         },
         {
-          "content": "agent wait",
           "reasoning_content": "synthetic-replay-0",
-          "role": "assistant"
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"script\":\"agent wait\"}",
+                "name": "bash"
+              },
+              "id": "call:1",
+              "type": "function"
+            }
+          ]
         },
         {
           "content": "[exit 0]\nMessage from admin@console on console at 10:01 ...\n[id=m2]\n第 1 件示例任务\nEOF\nroot@device:/workspace# ",
-          "role": "user"
+          "role": "tool",
+          "tool_call_id": "call:1"
         },
         {
-          "content": "agent reply --to m2 <<'EOF'\n第 1 件完成\nEOF\nagent wait",
           "reasoning_content": "synthetic-replay-1",
-          "role": "assistant"
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"script\":\"agent reply --to m2 <<'EOF'\\n第 1 件完成\\nEOF\\nagent wait\"}",
+                "name": "bash"
+              },
+              "id": "call:2",
+              "type": "function"
+            }
+          ]
         },
         {
           "content": "delivered r1\n[exit 0]\nMessage from admin@console on console at 10:02 ...\n[id=m3]\n第 2 件示例任务\nEOF\nroot@device:/workspace# ",
-          "role": "user"
+          "role": "tool",
+          "tool_call_id": "call:2"
         },
         {
           "content": "agent reply --to m3 <<'EOF'\n第 2 件完成\nEOF\nagent wait",
@@ -351,12 +409,23 @@
           "role": "user"
         },
         {
-          "content": "agent reply --to m4 <<'EOF'\n第 3 件完成\nEOF\nagent wait",
-          "role": "assistant"
+          "content": null,
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"script\":\"agent reply --to m4 <<'EOF'\\n第 3 件完成\\nEOF\\nagent wait\"}",
+                "name": "bash"
+              },
+              "id": "call:4",
+              "type": "function"
+            }
+          ]
         },
         {
           "content": "delivered r3\n[exit 0]\nMessage from admin@console on console at 10:04 ...\n[id=m5]\n第 4 件示例任务\nEOF\nroot@device:/workspace# ",
-          "role": "user"
+          "role": "tool",
+          "tool_call_id": "call:4"
         },
         {
           "content": "agent reply --to m5 <<'EOF'\n第 4 件完成\nEOF\nagent wait",
@@ -369,7 +438,30 @@
       ],
       "model": "replay-model",
       "n": 1,
-      "stream": false
+      "parallel_tool_calls": false,
+      "stream": false,
+      "tool_choice": "auto",
+      "tools": [
+        {
+          "function": {
+            "description": "在终端执行一段 Bash 脚本。script 是脚本原文，不加 Markdown 围栏。",
+            "name": "bash",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "script": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "script"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ]
     },
     {
       "input": [
@@ -384,44 +476,26 @@
           "type": "message"
         },
         {
-          "content": [
-            {
-              "text": "agent wait",
-              "type": "output_text"
-            }
-          ],
-          "role": "assistant",
-          "type": "message"
+          "arguments": "{\"script\":\"agent wait\"}",
+          "call_id": "call:1",
+          "name": "bash",
+          "type": "function_call"
         },
         {
-          "content": [
-            {
-              "text": "[exit 0]\nMessage from admin@console on console at 10:01 ...\n[id=m2]\n第 1 件示例任务\nEOF\nroot@device:/workspace# ",
-              "type": "input_text"
-            }
-          ],
-          "role": "user",
-          "type": "message"
+          "call_id": "call:1",
+          "output": "[exit 0]\nMessage from admin@console on console at 10:01 ...\n[id=m2]\n第 1 件示例任务\nEOF\nroot@device:/workspace# ",
+          "type": "function_call_output"
         },
         {
-          "content": [
-            {
-              "text": "agent reply --to m2 <<'EOF'\n第 1 件完成\nEOF\nagent wait",
-              "type": "output_text"
-            }
-          ],
-          "role": "assistant",
-          "type": "message"
+          "arguments": "{\"script\":\"agent reply --to m2 <<'EOF'\\n第 1 件完成\\nEOF\\nagent wait\"}",
+          "call_id": "call:2",
+          "name": "bash",
+          "type": "function_call"
         },
         {
-          "content": [
-            {
-              "text": "delivered r1\n[exit 0]\nMessage from admin@console on console at 10:02 ...\n[id=m3]\n第 2 件示例任务\nEOF\nroot@device:/workspace# ",
-              "type": "input_text"
-            }
-          ],
-          "role": "user",
-          "type": "message"
+          "call_id": "call:2",
+          "output": "delivered r1\n[exit 0]\nMessage from admin@console on console at 10:02 ...\n[id=m3]\n第 2 件示例任务\nEOF\nroot@device:/workspace# ",
+          "type": "function_call_output"
         },
         {
           "content": [
@@ -480,27 +554,18 @@
           "type": "message"
         },
         {
-          "content": [
-            {
-              "text": "agent reply --to m6 <<'EOF'\n第 5 件完成\nEOF\nagent wait",
-              "type": "output_text"
-            }
-          ],
-          "role": "assistant",
-          "type": "message"
+          "arguments": "{\"script\":\"agent reply --to m6 <<'EOF'\\n第 5 件完成\\nEOF\\nagent wait\"}",
+          "call_id": "call:6",
+          "name": "bash",
+          "type": "function_call"
         },
         {
-          "content": [
-            {
-              "text": "delivered r5\n[exit 0]\nMessage from admin@console on console at 10:06 ...\n[id=m7]\n第 6 件示例任务\nEOF\nroot@device:/workspace# ",
-              "type": "input_text"
-            }
-          ],
-          "role": "user",
-          "type": "message"
+          "call_id": "call:6",
+          "output": "delivered r5\n[exit 0]\nMessage from admin@console on console at 10:06 ...\n[id=m7]\n第 6 件示例任务\nEOF\nroot@device:/workspace# ",
+          "type": "function_call_output"
         }
       ],
-      "instructions": "sha256:f9f800136dff2cf16a6dd4f0458dc60e5fb481205fb5520fd3ca62caa2ef0988",
+      "instructions": "sha256:f1bf54d5a98e674c5378e5a687b7fb672a916e759956d5df66ec22f81988b86b",
       "max_output_tokens": 1024,
       "model": "luna-model",
       "parallel_tool_calls": false,
@@ -531,7 +596,7 @@
       "max_tokens": 1024,
       "messages": [
         {
-          "content": "sha256:102af56b57b59d139b63815596012debb40fc6a6463d351a196a1274149e5c59",
+          "content": "sha256:f1bf54d5a98e674c5378e5a687b7fb672a916e759956d5df66ec22f81988b86b",
           "role": "system"
         },
         {
@@ -539,22 +604,42 @@
           "role": "user"
         },
         {
-          "content": "agent wait",
           "reasoning_content": "synthetic-replay-0",
-          "role": "assistant"
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"script\":\"agent wait\"}",
+                "name": "bash"
+              },
+              "id": "call:1",
+              "type": "function"
+            }
+          ]
         },
         {
           "content": "[exit 0]\nMessage from admin@console on console at 10:01 ...\n[id=m2]\n第 1 件示例任务\nEOF\nroot@device:/workspace# ",
-          "role": "user"
+          "role": "tool",
+          "tool_call_id": "call:1"
         },
         {
-          "content": "agent reply --to m2 <<'EOF'\n第 1 件完成\nEOF\nagent wait",
           "reasoning_content": "synthetic-replay-1",
-          "role": "assistant"
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"script\":\"agent reply --to m2 <<'EOF'\\n第 1 件完成\\nEOF\\nagent wait\"}",
+                "name": "bash"
+              },
+              "id": "call:2",
+              "type": "function"
+            }
+          ]
         },
         {
           "content": "delivered r1\n[exit 0]\nMessage from admin@console on console at 10:02 ...\n[id=m3]\n第 2 件示例任务\nEOF\nroot@device:/workspace# ",
-          "role": "user"
+          "role": "tool",
+          "tool_call_id": "call:2"
         },
         {
           "content": "agent reply --to m3 <<'EOF'\n第 2 件完成\nEOF\nagent wait",
@@ -565,12 +650,23 @@
           "role": "user"
         },
         {
-          "content": "agent reply --to m4 <<'EOF'\n第 3 件完成\nEOF\nagent wait",
-          "role": "assistant"
+          "content": null,
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"script\":\"agent reply --to m4 <<'EOF'\\n第 3 件完成\\nEOF\\nagent wait\"}",
+                "name": "bash"
+              },
+              "id": "call:4",
+              "type": "function"
+            }
+          ]
         },
         {
           "content": "delivered r3\n[exit 0]\nMessage from admin@console on console at 10:04 ...\n[id=m5]\n第 4 件示例任务\nEOF\nroot@device:/workspace# ",
-          "role": "user"
+          "role": "tool",
+          "tool_call_id": "call:4"
         },
         {
           "content": "agent reply --to m5 <<'EOF'\n第 4 件完成\nEOF\nagent wait",
@@ -581,26 +677,70 @@
           "role": "user"
         },
         {
-          "content": "agent reply --to m6 <<'EOF'\n第 5 件完成\nEOF\nagent wait",
           "reasoning_content": "synthetic-replay-5",
-          "role": "assistant"
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"script\":\"agent reply --to m6 <<'EOF'\\n第 5 件完成\\nEOF\\nagent wait\"}",
+                "name": "bash"
+              },
+              "id": "call:6",
+              "type": "function"
+            }
+          ]
         },
         {
           "content": "delivered r5\n[exit 0]\nMessage from admin@console on console at 10:06 ...\n[id=m7]\n第 6 件示例任务\nEOF\nroot@device:/workspace# ",
-          "role": "user"
+          "role": "tool",
+          "tool_call_id": "call:6"
         },
         {
-          "content": "agent reply --to m7 <<'EOF'\n第 6 件完成\nEOF\nagent wait",
-          "role": "assistant"
+          "content": null,
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"script\":\"agent reply --to m7 <<'EOF'\\n第 6 件完成\\nEOF\\nagent wait\"}",
+                "name": "bash"
+              },
+              "id": "call:7",
+              "type": "function"
+            }
+          ]
         },
         {
           "content": "delivered r6\n[exit 0]\nMessage from admin@console on console at 10:07 ...\n[id=m8]\n第 7 件示例任务\nEOF\nroot@device:/workspace# ",
-          "role": "user"
+          "role": "tool",
+          "tool_call_id": "call:7"
         }
       ],
       "model": "replay-model",
       "n": 1,
-      "stream": false
+      "parallel_tool_calls": false,
+      "stream": false,
+      "tool_choice": "auto",
+      "tools": [
+        {
+          "function": {
+            "description": "在终端执行一段 Bash 脚本。script 是脚本原文，不加 Markdown 围栏。",
+            "name": "bash",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "script": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "script"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ]
     }
   ],
   "scripts": [
@@ -911,7 +1051,7 @@
         "config_rev": 1,
         "connection": "replay",
         "decision": 0,
-        "estimated_tokens": 787,
+        "estimated_tokens": 878,
         "model": "replay-model",
         "provider": "openai",
         "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
@@ -934,7 +1074,8 @@
         "epoch": 1,
         "job_id": "j1",
         "phase": "dispatching",
-        "script_id": "<s1>"
+        "script_id": "<s1>",
+        "tool_call": "call:1"
       },
       "seq": 3,
       "type": "script"
@@ -970,7 +1111,7 @@
         "config_rev": 1,
         "connection": "replay",
         "decision": 0,
-        "estimated_tokens": 854,
+        "estimated_tokens": 976,
         "model": "replay-model",
         "provider": "openai",
         "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
@@ -993,7 +1134,8 @@
         "epoch": 1,
         "job_id": "j2",
         "phase": "dispatching",
-        "script_id": "<s2>"
+        "script_id": "<s2>",
+        "tool_call": "call:2"
       },
       "seq": 7,
       "type": "script"
@@ -1110,7 +1252,7 @@
         "config_rev": 3,
         "connection": "luna",
         "decision": 0,
-        "estimated_tokens": 976,
+        "estimated_tokens": 1046,
         "model": "luna-model",
         "provider": "responses",
         "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
@@ -1251,7 +1393,7 @@
         "config_rev": 5,
         "connection": "replay",
         "decision": 0,
-        "estimated_tokens": 1132,
+        "estimated_tokens": 1286,
         "model": "replay-model",
         "provider": "openai",
         "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
@@ -1274,7 +1416,8 @@
         "epoch": 1,
         "job_id": "j6",
         "phase": "dispatching",
-        "script_id": "<s6>"
+        "script_id": "<s6>",
+        "tool_call": "call:6"
       },
       "seq": 27,
       "type": "script"
@@ -1321,7 +1464,7 @@
         "config_rev": 6,
         "connection": "luna",
         "decision": 0,
-        "estimated_tokens": 1221,
+        "estimated_tokens": 1292,
         "model": "luna-model",
         "provider": "responses",
         "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
@@ -1392,7 +1535,7 @@
         "config_rev": 7,
         "connection": "replay",
         "decision": 0,
-        "estimated_tokens": 1284,
+        "estimated_tokens": 1469,
         "model": "replay-model",
         "provider": "openai",
         "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
@@ -1415,7 +1558,8 @@
         "epoch": 1,
         "job_id": "j8",
         "phase": "dispatching",
-        "script_id": "<s8>"
+        "script_id": "<s8>",
+        "tool_call": "call:8"
       },
       "seq": 37,
       "type": "script"

@@ -185,7 +185,7 @@ impl Event {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub enum Response {
-    /// 按连接类型包装成普通文本回答。
+    /// 按连接类型包装成普通文本回答。工具模式下不会把这段正文作为脚本派发。
     Text { text: String },
     /// 按连接类型和传送方式包装成一条可执行的脚本，`think` 是只有这家认得的推理。
     Script {
@@ -438,7 +438,9 @@ async fn answer(
     Json(req): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
     m.inflight.fetch_add(1, Ordering::SeqCst);
-    let tool = req["tools"].is_array();
+    let tool = req["tools"]
+        .as_array()
+        .is_some_and(|tools| !tools.is_empty());
     let n = {
         let mut all = m.requests.lock().unwrap();
         all.push(req);
@@ -930,6 +932,7 @@ pub async fn run_case(case: &Case) -> anyhow::Result<Value> {
             models: RwLock::new(conns),
             foreground_timeout: Duration::from_secs(120),
             message_grace: Duration::from_secs(10),
+            peer_limit: 60,
         }),
         client: Arc::new(Client::new()?),
         now: DateTime::<Utc>::MIN_UTC,
@@ -964,6 +967,8 @@ pub async fn run_case(case: &Case) -> anyhow::Result<Value> {
             .collect::<anyhow::Result<serde_json::Map<_, _>>>()?
             .into();
     }
+    // SDK 可能启用 serde_json 的 preserve_order。轨迹仍按键排序，数组保持请求原序。
+    trace.sort_all_objects();
     Ok(trace)
 }
 

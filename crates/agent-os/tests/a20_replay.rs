@@ -105,6 +105,71 @@ async fn native_image_compares_digest_without_printing_media_bytes() {
     );
 }
 
+/// 默认 Chat Completions 先调用 bash，随后结束回合。正文即使命令合法也只作为回复投递。
+#[tokio::test(flavor = "multi_thread")]
+async fn default_chat_distinguishes_tool_calls_from_replies() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/replay/chat-direct-reply.json");
+    let trace = run_case(&load_case(&path).unwrap()).await.unwrap();
+    let requests = trace["requests"].as_array().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert!(requests.iter().all(|r| {
+        r["tools"][0]["function"]["name"] == "bash" && r["parallel_tool_calls"] == false
+    }));
+    let scripts = trace["scripts"].as_array().unwrap();
+    assert_eq!(scripts.len(), 2, "{scripts:?}");
+    assert_eq!(scripts[1]["script"], "ls");
+
+    let history = requests[3]["messages"].as_array().unwrap();
+    let direct = history
+        .iter()
+        .filter(|m| m["role"] == "assistant" && m["content"] == "cat notes.txt")
+        .collect::<Vec<_>>();
+    assert_eq!(direct.len(), 1, "{history:?}");
+    assert!(direct[0].get("tool_calls").is_none());
+    assert!(
+        history
+            .iter()
+            .filter_map(|m| m.get("tool_calls"))
+            .all(|calls| !calls.to_string().contains("cat notes.txt"))
+    );
+
+    let timeline = trace["timeline"].as_array().unwrap();
+    let incoming = timeline
+        .iter()
+        .filter(|r| r["type"] == "message.in")
+        .collect::<Vec<_>>();
+    let answers = timeline
+        .iter()
+        .filter(|r| r["type"] == "generation" && r["payload"]["final_answer"].is_string())
+        .collect::<Vec<_>>();
+    let outbound = trace["outbound"].as_array().unwrap();
+    assert_eq!(incoming.len(), 2);
+    assert_eq!(answers.len(), 2);
+    assert_eq!(outbound.len(), 2, "{outbound:?}");
+    assert_eq!(
+        timeline
+            .iter()
+            .filter(|r| r["type"] == "message.out" && r["payload"]["auto"] == true)
+            .count(),
+        2
+    );
+    for (i, body) in ["cat notes.txt", "notes.txt"].into_iter().enumerate() {
+        assert_eq!(outbound[i]["kind"], "reply");
+        assert_eq!(outbound[i]["body"], body);
+        assert_eq!(outbound[i]["status"], "delivered");
+        assert_eq!(
+            outbound[i]["reply_to"],
+            incoming[i]["payload"]["message_id"]
+        );
+        let answer = &answers[i]["payload"];
+        assert_eq!(answer["final_answer"], body);
+        assert_eq!(answer["auto_reply_to"], outbound[i]["reply_to"]);
+        assert_eq!(answer["out_id"], outbound[i]["id"]);
+        assert_eq!(answer["delivered"], true);
+        assert_eq!(trace["states"][i + 1]["state"], "waiting");
+    }
+}
+
 /// 换连接后的请求（26、A128）：接口类型由请求形状判断；工具调用和结果成对、紧挨着；
 /// `anthropic` 的调用 ID 只有它接受的字符；推理只发给产生它的连接，而且一份不少。
 #[tokio::test(flavor = "multi_thread")]
@@ -135,6 +200,12 @@ async fn switching_connections_keeps_requests_valid() {
                 panic!("{at}：用例里的回答都带推理");
             };
             assert!(think.contains(&conn), "{at}：{think}");
+            // 默认情况下，只有 Anthropic 使用正文脚本。
+            assert_eq!(
+                req["tools"].is_array(),
+                name == "switch-tools" || conn != "claude",
+                "{at}"
+            );
             thoughts.push((conn, think.clone()));
 
             // 按顺序取出调用（true）和结果（false）。
@@ -176,7 +247,7 @@ async fn switching_connections_keeps_requests_valid() {
                     "{at}：调用和结果不成对 {calls:?}"
                 );
             }
-            // 文本模式的请求没有工具，历史里的调用都写成普通文本。
+            // 文本模式的历史不包含工具调用。
             assert!(req["tools"].is_array() || calls.is_empty(), "{at}");
             assert!(name != "switch-tools" || calls.len() == 2 * i, "{at}");
             if req["system"].is_array() {

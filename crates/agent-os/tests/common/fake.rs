@@ -82,8 +82,21 @@ fn has_tools(req: &Value) -> bool {
 }
 
 async fn chat(State(f): State<Fake>, Json(req): Json<Value>) -> Json<Value> {
-    let script = next_script(&f, &req);
-    let tools = has_tools(&req);
+    // 压缩请求与本轮请求共用来信前缀。摘要不能提前消耗为来信排好的脚本。
+    let summary = req["messages"]
+        .as_array()
+        .and_then(|messages| messages.last())
+        .and_then(|last| last["content"].as_str())
+        .is_some_and(|text| text.contains("[压缩上下文]"))
+        || req["messages"][0]["content"].as_str().is_some_and(|text| {
+            text.starts_with("你在为一个运行在 Linux 终端里的智能体压缩上下文")
+        });
+    let script = if summary {
+        "摘要：\n继续处理下一批。".to_string()
+    } else {
+        next_script(&f, &req)
+    };
+    let tools = !summary && has_tools(&req);
     let n = {
         let mut r = f.requests.lock().unwrap();
         r.push(req);

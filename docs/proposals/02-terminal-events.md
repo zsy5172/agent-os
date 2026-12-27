@@ -8,7 +8,7 @@ status_reviewed: 2026-12-17
 
 ## 模型看到的终端
 
-以下是一条连续记录。每次提示符后的脚本是一条 assistant 正文，其余内容由 Runtime 根据实际事件渲染。提示符不随脚本提交给 Bash。
+以下是一条连续记录。每次提示符后的脚本对应一次工具调用或文本模式的 assistant 正文，其余内容由 Runtime 根据实际事件渲染。提示符不随脚本提交给 Bash。工具模式直接发出的终答在会话视图和模型的 assistant 历史中显示，不进入终端。
 
 ```text
 Message from operator@gateway on inbox at 09:00 ...

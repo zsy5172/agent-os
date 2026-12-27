@@ -1,9 +1,8 @@
 {
   "name": "bash-tool",
-  "description": "openai 的单一 bash 工具：脚本记录带调用 ID，下一次请求按工具调用和调用结果重放（合成数据）",
+  "description": "openai 默认提供单一 bash 工具：脚本记录带调用 ID，下一次请求按工具调用和调用结果重放（合成数据）",
   "connection": {
-    "kind": "openai",
-    "bash_tool": true
+    "kind": "openai"
   },
   "events": [
     {

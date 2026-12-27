@@ -11,8 +11,9 @@ pub const TEXT_RULE: &str = "你的回答正文将作为一个 Bash 脚本原样
 ";
 
 /// 工具模式下的说明（26）。
-pub const TOOL_RULE: &str = "用 bash 工具执行脚本，每次回答只调用一次，参数 script 就是脚本原文。
-回答正文不会执行，也没有人看到：要对用户说的话写进脚本，用 agent reply 发出。
+pub const TOOL_RULE: &str = "要执行脚本时调用 bash 工具，每次最多调用一次，参数 script 就是脚本原文。随调用写的说明不会发出。
+回复当前来信时直接写最终答案，不调用工具。系统会把正文发给用户或给你派任务、提问的 Agent，然后等待新事件。正文不会执行。
+要回复指定来信或在后台任务结束后通知用户，用 bash 调用 agent reply。已回复过就用 agent wait 等待。
 ";
 
 pub const BASE_PROMPT: &str = "这是你的 Linux 电脑，你拥有 root 权限。
@@ -151,7 +152,11 @@ pub fn system_prompt(inst: &Instance, bash_tool: bool) -> String {
 /// 把“正文就是脚本”换成“用工具”（26）。管理员改过那两行时不动原文，附上说明。
 fn with_tool_rule(prompt: &str) -> String {
     if prompt.contains(TEXT_RULE) {
-        return prompt.replacen(TEXT_RULE, TOOL_RULE, 1);
+        return prompt.replacen(TEXT_RULE, TOOL_RULE, 1).replacen(
+            "用 agent help 了解接口。用 agent reply 回复用户，用 agent wait 等待事件。",
+            "用 agent help 了解接口。用 agent wait 等待事件。",
+            1,
+        );
     }
     format!("{}\n\n{TOOL_RULE}", prompt.trim_end_matches('\n'))
 }
@@ -205,7 +210,8 @@ mod tests {
             p.contains(TOOL_RULE) && !p.contains("回答正文将作为"),
             "{p}"
         );
-        assert_eq!(p.replace(TOOL_RULE, TEXT_RULE), default_prompt());
+        assert!(p.contains("直接写最终答案"));
+        assert!(!p.contains("用 agent reply 回复用户"));
         let edited = "你的回答正文将作为一个 Bash 脚本原样运行。只写日报。\n";
         assert_eq!(
             with_tool_rule(edited),

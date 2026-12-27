@@ -222,7 +222,7 @@ impl Store {
         }
         done.insert(id.to_string(), (seq, script));
         let hidden = if unexecuted {
-            "。刚才的回答没有可执行的内容，正文和说明文字都不会执行，对方也看不到"
+            "。刚才的回答没有可执行的内容，也没有发出最终回复"
         } else if unsent {
             "，刚才的回复没有发出去"
         } else {

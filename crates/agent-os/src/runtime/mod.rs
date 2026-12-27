@@ -32,6 +32,8 @@ pub struct Settings {
     pub models: RwLock<Vec<ModelConnection>>,
     pub foreground_timeout: Duration,
     pub message_grace: Duration,
+    /// 一对实例每小时的消息上限，适用于原生工具模式的自动回复（17）。
+    pub peer_limit: i64,
 }
 
 /// 一个实例的循环：（代次，主后端，任务）。
@@ -194,6 +196,7 @@ mod tests {
                 models: RwLock::new(vec![]),
                 foreground_timeout: Duration::from_secs(1),
                 message_grace: Duration::ZERO,
+                peer_limit: 60,
             },
         )
         .unwrap();

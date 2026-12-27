@@ -66,7 +66,7 @@ This doesn't use Agent OS's own voice calls, and there is no code for lamps. The
 **Each agent's computer**
 
 - **One per agent.** A virtual machine where KVM is available (Cloud Hypervisor), otherwise a container (runc with user namespaces). Inside: root, its own `/workspace`, background jobs and reminders.
-- **Plain Bash.** The model's answer *is* the script. Messages arrive like letters in the terminal without interrupting running programs, and the agent answers with `agent reply`.
+- **Bash for actions.** Chat Completions and Responses use a single `bash` tool by default. A final answer goes back to the user or the agent that sent the task. Use `agent reply` to address a specific message.
 - **Long-term memory.** Preferences and corrections go into `AGENTS.md` and `MEMORY.md` in the workspace, so they survive context compaction and system resets. You can read and edit them.
 - **Survives restarts and resets.** Restarting the host service doesn't stop running programs. `agent reset` rebuilds the system from a clean image and keeps the workspace, messages and memory.
 

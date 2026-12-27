@@ -1,0 +1,44 @@
+{
+  "name": "chat-direct-reply",
+  "description": "默认 Chat Completions 连接用 bash 工具查看目录后直接回复来信，正文中的命令不派发。追问时保留上次助手正文，单轮直接回复后等待（合成数据）。",
+  "events": [
+    {
+      "message": {
+        "body": "请先列出目录，再告诉我查看其中那个文件的命令。只回复命令，不要执行。"
+      }
+    },
+    {
+      "message": {
+        "body": "文件名是什么？只回答文件名。"
+      }
+    }
+  ],
+  "responses": [
+    {
+      "script": "agent wait"
+    },
+    {
+      "script": "ls"
+    },
+    {
+      "text": "cat notes.txt"
+    },
+    {
+      "text": "notes.txt"
+    }
+  ],
+  "receipts": [
+    {
+      "calls": [
+        {
+          "args": [
+            "wait"
+          ]
+        }
+      ]
+    },
+    {
+      "stdout": "notes.txt\n"
+    }
+  ]
+}

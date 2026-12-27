@@ -226,7 +226,7 @@ impl Store {
                     body,
                     key,
                     digest: key.map(|_| digest.as_str()),
-                    request_id: None,
+                    origin: OutboundOrigin::Explicit,
                     at: &ts,
                 },
             )?;

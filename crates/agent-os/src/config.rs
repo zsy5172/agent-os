@@ -644,7 +644,7 @@ pub struct ModelConnection {
     pub name: String,
     #[serde(default)]
     pub models: Vec<String>,
-    /// 接口类型：`openai` 或 `anthropic`。
+    /// 接口类型：`openai`、`responses` 或 `anthropic`。
     #[serde(default)]
     pub kind: ProviderKind,
     #[serde(default, skip_serializing)]
@@ -661,12 +661,12 @@ pub struct ModelConnection {
     pub context_tokens: u64,
     #[serde(default = "default_max_output")]
     pub max_output_tokens: u64,
-    /// 用单一 `bash` 工具传送脚本的模型（01），必须同时列在 `models` 里。`responses`
-    /// 接口默认都用（26）。
+    /// 用单一 `bash` 工具传送脚本的模型（01），必须同时列在 `models` 里。
+    /// `openai` 和 `responses` 默认采用此方式。
     #[serde(default)]
     pub bash_tool_models: Vec<String>,
-    /// 把脚本写在回答正文里的模型，必须同时列在 `models` 里。`openai` 和 `anthropic`
-    /// 接口默认都是。
+    /// 把脚本写在回答正文里的模型，必须同时列在 `models` 里。
+    /// `anthropic` 默认采用此方式，旧版 Chat Completions 可以显式选用。
     #[serde(default)]
     pub bash_text_models: Vec<String>,
     /// 每个型号接受的附件类型（23）。没有列出的不接受。
@@ -711,8 +711,8 @@ impl ModelConnection {
     pub fn bash_tool(&self, model: &str) -> bool {
         let listed = |l: &[String]| l.iter().any(|m| m == model);
         match self.kind {
-            ProviderKind::Responses => !listed(&self.bash_text_models),
-            _ => listed(&self.bash_tool_models),
+            ProviderKind::Openai | ProviderKind::Responses => !listed(&self.bash_text_models),
+            ProviderKind::Anthropic => listed(&self.bash_tool_models),
         }
     }
 }
@@ -1512,8 +1512,10 @@ mod tests {
             ))
             .map(|c| c.model_connections[0].clone())
         };
-        // `responses` 默认用工具，其他接口默认写在正文里；两个列表改变默认值（26）。
-        for (kind, tool) in [("openai", false), ("anthropic", false), ("responses", true)] {
+        // 未指定 kind 的连接使用 Chat Completions，models 留空时也默认提供工具。
+        let defaults = Config::parse("[[model_connections]]\nname = \"default\"\n").unwrap();
+        assert!(defaults.model_connections[0].bash_tool("any-model"));
+        for (kind, tool) in [("openai", true), ("anthropic", false), ("responses", true)] {
             assert_eq!(conn(kind, "").unwrap().bash_tool("a"), tool, "{kind}");
             let c = conn(
                 kind,

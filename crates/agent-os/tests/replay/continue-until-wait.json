@@ -2,7 +2,8 @@
   "name": "continue-until-wait",
   "description": "脚本不等待时循环继续，观察进入下一次上下文；没有要执行的命令时视为等待；记忆快照在窗口开头（合成数据）",
   "connection": {
-    "kind": "openai"
+    "kind": "openai",
+    "bash_tool": false
   },
   "workspace": {
     "AGENTS.md": "示例项目放在 /workspace/demo。\n",

@@ -525,7 +525,7 @@ async fn session(
                         req,
                         code,
                         stderr,
-                        meta,
+                        meta: meta.map(|v| *v),
                     };
                     let mut f = Frame::with(result, stdout);
                     if !f.fits() {

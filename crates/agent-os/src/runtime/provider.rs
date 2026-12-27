@@ -3,7 +3,7 @@
 //! 流式。按模型开启时只注册一个 `bash` 工具（01）。密钥只在发起请求时读取，不进入
 //! 日志、会话记录或接口响应（05）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -13,6 +13,15 @@ use serde_json::{Value, json};
 use crate::config::{ModelConnection, ProviderKind};
 use crate::media::Kind as MediaKind;
 use crate::proxy::HttpProxy;
+
+mod anthropic;
+mod openai;
+
+struct HttpResponse {
+    status: reqwest::StatusCode,
+    headers: reqwest::header::HeaderMap,
+    text: String,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -204,6 +213,12 @@ impl ChatRequest {
         let count = conn
             .max_request_attachments
             .unwrap_or(crate::media::REQUEST_COUNT);
+        // 某些 Chat 接口拒绝默认推理与工具并用，给拒绝后重试的额外字段留出空间。
+        let limit = if self.bash_tool && conn.kind == ProviderKind::Openai {
+            limit.saturating_sub(r#","reasoning_effort":"none""#.len())
+        } else {
+            limit
+        };
         let mut remaining =
             limit.saturating_sub(wire_body(conn.kind, model, self).to_string().len());
         let mut kept = 0;
@@ -283,11 +298,13 @@ pub struct Script {
 pub enum Kind {
     /// 可执行的脚本。
     Script(Script),
+    /// 工具模式下没有调用工具的完整终答。
+    Reply(String),
     /// 长度截断，不执行（A07）。
     Truncated,
     /// 提供方拒绝回答。
     Refused,
-    /// 没有正文（工具模式下没有工具调用）。
+    /// 没有可用正文和工具调用。
     Empty,
     /// 协议冲突，不执行（01）。
     Conflict(String),
@@ -328,8 +345,7 @@ impl Outcome {
     pub fn into_plain_text(self) -> Option<String> {
         match self.kind {
             Kind::Script(s) if s.call.is_none() => Some(s.body),
-            // 工具模式下没有调用工具的回答，正文在 `text` 里。
-            Kind::Empty => self.text,
+            Kind::Reply(text) => Some(text),
             _ => None,
         }
     }
@@ -428,12 +444,15 @@ fn is_loopback(url: &str) -> bool {
 /// 每种代理设置一个 HTTP 客户端，用到时建立。键 `Some(空)` 是直连，`None` 按环境变量。
 pub struct Client {
     clients: Mutex<HashMap<Option<HttpProxy>, reqwest::Client>>,
+    /// 明确要求关掉推理才能用工具的 Chat 连接与型号。
+    chat_without_reasoning: Mutex<HashSet<(String, String)>>,
 }
 
 impl Client {
     pub fn new() -> anyhow::Result<Self> {
         let c = Self {
             clients: Mutex::default(),
+            chat_without_reasoning: Mutex::default(),
         };
         // 证书等环境问题在启动时就报告。
         c.http(None)?;
@@ -448,6 +467,7 @@ impl Client {
         let b = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .connect_timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("agent-os/", env!("CARGO_PKG_VERSION")));
         let c = crate::proxy::http(b, proxy)?.build()?;
         all.insert(proxy.cloned(), c.clone());
@@ -468,45 +488,53 @@ impl Client {
             })?
             .trim_end_matches('/');
         let key = read_key(conn)?;
-        let url = match conn.kind {
-            ProviderKind::Openai => format!("{base}/chat/completions"),
-            ProviderKind::Anthropic => format!("{base}/messages"),
-            ProviderKind::Responses => format!("{base}/responses"),
-        };
+        // SDK 在生成认证头时要求合法的 HTTP 字段值。不要把无效凭据交给它。
+        reqwest::header::HeaderValue::from_str(&key)
+            .map_err(|_| ProviderError::Fatal("模型连接密钥格式无效".into()))?;
         let direct = HttpProxy::direct();
-        let proxy = if is_loopback(&url) {
+        let proxy = if is_loopback(base) {
             Some(&direct)
         } else {
             conn.http_proxy.as_ref()
         };
-        let mut rb = self
+        let http = self
             .http(proxy)
-            .map_err(|_| ProviderError::Fatal(format!("模型连接 {} 的代理无效", conn.name)))?
-            .post(&url)
-            .json(&wire_body(conn.kind, model, req));
-        rb = match conn.kind {
-            ProviderKind::Openai | ProviderKind::Responses => rb.bearer_auth(&key),
-            ProviderKind::Anthropic => rb
-                .header("x-api-key", &key)
-                .header("anthropic-version", "2023-06-01"),
+            .map_err(|_| ProviderError::Fatal(format!("模型连接 {} 的代理无效", conn.name)))?;
+        let body = wire_body(conn.kind, model, req);
+        let v = match conn.kind {
+            ProviderKind::Openai | ProviderKind::Responses => {
+                self.openai(http, base, &key, conn, body, req).await?
+            }
+            ProviderKind::Anthropic => anthropic::send(http, base, &key, &body)
+                .await?
+                .into_json(req, &key)?,
         };
-        let resp = rb.send().await.map_err(|e| ProviderError::Retryable {
-            message: format!("请求失败：{}", without_url(e)),
-            retry_after: None,
-        })?;
-        let status = resp.status();
-        let retry_after = resp
-            .headers()
+        let mut out = match conn.kind {
+            ProviderKind::Openai => parse_openai(&v, req.bash_tool),
+            ProviderKind::Anthropic => parse_anthropic(&v, req.bash_tool),
+            ProviderKind::Responses => parse_responses(&v, req.bash_tool),
+        };
+        if let Kind::Script(s) = &mut out.kind {
+            s.native = native_output(conn.kind, &v);
+        }
+        Ok(out)
+    }
+}
+
+impl HttpResponse {
+    fn into_json(self, req: &ChatRequest, key: &str) -> Result<Value, ProviderError> {
+        let Self {
+            status,
+            headers,
+            text,
+        } = self;
+        let retry_after = headers
             .get("retry-after")
             .and_then(|v| v.to_str().ok())
             .and_then(|v| retry_after(v, std::time::SystemTime::now()));
-        let text = resp.text().await.map_err(|e| ProviderError::Retryable {
-            message: format!("读取响应失败：{}", without_url(e)),
-            retry_after: None,
-        })?;
         if !status.is_success() {
             // 兼容服务有时会在错误说明里回显密钥。先替换，再截取或记录原因。
-            let text = text.replace(&key, "[redacted]");
+            let text = text.replace(key, "[redacted]");
             if status.as_u16() == 429 && quota_exhausted(&text) {
                 return Err(ProviderError::Fatal("HTTP 429：模型额度已用尽".into()));
             }
@@ -558,17 +586,7 @@ impl Client {
             }
             return Err(ProviderError::Fatal(format!("HTTP {status}: {detail}")));
         }
-        let v: Value = serde_json::from_str(&text)
-            .map_err(|_| ProviderError::Fatal("响应不是 JSON".into()))?;
-        let mut out = match conn.kind {
-            ProviderKind::Openai => parse_openai(&v, req.bash_tool),
-            ProviderKind::Anthropic => parse_anthropic(&v, req.bash_tool),
-            ProviderKind::Responses => parse_responses(&v, req.bash_tool),
-        };
-        if let Kind::Script(s) = &mut out.kind {
-            s.native = native_output(conn.kind, &v);
-        }
-        Ok(out)
+        serde_json::from_str(&text).map_err(|_| ProviderError::Fatal("响应不是 JSON".into()))
     }
 }
 
@@ -916,12 +934,7 @@ fn openai_body(model: &str, req: &ChatRequest) -> Value {
         "stream": false,
     });
     if req.bash_tool {
-        body["tools"] = json!([{
-            "type": "function",
-            "function": {"name": TOOL, "description": TOOL_DESCRIPTION, "parameters": tool_parameters()},
-        }]);
-        body["tool_choice"] = json!("auto");
-        body["parallel_tool_calls"] = json!(false);
+        openai::register_bash(&mut body, ProviderKind::Openai);
     }
     body
 }
@@ -1040,14 +1053,7 @@ fn responses_body(model: &str, req: &ChatRequest) -> Value {
         "stream": false,
     });
     if req.bash_tool {
-        body["tools"] = json!([{
-            "type": "function",
-            "name": TOOL,
-            "description": TOOL_DESCRIPTION,
-            "parameters": tool_parameters(),
-        }]);
-        body["tool_choice"] = json!("auto");
-        body["parallel_tool_calls"] = json!(false);
+        openai::register_bash(&mut body, ProviderKind::Responses);
     }
     body
 }
@@ -1059,11 +1065,11 @@ struct Call<'a> {
     args: Result<Value, ()>,
 }
 
-/// 工具模式下的判定（01）：恰好一次 `bash` 调用且参数只含字符串 `script`。
-fn tool_outcome(calls: &[Call], text: String, usage: Usage) -> Outcome {
-    let text = (!text.trim().is_empty()).then_some(text);
+/// 工具模式下只有一次合法的 bash 调用才执行。伴随调用的正文仅作记录。
+fn classify(calls: &[Call], text: String, usage: Usage, tool: bool) -> Outcome {
     let kind = match calls {
-        [] => Kind::Empty,
+        [] => return text_outcome(text, usage, tool),
+        _ if !tool => Kind::Conflict("没有注册工具时出现了工具调用".into()),
         [c] if c.id.trim().is_empty() => Kind::Conflict("调用缺少 ID".into()),
         [c] if c.name != TOOL => Kind::Conflict(format!("工具名不是 bash：{}", c.name)),
         [c] => match &c.args {
@@ -1081,7 +1087,7 @@ fn tool_outcome(calls: &[Call], text: String, usage: Usage) -> Outcome {
         _ => Kind::Conflict(format!("一次回答里有 {} 次工具调用", calls.len())),
     };
     Outcome {
-        text,
+        text: (!text.trim().is_empty()).then_some(text),
         ..Outcome::new(kind, usage)
     }
 }
@@ -1093,9 +1099,11 @@ fn parse_args(v: &Value) -> Result<Value, ()> {
     }
 }
 
-fn text_outcome(text: String, usage: Usage) -> Outcome {
+fn text_outcome(text: String, usage: Usage, tool: bool) -> Outcome {
     if text.trim().is_empty() {
         Outcome::new(Kind::Empty, usage)
+    } else if tool {
+        Outcome::new(Kind::Reply(text), usage)
     } else {
         Outcome::plain(text, usage)
     }
@@ -1128,10 +1136,21 @@ fn parse_openai(v: &Value, tool: bool) -> Outcome {
     {
         return Outcome::new(Kind::Refused, usage);
     }
-    if !tool {
-        return text_outcome(text.to_string(), usage);
+    let message = &choice["message"];
+    let calls = &message["tool_calls"];
+    if !message["function_call"].is_null()
+        || (!calls.is_null() && !calls.is_array())
+        || calls.as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|call| !call["type"].is_null() && call["type"] != "function")
+        })
+        || (choice["finish_reason"] == "tool_calls" && calls.as_array().is_none_or(Vec::is_empty))
+        || (!message["role"].is_null() && message["role"] != "assistant")
+    {
+        return Outcome::new(Kind::Conflict("回答或工具调用格式错误".into()), usage);
     }
-    let calls: Vec<Call> = choice["message"]["tool_calls"]
+    let calls: Vec<Call> = calls
         .as_array()
         .into_iter()
         .flatten()
@@ -1141,7 +1160,7 @@ fn parse_openai(v: &Value, tool: bool) -> Outcome {
             args: parse_args(&c["function"]["arguments"]),
         })
         .collect();
-    tool_outcome(&calls, text.to_string(), usage)
+    classify(&calls, text.to_string(), usage, tool)
 }
 
 fn parse_anthropic(v: &Value, tool: bool) -> Outcome {
@@ -1179,11 +1198,10 @@ fn parse_anthropic(v: &Value, tool: bool) -> Outcome {
             });
         }
     }
-    if tool {
-        tool_outcome(&calls, text, usage)
-    } else {
-        text_outcome(text, usage)
+    if v["stop_reason"] == "tool_use" && calls.is_empty() {
+        return Outcome::new(Kind::Conflict("缺少工具调用".into()), usage);
     }
+    classify(&calls, text, usage, tool)
 }
 
 /// Responses（01 通道映射）：逐项读取 `output`，不用 `output_text` 聚合字段。
@@ -1216,6 +1234,11 @@ fn parse_responses(v: &Value, tool: bool) -> Outcome {
         }
         match item["type"].as_str() {
             Some("message") => {
+                if (!item["role"].is_null() && item["role"] != "assistant")
+                    || (!item["phase"].is_null() && !item["phase"].is_string())
+                {
+                    return Outcome::new(Kind::Conflict("消息格式错误".into()), usage);
+                }
                 let mut text = String::new();
                 for part in item["content"].as_array().into_iter().flatten() {
                     match part["type"].as_str() {
@@ -1248,46 +1271,28 @@ fn parse_responses(v: &Value, tool: bool) -> Outcome {
         .map(|(_, t)| t.as_str())
         .collect();
     let commentary = (!commentary.is_empty()).then(|| commentary.join("\n"));
-    let mut out = if tool {
-        // 工具模式：脚本来自调用；阶段只用于区分说明文字。
+    let mut out = if !calls.is_empty() {
         let text: Vec<&str> = messages
             .iter()
             .filter(|(p, _)| *p != Some("commentary"))
             .map(|(_, t)| t.as_str())
             .collect();
-        tool_outcome(&calls, text.join("\n"), usage)
-    } else if !calls.is_empty() {
-        Outcome::new(Kind::Conflict("没有注册工具时出现了工具调用".into()), usage)
-    } else if phased {
-        let finals: Vec<&String> = messages
-            .iter()
-            .filter(|(p, _)| *p == Some("final_answer"))
-            .map(|(_, t)| t)
-            .collect();
-        match finals.as_slice() {
-            [] => Outcome::new(Kind::Empty, usage),
-            [t] if t.trim().is_empty() => Outcome::new(Kind::Empty, usage),
-            [t] => Outcome::new(
-                Kind::Script(Script {
-                    body: (*t).clone(),
-                    phase: Some("final_answer".into()),
-                    ..Default::default()
-                }),
-                usage,
-            ),
-            _ => Outcome::new(
-                Kind::Conflict(format!("一次回答里有 {} 个 final_answer 项", finals.len())),
-                usage,
-            ),
-        }
+        classify(&calls, text.join("\n"), usage, tool)
     } else {
-        match messages.as_slice() {
-            [] => Outcome::new(Kind::Empty, usage),
-            [(_, t)] => text_outcome(t.clone(), usage),
-            _ => Outcome::new(
-                Kind::Conflict(format!("没有阶段字段时有 {} 个 message 项", messages.len())),
-                usage,
-            ),
+        // 有阶段字段时只接受唯一的 final_answer，不能拼接多个候选或误发中间文字。
+        let mut finals = messages
+            .into_iter()
+            .filter(|(p, _)| !phased || *p == Some("final_answer"));
+        match (finals.next(), finals.next()) {
+            (None, _) => Outcome::new(Kind::Empty, usage),
+            (Some((phase, text)), None) => {
+                let mut out = text_outcome(text, usage, tool);
+                if let Kind::Script(script) = &mut out.kind {
+                    script.phase = phase.map(str::to_owned);
+                }
+                out
+            }
+            _ => Outcome::new(Kind::Conflict("一次回答里有多个最终消息".into()), usage),
         }
     };
     out.commentary = commentary;
@@ -1904,7 +1909,6 @@ mod tests {
         json!({"type": "output_text", "text": t})
     }
 
-    /// 01：没有阶段字段时取唯一的 message 项，片段按顺序拼接，不用聚合字段。
     /// 三种接口的缓存命中数；Anthropic 的 input_tokens 不含命中和写入的部分，要加回来。
     #[test]
     fn usage_reports_cached_tokens() {
@@ -1922,6 +1926,7 @@ mod tests {
         assert_eq!(of(parse_anthropic(&v, true)), (Some(20), None));
     }
 
+    /// 01：没有阶段字段时取唯一的 message 项，片段按顺序拼接，不用聚合字段。
     #[test]
     fn responses_without_phase() {
         let o = parse_responses(
@@ -2088,7 +2093,61 @@ mod tests {
         assert!(conflict(&parse_responses(&builtin, true)));
     }
 
-    /// 01：工具模式下恰好一次 bash 调用才执行；文本只记录。三种接口一致。
+    #[test]
+    fn only_a_complete_answer_without_calls_is_a_reply() {
+        let answer = "cat hello.txt\n";
+        let chat = |reason: &str| {
+            json!({"choices": [{
+                "message": {"role":"assistant", "content":answer, "tool_calls":[]}, "finish_reason":reason
+            }]})
+        };
+        let text = msg(Some("final_answer"), json!([text_part(answer)]));
+        let note = msg(Some("commentary"), json!([text_part("正在查看")]));
+        let claude = json!({"content":[{"type":"text","text":answer}],"stop_reason":"end_turn"});
+        for out in [
+            parse_openai(&chat("stop"), true),
+            parse_responses(&resp(vec![note.clone(), text.clone()]), true),
+            parse_responses(&resp(vec![msg(None, json!([text_part(answer)]))]), true),
+            parse_anthropic(&claude, true),
+        ] {
+            assert!(matches!(&out.kind, Kind::Reply(s) if s == answer));
+            assert_eq!(out.into_plain_text().as_deref(), Some(answer));
+        }
+        assert!(matches!(
+            parse_responses(&resp(vec![note]), true).kind,
+            Kind::Empty
+        ));
+        assert!(conflict(&parse_responses(
+            &resp(vec![text.clone(), text]),
+            true
+        )));
+        for reason in ["length", "content_filter", "tool_calls", "unknown"] {
+            assert!(
+                parse_openai(&chat(reason), true)
+                    .into_plain_text()
+                    .is_none()
+            );
+        }
+        for (field, value) in [
+            ("function_call", json!({"name":"bash"})),
+            ("tool_calls", json!({"not":"an array"})),
+            (
+                "tool_calls",
+                json!([{"type":"custom","id":"id","function":{"name":"bash","arguments":"{}"}}]),
+            ),
+            ("role", json!("tool")),
+            ("refusal", json!("declined")),
+        ] {
+            let mut v = chat("stop");
+            v["choices"][0]["message"][field] = value;
+            assert!(parse_openai(&v, true).into_plain_text().is_none());
+        }
+        let mut invalid = claude;
+        invalid["stop_reason"] = json!("tool_use");
+        assert!(conflict(&parse_anthropic(&invalid, true)));
+    }
+
+    /// 01：工具模式下恰好一次 bash 调用才执行；伴随调用的文本只记录。三种接口一致。
     #[test]
     fn tool_calls_in_all_three_shapes() {
         let args = r#"{"script":"echo hi\n"}"#;
@@ -2106,10 +2165,7 @@ mod tests {
             ("echo hi\n", Some("c1"))
         );
         assert_eq!(o.text.as_deref(), Some("我来看看"));
-        assert!(matches!(
-            oa(json!(null), json!("只有文字")).kind,
-            Kind::Empty
-        ));
+        assert!(conflict(&oa(json!(null), json!("没有对应调用"))));
         assert!(conflict(&oa(
             json!([call("a", "bash", args), call("b", "bash", args)]),
             json!(null)
@@ -2127,12 +2183,12 @@ mod tests {
             json!([call("a", "bash", r#"{"script":1}"#)]),
             json!(null)
         )));
-        // 未开启工具时只看正文。
+        // 未开启工具却收到了调用，不能把附带文字当脚本。
         let plain = parse_openai(
             &json!({"choices": [{"finish_reason":"stop", "message": {"content": "ls", "tool_calls": [call("a", "bash", args)]}}]}),
             false,
         );
-        assert_eq!(body(&plain), Some("ls"));
+        assert!(conflict(&plain));
 
         let an = parse_anthropic(
             &json!({"content": [

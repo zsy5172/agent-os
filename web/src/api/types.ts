@@ -337,7 +337,7 @@ export interface MessageOutItem extends ItemBase {
   out_id: string
   reply_to: string | null
   route: string | null
-  status: 'queued' | 'delivered' | 'unknown' | 'failed' | string
+  status: 'queued' | 'held' | 'delivered' | 'unknown' | 'failed' | string
   error_code?: string
   to_instance?: string
 }
@@ -383,7 +383,12 @@ export interface JobItem extends ItemBase {
 export interface GenerationItem extends ItemBase {
   type: 'generation'
   status: string
-  reason?: string
+  reason?: string | null
+  /** 原生工具模式下的最终回答。delivered 表示已写入发件箱，送达状态看 message.out。 */
+  final_answer?: string
+  delivered?: boolean
+  out_id?: string | null
+  auto_reply_to?: string | null
   model?: string
   connection?: string
   error?: string

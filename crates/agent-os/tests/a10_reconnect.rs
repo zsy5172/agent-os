@@ -444,5 +444,13 @@ async fn a36_one_warning_per_window() {
         }
     }
     let seen = windows(&h);
+    assert!(seen.len() >= 3, "应压缩两次：{seen:?}");
     assert_eq!(seen[..2], [1, 1], "{seen:?}");
+    assert!(fake.scripts.lock().unwrap().is_empty());
+    assert!(
+        rows(&h, &id, "message.out")
+            .iter()
+            .all(|m| m["auto"] != true),
+        "摘要请求的正文不能被投递为回复"
+    );
 }

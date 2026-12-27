@@ -60,7 +60,7 @@ status_reviewed: 2026-12-27
 - `events`：按顺序执行，每个事件之后一直运行到循环空闲（见下文）。`boot` 只能是第一个事件，表示实例首次启动（写 `system.booted`）；不写时第一个事件之前自动加上（自定）。`message` 是一条管理端来信（来源 `console`），`at` 是来信时刻，默认 `2026-12-15T09:00:00.000Z`，`from` 是发信人，默认 `admin`。`{"switch": {"connection": "claude"}}` 把实例换到另一个连接和它的型号，和管理员保存实例配置走同一个函数；它不叫醒模型，下一条来信的请求用新连接。`clock`、`restart`、`stop`、`start` 见下文。`message`、`switch`、`stop`、`start` 都可以写 `to`，指向另一个实例，不写时是用例本身的实例。
 - `instances`：另外的实例，名字到 `prompt`、`workspace`、`responses`、`receipts` 的映射。每个实例各有自己的回答和回执，同时运行时互不影响顺序。它们用同样的连接。
 - `connection` 和 `connections` 可以写 `context_tokens`（默认 128000），写小后触发压缩。摘要请求也按顺序取一条回答，见[压缩](#压缩)。
-- `responses`：模型的回答，按请求顺序使用，用量记为 0。`text` 按收到请求的接口包装成普通文本回答。`script` 按接口和传送方式包装成可执行的回答：请求带工具时是一次 `bash` 调用，否则是正文；`openai` 和 `responses` 的调用 ID 带 `:`，用来检查换到 `anthropic` 时的替换。`script` 旁边写 `think` 时附上只有这家认得的推理：`reasoning_content`、带签名的 `thinking` 块或 `encrypted_content`（自定）。`raw` 原样作为响应正文，用来构造截断、拒绝、消息阶段、工具调用等回答。
+- `responses`：模型的回答，按请求顺序使用，用量记为 0。`text` 按收到请求的接口包装成普通文本回答。工具模式中该正文是直接回复，文本模式中是脚本。`script` 按接口和传送方式包装成可执行的回答：请求带工具时是一次 `bash` 调用，否则是正文；`openai` 和 `responses` 的调用 ID 带 `:`，用来检查换到 `anthropic` 时的替换。`script` 旁边写 `think` 时附上只有这家认得的推理：`reasoning_content`、带签名的 `thinking` 块或 `encrypted_content`（自定）。`raw` 原样作为响应正文，用来构造截断、拒绝、消息阶段、工具调用等回答。
 - `receipts`：作业回执，按派发顺序使用。`attachments` 是这条脚本附带的合成附件（路径和 Base64），见[原生媒体输入](native-media.md#回放)。回放服务接受的请求正文上限为 20 MiB，覆盖含附件的完整模型请求。`calls` 是脚本里依次执行的 `agent` 子命令（参数和标准输入），由宿主接口真实处理；它们的输出依次进入观察，后面接 `stdout`、`stderr`；`exit` 不写时取最后一个调用的退出码，没有调用时为 0，和 Bash 一样（自定）。
 
 文本里的 `{m1}`、`{m2}`……代表第 1、2 条来信的消息 ID（按整个用例计数），`{t1}`、`{t2}`……代表这个实例设置的第 1、2 个提醒的 ID，在回答和回执里替换。消息 ID 是 `m` 加事件序号，启动通知占第一个事件序号，所以第 1 条来信的 ID 是 `m2`。
@@ -143,20 +143,21 @@ agent-os replay case.json --write case.trace.json    # 写出轨迹
 | `reply-and-wait` | 启动通知、来信、回复、`agent wait` 后零推理 |
 | `continue-until-wait` | 脚本不等待时循环继续，观察（标准输出、标准错误、退出码）进入下一次上下文；记忆快照在窗口开头 |
 | `not-executed` | 截断和拒绝的回答不派发、不执行，之后没有新事件就不再请求；新来信照常处理（`anthropic` 连接） |
-| `responses-phase` | `responses` 带阶段回答：commentary 只记录，`final_answer` 是脚本，下一次请求原样重放整段输出，含加密推理 |
+| `responses-phase` | `responses` 文本模式的带阶段回答：commentary 只记录，`final_answer` 是脚本，下一次请求原样重放整段输出，含加密推理 |
 | `bash-tool` | `openai` 的单一 `bash` 工具：脚本记录带调用 ID，下一次请求按工具调用和调用结果重放 |
+| `chat-direct-reply` | 默认 Chat Completions 连接用工具列目录，再把命令作为普通正文回复。追问时能看到上次的回答，正文中的命令从未执行 |
 | `switch-tools` | 三种接口都用工具模式，按 `openai`、`anthropic`、`responses`、`anthropic`、`openai`、`responses`、`openai` 的顺序换，两两切换都经过，也都换回来过 |
 | `compaction` | 小窗口里压缩：沿用主请求的摘要、没有按要求写时退回单独请求，压缩后带着摘要继续，没回复的来信附原文 |
 | `duplicate-reminder` | [08](../proposals/08-self-improvement.md) 的例子：两个实例在同一时刻各有一条提醒，重复投递时各自只收到一次；相邻的一天、服务重启和停机恢复之后照常 |
 | `native-media` | 图片、音频和 PDF 在三种接口的请求里按摘要比较；换到不接受音频的连接只留说明行，换回来恢复 |
-| `switch-default` | 同样的顺序，传送方式用各接口的默认值：`responses` 的工具调用在另外两家的请求里是普通文本，换回来仍是调用 |
+| `switch-default` | 同样的顺序，按接口默认值切换。`openai` 和 `responses` 保留工具调用及结果，切到 `anthropic` 时按普通文本重放 |
 
 ## 实现记录
 
 - `src/replay.rs`：用例（`load_case`）、回放服务、回放驱动（`ReplaySup`，实现 `Supervisor`，`dispatch` 同步写回执）、空闲判断、轨迹规范化、`diff` 和命令入口 `run_cli`。
 - `Store::insert_inbound_at`：与 `insert_inbound` 相同，另把来信时刻写进记录的 `sent_at`；渲染本来就优先用 `sent_at`（实例间消息的原发送时间，17）。
 - `main.rs`：子命令 `replay`。
-- `tests/replay/`：10 个用例和期望轨迹；`tests/a20_replay.rs`：逐个回放两次并与期望比较，另测回答用完、回执用完和回答剩余三种失败。两个换连接的用例另外逐个检查请求：工具调用和结果成对相邻，`anthropic` 的调用 ID 只含它接受的字符，每份推理只出现在产生它的连接的请求里，并且一份不少（A128）。
+- `tests/replay/`：11 个用例和期望轨迹；`tests/a20_replay.rs`：逐个回放两次并与期望比较，另测回答用完、回执用完和回答剩余三种失败。两个换连接的用例另外逐个检查请求：工具调用和结果成对相邻，`anthropic` 的调用 ID 只含它接受的字符，每份推理只出现在产生它的连接的请求里，并且一份不少（A128）。
 - 回放只用 SQLite，并且不需要沙箱、root 或网络，CI 的普通测试步骤就会运行它。
 
 ## 限制

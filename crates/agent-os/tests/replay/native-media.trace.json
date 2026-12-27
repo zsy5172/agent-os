@@ -32,7 +32,7 @@
       "max_tokens": 1024,
       "messages": [
         {
-          "content": "sha256:f9f800136dff2cf16a6dd4f0458dc60e5fb481205fb5520fd3ca62caa2ef0988",
+          "content": "sha256:f1bf54d5a98e674c5378e5a687b7fb672a916e759956d5df66ec22f81988b86b",
           "role": "system"
         },
         {
@@ -71,7 +71,7 @@
       "max_tokens": 1024,
       "messages": [
         {
-          "content": "sha256:f9f800136dff2cf16a6dd4f0458dc60e5fb481205fb5520fd3ca62caa2ef0988",
+          "content": "sha256:f1bf54d5a98e674c5378e5a687b7fb672a916e759956d5df66ec22f81988b86b",
           "role": "system"
         },
         {
@@ -129,7 +129,7 @@
       "max_tokens": 1024,
       "messages": [
         {
-          "content": "sha256:f9f800136dff2cf16a6dd4f0458dc60e5fb481205fb5520fd3ca62caa2ef0988",
+          "content": "sha256:f1bf54d5a98e674c5378e5a687b7fb672a916e759956d5df66ec22f81988b86b",
           "role": "system"
         },
         {
@@ -388,7 +388,7 @@
           "type": "message"
         }
       ],
-      "instructions": "sha256:f9f800136dff2cf16a6dd4f0458dc60e5fb481205fb5520fd3ca62caa2ef0988",
+      "instructions": "sha256:f1bf54d5a98e674c5378e5a687b7fb672a916e759956d5df66ec22f81988b86b",
       "max_output_tokens": 1024,
       "model": "luna-model",
       "parallel_tool_calls": false,
@@ -574,7 +574,7 @@
         "config_rev": 1,
         "connection": "replay",
         "decision": 0,
-        "estimated_tokens": 807,
+        "estimated_tokens": 878,
         "model": "replay-model",
         "provider": "openai",
         "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
@@ -634,7 +634,7 @@
         "config_rev": 1,
         "connection": "replay",
         "decision": 0,
-        "estimated_tokens": 850,
+        "estimated_tokens": 920,
         "model": "replay-model",
         "provider": "openai",
         "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
@@ -753,7 +753,7 @@
         "config_rev": 1,
         "connection": "replay",
         "decision": 0,
-        "estimated_tokens": 983,
+        "estimated_tokens": 1054,
         "model": "replay-model",
         "provider": "openai",
         "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
@@ -970,7 +970,7 @@
         "config_rev": 3,
         "connection": "luna",
         "decision": 0,
-        "estimated_tokens": 1099,
+        "estimated_tokens": 1170,
         "model": "luna-model",
         "provider": "responses",
         "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",

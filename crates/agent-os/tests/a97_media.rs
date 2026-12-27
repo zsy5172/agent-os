@@ -64,7 +64,7 @@ async fn a97_two_images_budget_then_provider_rejection() {
         process: true,
         sim_echo: false,
         extra: format!(
-            "[[model_connections]]\nname = 'fake'\nkind = 'openai'\nmodels = ['fake-model']\n\
+            "[[model_connections]]\nname = 'fake'\nkind = 'openai'\nmodels = ['fake-model']\nbash_text_models = ['fake-model']\n\
              base_url = 'http://{addr}/v1'\napi_key_file = {:?}\n\
              media = {{ 'fake-model' = ['image'] }}\nmax_request_attachment_bytes = 30720\n",
             key,
@@ -109,6 +109,7 @@ async fn a97_two_images_budget_then_provider_rejection() {
         .filter(|v| v.to_string().contains("看合成图片"))
         .cloned()
         .collect();
+    assert!(reqs.iter().all(|r| r.get("tools").is_none()));
     let first = reqs[1].to_string();
     assert_eq!(first.matches("\"type\":\"image_url\"").count(), 1);
     assert!(first.contains("超出请求预算"));
@@ -273,7 +274,7 @@ async fn a97_audio_and_pdf_reach_the_model() {
         process: true,
         sim_echo: false,
         extra: format!(
-            "[[model_connections]]\nname = 'fake'\nmodels = ['omni']\n\
+            "[[model_connections]]\nname = 'fake'\nmodels = ['omni']\nbash_text_models = ['omni']\n\
              base_url = 'http://{addr}/v1'\napi_key_file = {key:?}\n\
              media = {{ omni = ['audio', 'pdf'] }}\n",
         ),

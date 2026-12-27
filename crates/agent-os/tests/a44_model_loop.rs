@@ -92,6 +92,7 @@ async fn console_message_gets_model_reply() {
         .find(|r| r.to_string().contains(&mid))
         .expect("请求里有来信");
     assert_eq!(first_with_msg["model"], "fake-model");
+    assert_eq!(first_with_msg["tools"][0]["function"]["name"], "bash");
     assert_eq!(first_with_msg["messages"][0]["role"], "system");
     let n = reqs.len();
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -315,6 +316,24 @@ fn of<'a>(rows: &'a [serde_json::Value], kind: &str) -> Vec<&'a serde_json::Valu
         .filter(|r| r["kind"] == kind)
         .map(|r| &r["payload"])
         .collect()
+}
+
+/// 旧版 Chat Completions 连接显式选择正文脚本后，后续请求仍按正文重放。
+#[tokio::test(flavor = "multi_thread")]
+async fn openai_text_script_round_trip() {
+    let (rows, reqs) = two_messages("openai", "plain-model", false).await;
+    let scripts = of(&rows, "script");
+    assert!(scripts.len() >= 2, "{rows:?}");
+    assert!(scripts.iter().all(|s| s.get("tool_call").is_none()));
+    assert!(reqs.iter().all(|r| r.get("tools").is_none()));
+    let history = reqs.last().unwrap()["messages"].as_array().unwrap();
+    assert!(history.iter().any(|m| {
+        m["role"] == "assistant"
+            && m["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("agent reply --to"))
+    }));
+    assert!(history.iter().all(|m| m["role"] != "tool"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

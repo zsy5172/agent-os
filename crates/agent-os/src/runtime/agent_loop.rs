@@ -16,7 +16,7 @@ use crate::util::parse_time;
 use super::Settings;
 use super::context::{self, Built};
 use super::provider::{ChatRequest, Client, Kind, Outcome, ProviderError, Usage};
-use super::store_ext::{Dispatch, Foreground, LoopState, Native, ROUND_LIMIT, Route};
+use super::store_ext::{Dispatch, Foreground, LoopState, Native, NativeReply, ROUND_LIMIT, Route};
 
 /// 连续这么多个脚本只打印文字、又没有新事件时，视为等待。
 const TALK_LIMIT: usize = 3;
@@ -653,6 +653,22 @@ impl AgentLoop {
         let script = match outcome.kind {
             // 刚收到新事件时照常执行：模型可能把要说的话写成了注释，下一轮能发现没有回复。
             Kind::Script(s) if !idle => s,
+            Kind::Reply(body) if built.request.bash_tool => {
+                let reply = NativeReply {
+                    epoch: self.epoch,
+                    decision,
+                    upto: built.upto,
+                    had_wake: built.had_wake,
+                    generation,
+                    body: &body,
+                    peer_limit: self.settings.peer_limit,
+                };
+                if let Err(e) = self.store.finish_native_reply(&self.id, reply) {
+                    tracing::warn!(instance = %self.id, "最终答复写入失败：{e}");
+                    return Some(Retry::BACKOFF);
+                }
+                return None;
+            }
             other => {
                 let empty = matches!(other, Kind::Empty);
                 generation["status"] = json!("not_executed");
@@ -664,6 +680,7 @@ impl AgentLoop {
                     Kind::Truncated => "回答被截断，不执行".to_string(),
                     Kind::Refused => "回答被拒绝，不执行".to_string(),
                     Kind::Empty => "没有脚本，不执行".to_string(),
+                    Kind::Reply(_) => "文本模式不自动投递".to_string(),
                     Kind::Conflict(why) => format!("协议冲突，不执行：{why}"),
                 });
                 match self.store.finish_generation(
@@ -761,7 +778,7 @@ impl AgentLoop {
     /// 回答没有可执行的内容。
     fn remind(&self, wake: bool, unexecuted: bool) {
         if let Ok(Some(text)) = self.store.remind_unanswered(&self.id, unexecuted) {
-            let notice = json!({"kind": "notice", "text": text});
+            let notice = json!({"kind": "notice", "text": text, "reply_reminder": true});
             let _ = self.store.record_system(&self.id, notice, wake, true);
         }
     }

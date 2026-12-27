@@ -5,11 +5,11 @@
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use super::store_ext::AutoReply;
 use crate::db::{self, Conn, OptionalExtension, Row, params};
-use crate::manage::peers::{Outgoing, after_deliver, auto_reply_allowed, deliver_tx};
+use crate::manage::peers::auto_reply_allowed;
 use crate::store::{
-    AGENT, Notice, OutboundRow, Result, Store, StoreError, TimelineRow, insert_outbound,
-    insert_system, insert_timeline,
+    AGENT, Notice, Result, Store, StoreError, TimelineRow, insert_system, insert_timeline,
 };
 use crate::util::now;
 

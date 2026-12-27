@@ -281,7 +281,7 @@ pub struct ApiError {
     pub status: StatusCode,
     pub code: &'static str,
     pub message: String,
-    pub extra: Option<Value>,
+    pub extra: Option<Box<Value>>,
     pub headers: Vec<(axum::http::HeaderName, String)>,
 }
 
@@ -297,7 +297,7 @@ impl ApiError {
     }
 
     pub fn with(mut self, extra: Value) -> Self {
-        self.extra = Some(extra);
+        self.extra = Some(Box::new(extra));
         self
     }
 
@@ -326,7 +326,7 @@ impl ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let mut body = json!({"error": self.code, "message": self.message});
-        if let Some(Value::Object(extra)) = self.extra
+        if let Some(Value::Object(extra)) = self.extra.map(|v| *v)
             && let Value::Object(b) = &mut body
         {
             b.extend(extra);

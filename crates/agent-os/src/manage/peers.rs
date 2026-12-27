@@ -53,7 +53,7 @@ impl Delivered {
 /// 同键的已有出站记录：编号、状态、目标、摘要、对方入站序号。
 type PrevOut = (i64, String, String, Option<String>, Option<i64>);
 
-/// 第三方主后端是否对这一类来信自动回复（13、17）：只有用户来信、`send` 和 `ask`。
+/// 是否对这一类来信自动回复（13、17）：只有用户来信、`send` 和 `ask`。
 pub fn auto_reply_allowed(source: &str, kind: &str) -> bool {
     if source == AGENT {
         matches!(kind, "send" | "ask")
@@ -193,12 +193,12 @@ fn deliver_in(tx: &Conn, out_id: i64) -> store::Result<(String, i64, i64)> {
 }
 
 /// 在调用方的事务里写一条实例间消息（17）：发送方出站记录、对方入站事件（未暂停时）。
-/// `request_id` 为自动回复对应的本地请求（13）。提交后调用 [`after_deliver`]。
+/// 提交后调用 [`after_deliver`]。
 pub(crate) fn deliver_tx(
     tx: &Conn,
     m: &Outgoing<'_>,
     limit: i64,
-    request_id: Option<i64>,
+    origin: store::OutboundOrigin,
 ) -> ApiResult<Written> {
     if !matches!(m.kind, "send" | "reply" | "progress" | "ask") {
         return Err(ApiError::bad_request("invalid_field", "未知的消息类型"));
@@ -301,8 +301,17 @@ pub(crate) fn deliver_tx(
            target_instance, idem_key, digest, request_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) RETURNING id",
         params![
-            m.from, m.kind, m.reply_to, route, m.body, status, ts, m.target, m.key, digest,
-            request_id
+            m.from,
+            m.kind,
+            m.reply_to,
+            route,
+            m.body,
+            status,
+            ts,
+            m.target,
+            m.key,
+            digest,
+            origin.request_id()
         ],
         |r| r.get(0),
     )?;
@@ -316,10 +325,7 @@ pub(crate) fn deliver_tx(
         "body": m.body,
         "held": held,
     });
-    if let Some(r) = request_id {
-        payload["auto"] = json!(true);
-        payload["request_id"] = json!(r);
-    }
+    origin.mark(&mut payload);
     let out_seq = insert_timeline(tx, m.from, "message.out", &ts, &payload)?;
     tx.execute(
         "UPDATE outbox SET timeline_seq=?2 WHERE id=?1",
@@ -390,7 +396,7 @@ impl Control {
         let w = {
             let mut conn = self.store.conn();
             let tx = conn.transaction()?;
-            let w = deliver_tx(&tx, m, limit, None)?;
+            let w = deliver_tx(&tx, m, limit, store::OutboundOrigin::Explicit)?;
             if !w.delivered.duplicate {
                 tx.commit()?;
             }

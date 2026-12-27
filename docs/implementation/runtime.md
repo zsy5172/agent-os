@@ -14,7 +14,7 @@ status_reviewed: 2026-12-27
 
 | 提案 | 本篇实现 |
 | --- | --- |
-| [01](../proposals/01-shell-protocol.md) | 回答正文即脚本，只做 `bash -n` 检查，静态 Bash 执行，stdin 接空设备，顶层退出即结算前台 |
+| [01](../proposals/01-shell-protocol.md) | 原生工具调用或文本模式正文传送脚本，只做 `bash -n` 检查，静态 Bash 执行，stdin 接空设备，顶层退出即结算前台 |
 | [02](../proposals/02-terminal-events.md) | 收件箱、等待、打断与转后台、作业、提醒、回执，`agent` CLI 的非扩展命令 |
 | [03](../proposals/03-rust-runtime.md) | systemd 作为 PID 1，`agent daemon`、`agent bridge`、帧协议、断线暂存与续读 |
 | [04](../proposals/04-state-and-replay.md) | 生成记录、派发条件、输出确认、启动通知去重、上下文构造、压缩、请求失败处理、轮数上限 |
@@ -312,7 +312,7 @@ CLI 连接 `/run/agent-os/cli.sock`，发送一帧请求，读取一帧结果，
 - `agent wait` 时，提醒写到 stderr 并以 1 退出，这次等待不生效，模型接着处理。
 - 只打印文字的脚本照常执行，提醒和它的输出一起交给下一轮。
 - 视为等待时，提醒作为会唤醒的系统记录写入。
-- 回答里没有可执行的内容时也这样提醒：工具模式只写了正文、没有调用工具，文本模式只有 `commentary`，或者整个回答是空的（自定：[26](../proposals/26-switching-models.md#模型把脚本写错了地方) 只要求第一种，后两种用户同样收不到回复）。提醒的开头改为“m12 还没有回复。刚才的回答没有可执行的内容，正文和说明文字都不会执行，对方也看不到”。已经回复过或提醒过时不再请求，进入等待。
+- 回答为空白或只有 `commentary` 时，来信还没有回复就提醒一次。工具模式下无工具调用的完整终答按[直接回复](#单一-bash-工具)处理。
 
 连续 50 轮（自定，用提案建议值）既没有请求等待也没有新的唤醒记录时，在观察末尾追加一行提示；达到 200 轮后停止发起请求，写一条系统记录说明原因，进入等待，新事件到来时照常唤醒（[04](../proposals/04-state-and-replay.md)）。
 
@@ -334,9 +334,9 @@ CLI 连接 `/run/agent-os/cli.sock`，发送一帧请求，读取一帧结果，
 3. **压缩摘要**：若本窗口由一次压缩开始，放上次压缩的摘要，前加一行 `[压缩摘要]`。
 4. **终端记录**：窗口起点之后的会话记录，用管理端“终端”视图的同一个渲染函数逐条渲染。
 
-记忆快照、压缩摘要与第一段终端记录合成第一条 user 消息。之后每条脚本是一条 assistant 消息，内容是脚本原文；两条脚本之间的其余记录渲染后拼接成一条 user 消息，末尾加提示符 `root@device:/workspace# `。因此把各段终端记录依次拼接，与管理端“终端”视图在同一范围内的文字逐字节相同（A40），下面这种记录除外。
+记忆快照、压缩摘要与第一段终端记录合成第一条 user 消息。之后每条脚本和每条已交给发件箱的直接回复各占一条 assistant 消息。其余记录拼成 user 消息，末尾加提示符 `root@device:/workspace# `。直接回复不进入终端，但在后续对话和单独的摘要请求里都会保留。脚本的原生推理只与对应的脚本配对。
 
-**生成期间写入的记录**（[26](../proposals/26-switching-models.md#前文必须和当时一样)）。模型思考时可能写入新的记录，例如后台作业结束。它们的序号在脚本之前，模型写脚本时却没有看到。`context.rs` 的 `as_seen` 在渲染前调整顺序：每条脚本之前最近一条成功的生成记录带有 `upto`，序号在 `upto` 之后、脚本之前的记录移到这条脚本的观察后面；还没有观察时移到下一条脚本之前或窗口末尾。脚本之前的内容因此和那次请求逐字节相同，提供方校验推理的前文时不会失败，提示词缓存也能多命中这一段。只改请求里的顺序，时间线和管理端“终端”视图保持实际发生的顺序。没有这类记录的窗口，请求与原来相同。
+**生成期间写入的记录**（[26](../proposals/26-switching-models.md#前文必须和当时一样)）。模型思考时可能写入新的记录，例如后台作业结束。它们的序号在脚本之前，模型写脚本时却没有看到。`context.rs` 的 `as_seen` 在渲染前调整顺序：每条脚本之前最近一条成功的生成记录带有 `upto`，序号在 `upto` 之后、脚本之前的记录移到这条脚本的观察后面；还没有观察时移到下一条脚本之前或窗口末尾。脚本之前的内容因此和那次请求逐字节相同，提供方校验推理的前文时不会失败，提示词缓存也能多命中这一段。生成的是直接回复时，期间写入的记录移到这条回复之后。只改请求里的顺序，时间线和管理端“终端”视图保持实际发生的顺序。没有这类记录的窗口，请求与原来相同。
 
 ### 压缩
 
@@ -376,11 +376,15 @@ context_tokens = 128000
 max_output_tokens = 8192
 ```
 
-- `openai`：`POST {base_url}/chat/completions`，消息为 system、user、assistant 文本。正文取 `choices[0].message.content`；`finish_reason` 为 `length` 时记为截断，不执行。
+- `openai`：`POST {base_url}/chat/completions`，支持 system、user、assistant 和 tool 消息。正文取 `choices[0].message.content`；`finish_reason` 为 `length` 时记为截断，不执行。
 - `anthropic`：`POST {base_url}/messages`，带 `anthropic-version: 2023-06-01`，系统提示词放 `system`，正文按顺序拼接 `text` 块；系统提示词和最后一条消息各带一个 `cache_control` 标记，这种接口只缓存标记过的前缀；`stop_reason` 为 `max_tokens` 或 `model_context_window_exceeded` 时记为截断，`refusal` 时记为拒绝。
 - `responses`：`POST {base_url}/responses`，系统提示词放 `instructions`，对话放 `input`（user 为 `input_text`，assistant 为 `output_text`），带 `store: false`，见下文“Responses 与消息阶段”。
 - 只请求一个候选，不使用流式。OpenAI 候选数必须为一，OpenAI 和 Anthropic 回答缺少结束原因或结束原因不明时不派发。Responses 要求整体及带状态的输出项均已完成。工具调用缺少调用 ID 时不派发。取消生成即放弃这次 HTTP 请求。
 - 密钥只在发起请求时读取，不进入日志、会话记录、接口响应或实例环境（[05](../proposals/05-root-and-gateway.md)）。
+
+Chat Completions 和 Responses 共用 [async-openai](https://github.com/64bit/async-openai) 社区 SDK，工具声明用 SDK 的类型。请求和响应通过 BYOT 保留兼容服务扩展、媒体块以及加密推理项。Messages 通过 [Anthropic 官方 Rust SDK](https://platform.claude.com/docs/en/cli-sdks-libraries/sdks/rust) 的自定义请求接口发送，保留 `x-api-key` 和原协议版本。两者复用按代理配置缓存的 HTTP 客户端，禁止重定向，关闭 SDK 自带重试和原始报文日志。运行时统一处理 HTTP 状态、`Retry-After`、额度耗尽、附件降级和原样重放失败。
+
+个别 Chat Completions 网关要求关闭推理才能调用工具。只有工具请求收到 HTTP 400，且 `error.param` 为 `reasoning_effort`、错误说明同时提到工具和 `none` 时，客户端才加上 `reasoning_effort: "none"` 重发一次。成功后按连接名和型号在内存中记住这个设置。媒体预算会预留该字段的空间。这个调整不影响文本模式和 Responses。
 
 #### 代理
 
@@ -400,7 +404,7 @@ max_output_tokens = 8192
 按 [01](../proposals/01-shell-protocol.md#通道映射) 逐个读取 `output` 里的输出项，不用合并文本的 `output_text` 聚合字段：
 
 - `message` 项内按顺序拼接 `output_text` 片段，不加换行；含 `refusal` 片段时记为拒绝。
-- 有任何一项带 `phase` 时按阶段划分：`final_answer` 的文本是脚本；`commentary` 的文本只写进生成记录的 `commentary`，不执行，也不发给用户（自定：01 允许作为进度发出，但进度要指定回复的来信，模型需要时自己用 `agent progress`）。
+- 有任何一项带 `phase` 时按阶段划分：`final_answer` 在文本模式下是脚本，在工具模式无调用时是直接回复；`commentary` 的文本只写进生成记录的 `commentary`，不执行，也不发给用户（自定：01 允许作为进度发出，但进度要指定回复的来信，模型需要时自己用 `agent progress`）。
 - 文本模式下 `commentary` 有空白以外的内容时，在时间线写一条不唤醒的系统记录，下一次请求里显示为 `[说明文字（commentary）没有执行，执行的只有最后的回答（final_answer）]`（[26](../proposals/26-switching-models.md#模型把脚本写错了地方)）。有脚本时它与脚本在同一事务写入，紧跟在脚本后面、观察之前。只有 `commentary` 而没有 `final_answer` 时什么都没有执行，除了这条说明，还按[没有回复的来信](#等待与没有回复的来信)提醒一次。工具模式的说明文字是调用旁的正常内容，不注明。
 - 没有任何阶段字段时，使用唯一一个 `message` 项的正文。
 - 有多个 `final_answer` 项，或没有阶段时有多个 `message` 项，记为协议冲突，不执行，不拼接。
@@ -427,36 +431,41 @@ max_output_tokens = 8192
 
 | `kind` | 默认 | 改变默认值 |
 | --- | --- | --- |
-| `responses` | 工具模式 | `bash_text_models` 里的型号用文本模式 |
-| `openai`、`anthropic` | 文本模式 | `bash_tool_models` 里的型号用工具模式 |
+| `openai`、`responses` | 工具模式 | `bash_text_models` 里的型号用文本模式 |
+| `anthropic` | 文本模式 | `bash_tool_models` 里的型号用工具模式 |
 
 ```toml
 [[model_connections]]
 name = "default"
 models = ["example-model", "tool-model"]
-bash_tool_models = ["tool-model"]
-# bash_text_models = ["example-model"]
+bash_text_models = ["example-model"]
 ```
 
-两个列表里的型号都必须列在 `models` 里，同一个型号不能同时出现在两个列表里，否则配置校验报错。两个列表对三种接口都有效，与默认值相同的写法没有作用（自定）。升级后，已有的 `responses` 连接从下一次请求起改用工具模式：窗口里原来的脚本没有调用 ID，按普通文本重放，附件因路由不同而不用。
+两个列表里的型号都必须列在 `models` 里，同一个型号不能同时出现在两个列表里，否则配置校验报错。两个列表对三种接口都有效，与默认值相同的写法没有作用（自定）。升级后，未配置例外的 `openai` 连接从下一次请求起改用工具模式：窗口里原来的脚本没有调用 ID，按普通文本重放，附件因路由不同而不用。
 
 **提示词**。默认提示词里“你的回答正文将作为一个 Bash 脚本原样运行……”那两行（`prompt::TEXT_RULE`）在工具模式下换成 `prompt::TOOL_RULE`：
 
 ```text
-用 bash 工具执行脚本，每次回答只调用一次，参数 script 就是脚本原文。
-回答正文不会执行，也没有人看到：要对用户说的话写进脚本，用 agent reply 发出。
+要执行脚本时调用 bash 工具，每次最多调用一次，参数 script 就是脚本原文。随调用写的说明不会发出。
+回复当前来信时直接写最终答案，不调用工具。系统会把正文发给用户或给你派任务、提问的 Agent，然后等待新事件。正文不会执行。
+要回复指定来信或在后台任务结束后通知用户，用 bash 调用 agent reply。已回复过就用 agent wait 等待。
 ```
 
-管理员改过那两行时不动原文，把 `TOOL_RULE` 附在提示词后面、硬件和管理说明之前。数据库里保存的提示词不变，换回文本模式的型号后照原文发送。管理页“预览下一次请求”按实例当前的连接和型号显示。
+默认提示词同时去掉“用 agent reply 回复用户”一句。管理员改过那两行时不动原文，把 `TOOL_RULE` 附在提示词后面、硬件和管理说明之前。数据库里保存的提示词不变，换回文本模式的型号后照原文发送。管理页“预览下一次请求”按实例当前的连接和型号显示。
 
 工具模式的请求只注册一个工具 `bash`，参数为 `{"script": "<脚本文本>"}`，由模型自行决定是否调用（`auto`），并关闭并行调用（`openai` 和 `responses` 为 `parallel_tool_calls: false`，`anthropic` 为 `disable_parallel_tool_use`）。
 
 | 回答 | 处理 |
 | --- | --- |
 | 恰好一次 `bash` 调用，参数是只含字符串 `script` 的对象 | 解码后的字符串就是脚本字节，检查和执行与正文相同 |
-| 同一回答里的普通文本 | 写进生成记录的 `text`，不执行，不发给用户 |
-| 没有工具调用 | 按空脚本处理：不执行。最近一封来信没有回复时提醒一次并再请求，见[没有回复的来信](#等待与没有回复的来信)；否则等待新事件 |
+| 随工具调用出现的普通文本 | 写进生成记录的 `text`，不执行，不发给用户 |
+| 没有调用，且有唯一的非空终答 | 把正文按原文回复本轮来信，之后等待新事件。即使命令语法正确也不执行 |
+| 空答或只有说明 | 仍有未回复的来信时提醒一次，见[没有回复的来信](#等待与没有回复的来信) |
 | 多次调用、工具名不是 `bash`、参数无法解析 | 协议冲突，不执行 |
+
+**直接回复**。宿主按本轮模型已经见到的唤醒事件确定目标，连续调用工具和未回复提示都沿用当前来信。用户来信和其他 Agent 的 `send`、`ask` 可作为目标。已显式回复或提问时不重复发送，进度消息允许后续终答。定时提醒、后台作业、其他 Agent 的回复和进度不会把终答送给旧收件人。要在这些事件后汇报结果，用 `agent reply --to` 指定来信。
+
+生成记录保存 `final_answer`、`auto_reply_to`、`out_id`、`delivered` 和跳过原因。`delivered` 表示已写入发件箱，实际投递状态以发件箱中 `out_id` 对应的状态为准。出站、生成记录、交付位置和等待状态在同一事务提交，代次、决策或用户来信打断时不发送旧答案。实例间自动回复和显式回复共用限流与暂停机制。
 
 脚本记录保存工具调用 ID（`tool_call`）。后续请求把这条脚本重放为一次 `bash` 调用，下一段终端记录（到下一个提示符为止）作为该次调用的结果：`openai` 为 assistant 的 `tool_calls` 加 `role: tool` 消息，`anthropic` 为 `tool_use` 块加 `tool_result` 块，`responses` 为 `function_call` 项加 `function_call_output` 项。没有调用 ID 的脚本（开启之前生成的）按普通文本重放；模型关闭工具后，带 ID 的脚本也按普通文本重放。
 
@@ -586,7 +595,7 @@ cni_bin_dir = "/usr/lib/cni"
 
 按 [01](../proposals/01-shell-protocol.md#通道映射) 的通道映射实现上文[模型接口](#responses-与消息阶段)两节：
 
-- `provider.rs`：请求消息带调用 ID 和消息阶段；回答统一为“脚本、截断、拒绝、空、协议冲突”五种，另记 `commentary` 和工具调用旁的文本。三种接口各自构造工具定义、解析工具调用、重放带 ID 的脚本。
+- `provider.rs`：请求消息带调用 ID 和消息阶段；回答统一为“脚本、直接回复、截断、拒绝、空、协议冲突”六种，另记 `commentary` 和工具调用旁的文本。三种接口各自构造工具定义、解析工具调用、重放带 ID 的脚本。
 - `context.rs`：脚本记录的 `tool_call` 和 `message_phase` 带进请求；带调用 ID 的脚本之后那段终端记录标为该次调用的结果。
 - `store_ext.rs`：派发时把这两个字段写进脚本记录。
 - `agent_loop.rs`：生成记录增加 `commentary`、`text`；不执行时 `reason` 区分截断、拒绝、没有脚本和协议冲突。
@@ -597,7 +606,7 @@ cni_bin_dir = "/usr/lib/cni"
 - 单元测试：Responses 没有阶段字段、带阶段字段两种回答（01 要求两者都测），聚合字段 `output_text` 不读；多个 `final_answer`、没有阶段时多个 `message`、未完成的三种原因、`refusal` 片段、未注册的工具调用；三种接口的工具模式下恰好一次调用、调用旁的文本、没有调用、两次调用、工具名不对、参数不是 JSON、参数多出字段或类型不对；三种接口按开关重放工具调用和阶段；脚本记录到请求消息的转换；`bash_tool_models` 必须列在 `models` 里。
 - `a44_model_loop` 新增三条：`responses` 带阶段回答两条来信，脚本记录有 `message_phase`，生成记录有 `commentary`，第二次请求按阶段重放；`openai` 与 `responses` 的工具模式各两条来信，脚本记录有调用 ID，第二次请求把第一条脚本重放为工具调用和调用结果。
 
-未覆盖：`anthropic` 的工具模式只有单元测试。阶段字段的实际出现比例和模型对工具的适应程度要按 [12](../proposals/12-implementation-plan.md) 用真实模型试验。
+`anthropic` 的工具模式覆盖了单元测试和本机模拟服务回放，尚未调用真实模型。阶段字段的实际出现比例和模型对工具的适应程度要按 [12](../proposals/12-implementation-plan.md) 用真实模型试验。
 
 ## 实例出网的放行规则
 
@@ -625,6 +634,8 @@ cni_bin_dir = "/usr/lib/cni"
 - 工具模式的 8 个实例里，4 个在第一步用正文结束，用户没有收到回复。
 
 ## 脚本写错地方与换连接（2026-12-27）
+
+以下记录保留当时的提示词和试验结果。现行默认值及直接回复行为见[单一 bash 工具](#单一-bash-工具)。
 
 实现 [26](../proposals/26-switching-models.md) 余下的三部分：[单一 bash 工具](#单一-bash-工具)的默认值和提示词、[说明文字和只有正文的回答](#responses-与消息阶段)、[生成期间写入的记录](#请求构造)，以及中途换连接的[回放](replay.md)。
 
@@ -697,6 +708,13 @@ cni_bin_dir = "/usr/lib/cni"
 | **升级工具后，运行中的虚拟机里所有脚本报“无法运行 Bash”** | 清理旧工具版本时只看 `config.json`，把虚拟机还在用的版本删了。现在也看 `vm.json`。换一版工具再启动另一台虚拟机，两个版本都保留，原来的虚拟机照常执行 |
 
 单元测试覆盖沿用主请求、退回单独请求、暂时失败时不截断、来信附原文、视为等待和提醒的规则，以及三种接口的缓存命中数。`anthropic` 接口的缓存标记只有单元测试，没有对真实接口验证。
+
+## 工具调用和直接回复验证（2026-12-27）
+
+- `chat-direct-reply` 回放中，`ls` 通过工具执行，`cat notes.txt` 作为正文原样送达。第二封来信的请求中有上一条 assistant 回复，命令没有派发。
+- 经 New API 只调用 gpt-6-luna。在断网容器中分别用 `openai` 和 `responses` 的默认设置测试。两次都通过一次工具调用把 37 × 41 的结果写入 `/workspace/proof.txt`，文件内容为 `1517`，用户各收到一次含结果的直接回复。Chat Completions 需要按网关提示关闭推理，见[模型接口](#模型接口)。
+- 两个原生 Chat Completions 实例之间用 `agent send` 委派计算。接收方写入 17 × 29 的结果 `493`，发送方只收到一条自动回复，未自动回信。
+- 本机模拟服务验证两家 SDK 的请求路径、凭据头、工具格式、错误脱敏和 `Retry-After`。实际 Claude 服务仍待验证。
 
 ## 限制
 

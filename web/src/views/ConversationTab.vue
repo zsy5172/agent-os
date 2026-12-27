@@ -19,6 +19,7 @@ import {
   systemText,
   terminalLines,
   terminalText,
+  unsentText,
 } from '@/lib/timeline'
 import { useTimeline } from '@/lib/useTimeline'
 import { useSession } from '@/stores/session'
@@ -148,7 +149,10 @@ function onSent(r: SendResult) {
 }
 
 function genText(g: Extract<TimelineItem, { type: 'generation' }>): string {
-  const status: Record<string, string> = { cancelled: '生成已取消', failed: '生成失败' }
+  if (g.status === 'ok' && g.delivered === false) return unsentText(g.reason)
+  const status: Record<string, string> = {
+    cancelled: '生成已取消', failed: '生成失败', error: '生成失败', config: '模型配置错误', not_executed: '未执行',
+  }
   const reason: Record<string, string> = { new_message: '收到新消息' }
   const s = status[g.status] ?? `生成 ${g.status}`
   const r = g.reason ? `（${reason[g.reason] ?? g.reason}）` : ''
@@ -283,7 +287,13 @@ function genText(g: Extract<TimelineItem, { type: 'generation' }>): string {
             <figcaption class="meta">{{ b.item.terminal?.trim() }}</figcaption>
           </figure>
 
-          <p v-else-if="b.kind === 'generation'" class="gen muted">{{ genText(b.item) }} · {{ clock(b.item.at) }}</p>
+          <template v-else-if="b.kind === 'generation'">
+            <details v-if="b.item.status === 'ok' && b.item.delivered === false && b.item.final_answer" class="unsent">
+              <summary class="gen">{{ genText(b.item) }} · {{ clock(b.item.at) }}</summary>
+              <MarkdownBody :source="b.item.final_answer" />
+            </details>
+            <p v-else class="gen muted">{{ genText(b.item) }} · {{ clock(b.item.at) }}</p>
+          </template>
 
           <div v-else-if="b.kind === 'system'" class="sys">
             <details v-if="b.item.kind === 'compacted'">
@@ -464,6 +474,18 @@ function genText(g: Extract<TimelineItem, { type: 'generation' }>): string {
 .gen {
   margin: 0;
   font-size: 12px;
+}
+.unsent {
+  color: var(--text-soft);
+  border-left: 3px solid var(--border-strong);
+  padding-left: 10px;
+  overflow-wrap: anywhere;
+}
+.unsent summary {
+  cursor: pointer;
+}
+.unsent[open] summary {
+  margin-bottom: 6px;
 }
 .sys {
   display: flex;

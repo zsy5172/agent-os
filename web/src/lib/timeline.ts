@@ -126,6 +126,8 @@ export function groupBlocks(items: TimelineItem[]): Block[] {
         blocks.push({ kind: 'attachment', key: `img-${it.seq}`, item: it })
         break
       case 'generation':
+        // 成功的脚本或回复由 script、message.out 展示。未发出的回答只作管理记录。
+        if (it.status === 'ok' && it.delivered !== false) break
         flush()
         blocks.push({ kind: 'generation', key: `gen-${it.seq}`, item: it })
         break
@@ -164,19 +166,31 @@ const TURN_PHASE: Record<string, string> = {
   unknown: '结果未知',
 }
 const TURN_REASON: Record<string, string> = {
-  explicit_reply: '已另外用 agent reply 回复',
+  explicit_reply: '已单独回复或追问',
   no_target: '没有要回复的来信',
+  message_missing: '原来信已不存在',
+  instance_missing: '实例已不存在',
+  'peer: not_found': '接收实例不存在',
+  'peer: archived': '接收实例已归档',
+  'peer: too_large': '消息超过大小限制',
+  'peer: self_message': '不能给自己发消息',
+  'peer: empty': '消息正文为空',
+  'peer: idempotency_conflict': '消息标识冲突',
   no_single_final_answer: '没有唯一的最终回答',
   epoch_changed: '实例已换代',
   decision_changed: '主后端或会话已更换',
   not_main_session: '主后端或会话已更换',
 }
 
+export function unsentText(reason?: string | null): string {
+  return reason ? `最终回答没有发出：${TURN_REASON[reason] ?? reason}` : '最终回答没有发出'
+}
+
 /** 回合的一行说明。最终回答没有发出时写明原因。 */
 export function turnText(it: BackendTurnItem): string {
   const parts = [TURN_PHASE[it.phase] ?? it.phase]
   if (it.phase === 'completed' && !it.delivered && it.reason) {
-    parts.push(`最终回答没有发出：${TURN_REASON[it.reason] ?? it.reason}`)
+    parts.push(unsentText(it.reason))
   }
   if (it.diagnostic) parts.push(it.diagnostic)
   return parts.join(' · ')
@@ -201,6 +215,7 @@ export const OUT_KIND_LABEL: Record<string, string> = {
 
 const DELIVERY_LABEL: Record<string, string> = {
   queued: '排队中',
+  held: '已暂停投递',
   delivered: '已送达',
   unknown: '结果未知',
 }

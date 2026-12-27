@@ -62,8 +62,9 @@ models = ["example-model"]
 # context_tokens = 128000
 # max_output_tokens = 8192
 # http_proxy = "http://127.0.0.1:7890"  # 不写时按 HTTPS_PROXY 等环境变量，"" 表示直连
-# 脚本怎样传送（01）：kind = "responses" 默认用唯一一个 bash 工具，其他两种默认写在回答正文里。
-# 个别型号要改时列在这里，必须同时列在 models 里。
+# 脚本怎样传送（01）：openai（默认）和 responses 默认用 bash 工具，anthropic 默认在正文里写脚本。
+# 旧版 Chat Completions 服务需要从正文读取脚本时，在 bash_text_models 中列出相应型号。
+# 两个列表里的型号都要在 models 中声明，同一型号只能出现在其中一个列表。
 # bash_tool_models = ["example-model"]     # 用 bash 工具
 # bash_text_models = ["example-model"]     # 写在正文里
 # 型号能接受的附件（23）：image、audio、pdf，不写的型号不接受。kind = "anthropic" 不能带音频。

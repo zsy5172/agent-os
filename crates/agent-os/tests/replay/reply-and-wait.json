@@ -2,7 +2,8 @@
   "name": "reply-and-wait",
   "description": "启动通知、来信、回复、agent wait 之后不再请求（合成数据）",
   "connection": {
-    "kind": "openai"
+    "kind": "openai",
+    "bash_tool": false
   },
   "events": [
     {

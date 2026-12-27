@@ -1,7 +1,6 @@
 //! 请求构造（04、15）。顺序固定：系统提示词（system 消息）、记忆快照、压缩摘要、
-//! 窗口内的终端记录。记忆快照与摘要放在第一条 user 消息开头；之后每条脚本是一条
-//! assistant 消息（脚本原文），两条脚本之间的记录渲染后拼成一条 user 消息，末尾是
-//! 提示符。把各段终端记录依次拼接，与管理端“终端”视图逐字节相同（A40）。
+//! 窗口内的终端记录。记忆快照与摘要放在第一条 user 消息开头。每条脚本或直接回复
+//! 是一条 assistant 消息，之间的终端记录拼成一条 user 消息，末尾是提示符。
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -59,33 +58,45 @@ fn snapshot(
     }
 }
 
-/// 把生成期间写入的记录移到脚本的观察后面（26）。它们的序号在脚本之前，模型写这条脚本时
+/// 已交给发件箱的原生终答。显式回复已有脚本，不重复插入。跳过投递的答案也不假装已发出。
+fn direct_answer(row: &TimelineRow) -> Option<&str> {
+    if row.kind == "generation" && row.payload["delivered"] == true {
+        row.payload["final_answer"].as_str()
+    } else {
+        None
+    }
+}
+
+fn is_answer(row: &TimelineRow) -> bool {
+    row.kind == "script" || direct_answer(row).is_some()
+}
+
+/// 把生成期间写入的记录移到脚本的观察或直接回复后面（26）。它们的序号在脚本之前，模型写这条脚本时
 /// 却没有看到；留在原处的话，脚本前面的内容就和那次请求不一样了，提供方校验推理的前文时
 /// 会拒绝。没有这类记录时顺序不变。
 fn as_seen(rows: Vec<TimelineRow>) -> Vec<TimelineRow> {
     let mut out: Vec<TimelineRow> = Vec::with_capacity(rows.len());
     let mut late: Vec<TimelineRow> = Vec::new();
     for r in rows {
-        match r.kind.as_str() {
-            "script" => {
-                // 上一条脚本没有观察（例如换代），移走的记录不能再往后拖。
-                out.append(&mut late);
-                // 生成记录与脚本在同一事务写入，紧挨着脚本。
-                if let Some(upto) = out
-                    .last()
-                    .filter(|g| g.kind == "generation")
-                    .and_then(|g| g.payload["upto"].as_i64())
-                {
-                    let seen = out.iter().rposition(|x| x.seq <= upto).map_or(0, |i| i + 1);
-                    late = out.split_off(seen);
-                }
-                out.push(r);
+        let direct = direct_answer(&r).is_some();
+        let observed = r.kind == "observation";
+        if direct || r.kind == "script" {
+            // 上一条脚本没有观察（例如换代），移走的记录不能再往后拖。
+            out.append(&mut late);
+            // 脚本紧跟其生成记录。直接回复本身就在生成记录里，没有随后的观察。
+            let generation = if direct {
+                Some(&r)
+            } else {
+                out.last().filter(|g| g.kind == "generation")
+            };
+            if let Some(upto) = generation.and_then(|g| g.payload["upto"].as_i64()) {
+                let seen = out.iter().rposition(|x| x.seq <= upto).map_or(0, |i| i + 1);
+                late = out.split_off(seen);
             }
-            "observation" => {
-                out.push(r);
-                out.append(&mut late);
-            }
-            _ => out.push(r),
+        }
+        out.push(r);
+        if observed || direct {
+            out.append(&mut late);
         }
     }
     out.append(&mut late);
@@ -99,9 +110,13 @@ pub fn transcript(head: &str, rows: &[TimelineRow]) -> Vec<Message> {
     let mut msgs = Vec::new();
     let mut user = Message::user(head);
     for r in rows {
-        if r.kind == "script" {
+        if is_answer(r) {
             user.text.push_str(PROMPT);
             msgs.push(std::mem::replace(&mut user, Message::user("")));
+            if let Some(text) = direct_answer(r) {
+                msgs.push(Message::assistant(text));
+                continue;
+            }
             let call = r.payload["tool_call"].as_str().map(str::to_string);
             msgs.push(Message {
                 text: r.payload["body"].as_str().unwrap_or("").to_string(),
@@ -149,11 +164,13 @@ pub fn build(
     let system = system_prompt(inst, conn.bash_tool(&inst.model));
     let mut messages = transcript(&head, &rows);
     let mut natives = store.native_outputs(&inst.id, &Route::new(conn, &inst.model))?;
-    let scripts = rows.iter().filter(|r| r.kind == "script");
+    let records = rows.iter().filter(|r| is_answer(r));
     let answers = messages.iter_mut().filter(|m| m.role == Role::Assistant);
     let mut tokens = 0u64;
-    for (r, m) in scripts.zip(answers) {
-        let id = r.payload["script_id"].as_str().unwrap_or("");
+    for (r, m) in records.zip(answers) {
+        let Some(id) = r.payload["script_id"].as_str() else {
+            continue;
+        };
         if let Some(n) = natives.remove(id) {
             tokens = tokens.saturating_add(n.tokens);
             m.native = Some(n.output);
@@ -220,8 +237,7 @@ const SUMMARY_KEEP: &str = "保留：当前用户目标与用户的要求、纠�
 （作业号与用途）、尚未完成的外部动作、最近一段脚本和它的结果。不要编造记录里没有的\
 内容，不要把结果未知的动作写成成功。";
 
-/// 沿用对话的摘要请求里，回答开头必须有的标记。模型平时的回答都是脚本，没有这个
-/// 标记的回答不能当成摘要。
+/// 沿用对话的摘要请求里，回答开头必须有的标记，防止把脚本或普通回复当成摘要。
 const SUMMARY_MARK: &str = "摘要：";
 
 fn open_items(rows: &[TimelineRow], open_jobs: &[String]) -> String {
@@ -317,7 +333,21 @@ pub fn summary_request(
     if let (Some(a), Some(b)) = (rows.first(), rows.last()) {
         text.push_str(&format!("终端记录（seq {}–{}）：\n", a.seq, b.seq));
     }
-    let shown: Vec<String> = rows.iter().map(render).collect();
+    let shown: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            if let Some(answer) = direct_answer(r) {
+                let mut out = format!(
+                    "[已回复 {}]\n",
+                    r.payload["auto_reply_to"].as_str().unwrap_or_default()
+                );
+                crate::render::push_body(&mut out, answer);
+                out
+            } else {
+                render(r)
+            }
+        })
+        .collect();
     match budget {
         Some(b) => text.push_str(&fit(&shown, b)),
         None => text.push_str(&shown.concat()),
@@ -575,6 +605,53 @@ mod tests {
         assert_eq!(joined, view);
         assert!(msgs[2].text.ends_with(PROMPT));
         assert!(msgs.iter().all(|m| m.call.is_none() && m.phase.is_none()));
+    }
+
+    #[test]
+    fn direct_answers_follow_tool_results_and_precede_late_messages() {
+        let rows = as_seen(vec![
+            row(
+                1,
+                "script",
+                json!({"script_id":"s1","tool_call":"call_1","body":"ls"}),
+            ),
+            row(2, "observation", json!({"stdout":"notes.txt","exit":0})),
+            row(
+                3,
+                "message.in",
+                json!({"message_id":"m3","body":"再说一遍"}),
+            ),
+            row(
+                4,
+                "message.out",
+                json!({"body":"cat notes.txt","auto":true}),
+            ),
+            row(
+                5,
+                "generation",
+                json!({"upto":2,"final_answer":"cat notes.txt","delivered":true}),
+            ),
+            row(
+                6,
+                "generation",
+                json!({"upto":5,"final_answer":"不应发出","delivered":false}),
+            ),
+            row(
+                7,
+                "script",
+                json!({"script_id":"s7","tool_call":"call_7","body":"pwd"}),
+            ),
+        ]);
+        let msgs = transcript("", &rows);
+        assert_eq!(msgs.len(), 7);
+        assert_eq!(msgs[2].call.as_deref(), Some("call_1"));
+        assert!(!msgs[2].text.contains("再说一遍"));
+        assert_eq!(msgs[3], Message::assistant("cat notes.txt"));
+        assert!(msgs[4].text.contains("再说一遍"));
+        assert!(msgs[4].call.is_none());
+        assert_eq!(msgs[5].call.as_deref(), Some("call_7"));
+        assert_eq!(msgs[6].call, msgs[5].call);
+        assert!(!msgs.iter().any(|m| m.text.contains("不应发出")));
     }
 
     /// 带调用 ID 和消息阶段的脚本：下一段终端记录标记为这次调用的结果（01）。
