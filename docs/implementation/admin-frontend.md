@@ -167,7 +167,7 @@ scripts/build-web.sh    pnpm install --frozen-lockfile 与 pnpm build，输出 w
 | 单元（Vitest，jsdom） | 请求封装的 CSRF、幂等键与错误转换；会话分组；去重与按序合并；Markdown 的安全处理；状态文字；快照截断位置；记忆条目名称校验；消息组件的发送行为；配置表单的字段比较、冲突合并与浏览器原生校验 |
 | 端到端（Playwright，Chromium） | 启动 `driver = "sim"`、`sim_echo = true` 的 `agent-os`（带 `embed-web`），走 A38–A43 的页面路径：登录失败与成功、新建并启动实例、发消息后看到已送达的回复、终端视图与 `timeline` 接口的拼接逐字节一致、HTML 和控制字符按文本显示、记忆条目新建、修改、冲突与删除、停止与归档的确认、页面没有内容安全策略违规和外部请求 |
 
-端到端测试需要下载 Chromium，在 CI 中运行。
+CI 下载 Playwright 的 Chromium 运行端到端测试。本机已有 Chromium 时，在构建前端和带 `embed-web` 的后端后，可在 `web/` 执行 `AGENT_OS_E2E_CHROMIUM=/usr/bin/chromium pnpm run e2e`。
 
 ## CI 与发布
 

@@ -127,8 +127,9 @@ test('已授权设备在重新登录后静默续订，不再次请求权限', as
     Notification.requestPermission = async () => { throw new Error('续订不应再请求权限') }
   })
   let renewed: Record<string, unknown> | undefined
-  await page.route('**/api/push', async (route) => {
+  await page.route(/\/api\/push(?:\/subscriptions)?$/, async (route) => {
     if (route.request().method() === 'POST') {
+      expect(new URL(route.request().url()).pathname).toBe('/api/push/subscriptions')
       expect(route.request().headers()['x-csrf-token']).toBeTruthy()
       renewed = route.request().postDataJSON()
       await route.fulfill({ json: { id: 'renewed-device' } })
@@ -150,4 +151,21 @@ test('已授权设备在重新登录后静默续订，不再次请求权限', as
   })
   await expect.poll(() => page.evaluate(() => localStorage.getItem('agent-os-push-device')))
     .toBe('renewed-device')
+})
+
+test('首次加载实例列表时清除已恢复的应用角标', async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'setAppBadge', { value: async (count: number) => {
+      document.documentElement.dataset.badge = String(count)
+    } })
+  })
+  await page.route('**/api/instances', async (route) => {
+    const response = await route.fetch()
+    await route.fulfill({ response, json: { ...await response.json(), items: [] } })
+  })
+  await page.goto('/login')
+  await page.getByLabel('用户名').fill('admin')
+  await page.getByLabel('密码').fill('secret123')
+  await page.getByRole('button', { name: '登录' }).click()
+  await expect(page.locator('html')).toHaveAttribute('data-badge', '0')
 })

@@ -8,6 +8,7 @@ export interface Device {
   name: string
   events: string[]
   endpoint_host: string
+  created_at: string
   last_accepted_at?: string
   last_error?: string
   needs_renewal?: boolean
@@ -64,7 +65,7 @@ export async function browserSubscription(reg: ServiceWorkerRegistration, pub: s
 export async function saveSubscription(
   sub: PushSubscription, key: string, name: string, events: string[], previous?: string,
 ): Promise<void> {
-  const { id } = await request<{ id: string }>('/api/push', {
+  const { id } = await request<{ id: string }>('/api/push/subscriptions', {
     method: 'POST',
     body: { name, events, application_server_key: key, previous_id: previous, subscription: sub.toJSON() },
   })

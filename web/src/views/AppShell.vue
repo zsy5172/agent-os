@@ -88,10 +88,11 @@ onBeforeUnmount(() => {
   window.removeEventListener('blur', presence)
   document.removeEventListener('visibilitychange', presence)
 })
-watch(() => store.items.filter(i => needsAttention(i.state)).length, (count) => {
+watch(() => store.list?.items.filter(i => needsAttention(i.state)).length, (count) => {
+  if (count === undefined) return
   const nav = navigator as Navigator & { setAppBadge?: (count: number) => Promise<void> }
   void nav.setAppBadge?.(count).catch(() => {})
-})
+}, { immediate: true })
 
 async function logout() {
   const device = pushDevice.value

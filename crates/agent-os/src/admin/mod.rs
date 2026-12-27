@@ -102,6 +102,15 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/push", get(push::info).post(push::subscribe))
         .route("/push/presence", post(push::presence))
+        .route(
+            "/push/subscriptions",
+            get(push::subscriptions).post(push::subscribe),
+        )
+        .route(
+            "/push/subscriptions/{id}",
+            axum::routing::patch(push::patch).delete(push::remove),
+        )
+        .route("/push/subscriptions/{id}/test", post(push::test_send))
         .route("/push/devices/{id}", put(push::update).delete(push::remove))
         .route("/push/devices/{id}/test", post(push::test_send))
         .route("/meta", get(instances::meta))

@@ -2,6 +2,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { errorText, request } from '@/api/client'
 import { pwa } from '@/lib/pwa'
+import { dateTime } from '@/lib/format'
 import { browserSubscription, deviceId, pushDevice, renewalNeeded, saveSubscription, type Device, type PushInfo } from '@/lib/push-device'
 
 const isIos = computed(() => /iPhone|iPad|iPod/.test(navigator.userAgent)
@@ -57,8 +58,8 @@ function enable() {
 }
 function save(device: Device) {
   void act(async () => {
-    await request('/api/push/devices/' + encodeURIComponent(device.id), {
-      method: 'PUT', body: { name: device.name, events: device.events },
+    await request('/api/push/subscriptions/' + encodeURIComponent(device.id), {
+      method: 'PATCH', body: { name: device.name, events: device.events },
     })
     await load()
     feedback.value = '已保存。'
@@ -66,7 +67,7 @@ function save(device: Device) {
 }
 function remove(device: Device) {
   void act(async () => {
-    await request('/api/push/devices/' + encodeURIComponent(device.id), { method: 'DELETE' })
+    await request('/api/push/subscriptions/' + encodeURIComponent(device.id), { method: 'DELETE' })
     if (device.id === own.value) {
       deviceId(null)
       await (await registration.value?.pushManager.getSubscription())?.unsubscribe()
@@ -76,7 +77,7 @@ function remove(device: Device) {
 }
 function testSend(device: Device) {
   void act(async () => {
-    await request('/api/push/devices/' + encodeURIComponent(device.id) + '/test', { method: 'POST' })
+    await request('/api/push/subscriptions/' + encodeURIComponent(device.id) + '/test', { method: 'POST' })
     feedback.value = '测试通知已排队。是否收到以本机系统通知为准。'
   })
 }
@@ -129,13 +130,14 @@ function testSend(device: Device) {
         <li v-for="device in info?.devices" :key="device.id">
           <label>设备名称 <input v-model="device.name" required maxlength="60" /></label>
           <p class="muted">{{ device.endpoint_host }}{{ device.id === own ? ' · 本机' : '' }}</p>
+          <p class="muted">开启时间：{{ dateTime(device.created_at) }}</p>
           <fieldset>
             <legend>接收类型</legend>
             <label v-for="event in info?.events" :key="event">
               <input v-model="device.events" type="checkbox" :value="event" /> {{ labels[event] }}
             </label>
           </fieldset>
-          <p v-if="device.last_accepted_at" class="muted">推送服务最近接受：{{ device.last_accepted_at }}（不代表设备显示）</p>
+          <p v-if="device.last_accepted_at" class="muted">推送服务最近接受：{{ dateTime(device.last_accepted_at) }}（不代表设备显示）</p>
           <p v-if="device.needs_renewal" role="status">设备需要续订。</p>
           <p v-if="device.last_error" role="status">上次错误：{{ device.last_error }}</p>
           <div class="device-actions">

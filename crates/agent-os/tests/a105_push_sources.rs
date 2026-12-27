@@ -203,6 +203,12 @@ async fn push_api_defaults_to_available_without_subscribing_devices() {
     assert_eq!(r.body["enabled"], true);
     assert!(r.body["public_key"].as_str().is_some_and(|k| !k.is_empty()));
     assert_eq!(r.body["devices"], json!([]));
+    assert_eq!(r.body["detail"], "name");
+    assert_eq!(r.body["public_key_id"].as_str().unwrap().len(), 64);
+    assert_eq!(
+        c.get("/api/push/subscriptions").await.body["items"],
+        json!([])
+    );
 
     let h = Harness::with(Opts {
         extra: "[admin.push]\nenabled = false\n".into(),
@@ -213,4 +219,62 @@ async fn push_api_defaults_to_available_without_subscribing_devices() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!(r.body["enabled"], false);
     assert!(r.body.get("public_key").is_none());
+}
+
+#[tokio::test]
+async fn push_subscriptions_can_patch_names_and_events_separately() {
+    let h = Harness::with(Opts {
+        extra: "[admin.push]\ndetail = \"none\"\n".into(),
+        ..Default::default()
+    })
+    .await;
+    let c = h.admin().await;
+    let info = c.get("/api/push").await;
+    assert_eq!(info.body["detail"], "none");
+    subscribe(&h);
+    h.state
+        .store
+        .conn()
+        .execute(
+            "UPDATE admin_push_devices SET username=(SELECT username FROM admin_sessions LIMIT 1),
+         password_fp=(SELECT password_fp FROM admin_sessions LIMIT 1) WHERE id='synthetic'",
+            (),
+        )
+        .unwrap();
+    let list = "/api/push/subscriptions";
+    let id = "/api/push/subscriptions/synthetic";
+    let r = c.get(list).await;
+    assert_eq!(r.body["items"][0]["id"], "synthetic", "{}", r.text);
+    assert!(r.body["items"][0].get("secret").is_none());
+    let events = &r.body["items"][0]["events"];
+    let r = c
+        .send(
+            c.req(Method::PATCH, id)
+                .json(&json!({"name": " 测试设备 "})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
+    assert_eq!(&c.get(list).await.body["items"][0]["events"], events);
+    let r = c
+        .send(c.req(Method::PATCH, id).json(&json!({"events": ["ask"]})))
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
+    let updated = c.get("/api/push").await;
+    assert_eq!(updated.body["devices"][0]["name"], "测试设备");
+    assert_eq!(updated.body["devices"][0]["events"], json!(["ask"]));
+    let r = c
+        .send(
+            c.req(Method::PATCH, id)
+                .json(&json!({"events": ["unknown"]})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    // 合成设备没有有效的公钥标记，不会接触任何推送服务。
+    let r = c.post(&format!("{id}/test"), json!({})).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.text);
+    assert_eq!(
+        c.send(c.req(Method::DELETE, id)).await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(c.get(list).await.body["items"], json!([]));
 }

@@ -168,12 +168,34 @@ pub async fn info(State(s): State<Arc<AppState>>, auth: Authed) -> ApiResult<Jso
         ));
     }
     let vapid = key(&s).map_err(|_| ApiError::internal("无法读取 Web Push 密钥"))?;
-    let stamp = key_stamp(&vapid);
+    let devices = list_devices(&s, &auth, &vapid)?;
+    let detail = if s.config().admin.push.detail.as_deref() == Some("none") {
+        "none"
+    } else {
+        "name"
+    };
+    Ok(Json(json!({
+        "enabled": true, "public_key": vapid.public_key(), "public_key_id": sha256_hex(vapid.public_key().as_bytes()),
+        "devices": devices, "events": EVENTS, "detail": detail,
+    })))
+}
+
+pub async fn subscriptions(State(s): State<Arc<AppState>>, auth: Authed) -> ApiResult<Json<Value>> {
+    if !enabled(&s, &auth) {
+        return Ok(Json(json!({"items": []})));
+    }
+    let vapid = key(&s).map_err(|_| ApiError::internal("无法读取 Web Push 密钥"))?;
+    Ok(Json(json!({"items": list_devices(&s, &auth, &vapid)?})))
+}
+
+fn list_devices(s: &AppState, auth: &Authed, vapid: &VapidKey) -> ApiResult<Vec<Value>> {
+    let stamp = key_stamp(vapid);
+    let fp = fingerprint(s)?;
     let db = s.store.conn();
     let devices: Vec<Value> = db.prepare(
         "SELECT id, device_name, endpoint_host, events, created_at, last_accepted_at, last_error, secret
          FROM admin_push_devices WHERE username=?1 AND password_fp=?2 ORDER BY created_at",
-    )?.query_map(params![auth.username, fingerprint(&s)?], |r| {
+    )?.query_map(params![auth.username, fp], |r| {
         Ok(json!({
             "id": r.get::<String>(0)?, "name": r.get::<String>(1)?, "endpoint_host": r.get::<String>(2)?,
             "events": r.get::<String>(3)?.split(',').filter(|e| !e.is_empty()).collect::<Vec<_>>(),
@@ -182,9 +204,7 @@ pub async fn info(State(s): State<Arc<AppState>>, auth: Authed) -> ApiResult<Jso
             "needs_renewal": !r.get::<String>(7)?.starts_with(&stamp),
         }))
     })?.collect::<crate::db::Result<Vec<_>>>()?;
-    Ok(Json(
-        json!({"enabled": true, "public_key": vapid.public_key(), "devices": devices, "events": EVENTS}),
-    ))
+    Ok(devices)
 }
 
 fn fingerprint(state: &AppState) -> ApiResult<String> {
@@ -292,20 +312,32 @@ pub struct DeviceSettings {
     events: Vec<String>,
 }
 
-fn settings(name: &str, events: &[String]) -> ApiResult<(String, String)> {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DevicePatch {
+    name: Option<String>,
+    events: Option<Vec<String>>,
+}
+
+fn device_name(name: &str) -> ApiResult<String> {
     let name = name.trim();
-    if name.is_empty()
-        || name.len() > 100
-        || name.chars().any(char::is_control)
-        || events.len() > EVENTS.len()
-        || events.iter().any(|e| !EVENTS.contains(&e.as_str()))
-    {
+    if name.is_empty() || name.len() > 100 || name.chars().any(char::is_control) {
         return Err(ApiError::bad_request(
             "invalid_push_settings",
-            "设备名称或通知类型无效。",
+            "设备名称无效。",
         ));
     }
-    Ok((name.to_owned(), events.join(",")))
+    Ok(name.to_owned())
+}
+
+fn event_names(events: &[String]) -> ApiResult<String> {
+    if events.len() > EVENTS.len() || events.iter().any(|e| !EVENTS.contains(&e.as_str())) {
+        return Err(ApiError::bad_request(
+            "invalid_push_settings",
+            "通知类型无效。",
+        ));
+    }
+    Ok(events.join(","))
 }
 
 pub async fn subscribe(
@@ -319,7 +351,8 @@ pub async fn subscribe(
             "当前不能订阅 Web Push。",
         ));
     }
-    let (name, events) = settings(&device.name, &device.events)?;
+    let name = device_name(&device.name)?;
+    let events = event_names(&device.events)?;
     let vapid = key(&s).map_err(|_| ApiError::internal("无法读取 Web Push 密钥"))?;
     if device.application_server_key != vapid.public_key() {
         return Err(ApiError::bad_request(
@@ -425,6 +458,7 @@ pub async fn subscribe(
             "无法保存设备，可能已达设备数量上限。",
         ));
     }
+    discard_disabled_events(&tx, &id, &events)?;
     if previous_id != id {
         tx.execute(
             "DELETE FROM admin_push_devices WHERE id=?1 AND username=?2 AND password_fp=?3",
@@ -444,23 +478,65 @@ pub async fn update(
     Path(id): Path<String>,
     Body(device): Body<DeviceSettings>,
 ) -> ApiResult<StatusCode> {
-    let (name, events) = settings(&device.name, &device.events)?;
+    apply_settings(
+        &s,
+        &a,
+        &id,
+        DevicePatch {
+            name: Some(device.name),
+            events: Some(device.events),
+        },
+    )
+}
+
+pub async fn patch(
+    State(s): State<Arc<AppState>>,
+    a: Authed,
+    Path(id): Path<String>,
+    Body(device): Body<DevicePatch>,
+) -> ApiResult<StatusCode> {
+    apply_settings(&s, &a, &id, device)
+}
+
+fn apply_settings(
+    s: &AppState,
+    a: &Authed,
+    id: &str,
+    device: DevicePatch,
+) -> ApiResult<StatusCode> {
+    if device.name.is_none() && device.events.is_none() {
+        return Err(ApiError::bad_request(
+            "invalid_push_settings",
+            "请提供设备名称或通知类型。",
+        ));
+    }
+    let name = device.name.as_deref().map(device_name).transpose()?;
+    let events = device.events.as_deref().map(event_names).transpose()?;
+    let fp = fingerprint(s)?;
     let mut db = s.store.conn();
     let tx = db.transaction()?;
     let n = tx.execute(
-        "UPDATE admin_push_devices SET device_name=?3, events=?4 WHERE id=?1 AND username=?2 AND password_fp=?5",
-        params![id, a.username, name, events, fingerprint(&s)?],
+        "UPDATE admin_push_devices SET device_name=COALESCE(?3,device_name), events=COALESCE(?4,events)
+         WHERE id=?1 AND username=?2 AND password_fp=?5",
+        params![id, a.username, name, events, fp],
     )?;
     if n == 0 {
         return Err(ApiError::not_found());
     }
+    if let Some(events) = events {
+        discard_disabled_events(&tx, id, &events)?;
+    }
+    tx.commit()?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn discard_disabled_events(tx: &Conn, id: &str, events: &str) -> crate::db::Result<()> {
     tx.execute(
         "DELETE FROM admin_push_queue WHERE device_id=?1 AND state='queued' AND kind!='test'
          AND (',' || ?2 || ',') NOT LIKE ('%,' || kind || ',%')",
         params![id, events],
     )?;
-    tx.commit()?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
 
 pub async fn remove(
@@ -711,9 +787,9 @@ fn claim_queue(
     Ok(next)
 }
 
-/// `?2` 之后发给这台设备的条数，不含汇总。
+/// `?2` 之后发给这台设备的条数，不含汇总和测试通知。
 const SENT: &str = "(SELECT COUNT(*) FROM admin_push_queue sent WHERE sent.device_id=q.device_id
-                AND sent.kind<>'summary' AND sent.last_attempt_at>?2)";
+                AND sent.kind NOT IN ('summary','test') AND sent.last_attempt_at>?2)";
 
 /// “实例需要处理”排队后实例已离开 `error` 和 `paused`。
 fn stale(tx: &Conn, kind: &str, instance: Option<&str>) -> crate::db::Result<bool> {
@@ -1193,6 +1269,16 @@ mod tests {
             settle_send(&mut db, &r, Outcome::Accepted).unwrap();
         }
         assert_eq!(states(&db, "accepted"), 29);
+        // 测试通知单独限速，不占普通事件每小时的 30 条。
+        db.execute(
+            "INSERT INTO admin_push_queue(device_id,event_key,kind,at,due_at,expires_at)
+             VALUES ('a','test:0','test',?1,?1,?2)",
+            [ts(0), ts(60)],
+        )
+        .unwrap();
+        let r = claim_queue(&mut db, None, |_| false).unwrap().unwrap();
+        assert_eq!(r.kind, "test");
+        settle_send(&mut db, &r, Outcome::Accepted).unwrap();
 
         // 第 30 条照常发，其余 5 条里正在看的和已恢复的不算，剩 3 条并成汇总。
         queue_console(&db, 100, "inst-x", "ask").unwrap();
