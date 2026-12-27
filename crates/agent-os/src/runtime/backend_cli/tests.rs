@@ -166,6 +166,18 @@ async fn start_runs_the_task_and_notifies_the_parent() {
     )
     .await;
     assert_eq!(more, "");
+    let (code, more, _) = run(
+        &t,
+        &[
+            "events",
+            &format!("s{sid}"),
+            "--after",
+            &i64::MAX.to_string(),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!((code, more.as_str()), (0, ""));
 }
 
 #[tokio::test]
@@ -315,10 +327,7 @@ async fn slow_app_server_start_keeps_sub_session() {
 
         t.subs.hub.shutdown().await;
         t.fake.crash();
-        until("驱动退出", || {
-            lock(&t.subs.tasks).values().all(|h| h.is_finished())
-        })
-        .await;
+        until("驱动退出", || lock(&t.subs.tasks).is_empty()).await;
         t.fake.hold_spawn(true);
         let hub = Hub::new(
             t.fx.store.clone(),

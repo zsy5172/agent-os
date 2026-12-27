@@ -664,3 +664,38 @@ async fn steer_wait_records_notes_and_merges_before_early_terminal() {
     assert_eq!(outbox(&t)[0].1, "both");
     assert_eq!(starts(&t).len(), 1);
 }
+
+/// 追加已送到线程，但 Main 在回执入库前退出。恢复后对账必须先并入，再结算。
+#[tokio::test]
+async fn restart_during_steer_neither_replays_nor_blocks_handoff() {
+    let mut t = setup().await;
+    t.fake.push_reply(Reply::Hold);
+    t.fake.hold_steer_ack();
+    t.fx.message("e1", "first");
+    until("running", || {
+        phases(&t) == vec![("turn".into(), "running".into())]
+    })
+    .await;
+    let added = t.fx.message("e2", "second");
+    until("steer submitted", || t.fake.calls("turn/steer").len() == 1).await;
+    let task = t.task.take().unwrap();
+    task.abort();
+    let _ = task.await;
+    t.fake.release_steer_ack();
+    assert!(
+        t.fake
+            .finish(&main_thread(&t), Reply::Answer("both".into()))
+    );
+    start(&mut t);
+    until("settled", || !outbox(&t).is_empty()).await;
+    assert_eq!(
+        phases(&t),
+        vec![
+            ("turn".into(), "completed".into()),
+            ("steer".into(), "completed".into())
+        ]
+    );
+    assert_eq!(first_request(&t).upto, Some(added.timeline_seq));
+    assert_eq!(starts(&t).len(), 1);
+    assert_eq!(outbox(&t).len(), 1);
+}

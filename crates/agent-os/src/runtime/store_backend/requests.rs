@@ -32,6 +32,18 @@ impl Store {
             .collect::<db::Result<_>>()?)
     }
 
+    /// 对账时先核对仍等着追加回执的来信，再结算原回合。
+    pub(crate) fn pending_steers(&self, session: i64) -> Result<Vec<BackendRequest>> {
+        Ok(self
+            .conn()
+            .prepare(&format!(
+                "SELECT {REQUEST_COLS} FROM backend_requests
+                 WHERE session_id=?1 AND kind='steer' AND phase='submitted' ORDER BY id"
+            ))?
+            .query_map([session], row_to_request)?
+            .collect::<db::Result<_>>()?)
+    }
+
     /// 会话最近的请求，新的在前。
     pub fn recent_backend_requests(&self, session: i64, limit: i64) -> Result<Vec<BackendRequest>> {
         Ok(self
@@ -54,7 +66,8 @@ impl Store {
             let conn = self.conn();
             conn.prepare(
                 "SELECT seq, instance_id, type, at, payload FROM timeline
-                 WHERE instance_id=?1 AND seq>?2 ORDER BY seq LIMIT ?3",
+                 WHERE instance_id=?1 AND seq>?2 AND type IN ('message.in','system','job')
+                 ORDER BY seq LIMIT ?3",
             )?
             .query_map(params![instance, delivered, BATCH_SCAN], |r| {
                 let payload: String = r.get(4)?;
@@ -82,9 +95,8 @@ impl Store {
                 out.target = Some(t);
             }
             out.upto = r.seq;
-            if deliverable(&r.kind) {
-                out.rows.push(r);
-            }
+            debug_assert!(deliverable(&r.kind));
+            out.rows.push(r);
         }
         if out.rows.is_empty() {
             return Ok(None);
@@ -100,7 +112,8 @@ impl Store {
         let ok = tx
             .query_row(
                 "SELECT 1 FROM instances WHERE id=?1 AND epoch=?2 AND decision=?3
-                   AND main_session=?4 AND delivered_seq=?5",
+                   AND main_session=?4 AND delivered_seq=?5 AND enabled=1
+                   AND state IN ('waiting','thinking','executing')",
                 params![q.instance, q.epoch, q.decision, q.session, q.batch.from],
                 |_| Ok(()),
             )
@@ -147,6 +160,9 @@ impl Store {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let s = load_session(&tx, session)?;
+        if s.role != "sub" || !matches!(s.status.as_str(), "running" | "idle") || s.epoch != epoch {
+            return Err(StoreError::Conflict("子会话状态已变化".into()));
+        }
         let decision: i64 = tx.query_row(
             "SELECT decision FROM instances WHERE id=?1",
             [&s.instance_id],
@@ -185,12 +201,31 @@ impl Store {
         )? == 1)
     }
 
-    /// 派发前记下当前账号连接的标记。
+    /// 发送前先写下可能已经提交及当前连接标记。回执落库前服务退出，也不能
+    /// 把已发出的请求当成仍在排队的输入重发。
     pub fn mark_dispatched(&self, id: i64, conn_tag: &str) -> Result<()> {
-        self.conn().execute(
-            "UPDATE backend_requests SET conn_tag=?2, updated_at=?3 WHERE id=?1",
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let n = tx.execute(
+            "UPDATE backend_requests SET phase='submitted', conn_tag=?2, updated_at=?3
+             WHERE id=?1 AND kind='turn' AND phase='pending'
+             AND EXISTS (SELECT 1 FROM backend_sessions s JOIN instances i ON i.id=s.instance_id
+                 WHERE s.id=backend_requests.session_id AND s.epoch=i.epoch AND i.enabled=1
+                   AND i.state IN ('waiting','thinking','executing','paused')
+                   AND s.status IN ('idle','running')
+                   AND (s.role='sub' OR (i.main_session=s.id AND i.decision=backend_requests.decision
+                     AND i.epoch=backend_requests.epoch)))",
             params![id, conn_tag, now()],
         )?;
+        if n != 1 {
+            return Err(StoreError::Conflict("请求已派发或会话状态已变化".into()));
+        }
+        tx.execute(
+            "UPDATE backend_sessions SET status='running', updated_at=?2
+             WHERE id=(SELECT session_id FROM backend_requests WHERE id=?1) AND status='idle'",
+            params![id, now()],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -212,7 +247,8 @@ impl Store {
         let ok = tx
             .query_row(
                 "SELECT 1 FROM instances WHERE id=?1 AND epoch=?2 AND decision=?3
-                   AND main_session=?4 AND delivered_seq=?5",
+                   AND main_session=?4 AND delivered_seq=?5 AND enabled=1
+                   AND state IN ('waiting','thinking','executing')",
                 params![q.instance, q.epoch, q.decision, q.session, q.from],
                 |_| Ok(()),
             )
@@ -257,17 +293,32 @@ impl Store {
         let orig = load_request(&tx, into)?;
         let upto = s.upto.unwrap_or(0);
         let ok = !is_terminal(&orig.phase)
+            && s.kind == "steer"
+            && orig.kind == "turn"
             && s.phase == "submitted"
+            && s.session_id == orig.session_id
+            && s.instance_id == orig.instance_id
+            && s.epoch == orig.epoch
+            && s.decision == orig.decision
+            && orig.turn_id.as_deref().is_none_or(|id| id == turn_id)
             && tx.execute(
-                "UPDATE instances SET delivered_seq=?2 WHERE id=?1 AND delivered_seq<?2",
-                params![s.instance_id, upto],
+                "UPDATE instances SET delivered_seq=?2 WHERE id=?1 AND delivered_seq=?3
+                 AND delivered_seq<?2 AND epoch=?4 AND decision=?5 AND main_session=?6",
+                params![
+                    s.instance_id,
+                    upto,
+                    orig.upto,
+                    s.epoch,
+                    s.decision,
+                    s.session_id
+                ],
             )? == 1;
         if ok {
             let mut batch = orig.batch.clone();
             batch.extend(&s.batch);
             tx.execute(
-                "UPDATE backend_requests SET batch=?2, updated_at=?3 WHERE id=?1",
-                params![into, serde_json::to_string(&batch)?, now()],
+                "UPDATE backend_requests SET batch=?2, updated_at=?3, upto=?4 WHERE id=?1",
+                params![into, serde_json::to_string(&batch)?, now(), upto],
             )?;
             tx.execute(
                 "UPDATE backend_requests SET phase='completed', turn_id=?2, updated_at=?3
@@ -277,7 +328,7 @@ impl Store {
         } else {
             tx.execute(
                 "UPDATE backend_requests SET phase='failed', diagnostic=?2, updated_at=?3
-                 WHERE id=?1 AND phase='submitted'",
+                 WHERE id=?1 AND kind='steer' AND phase='submitted'",
                 params![steer, "原回合已结束或交付位置已变化", now()],
             )?;
         }

@@ -43,7 +43,13 @@ pub struct Subs {
     store: Arc<Store>,
     hub: Arc<Hub>,
     peer_limit: i64,
-    tasks: Mutex<HashMap<i64, tokio::task::JoinHandle<()>>>,
+    tasks: Mutex<HashMap<i64, Driver>>,
+}
+
+struct Driver {
+    task: tokio::task::JoinHandle<()>,
+    // 新输入可能正好在最后一次空队列检查与驱动退出之间到达。
+    kicked: bool,
 }
 
 impl Subs {
@@ -67,14 +73,18 @@ impl Subs {
     /// 确保子会话有一个驱动任务在跑。
     pub fn kick(self: &Arc<Self>, session: i64) {
         let mut tasks = lock(&self.tasks);
-        tasks.retain(|_, h| !h.is_finished());
-        if tasks.contains_key(&session) {
+        tasks.retain(|_, driver| !driver.task.is_finished());
+        if let Some(driver) = tasks.get_mut(&session) {
+            driver.kicked = true;
             return;
         }
         let this = self.clone();
         tasks.insert(
             session,
-            tokio::spawn(async move { this.drive(session).await }),
+            Driver {
+                task: tokio::spawn(async move { this.drive(session).await }),
+                kicked: false,
+            },
         );
     }
 
@@ -346,7 +356,7 @@ impl Subs {
             .map_err(internal)?;
         let mut out = String::new();
         if let Some(first) = first
-            && first > after + 1
+            && first > after.saturating_add(1)
         {
             out.push_str(&format!("[事件 {} 到 {} 已截断]\n", after + 1, first - 1));
         }
@@ -452,7 +462,17 @@ impl Subs {
 
     async fn drive(self: Arc<Self>, sid: i64) {
         let mut bound: Option<Bound> = None;
-        while let Step::Again = self.step(sid, &mut bound).await {}
+        loop {
+            while let Step::Again = self.step(sid, &mut bound).await {}
+            let mut tasks = lock(&self.tasks);
+            if let Some(driver) = tasks.get_mut(&sid)
+                && std::mem::take(&mut driver.kicked)
+            {
+                continue;
+            }
+            tasks.remove(&sid);
+            return;
+        }
     }
 
     /// 驱动的一步：检查会话、绑定、派发或等终态。
@@ -578,6 +598,13 @@ impl Subs {
                     });
                     return Step::Again;
                 }
+                // Busy 只允许对账和接收旧回合的终态。下一次派发前，重新选回
+                // 本代的环境并核对，否则 turn/start 会被并入另一个回合。
+                if !b.verified {
+                    *bound = None;
+                    tokio::time::sleep(TICK).await;
+                    return Step::Again;
+                }
                 match self.dispatch(&s, b, &r).await {
                     Some(r) => r,
                     None => return Step::Again,
@@ -624,6 +651,7 @@ impl Subs {
             epoch: s.epoch,
             env,
             thread,
+            verified: bound,
             notes,
         })
     }
@@ -672,7 +700,11 @@ impl Subs {
         req: &BackendRequest,
     ) -> Option<BackendRequest> {
         let input = req.input.clone().unwrap_or_default();
-        let _ = self.store.set_backend_session_status(s.id, "running");
+        if let Err(e) = self.store.mark_dispatched(req.id, &b.conn.tag()) {
+            tracing::warn!(session = s.id, "子会话派发记录失败：{e}");
+            tokio::time::sleep(TICK).await;
+            return None;
+        }
         let params = proto::turn_start(&b.thread, &req.client_id, &input, &b.env.id, &b.env.cwd);
         let _ = self.store.append_backend_event(
             s.id,
@@ -682,7 +714,6 @@ impl Subs {
             None,
             &json!({"text": input}),
         );
-        let _ = self.store.mark_dispatched(req.id, &b.conn.tag());
         match b.conn.rpc.request("turn/start", params, RPC_WAIT).await {
             Ok(v) => {
                 let turn = v["turn"]["id"].as_str();
@@ -916,6 +947,7 @@ struct Bound {
     epoch: i64,
     env: Env,
     thread: String,
+    verified: bool,
     notes: broadcast::Receiver<Notification>,
 }
 

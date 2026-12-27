@@ -465,7 +465,7 @@ impl CodexLoop {
             verified,
         };
         *active = self.reconcile(&mut b).await;
-        if !verified && active.is_none() {
+        if !b.verified && active.is_none() {
             // 进行中的回合不是本会话在等的：等它结束，先不派发。
             return Err(Hold::Wait(format!("线程 {} 还有进行中的回合", b.thread)));
         }
@@ -475,12 +475,40 @@ impl CodexLoop {
 
     /// 对账（见实现文档“对账”）。返回仍在进行的本代回合。
     async fn reconcile(&self, b: &mut Bound) -> Option<Active> {
-        let open = self.store.open_backend_requests(b.session).ok()?;
-        if open.is_empty() {
-            return None;
+        match self.try_reconcile(b).await {
+            Ok(active) => active,
+            Err(e) => {
+                // 读不到请求或没能合并追加时，不能当作队列已空去派发下一批。
+                tracing::warn!(session = b.session, "回合对账失败：{e}");
+                b.verified = false;
+                None
+            }
+        }
+    }
+
+    async fn try_reconcile(&self, b: &mut Bound) -> Result<Option<Active>, StoreError> {
+        let open = self.store.open_backend_requests(b.session)?;
+        let steers = self.store.pending_steers(b.session)?;
+        if open.is_empty() && steers.is_empty() {
+            return Ok(None);
         }
         let thread = binding::read_thread(&b.conn, &b.thread, true).await;
         let turns = thread.as_ref().map(proto::turns).unwrap_or_default();
+        // 追加的回执落库前 Main 可能已经退出。只有同一回合同时包含原来信
+        // 和追加的客户端消息 ID 才能并入，否则来信仍然排队。
+        for steer in steers {
+            let found = turns
+                .iter()
+                .find(|t| t.has_client_message(&steer.client_id));
+            if let Some(turn) = found
+                && let Some(orig) = open.iter().find(|r| turn.has_client_message(&r.client_id))
+            {
+                self.store.merge_steer(steer.id, orig.id, &turn.id)?;
+            } else {
+                self.store
+                    .fail_steer(steer.id, "对账时没有查到追加所属的回合")?;
+            }
+        }
         let mut keep = None;
         for req in open {
             let found = turns.iter().find(|t| t.has_client_message(&req.client_id));
@@ -519,16 +547,25 @@ impl CodexLoop {
                         .await;
                     self.unknown(&req, "实例已换代，回合被中断");
                 }
-                (None, Ok(_)) if req.phase == "pending" && req.epoch == self.epoch => {
-                    // 没有提交过：现在派发。
-                    if let Some(a) = self.start_turn(b, req, None).await {
+                (None, Ok(_))
+                    if req.phase == "pending"
+                        && req.conn_tag.is_none()
+                        && req.epoch == self.epoch
+                        && req.decision == self.store.loop_state(&self.id)?.decision =>
+                {
+                    // 线程忙时还没核对执行环境，不能把排队的输入追加到别的回合。
+                    if !b.verified || keep.is_some() {
+                        continue;
+                    }
+                    let target = self.store.reply_target(&req).ok().flatten();
+                    if let Some(a) = self.start_turn(b, req, target).await {
                         keep = Some(a);
                     }
                 }
                 (None, _) => self.unknown(&req, "找不到对应的回合"),
             }
         }
-        keep
+        Ok(keep)
     }
 
     fn unknown(&self, req: &BackendRequest, why: &str) {
@@ -609,7 +646,12 @@ impl CodexLoop {
     ) -> Option<Active> {
         let input = req.input.clone().unwrap_or_default();
         let params = proto::turn_start(&b.thread, &req.client_id, &input, &b.env.id, &b.env.cwd);
-        let _ = self.store.mark_dispatched(req.id, &b.conn.tag());
+        if let Err(e) = self.store.mark_dispatched(req.id, &b.conn.tag()) {
+            tracing::warn!(request = req.id, "派发记录失败：{e}");
+            // 标记没落库，不发到外部，先重新绑定并核对这个 pending 请求。
+            b.verified = false;
+            return None;
+        }
         match b
             .conn
             .rpc

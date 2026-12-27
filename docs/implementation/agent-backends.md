@@ -201,18 +201,18 @@ L2 和 L3 共用。
 
 ### 收件与分批
 
-1. 读取 `delivered_seq` 之后、唤醒的会话记录。
+1. 若 `delivered_seq` 之后有唤醒记录，按序号读取其后的最多 500 条可交付记录（`message.in`、`system`、`job`）。其他记录不占用本批名额。
 2. 依次选入。遇到 `message.in` 时用 `runtime::auto_reply_allowed(source, kind)` 判断资格：第一条有资格的来信成为目标；遇到第二条有资格的来信就停在它之前，留到下一回合。
 3. 同一事务中写入请求（阶段 `pending`，本批事件序号、交付上界、`auto_reply_to`、原路由、代次、决策代号、客户端消息 ID），并把 `delivered_seq` 推进到交付上界。
-4. 渲染输入：第一行 `自动回复目标：m12` 或 `自动回复目标：none`（自定措辞），空一行，然后按 [02](../proposals/02-terminal-events.md) 逐条渲染本批记录。交接后的第一回合在最前面附交接摘要。
+4. 渲染输入：第一行 `自动回复目标：m12` 或 `自动回复目标：none`（自定措辞），空一行，然后按 [02](../proposals/02-terminal-events.md) 逐条渲染本批记录。交接摘要作为系统记录，按序号随本批输入交付。
 
 ### 派发
 
-发送前在请求上记下当前账号连接的标记 `conn_tag`（本进程启动时生成的随机标识加连接序号，app-server 或 Runtime 重启后都会变，自定）。然后 `turn/start {threadId, clientUserMessageId: "<实例 ID>:r<请求 ID>", input, environments}`。收到回执后请求为 `running` 并记下回合 ID。回执是错误时请求为 `failed`，写一条系统事件说明原因。回执丢失（连接断开、超时 60 秒）时请求为 `submitted`，交给对账。同一线程有进行中的回合时不发 `turn/start`（该版本对进行中的线程会把它当作追加）。
+发送前在一个事务中核对实例、会话和请求的状态，将待发请求改为 `submitted`，并记下当前账号连接的标记 `conn_tag`（本进程启动时生成的随机标识加连接序号，app-server 或 Runtime 重启后都会变，自定）。然后 `turn/start {threadId, clientUserMessageId: "<实例 ID>:r<请求 ID>", input, environments}`。收到回执后请求为 `running` 并记下回合 ID。回执是错误时请求为 `failed`，写一条系统事件说明原因。回执丢失（连接断开、超时 60 秒）时请求为 `submitted`，交给对账。同一线程有进行中的回合时不发 `turn/start`（该版本对进行中的线程会把它当作追加）。
 
 ### 追加
 
-回合进行中到达新的有资格来信时，满足以下全部条件才 `turn/steer`：来源不是 `agent`；与当前目标的来源和发送方都相同；当前会话是主会话。先写一条 `steer` 请求，`turn/steer {threadId, clientUserMessageId, input, expectedTurnId}`。回执的回合 ID 与当前回合一致才把这条来信并入原请求的本批消息，推进 `delivered_seq`。明确被拒（回合已结束、ID 不匹配）时这条请求为 `failed`，来信留在队列。回执丢失时对账：读线程，看当前回合里有没有 `clientId` 等于该消息 ID 的 `userMessage`。
+回合进行中到达新的有资格来信时，满足以下全部条件才 `turn/steer`：来源不是 `agent`；与当前目标的来源和发送方都相同；当前会话是主会话。先写一条 `steer` 请求，`turn/steer {threadId, clientUserMessageId, input, expectedTurnId}`。回执的回合 ID 与当前回合一致才把这条来信并入原请求的本批消息，推进 `delivered_seq`。明确被拒（回合已结束、ID 不匹配）时这条请求为 `failed`，来信留在队列。回执丢失时读取线程，查找当前回合里 `clientId` 等于该消息 ID 的 `userMessage`。服务重启时先核对尚未结算的追加，再结算原请求。只有在同一回合查到两条消息的客户端 ID 时才合并，否则结束追加请求，来信留在队列。
 
 其他实例的来信、系统事件始终排队。
 
@@ -238,7 +238,7 @@ L2 和 L3 共用。
 
 循环启动（Runtime 重启、app-server 重启、新代次）时，对本会话所有 `pending`、`submitted`、`running` 的请求：
 
-- 能读到线程：按客户端消息 ID 找到回合。回合已终止就按上节结算（旧代次的请求只归档，不投递）；仍在进行且代次一致就继续等待，并从本批会话记录里找回自动回复目标的来源与发送方，追加照常可用；代次不同就中断它并记 `unknown`。找不到回合：`pending` 视为未提交，`submitted` 记 `unknown`。
+- 能读到线程：按客户端消息 ID 找到回合。回合已终止就按上节结算（旧代次的请求只归档，不投递）；仍在进行且代次一致就继续等待，并从本批会话记录里找回自动回复目标的来源与发送方，追加照常可用；代次不同就中断它并记 `unknown`。找不到回合时，只有与当前代次和决策代号匹配、没有 `conn_tag` 的 `pending` 请求可在核对执行环境后派发，其余请求记 `unknown`。
 - 读不到线程：记 `unknown`。
 
 `unknown` 的请求不自动重发，本批消息不再交付，会话记录里写一条唤醒的系统事件（自定）：结果未知，先查清已经生效的，再补做没做完的，不要重做，然后用 `agent reply` 回复列出的来信。
@@ -261,7 +261,7 @@ L2 和 L3 共用。
 
 | 命令 | 实现 |
 | --- | --- |
-| `agent backend list` | 实例设置了 Codex 账号时列出 `codex`、版本、账号状态和能力，否则输出空列表 |
+| `agent backend list` | 实例设置了 Codex 账号时列出 `codex`、版本、账号状态和能力，否则提示管理员在实例设置里选择账号 |
 | `agent backend start codex [--cwd DIR]` | stdin 为任务。持久化会话（角色 `sub`，父会话为调用方实例当前主会话或原生会话）和第一条请求，返回 `s4`，后台新建线程并派发 |
 | `agent backend status sN` | 后端版本、会话状态、活动请求、能力。活动请求最近一条事件是 `retry` 时多一行 `retrying <原因>`。有已结束的回合时多一行 `last r5 completed`，写最近一个的结果 |
 | `agent backend send sN [--steer]` | stdin 追加一条消息。忙时排队，当前回合结束后作为下一回合派发；带 `--steer` 时实时追加，回合已结束则返回 1 |

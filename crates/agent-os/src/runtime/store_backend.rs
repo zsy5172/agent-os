@@ -844,6 +844,40 @@ mod tests {
     }
 
     #[test]
+    fn hidden_records_do_not_starve_a_turn_and_dispatch_is_single_use() {
+        let fx = fixture();
+        let s = session(&fx, "main", None).unwrap();
+        let after_boot = fx.store.latest_timeline_seq(&fx.id).unwrap();
+        {
+            let mut conn = fx.store.conn();
+            let tx = conn.transaction().unwrap();
+            for _ in 0..BATCH_SCAN {
+                insert_timeline(&tx, &fx.id, "generation", &now(), &json!({})).unwrap();
+            }
+            tx.execute(
+                "UPDATE instances SET delivered_seq=?2 WHERE id=?1",
+                params![fx.id, after_boot],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let m = fx.message("e1", "first");
+        let (batch, req) = queue(&fx, &s);
+        assert_eq!(batch.seqs(), [m.timeline_seq]);
+        fx.store
+            .mark_dispatched(req.id, "first-connection")
+            .unwrap();
+        assert!(
+            fx.store
+                .mark_dispatched(req.id, "second-connection")
+                .is_err()
+        );
+        let saved = fx.store.backend_request(req.id).unwrap();
+        assert_eq!(saved.phase, "submitted");
+        assert_eq!(saved.conn_tag.as_deref(), Some("first-connection"));
+    }
+
+    #[test]
     fn steer_merges_into_running_turn() {
         let fx = fixture();
         let s = session(&fx, "main", None).unwrap();
@@ -881,6 +915,7 @@ mod tests {
         assert_eq!(delivered(&fx), m2.timeline_seq);
         let turn = fx.store.backend_request(turn.id).unwrap();
         assert!(turn.batch.ends_with(&[m1.timeline_seq, m2.timeline_seq]));
+        assert_eq!(turn.upto, Some(m2.timeline_seq));
         assert_eq!(
             fx.store.backend_request(steer.id).unwrap().phase,
             "completed"
