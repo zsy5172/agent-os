@@ -84,6 +84,7 @@ flowchart LR
 | [模型把脚本写错了地方](#模型把脚本写错了地方)的四条 | 已实现，见[实现记录](../implementation/runtime.md#脚本写错地方与换连接2026-12-27) |
 | [前文必须和当时一样](#前文必须和当时一样) | 已实现，见[请求构造](../implementation/runtime.md#请求构造) |
 | 回放用例支持中途换连接，覆盖三种接口两两切换和换回来 | 已实现，见[确定性回放](../implementation/replay.md) |
+| 用真实模型连续跑 8 个实例的六步记账任务，并在中途换连接 | 已验证 `openai` 和 `responses`，见[结果](../implementation/runtime.md#脚本写错地方与换连接2026-12-27) |
 | 用真实的 Claude 和带 `reasoning_content` 的型号各跑一遍 | 待验证，需要管理员提供连接 |
 
 发现上面的规则不成立时先改本篇。工具模式的默认值与 [01](01-shell-protocol.md#通道映射) 的通道映射一致。
