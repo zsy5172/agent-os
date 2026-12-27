@@ -180,7 +180,7 @@ CI 下载 Playwright 的 Chromium 运行端到端测试。本机已有 Chromium 
 - 侧栏状态用轮询更新，原因见上文。
 - 概览页的“工作区用量”单独请求[工作区用量接口](admin-backend.md#工作区用量)，打开概览页时取一次，之后每 60 秒一次，不随详情每 5 秒刷新。卡片显示占用空间，小字显示文件数和统计时间。统计没有完成时数值后加“以上”，有跳过的挂载点时注明。节点离线或请求失败时显示“—”，鼠标悬停显示原因。16 的接口表里没有这个接口，已同步。
 - 概览页另有一张“工具版本”卡片，显示本代挂载的工具版本和协商出的协议版本（[Runtime](runtime.md#工具版本)、A23），16 的卡片列表里没有它（自定）。
-- Codex 账号接口按[第三方后端](agent-backends.md)的实现走 `/api/codex/accounts*`，退出登录是 `POST .../logout`，不是 16 接口表里的 `/api/accounts` 和 `DELETE .../login`。
+- 管理页使用[第三方后端](agent-backends.md)的 `/api/codex/accounts` 和[节点管理](nodes.md)的 `/api/node-invites`。服务也接受 [16 的接口表](../proposals/16-admin-console.md)中 `/api/accounts` 与 `/api/node-invitations` 的各项请求，退出登录和撤销邀请分别用 `DELETE .../{id}/login`、`DELETE .../{id}`。两套地址共用相同的登录、权限、审计和邀请状态。
 - 计划中把界面文字集中到 `lib/strings.ts`，实际只把共用文字放在各模块的表里，见“安全与外观”。
 
 ## 实现记录

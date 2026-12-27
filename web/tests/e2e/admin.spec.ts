@@ -65,6 +65,22 @@ test('从网页端口转来：先登录，再回到原来的网址', async ({ pa
   expect(problems).toEqual([])
 })
 
+test('修改节点显示名，刷新后仍保留', async ({ page }) => {
+  await login(page)
+  await page.goto('/nodes')
+  const row = page.getByRole('row').filter({ hasText: 'local' })
+  await row.getByRole('button', { name: '改名' }).click()
+  const dialog = page.getByRole('dialog', { name: '修改节点名称' })
+  await dialog.getByLabel('节点名称').fill('验收工作站')
+  await dialog.getByRole('button', { name: '保存' }).click()
+  await expect(dialog).toBeHidden()
+  await expect(row).toContainText('验收工作站')
+  await page.reload()
+  await expect(row).toContainText('验收工作站')
+  await row.getByRole('button', { name: /验收工作站/ }).click()
+  await expect(page.getByRole('dialog', { name: '所属实例' })).toContainText('验收工作站')
+})
+
 test('新建并启动实例，发消息后看到回复', async ({ page, baseURL }) => {
   const problems = watch(page, baseURL!)
   await login(page)

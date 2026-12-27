@@ -23,6 +23,21 @@ pub async fn get(
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct RenameBody {
+    name: String,
+}
+
+pub async fn rename(
+    State(state): State<Arc<AppState>>,
+    a: Authed,
+    Path(id): Path<String>,
+    Body(b): Body<RenameBody>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(state.ctl.rename_node(&a.actor(), &id, &b.name)?))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EndpointsBody {
     endpoints: Vec<String>,
 }

@@ -21,6 +21,53 @@ async fn create_keyed(c: &Client, key: &str, body: Value) -> Resp {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a69_node_display_name_survives_restart() {
+    let h = Harness::start().await;
+    let c = h.admin().await;
+    let url = "/api/nodes/local";
+    for bad in [
+        json!({"name": " "}),
+        json!({"name": "x".repeat(65)}),
+        json!({"name":"甲","id":"乙"}),
+    ] {
+        let r = c.send(c.req(Method::PATCH, url).json(&bad)).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    }
+    let r = c
+        .send(
+            c.req(Method::PATCH, "/api/nodes/nonexistent")
+                .json(&json!({"name":"甲"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let id = c.running("实例").await;
+    let actor = agent_os::manage::Actor::Agent {
+        id: id.clone(),
+        epoch: h.epoch(&id),
+    };
+    assert_eq!(c.set_manager(&id, true).await.status, StatusCode::OK);
+    assert_eq!(
+        h.state
+            .ctl
+            .rename_node(&actor, "local", "新名")
+            .unwrap_err()
+            .code,
+        "admin_only"
+    );
+    let r = c
+        .send(c.req(Method::PATCH, url).json(&json!({"name":" 工作站 "})))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["name"], "工作站");
+    assert_eq!(r.body["instance_list"][0]["id"], id);
+    assert!(c.get("/api/audit").await.text.contains("node_rename"));
+    let h = h.restart().await;
+    let c = h.admin().await;
+    assert_eq!(c.get(url).await.body["name"], "工作站");
+    assert_eq!(c.get("/api/nodes").await.body["items"][0]["id"], "local");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a69_local_node_and_create() {
     let h = Harness::start().await;
     let c = h.admin().await;

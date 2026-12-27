@@ -11,6 +11,7 @@ import type {
   BackendEvent,
   BackendView,
   CodexAccount,
+  NodeDetail,
   NodeEndpoints,
   NodeInvite,
   NodeInviteText,
@@ -140,6 +141,9 @@ export const api = {
   removeUsbipSource: (id: string) => request<{ ok: boolean }>(`/api/usbip/${enc(id)}`, { method: 'DELETE' }),
   ejectHardware: (hw: string) => request<HardwareEnabled>(`/api/hardware/${enc(hw)}/eject`, { method: 'POST', body: {} }),
   hardwareActivity: (hw: string) => request<HardwareActivity>(`/api/hardware/${enc(hw)}/activity`),
+  node: (id: string) => request<NodeDetail>(`/api/nodes/${enc(id)}`),
+  renameNode: (id: string, name: string) =>
+    request<NodeSummary>(`/api/nodes/${enc(id)}`, { method: 'PATCH', body: { name } }),
   revokeNode: (id: string) => request<NodeSummary>(`/api/nodes/${enc(id)}/revoke`, { method: 'POST' }),
   nodeInvites: () => request<{ items: NodeInvite[] }>('/api/node-invites'),
   createNodeInvite: () => request<NodeInviteText>('/api/node-invites', { method: 'POST' }),

@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { api } from '@/api'
 import { errorText } from '@/api/client'
-import type { NodeEndpoints, NodeInvite, NodeInviteText, NodeSummary } from '@/api/types'
+import type { NodeDetail, NodeEndpoints, NodeInvite, NodeInviteText, NodeSummary } from '@/api/types'
 import AppModal from '@/components/AppModal.vue'
 import NodeHardware from '@/components/NodeHardware.vue'
 import { dateTime } from '@/lib/format'
@@ -126,12 +126,51 @@ async function revokeInvite(i: NodeInvite) {
 }
 const openInvites = computed(() => invites.value.filter((i) => i.status === 'pending_claim' || i.status === 'ready'))
 
-// 撤销节点
-const revokeTarget = ref<NodeSummary | null>(null)
+const renaming = ref<NodeSummary | null>(null)
+const nodeName = ref('')
+const renameError = ref('')
+function editName(n: NodeSummary) {
+  renaming.value = n
+  nodeName.value = n.name
+  renameError.value = ''
+}
+async function saveName() {
+  const n = renaming.value
+  if (!n || busy.value || !nodeName.value.trim()) return
+  busy.value = n.id
+  renameError.value = ''
+  try {
+    await api.renameNode(n.id, nodeName.value.trim())
+    renaming.value = null
+    await load()
+  } catch (e) {
+    renameError.value = errorText(e)
+  } finally {
+    busy.value = null
+  }
+}
+
+// 撤销前重新读取所属实例，不能用列表中的数量推测受影响的实例。
+const selected = ref<NodeDetail | null>(null)
+const revoking = ref(false)
+async function showInstances(node: NodeSummary, revoke = false) {
+  if (busy.value) return
+  error.value = null
+  busy.value = node.id
+  try {
+    const detail = await api.node(node.id)
+    revoking.value = revoke && detail.kind === 'remote' && detail.status === 'active'
+    selected.value = detail
+  } catch (e) {
+    error.value = errorText(e)
+  } finally {
+    busy.value = null
+  }
+}
 async function revokeNode() {
-  const n = revokeTarget.value
-  revokeTarget.value = null
-  if (!n) return
+  const n = selected.value
+  if (!n || !revoking.value) return
+  selected.value = null
   busy.value = n.id
   error.value = null
   try {
@@ -223,7 +262,9 @@ function failedChecks(n: NodeSummary): string {
         <tbody>
           <tr v-for="n in nodes" :key="n.id">
             <td data-label="节点">
-              <div>{{ n.name }}</div>
+              <button type="button" class="btn link" :disabled="!!busy" @click="showInstances(n)">
+                {{ n.name }} · {{ n.instances }} 个实例
+              </button>
               <div class="muted mono small">{{ n.id }}</div>
             </td>
             <td data-label="状态">{{ STATUS[n.status] ?? n.status }}</td>
@@ -248,6 +289,7 @@ function failedChecks(n: NodeSummary): string {
             <td data-label="地址同步">{{ n.kind === 'local' ? '—' : n.endpoints_synced ? '已同步' : '未同步' }}</td>
             <td data-label="最后上报" class="small">{{ n.last_seen_at ? dateTime(n.last_seen_at) : '—' }}</td>
             <td data-label="操作" class="ops">
+              <button type="button" class="btn small" :disabled="!!busy" @click="editName(n)">改名</button>
               <button v-if="n.status === 'active'" type="button" class="btn small" @click="hardwareNode = n">
                 硬件
               </button>
@@ -255,8 +297,8 @@ function failedChecks(n: NodeSummary): string {
                 v-if="n.kind === 'remote' && n.status === 'active'"
                 type="button"
                 class="btn small danger"
-                :disabled="busy === n.id"
-                @click="revokeTarget = n"
+                :disabled="!!busy"
+                @click="showInstances(n, true)"
               >
                 撤销
               </button>
@@ -280,18 +322,40 @@ function failedChecks(n: NodeSummary): string {
       </template>
     </AppModal>
 
+    <AppModal :open="!!renaming" title="修改节点名称" @close="!busy && (renaming = null)">
+      <form id="rename-node" @submit.prevent="saveName">
+        <label>节点名称 <input v-model="nodeName" required :disabled="!!busy" /></label>
+        <p class="muted small">仅修改显示名称，节点 ID 保持为 {{ renaming?.id }}。</p>
+        <p v-if="renameError" class="error" role="alert">{{ renameError }}</p>
+      </form>
+      <template #footer>
+        <button type="button" class="btn" :disabled="!!busy" @click="renaming = null">取消</button>
+        <button type="submit" form="rename-node" class="btn primary" :disabled="!!busy || !nodeName.trim()">保存</button>
+      </template>
+    </AppModal>
+
     <AppModal :open="!!hardwareNode" :title="`硬件 · ${hardwareNode?.name ?? ''}`" wide @close="hardwareNode = null">
       <NodeHardware v-if="hardwareNode" :node="hardwareNode.id" />
     </AppModal>
 
-    <AppModal :open="!!revokeTarget" title="撤销节点" @close="revokeTarget = null">
-      <p>
-        确定撤销节点 <code>{{ revokeTarget?.name }}</code>（{{ revokeTarget?.id }}）吗？它会立即断开，之后不能再连接，
-        要重新加入须用新的邀请。
-      </p>
+    <AppModal :open="!!selected" :title="revoking ? '撤销节点' : '所属实例'" @close="selected = null">
+      <template v-if="selected">
+        <p>{{ selected.name }}（{{ selected.id }}）</p>
+        <p v-if="revoking" class="warn">
+          撤销后节点会立即断开，远端进程可能仍在运行。要重新加入须用新的邀请。
+        </p>
+        <p v-if="!selected.instance_list.length" class="muted">该节点下没有实例。</p>
+        <ul v-else>
+          <li v-for="instance in selected.instance_list" :key="instance.id">
+            <RouterLink :to="{ name: 'overview', params: { id: instance.id } }">{{ instance.name }}</RouterLink>
+            <span v-if="instance.archived" class="tag">已归档</span>
+            <span class="small muted mono">{{ instance.id }}</span>
+          </li>
+        </ul>
+      </template>
       <template #footer>
-        <button type="button" class="btn" @click="revokeTarget = null">取消</button>
-        <button type="button" class="btn danger solid" @click="revokeNode">撤销</button>
+        <button type="button" class="btn" @click="selected = null">{{ revoking ? '取消' : '返回' }}</button>
+        <button v-if="revoking" type="button" class="btn danger solid" @click="revokeNode">撤销</button>
       </template>
     </AppModal>
   </div>

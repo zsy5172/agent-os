@@ -182,6 +182,24 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/codex/accounts/{id}/login", post(codex::login))
         .route("/codex/accounts/{id}/logout", post(codex::logout))
+        // 兼容 16 的账号和邀请地址，与管理页共用鉴权和处理逻辑。
+        .route(
+            "/accounts",
+            get(codex::list_accounts).post(codex::create_account),
+        )
+        .route(
+            "/accounts/{id}/login",
+            post(codex::login).delete(codex::logout),
+        )
+        .route(
+            "/node-invitations",
+            get(nodes::invites).post(nodes::create_invite),
+        )
+        .route("/node-invitations/{id}/claim", post(nodes::claim_invite))
+        .route(
+            "/node-invitations/{id}",
+            axum::routing::delete(nodes::revoke_invite),
+        )
         .route("/im/entries", get(im::entries).post(im::create_entry))
         .route(
             "/im/entries/{name}",
@@ -200,7 +218,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/im/names/{entry}", get(im::names).put(im::set_names))
         .route("/instances/{id}/attachments/{digest}", get(im::attachment))
         .route("/nodes", get(nodes::list))
-        .route("/nodes/{id}", get(nodes::get))
+        .route("/nodes/{id}", get(nodes::get).patch(nodes::rename))
         .route("/nodes/{id}/revoke", post(nodes::revoke))
         .route(
             "/nodes/{id}/hardware",

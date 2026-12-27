@@ -225,6 +225,10 @@ export interface NodeSummary {
   revoked_at: string | null
 }
 
+export interface NodeDetail extends NodeSummary {
+  instance_list: { id: string; name: string; archived: boolean }[]
+}
+
 export interface NodeCheck {
   name: string
   ok: boolean

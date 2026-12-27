@@ -57,7 +57,7 @@ async fn a68_device_login_logout_and_delete() {
 
     let r = c
         .post(
-            "/api/codex/accounts",
+            "/api/accounts",
             json!({"id": "work", "name": "工作", "method": "chatgpt"}),
         )
         .await;
@@ -80,7 +80,7 @@ async fn a68_device_login_logout_and_delete() {
 
     // 设备码：地址和代码只在这次响应里。
     let r = c
-        .post("/api/codex/accounts/work/login", json!({"type": "chatgpt"}))
+        .post("/api/accounts/work/login", json!({"type": "chatgpt"}))
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     let url = r.body["verification_url"].as_str().unwrap().to_string();
@@ -125,7 +125,10 @@ async fn a68_device_login_logout_and_delete() {
     assert_eq!(r.body["users"], json!([id]));
 
     // 退出。
-    let r = c.post("/api/codex/accounts/work/logout", json!({})).await;
+    let accounts = c.get("/api/accounts").await;
+    assert_eq!(accounts.status, StatusCode::OK);
+    assert_eq!(accounts.body["items"].as_array().unwrap().len(), 2);
+    let r = c.delete("/api/accounts/work/login", None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!(r.body["status"], json!("logged_out"));
 

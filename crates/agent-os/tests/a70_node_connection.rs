@@ -106,8 +106,8 @@ async fn a70_invites() {
     let digest = r.body["digest"].as_str().unwrap().to_string();
     assert_eq!(c.get("/api/node-endpoints").await.body["digest"], digest);
 
-    // 网页直接创建：答复只这一次含邀请文本，列表里没有。
-    let r = c.post("/api/node-invites", json!({})).await;
+    // 16 的路径与管理页共享邀请状态，答复只这一次含邀请文本。
+    let r = c.post("/api/node-invitations", json!({})).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!(r.header("cache-control").as_deref(), Some("no-store"));
     let text = r.body["invite"].as_str().unwrap().to_string();
@@ -116,6 +116,7 @@ async fn a70_invites() {
     assert_eq!(inv.endpoints.len(), 2);
     assert_eq!(inv.main_key, h.state.ctl.node_hub().unwrap().main_key());
     let list = c.get("/api/node-invites").await;
+    assert_eq!(c.get("/api/node-invitations").await.body, list.body);
     assert!(!list.text.contains(&inv.token), "{}", list.text);
     assert!(!list.text.contains("agent-os://"), "{}", list.text);
     assert_eq!(list.body["items"][0]["status"], "ready");
@@ -170,7 +171,7 @@ async fn a70_invites() {
 
     // 网页领取：只能领一次。
     let r = c
-        .post(&format!("/api/node-invites/{id}/claim"), json!({}))
+        .post(&format!("/api/node-invitations/{id}/claim"), json!({}))
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     let claimed = Invite::decode(r.body["invite"].as_str().unwrap()).unwrap();
@@ -181,9 +182,7 @@ async fn a70_invites() {
     assert_eq!(r.code(), "invite_not_claimable", "{}", r.text);
 
     // 撤销：待用的可以，已撤销的不行。
-    let r = c
-        .post(&format!("/api/node-invites/{id}/revoke"), json!({}))
-        .await;
+    let r = c.delete(&format!("/api/node-invitations/{id}"), None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     let r = c
         .post(&format!("/api/node-invites/{id}/revoke"), json!({}))

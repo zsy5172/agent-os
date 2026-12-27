@@ -268,6 +268,27 @@ impl Control {
         Ok(json!({"endpoints": list, "digest": digest}))
     }
 
+    /// 只改变 Main 保存的显示名，节点身份、配置和实例归属仍使用节点 ID。
+    pub fn rename_node(&self, actor: &Actor, id: &str, name: &str) -> ApiResult<Value> {
+        admin_only(actor)?;
+        let name = crate::admin::validate::name(name)?;
+        let changed = self.store.conn().execute(
+            "UPDATE nodes SET name=?2, updated_at=?3 WHERE id=?1",
+            params![id, name, now()],
+        )?;
+        if changed == 0 {
+            return Err(ApiError::not_found());
+        }
+        self.audit(
+            actor,
+            "node_rename",
+            None,
+            "ok",
+            json!({"node": id, "name": name}),
+        );
+        self.node(actor, id)
+    }
+
     pub fn revoke_node(&self, actor: &Actor, id: &str) -> ApiResult<Value> {
         admin_only(actor)?;
         if id == LOCAL {
