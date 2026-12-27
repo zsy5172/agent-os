@@ -99,7 +99,7 @@ function stateText(j: Job): string {
   if (j.cancelled_by_admin) return '管理员已取消'
   if (j.exit_code !== null) return `已结束，退出码 ${j.exit_code}`
   if (j.signal) return `已结束，被 ${j.signal} 终止`
-  return j.state
+  return j.state === 'interrupted' ? '已中断' : j.state
 }
 </script>
 
@@ -189,6 +189,16 @@ function stateText(j: Job): string {
   max-width: 360px;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* 打开输出后左边变窄，开始时间让出位置，命令再截短一些。 */
+.viewing .list .cmd {
+  max-width: 220px;
+}
+.viewing .data :is(th, td):nth-child(4) {
+  display: none;
+}
+.data .tag {
   white-space: nowrap;
 }
 .drawer {

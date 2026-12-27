@@ -243,14 +243,16 @@ function failedChecks(n: NodeSummary): string {
         <tbody>
           <tr v-for="i in openInvites" :key="i.id">
             <td data-label="邀请" class="mono small">{{ i.id }}</td>
-            <td data-label="状态">{{ inviteStatusText(i.status) }}</td>
+            <td data-label="状态" class="nowrap">{{ inviteStatusText(i.status) }}</td>
             <td data-label="发起" class="small">{{ i.created_by }}</td>
             <td data-label="期限" class="small">{{ dateTime((i.status === 'ready' ? i.expires_at : i.claim_deadline) ?? '') }}</td>
-            <td data-label="操作" class="ops">
-              <button v-if="i.status === 'pending_claim'" type="button" class="btn small" :disabled="busy === i.id" @click="claim(i)">
-                领取
-              </button>
-              <button type="button" class="btn small danger" :disabled="busy === i.id" @click="revokeInvite(i)">撤销</button>
+            <td data-label="操作">
+              <div class="ops">
+                <button v-if="i.status === 'pending_claim'" type="button" class="btn small" :disabled="busy === i.id" @click="claim(i)">
+                  领取
+                </button>
+                <button type="button" class="btn small danger" :disabled="busy === i.id" @click="revokeInvite(i)">撤销</button>
+              </div>
             </td>
           </tr>
         </tbody>
@@ -271,7 +273,7 @@ function failedChecks(n: NodeSummary): string {
               </button>
               <div class="muted mono small">{{ n.id }}</div>
             </td>
-            <td data-label="状态">{{ STATUS[n.status] ?? n.status }}</td>
+            <td data-label="状态" class="nowrap">{{ STATUS[n.status] ?? n.status }}</td>
             <td data-label="在线">
               <span class="tag" :class="n.online ? 'green' : ''">{{ n.online ? '在线' : '离线' }}</span>
             </td>
@@ -290,22 +292,24 @@ function failedChecks(n: NodeSummary): string {
               {{ n.arch ?? '—' }} / {{ n.version ?? '—' }}
               <div v-if="versionNote(n, nodes)" class="muted">{{ versionNote(n, nodes) }}</div>
             </td>
-            <td data-label="地址同步">{{ n.kind === 'local' ? '—' : n.endpoints_synced ? '已同步' : '未同步' }}</td>
+            <td data-label="地址同步" class="nowrap">{{ n.kind === 'local' ? '—' : n.endpoints_synced ? '已同步' : '未同步' }}</td>
             <td data-label="最后上报" class="small">{{ n.last_seen_at ? dateTime(n.last_seen_at) : '—' }}</td>
-            <td data-label="操作" class="ops">
-              <button type="button" class="btn small" :disabled="!!busy" @click="editName(n)">改名</button>
-              <button v-if="n.status === 'active'" type="button" class="btn small" @click="hardwareNode = n">
-                硬件
-              </button>
-              <button
-                v-if="n.kind === 'remote' && n.status === 'active'"
-                type="button"
-                class="btn small danger"
-                :disabled="!!busy"
-                @click="showInstances(n, true)"
-              >
-                撤销
-              </button>
+            <td data-label="操作">
+              <div class="ops">
+                <button type="button" class="btn small" :disabled="!!busy" @click="editName(n)">改名</button>
+                <button v-if="n.status === 'active'" type="button" class="btn small" @click="hardwareNode = n">
+                  硬件
+                </button>
+                <button
+                  v-if="n.kind === 'remote' && n.status === 'active'"
+                  type="button"
+                  class="btn small danger"
+                  :disabled="!!busy"
+                  @click="showInstances(n, true)"
+                >
+                  撤销
+                </button>
+              </div>
             </td>
           </tr>
         </tbody>
@@ -399,6 +403,10 @@ textarea {
 }
 .small {
   font-size: 12px;
+}
+.nowrap,
+.data .tag {
+  white-space: nowrap;
 }
 .error {
   color: var(--danger);

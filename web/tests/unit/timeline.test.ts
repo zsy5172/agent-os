@@ -40,6 +40,11 @@ describe('groupBlocks', () => {
     expect(exec.steps[0]!.observations).toHaveLength(1)
     expect(exec.lastExit).toBe(2)
   })
+  it('回复命令的结果归到回复前的执行过程，不另成一块', () => {
+    const blocks = groupBlocks([msgIn(1), script(2, 's1'), out(3), obs(4, 's1', 1), msgIn(5)])
+    expect(blocks.map((b) => b.kind)).toEqual(['in', 'exec', 'out', 'in'])
+    expect(blocks[1]).toMatchObject({ scriptCount: 1, lastExit: 1 })
+  })
   it('找不到脚本的观察单独成一步', () => {
     const blocks = groupBlocks([obs(1, 'missing')])
     const exec = blocks[0] as Extract<ReturnType<typeof groupBlocks>[number], { kind: 'exec' }>
@@ -80,6 +85,11 @@ describe('终端视图', () => {
   })
   it('系统事件去掉方括号', () => {
     expect(systemText({ type: 'system', seq: 1, at, terminal: '[系统已启动]\n', kind: 'booted' })).toBe('系统已启动')
+  })
+  it('写给模型的回复提醒不显示命令写法', () => {
+    const it = { type: 'system' as const, seq: 1, at, terminal: '[用 agent reply --to m1]\n', kind: 'notice', reply_reminder: true }
+    expect(systemText(it)).toBe('已提醒 Agent 回复来信')
+    expect(systemText({ ...it, unsent: true })).toBe('已提醒 Agent 重新发出回答')
   })
 })
 

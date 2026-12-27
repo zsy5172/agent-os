@@ -1,8 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import MessageComposer from '@/components/MessageComposer.vue'
+import { clearDrafts } from '@/lib/drafts'
 
-afterEach(() => vi.unstubAllGlobals())
+afterEach(() => {
+  vi.unstubAllGlobals()
+  clearDrafts()
+})
 
 function setup(responses: Array<() => Response | Promise<Response>>) {
   const fn = vi.fn(async () => responses.shift()!())
@@ -67,6 +71,24 @@ describe('MessageComposer', () => {
     await flushPromises()
     expect(bodyOf(fn, 1).body).toBe('second')
     expect(bodyOf(fn, 1).client_msg_id).not.toBe(bodyOf(fn, 0).client_msg_id)
+  })
+
+  it('离开页面再回来草稿还在，在途的发送不会变成两条', async () => {
+    let fail!: () => void
+    const lost = new Promise<Response>((_, reject) => (fail = () => reject(new TypeError('net'))))
+    const first = setup([() => lost])
+    await first.w.get('textarea').setValue('草稿')
+    await first.w.get('form').trigger('submit')
+    first.w.unmount()
+    const { w, fn } = setup([ok])
+    expect(w.get('textarea').element.value).toBe('草稿')
+    fail()
+    await w.get('form').trigger('submit')
+    await flushPromises()
+    expect(bodyOf(fn, 0).client_msg_id).toBe(bodyOf(first.fn, 0).client_msg_id)
+    expect(w.get('textarea').element.value).toBe('')
+    const other = mount(MessageComposer, { props: { instanceId: 'inst-2', name: '', hint: '', status: '' } })
+    expect(other.get('textarea').element.value).toBe('')
   })
 
   it('超过上限不能发送', async () => {

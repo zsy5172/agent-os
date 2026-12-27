@@ -400,6 +400,9 @@ export interface SystemItem extends ItemBase {
   text?: string
   reason?: string
   epoch?: number
+  /** 提醒模型用命令回复来信，正文是写给模型的。unsent 表示刚才的最终回答没有发出。 */
+  reply_reminder?: boolean
+  unsent?: boolean
 }
 
 export interface AttachmentItem extends ItemBase {

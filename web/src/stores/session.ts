@@ -3,6 +3,7 @@ import { ref } from 'vue'
 import { api } from '@/api'
 import { setCsrfToken } from '@/api/client'
 import type { SessionInfo } from '@/api/types'
+import { clearDrafts } from '@/lib/drafts'
 
 export const useSession = defineStore('session', () => {
   const info = ref<SessionInfo | null>(null)
@@ -26,6 +27,7 @@ export const useSession = defineStore('session', () => {
     try {
       await api.logout(pushDevice)
     } finally {
+      clearDrafts()
       clear()
     }
   }

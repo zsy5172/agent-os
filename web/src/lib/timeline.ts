@@ -66,17 +66,23 @@ function lastResult(steps: ScriptStep[]): { exit: number | null; signal: string 
 /**
  * 两次来信或回复之间的脚本、观察和作业合并为一个“执行过程”块。
  * 观察按 script_id 挂到对应脚本下，找不到脚本的单独成一步。
+ * 回复命令写出的回复排在它自己的观察之前，这条观察归到回复前的那一块。
  */
 export function groupBlocks(items: TimelineItem[]): Block[] {
   const blocks: Block[] = []
-  let exec: Extract<Block, { kind: 'exec' }> | null = null
+  type Exec = Extract<Block, { kind: 'exec' }>
+  let exec: Exec | null = null
+  const owner = new Map<string, { block: Exec; step: ScriptStep }>()
 
+  const settle = (e: Exec) => {
+    const r = lastResult(e.steps)
+    e.lastExit = r.exit
+    e.lastSignal = r.signal
+    e.scriptCount = e.steps.filter((s) => s.script).length
+  }
   const flush = () => {
     if (!exec) return
-    const r = lastResult(exec.steps)
-    exec.lastExit = r.exit
-    exec.lastSignal = r.signal
-    exec.scriptCount = exec.steps.filter((s) => s.script).length
+    settle(exec)
     blocks.push(exec)
     exec = null
   }
@@ -99,14 +105,20 @@ export function groupBlocks(items: TimelineItem[]): Block[] {
   for (const it of items) {
     switch (it.type) {
       case 'script': {
-        ensure(it).steps.push({ script: it, observations: [] })
+        const step: ScriptStep = { script: it, observations: [] }
+        const block = ensure(it)
+        block.steps.push(step)
+        owner.set(it.script_id, { block, step })
         break
       }
       case 'observation': {
-        const e = ensure(it)
-        const step = [...e.steps].reverse().find((s) => s.script?.script_id === it.script_id)
-        if (step) step.observations.push(it)
-        else e.steps.push({ script: null, observations: [it] })
+        const own = owner.get(it.script_id)
+        if (!own) {
+          ensure(it).steps.push({ script: null, observations: [it] })
+          break
+        }
+        own.step.observations.push(it)
+        if (own.block !== exec) settle(own.block)
         break
       }
       case 'job': {
@@ -152,8 +164,9 @@ export function groupBlocks(items: TimelineItem[]): Block[] {
   return blocks
 }
 
-/** 系统事件的单行文字：终端渲染结果去掉外层方括号。 */
+/** 系统事件的单行文字：终端渲染结果去掉外层方括号。写给模型的回复提醒只说明做了什么。 */
 export function systemText(item: SystemItem): string {
+  if (item.reply_reminder) return item.unsent ? '已提醒 Agent 重新发出回答' : '已提醒 Agent 回复来信'
   const t = (item.terminal ?? '').trim()
   if (t.startsWith('[') && t.endsWith(']') && !t.includes('\n')) return t.slice(1, -1)
   return t || item.text || item.kind
