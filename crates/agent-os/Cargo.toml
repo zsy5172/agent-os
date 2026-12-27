@@ -5,6 +5,12 @@ edition = "2024"
 license = "AGPL-3.0-only"
 publish = false
 
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
 [dependencies]
 image = { version = "0.25.9", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 anyhow = "1.0.105"

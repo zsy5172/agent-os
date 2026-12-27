@@ -1,5 +1,5 @@
-//! Agent OS 宿主服务。本 crate 目前实现管理端后端，见
-//! `docs/implementation/admin-backend.md`。
+//! Agent OS 的宿主服务、执行节点和实例内工具。
+//! 运行流程见 `docs/implementation/runtime.md`，管理接口见 `docs/implementation/admin-backend.md`。
 
 pub mod addresses;
 pub mod admin;
