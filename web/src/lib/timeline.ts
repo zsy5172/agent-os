@@ -199,8 +199,22 @@ export const OUT_KIND_LABEL: Record<string, string> = {
   ask: '提问',
 }
 
-export const DELIVERY_LABEL: Record<string, string> = {
+const DELIVERY_LABEL: Record<string, string> = {
   queued: '排队中',
   delivered: '已送达',
   unknown: '结果未知',
+}
+
+const FAILURE_REASON: Record<string, string> = {
+  chat_unavailable: '机器人已离开会话',
+  update_exhausted: '已超过进度更新次数或时限',
+  no_target: '找不到待更新的消息',
+  bad_chat_key: '会话标识无效',
+}
+
+export function deliveryText(item: Pick<MessageOutItem, 'status' | 'error_code'>): string {
+  if (item.status !== 'failed') return DELIVERY_LABEL[item.status] ?? item.status
+  const code = item.error_code
+  if (!code) return '发送失败'
+  return `发送失败：${FAILURE_REASON[code] ?? `平台错误码 ${code}`}`
 }

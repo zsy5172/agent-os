@@ -146,6 +146,14 @@ async fn editable_platform_replies_merges_progress_and_retries() {
     }));
     let (r2, _) = st.record_outbound(&id, "reply", &m, "第二条").unwrap();
     wait_status(&h, &r2, "failed").await;
+    let timeline = c.get(&format!("/api/instances/{id}/timeline")).await.body;
+    let failed = timeline["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|it| it["out_id"] == r2)
+        .unwrap();
+    assert_eq!(failed["error_code"], "230002");
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(mock.sent().iter().filter(|s| s.text == "第二条").count(), 1);
 
@@ -226,4 +234,64 @@ async fn limited_platform_backlogs_until_next_letter() {
     assert_eq!(sent[0].mode, SendMode::Reply);
     assert_eq!(sent[0].reply_to_msg_id, "l-2", "按新信回复");
     assert_eq!(sent[0].text, "任务完成");
+}
+
+#[tokio::test]
+async fn unknown_send_is_not_retried_past_the_deduplication_window() {
+    let mut caps = MockAdapter::editable();
+    caps.idempotent_send = Some((Duration::from_millis(400), 50));
+    let (h, mock, c, id) = setup_with(caps).await;
+    let m = letter(&h, &c, &mock, &id, "p-1", "请回复").await;
+    mock.push(Err(AdapterError::Unknown("timeout".into())));
+    let (r, _) = h
+        .state
+        .store
+        .record_outbound(&id, "reply", &m, "已完成")
+        .unwrap();
+    wait_status(&h, &r, "unknown").await;
+    assert_eq!(mock.sent().len(), 1);
+}
+
+#[tokio::test]
+async fn unavailable_chat_fails_queued_messages_and_never_sends_them() {
+    let (h, mock, c, id) = setup_with(MockAdapter::editable()).await;
+    let m = letter(&h, &c, &mock, &id, "p-1", "请回复").await;
+    mock.inject(InboundEvent::ChatLeft {
+        chat_key: "c1".into(),
+    })
+    .await
+    .unwrap();
+    let (r, _) = h
+        .state
+        .store
+        .record_outbound(&id, "reply", &m, "已完成")
+        .unwrap();
+    wait_status(&h, &r, "failed").await;
+    assert!(mock.sent().is_empty());
+    let timeline = c.get(&format!("/api/instances/{id}/timeline")).await.body;
+    let failed = timeline["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|it| it["out_id"] == r)
+        .unwrap();
+    assert_eq!(failed["error_code"], "chat_unavailable");
+}
+
+#[tokio::test]
+async fn stream_does_not_send_delayed_progress_after_final_reply() {
+    let (h, mock, c, id) = setup_with(MockAdapter::windowed(Duration::from_secs(60))).await;
+    h.state.ctl.im.set_progress_every(Duration::from_secs(30));
+    let m = letter(&h, &c, &mock, &id, "p-1", "请回复").await;
+    let st = &h.state.store;
+    let (first, _) = st.record_outbound(&id, "progress", &m, "正在查").unwrap();
+    wait_status(&h, &first, "delivered").await;
+    let (delayed, _) = st.record_outbound(&id, "progress", &m, "在处理").unwrap();
+    let (reply, _) = st.record_outbound(&id, "reply", &m, "已完成").unwrap();
+    wait_status(&h, &reply, "delivered").await;
+    assert_eq!(status(&h, &delayed), "delivered");
+    let sent = mock.sent();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1].text, "已完成");
+    assert_eq!(sent[1].mode, SendMode::Update);
 }

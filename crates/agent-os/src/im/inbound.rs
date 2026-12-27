@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::adapter::{
-    Adapter, AttachKind, AttachmentRef, ChatKind, InboundEvent, InboundMessage, InboundSink, Quote,
-    SinkError,
+    Adapter, AdapterError, AttachKind, AttachmentRef, ChatKind, InboundEvent, InboundMessage,
+    InboundSink, Quote, SinkError,
 };
 use super::attach;
 use super::outbound::{Letter, Outbox};
@@ -125,7 +125,7 @@ impl Inbox {
             return Ok(());
         }
         let route = super::route(&self.entry, &m.chat_key);
-        let (seq, pending) = {
+        let (seq, pending, claim) = {
             let mut conn = self.ctl.store.conn();
             let tx = conn.transaction()?;
             let admitted: i64 = tx.query_row(
@@ -222,8 +222,11 @@ impl Inbox {
                 "INSERT INTO im_pending (event_seq, entry, payload, created_at) VALUES (?1, ?2, ?3, ?4)",
                 params![seq, self.entry, serde_json::to_string(&pending)?, now()],
             )?;
+            // 在提交前登记，避免网关正好重启时 resume 抢先用不含临时凭据的记录处理。
+            let claim = super::Claim::take(&self.ctl.im.active_inbound, seq)
+                .ok_or_else(|| anyhow::anyhow!("来信已在处理"))?;
             tx.commit()?;
-            (seq, pending)
+            (seq, pending, claim)
         };
         self.ctl.audit_label(
             &format!("{}:{}", self.entry, m.sender_id),
@@ -243,13 +246,24 @@ impl Inbox {
         };
         let atts = m.attachments;
         tokio::spawn(async move {
-            me.process(seq, Some(atts)).await;
+            me.process_claimed(seq, Some(atts), claim).await;
         });
         Ok(())
     }
 
     /// 处理一封待发布的来信，直到发布或留待重试。`live` 是带临时凭据的附件引用。
     pub async fn process(&self, seq: i64, live: Option<Vec<AttachmentRef>>) {
+        if let Some(claim) = super::Claim::take(&self.ctl.im.active_inbound, seq) {
+            self.process_claimed(seq, live, claim).await;
+        }
+    }
+
+    async fn process_claimed(
+        &self,
+        seq: i64,
+        live: Option<Vec<AttachmentRef>>,
+        _claim: super::Claim,
+    ) {
         let mut live = live;
         loop {
             match self.try_process(seq, live.take()).await {
@@ -478,11 +492,28 @@ impl Inbox {
             return self.insert_att(seq, idx, a, None, None, "skipped", Some(note));
         }
         let data_dir = self.ctl.store.data_dir().to_path_buf();
-        let mut dl = attach::Download::new(&data_dir, max).await?;
-        let res = self
-            .adapter
-            .fetch(&p.platform_msg_id, a, max, &mut dl)
-            .await;
+        // 可重复读取的资源最多重试两次。平台的一次性临时地址和密钥不重复使用。
+        let mut retries = 0;
+        let (dl, res) = loop {
+            let mut dl = attach::Download::new(&data_dir, max).await?;
+            let res = self
+                .adapter
+                .fetch(&p.platform_msg_id, a, max, &mut dl)
+                .await;
+            let delay = match &res {
+                Err(AdapterError::Transient(_)) => Duration::from_secs(1 << retries),
+                Err(AdapterError::RateLimited { retry_after }) => {
+                    retry_after.unwrap_or(Duration::from_secs(1 << retries))
+                }
+                _ => break (dl, res),
+            };
+            if a.ephemeral.is_some() || retries >= 2 || delay > RETRY {
+                break (dl, res);
+            }
+            dl.discard().await;
+            retries += 1;
+            tokio::time::sleep(delay).await;
+        };
         match res {
             Ok(given) => {
                 let (digest, mime, size) = dl.finish(&data_dir).await?;
@@ -494,22 +525,20 @@ impl Inbox {
                 self.ctl.store.conn().execute(
                     "INSERT INTO attachments (digest, mime, size, created_at, purged_at)
                      VALUES (?1, ?2, ?3, ?4, NULL)
-                     ON CONFLICT (digest) DO UPDATE SET purged_at = NULL",
+                     ON CONFLICT (digest) DO UPDATE SET purged_at = NULL, created_at = excluded.created_at",
                     params![digest, mime.clone().unwrap_or_default(), size, now()],
                 )?;
                 self.insert_att(seq, idx, a, Some(&name), Some(&digest), "stored", None)
             }
             Err(e) => {
-                let too_large = matches!(&e, super::adapter::AdapterError::Permanent { code } if code == "too_large");
-                let size = dl.size();
+                let too_large =
+                    matches!(&e, AdapterError::Permanent { code } if code == "too_large");
                 dl.discard().await;
                 let note = if too_large {
                     format!("超过单个附件上限 {}", attach::fmt_size(max))
-                } else if matches!(&e, super::adapter::AdapterError::Permanent { code } if code == "expired")
-                {
+                } else if matches!(&e, AdapterError::Permanent { code } if code == "expired") {
                     "下载地址已过期".to_string()
                 } else {
-                    let _ = size;
                     "下载失败".to_string()
                 };
                 self.insert_att(
@@ -625,8 +654,8 @@ impl Inbox {
             .conn()
             .query_row(
                 "SELECT d.outbox_id FROM im_deliveries d JOIN outbox o ON o.id = d.outbox_id
-                 WHERE d.platform_msg_id=?1 AND o.instance_id=?2 ORDER BY d.outbox_id LIMIT 1",
-                params![platform_msg_id, instance],
+                 WHERE d.platform_msg_id=?1 AND o.instance_id=?2 AND o.route=?3 ORDER BY d.outbox_id LIMIT 1",
+                params![platform_msg_id, instance, self.entry],
                 |r| r.get(0),
             )
             .optional()?;

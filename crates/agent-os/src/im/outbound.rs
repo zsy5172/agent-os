@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use futures::StreamExt as _;
 use serde_json::Value;
 
 use super::adapter::{Adapter, AdapterError, ChatKind, Proactive, SendMode, SendRequest, Update};
@@ -102,16 +103,35 @@ impl Outbox {
                 return;
             }
         };
-        for (i, row) in rows.iter().enumerate() {
-            // 同一来信后面还有排队的进度时，这条进度被合并。
-            let merged = row.kind == "progress"
-                && rows[i + 1..]
-                    .iter()
-                    .any(|r| r.reply_to == row.reply_to && r.kind == "progress");
-            if let Err(e) = self.deliver(row, None, merged).await {
-                tracing::warn!(entry = %self.entry, outbox = row.id, "发送失败：{e:#}");
+        let mut queues: HashMap<String, Vec<(Row, Letter)>> = HashMap::new();
+        for row in rows {
+            match self.letter(&row.instance, row.reply_to) {
+                Ok(Some(letter)) => queues
+                    .entry(letter.chat_key.clone())
+                    .or_default()
+                    .push((row, letter)),
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::warn!(entry = %self.entry, outbox = row.id, "读取原来信失败：{e:#}")
+                }
             }
         }
+        // 一次最多处理 16 个会话。单个会话按出站序号处理，不让慢接口拖住同批其他会话。
+        futures::stream::iter(queues.into_values())
+            .for_each_concurrent(16, |queue| async move {
+                for (i, (row, letter)) in queue.iter().enumerate() {
+                    // 最终回复也取代尚未发出的进度，不能在流式回复收尾后再更新它。
+                    let merged = row.kind == "progress"
+                        && queue[i + 1..].iter().any(|(r, _)| {
+                            r.reply_to == row.reply_to
+                                && matches!(r.kind.as_str(), "progress" | "reply")
+                        });
+                    if let Err(e) = self.deliver(row, letter, false, merged).await {
+                        tracing::warn!(entry = %self.entry, outbox = row.id, "发送失败：{e:#}");
+                    }
+                }
+            })
+            .await;
     }
 
     fn letter(&self, instance: &str, event_seq: i64) -> anyhow::Result<Option<Letter>> {
@@ -249,43 +269,62 @@ impl Outbox {
         }
     }
 
-    /// 发送一条出站记录。`target` 给出时按那封来信回复（积压后发出）。
-    async fn deliver(&self, row: &Row, target: Option<Letter>, merged: bool) -> anyhow::Result<()> {
-        let Some(_guard) = self.ctl.im.claim_send(row.id) else {
+    /// 去重窗口按出站记录时间保守计算，重启后也不重新开始计时。
+    fn can_retry_unknown(&self, row: &Row) -> bool {
+        row.kind != "progress"
+            && self
+                .adapter
+                .capabilities()
+                .idempotent_send
+                .is_some_and(|(window, _)| {
+                    parse_time(&row.at).is_some_and(|t| {
+                        (chrono::Utc::now() - t).to_std().unwrap_or_default() < window
+                    })
+                })
+    }
+
+    /// 发送一条出站记录。积压后发出时用新来信的回复窗口。
+    async fn deliver(
+        &self,
+        row: &Row,
+        letter: &Letter,
+        backlog: bool,
+        merged: bool,
+    ) -> anyhow::Result<()> {
+        let _chat = self.ctl.im.chat_lock(&letter.route).lock_owned().await;
+        let Some(_guard) = super::Claim::take(&self.ctl.im.active_sends, row.id) else {
             return Ok(());
         };
-        let state: Option<(String, Option<String>)> = self
+        let state: Option<(String, Option<String>, Option<String>)> = self
             .ctl
             .store
             .conn()
             .query_row(
-                "SELECT o.status, d.attempt_mode FROM outbox o
-             LEFT JOIN im_deliveries d ON d.outbox_id=o.id WHERE o.id=?1",
-                [row.id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                "SELECT o.status, d.attempt_mode, c.state FROM outbox o
+             LEFT JOIN im_deliveries d ON d.outbox_id=o.id
+             LEFT JOIN im_chats c ON c.entry=o.route AND c.chat_key=?2 WHERE o.id=?1",
+                params![row.id, letter.chat_key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        let Some((status, attempt)) = state else {
+        let Some((status, attempt, chat)) = state else {
             return Ok(());
         };
         if status != "queued" {
             return Ok(());
         }
-        if let Some(mode) = attempt {
-            // 重启/入口替换/结算失败留下的记录：平台可能已经收到，不重发。
-            return self.settle(row, "unknown", &mode, None, Some("unsettled_send"));
+        if let Some(mode) = &attempt
+            && (!self.can_retry_unknown(row) || chat.as_deref() == Some("unavailable"))
+        {
+            // 可能已发送，且没有有效的去重键，或者机器人已经离开。
+            return self.settle(row, "unknown", mode, None, Some("unsettled_send"));
+        }
+        if chat.as_deref() == Some("unavailable") {
+            return self.settle(row, "failed", "reply", None, Some("chat_unavailable"));
         }
         if merged {
             return self.settle(row, "delivered", "merged", None, None);
         }
-        let backlog = target.is_some();
-        let letter = match target {
-            Some(l) => l,
-            None => match self.letter(&row.instance, row.reply_to)? {
-                Some(l) => l,
-                None => return Ok(()),
-            },
-        };
         if self.in_backoff(&letter.chat_key) {
             return Ok(());
         }
@@ -371,7 +410,7 @@ impl Outbox {
             reply_token: letter.reply_token.clone(),
             mode,
             text,
-            idem_key: idem_key.clone(),
+            idem_key,
             update_target: if mode == SendMode::Update {
                 update_target.clone()
             } else {
@@ -385,8 +424,13 @@ impl Outbox {
             SendMode::Update => "update",
         };
         let mode_s = if backlog { "backlog" } else { mode_s };
-        if req.idem_key.is_none() {
-            // 必须先持久化开始发送，再把请求交给平台。中途退出即使还没写网络，也只能保守记为未知。
+        if let Some(mode) = &attempt {
+            // 幂等键只对原发送方式有效，不能用同一条记录改走另一个接口。
+            if mode != mode_s || !self.can_retry_unknown(row) {
+                return self.settle(row, "unknown", mode, None, Some("unsettled_send"));
+            }
+        } else {
+            // 有请求键也要记下尝试，否则过期后重启可能再发一次。
             self.ctl.store.conn().execute(
                 "INSERT INTO im_deliveries (outbox_id, attempt_mode, waiting_contact)
                  VALUES (?1, ?2, 0)
@@ -401,10 +445,10 @@ impl Outbox {
             Ok(o) => {
                 self.clear_backoff(&letter.chat_key);
                 if progress {
-                    self.last_progress
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(row.reply_to, Instant::now());
+                    let interval = self.ctl.im.progress_every();
+                    let mut recent = self.last_progress.lock().unwrap_or_else(|e| e.into_inner());
+                    recent.retain(|_, t| t.elapsed() < interval);
+                    recent.insert(row.reply_to, Instant::now());
                 }
                 let pid = o.platform_msg_id.or(if mode == SendMode::Update {
                     update_target.clone()
@@ -414,7 +458,9 @@ impl Outbox {
                 self.settle(row, "delivered", mode_s, pid.as_deref(), None)
             }
             Err(AdapterError::RateLimited { retry_after }) => {
-                self.clear_attempt(row)?;
+                if attempt.is_none() {
+                    self.clear_attempt(row)?;
+                }
                 self.set_backoff(&letter.chat_key, retry_after);
                 Ok(())
             }
@@ -435,17 +481,14 @@ impl Outbox {
                 }
             }
             Err(AdapterError::Transient(_)) => {
-                self.clear_attempt(row)?;
+                if attempt.is_none() {
+                    self.clear_attempt(row)?;
+                }
                 self.set_backoff(&letter.chat_key, None);
                 Ok(())
             }
             Err(AdapterError::Unknown(_)) => {
-                let retry_ok = caps.idempotent_send.is_some_and(|(window, _)| {
-                    parse_time(&row.at).is_some_and(|t| {
-                        (chrono::Utc::now() - t).to_std().unwrap_or_default() < window
-                    })
-                });
-                if retry_ok && !progress {
+                if self.can_retry_unknown(row) {
                     self.set_backoff(&letter.chat_key, None);
                     Ok(())
                 } else {
@@ -453,7 +496,9 @@ impl Outbox {
                 }
             }
             Err(e @ (AdapterError::Replaced | AdapterError::Auth(_))) => {
-                self.clear_attempt(row)?;
+                if attempt.is_none() {
+                    self.clear_attempt(row)?;
+                }
                 self.set_backoff(&letter.chat_key, Some(Duration::from_secs(30)));
                 tracing::warn!(entry = %self.entry, "发送失败：{e}");
                 Ok(())
@@ -473,7 +518,11 @@ impl Outbox {
             .first()
             .map(|o| format!(" {}/i/{instance}", o.origin()))
             .unwrap_or_default();
-        let note = format!("\n\n（全文较长，已截断{link}）");
+        let mut note = format!("\n\n（全文较长，已截断{link}）");
+        if note.len() > max {
+            note = "\n\n（全文较长，已截断）".to_string();
+            note.truncate(note.floor_char_boundary(max.min(note.len())));
+        }
         let budget = max.saturating_sub(note.len());
         let mut cut = budget.min(text.len());
         while cut > 0 && !text.is_char_boundary(cut) {
@@ -565,7 +614,7 @@ impl Outbox {
             if !same_route {
                 continue;
             }
-            if let Err(e) = self.deliver(&row, Some(new_letter.clone()), false).await {
+            if let Err(e) = self.deliver(&row, new_letter, true, false).await {
                 tracing::warn!(entry = %self.entry, outbox = row.id, "积压回复发送失败：{e:#}");
             }
         }

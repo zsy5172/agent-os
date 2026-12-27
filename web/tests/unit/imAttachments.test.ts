@@ -8,7 +8,7 @@ const att = (p: Partial<ImAttachment>): ImAttachment => ({
   name: '1.png',
   digest: 'd'.repeat(64),
   path: '/workspace/inbox/m1/1.png',
-  state: 'stored',
+  state: 'written',
   note: null,
   mime: 'image/png',
   size: 2048,
@@ -25,6 +25,11 @@ describe('即时消息来信的附件', () => {
 
   it('存好的其他文件可下载，失败的不可', () => {
     expect(canDownload(att({ mime: 'text/plain' }))).toBe(true)
+    expect(canDownload(att({ state: 'stored' }))).toBe(true)
+    const failed = att({ state: 'write_failed', path: null, note: '空间不足' })
+    expect(canDownload(failed)).toBe(true)
+    expect(isThumb(failed)).toBe(false)
+    expect(attachmentLine(failed, String)).toContain('空间不足')
     expect(canDownload(att({ state: 'failed', digest: null }))).toBe(false)
   })
 

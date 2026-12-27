@@ -13,7 +13,7 @@ import { attachmentLine, attachmentUrl, canDownload, fileName, isThumb, mediaKin
 import { useInstanceContext } from '@/lib/instanceContext'
 import { deliveryHint, stateInfo } from '@/lib/states'
 import {
-  DELIVERY_LABEL,
+  deliveryText,
   OUT_KIND_LABEL,
   groupBlocks,
   systemText,
@@ -243,8 +243,8 @@ function genText(g: Extract<TimelineItem, { type: 'generation' }>): string {
               <template v-if="b.item.reply_to">· 回复 {{ b.item.reply_to }}</template>
               <template v-if="b.item.route">· {{ b.item.route }}</template>
               ·
-              <span :class="{ warn: b.item.status === 'unknown' }">
-                {{ DELIVERY_LABEL[b.item.status] ?? b.item.status }}
+              <span :class="{ warn: b.item.status === 'unknown' || b.item.status === 'failed' }">
+                {{ deliveryText(b.item) }}
               </span>
               · {{ clock(b.item.at) }}
             </div>

@@ -1,7 +1,7 @@
 ---
-doc_status: proposal
+doc_status: implemented
 doc_owner: agent-os
-status_reviewed: 2026-12-20
+status_reviewed: 2026-12-27
 ---
 
 # 即时消息入口的实现
@@ -60,9 +60,9 @@ web/src/views/ImView.vue  # “消息入口”页
 pub trait Adapter: Send + Sync {
     fn capabilities(&self) -> &Capabilities;
     /// 维持长连接，把收到的消息交给 sink。sink 返回后才向平台确认。
-    async fn run(&self, sink: &dyn InboundSink, status: &StatusCell) -> Result<(), AdapterError>;
-    /// 按引用取回一个附件，写进 dest，返回平台给的类型和文件名。
-    async fn fetch(&self, msg_id: &str, r: &AttachmentRef, limit: i64, dest: &mut dyn AsyncWrite) -> Result<Option<String>, AdapterError>;
+    async fn run(&self, sink: Arc<dyn InboundSink>, status: Arc<dyn StatusSink>) -> Result<(), AdapterError>;
+    /// 按引用取回一个附件，写进 dest，返回平台给的文件名。
+    async fn fetch(&self, msg_id: &str, r: &AttachmentRef, limit: i64, dest: &mut (dyn AsyncWrite + Unpin + Send)) -> Result<Option<String>, AdapterError>;
     async fn send(&self, req: &SendRequest) -> Result<SendOutcome, AdapterError>;
 }
 ```
@@ -106,7 +106,7 @@ sequenceDiagram
 2. 在一个事务里写 `events`（`source` 为入口名，`external_id` 为平台消息 ID，`ON CONFLICT DO NOTHING`）和 `im_pending`（事件序号、附件引用、正文、引用信息）。冲突说明是重推，直接返回成功，让适配器确认。事务失败时返回错误，适配器不确认，平台会重推。
 3. `Store` 增加 `publish_inbound`，为已写入 `events` 的来信写会话记录（`timeline` 的 `message.in`）并唤醒，重复调用只写一次（自定）。现有的控制台和实例间消息仍用原来的 `insert_inbound`，行为不变。即时消息在第 2 步只写 `events`，附件就绪后才调用 `publish_inbound`，所以附件多的来信可能排在之后到达的来信后面。
 4. 附件流水线按入口并发，每封来信内顺序处理。处理完或确定失败后写入会话记录。`message.in` 的负载增加 `route_label`（绑定名）、`quote`（引用摘要）、`attachments`（序号、平台类型、文件名、摘要、工作区路径、状态、说明、格式、大小）和 `im`（会话键、会话类型、平台消息 ID、回复令牌、收到时间、发送人 ID，出站发送用它找原消息）。每封来信写一条审计 `im.message.receive`，操作者为 `<入口名>:<用户 ID>`，只记字节数和附件数。
-5. Main 重启时扫描 `im_pending`，继续未完成的附件处理。飞书凭消息 ID 可以补下，企业微信超过 5 分钟的地址记为过期。
+5. Main 或入口任务重启时扫描 `im_pending`，继续未完成的附件处理。同一 Main 内已在处理的来信只由原任务写入工作区。飞书凭消息 ID 可以补下，企业微信的一次性地址和密钥仅在内存中，Main 重启后未下载的记为过期。
 
 `render.rs` 的 `message.in` 增加两处：`on` 之后优先用 `route_label`，没有时仍用来源；正文前按序输出附件行和引用摘要行，格式与提案相同。回放读取的是会话记录，附件行已在负载里，不读取文件。
 
@@ -114,28 +114,28 @@ sequenceDiagram
 
 ## 附件
 
-- **下载**。先写到附件库目录下的临时文件，边写边算 SHA-256 并累计大小，超过入口设置的上限立即中止并删除临时文件。完成后按摘要改名为 `<data_dir>/attachments/<前两位>/<摘要>`，已存在时删除临时文件。
+- **下载**。先写到附件库目录下的临时文件，边写边算 SHA-256 并累计大小，超过入口设置的上限立即中止并删除临时文件。完成后按摘要改名为 `<data_dir>/attachments/<前两位>/<摘要>`，已存在时删除临时文件。可重复读取的资源遇到临时错误会在 1、2 秒后重试，遇到限流优先使用平台指定的间隔。最多重试两次，单次等待超过 30 秒时直接报告失败（自定）。一次性临时地址不重试。
 - **格式判断**（自定）。按文件头识别 PNG、JPEG、GIF、WebP、PDF、ZIP（含 Office 文档）、Ogg、MP4/MOV（`ftyp`）、WAV；前 8 KB 是合法 UTF-8 且没有 NUL 时记为 `text/plain`；其他记“未知类型”。只有前四种在页面上显示缩略图。
 - **文件名**（自定）。取平台给的文件名，按 Unicode 去掉 `/`、`\`、NUL 和控制字符，去掉开头的点和空白，截到 120 字节（不切断字符）。结果为空或平台没给时用 `<序号>.<按格式推断的扩展名>`，判断不出格式时不加扩展名。同一目录已有同名文件时在扩展名前加 `-2`、`-3`。
 - **写入工作区**。`WsOps` 增加 `inbox_put(message_id, name, offset, data, last)`，按 4 MiB 分块写入（自定）。本机实现从工作区句柄用 `openat2`（`RESOLVE_BENEATH`、`NO_SYMLINKS`、`NO_XDEV`）逐层打开或创建 `inbox/<消息 ID>/`，先写 `.<文件名>.part`，最后一块写完 `fsync` 后用 `renameat2(RENAME_NOREPLACE)` 改成正式文件名，已存在时依次试 `-2`、`-3`，不覆盖实例自己的文件。远端节点的 `Req::Workspace` 增加 `WsAction::InboxPut`，每块以 Base64 放在一个请求里，节点端调用同一个函数（自定）。不升节点协议版本：旧节点不认识这个请求时返回错误，附件行按写入失败注明原因。
 - **等待写入**。节点离线（工作区操作返回 `node_offline`）时，`im_pending` 保留，每 30 秒重试，期间来信不进入会话记录。本机工作区在实例停用时也能写，不必等启动（自定）。空间不足或安全写入拒绝时记下原因，按提案写附件行后发布来信。
-- **留存**（自定）。网关每小时清理一次：附件库里创建超过 30 天的文件在没有待处理来信时删除，`attachments.purged_at` 记删除时间。附件写入工作区通常在创建后几秒内完成，所以按创建时间计算。读取已删除的原件返回 410。
+- **留存**（自定）。网关每小时清理一次：按摘要自最近一次成功下载起满 30 天，且没有待处理来信或原生媒体引用时删除，`attachments.purged_at` 记删除时间。同一附件再次下载会刷新 `created_at`。读取已删除的原件返回 410。
 
 ## 出站发送
 
-- 发送任务按入口轮询 `outbox` 中路由前缀为 `<入口名>:` 且状态为 `queued` 的记录，按会话键分队列串行发送，不同会话并行。新出站记录通过 `Store` 的进程内广播唤醒，不必等轮询。
+- 发送任务按入口轮询 `outbox` 中 `route` 等于入口名且状态为 `queued` 的记录，按来信里的会话键分队列串行发送，一批最多并行处理 16 个会话（自定）。机器人被移出群时，未发出的回复记为 `failed`，错误码为 `chat_unavailable`。新出站记录通过 `Store` 的进程内广播唤醒，不必等轮询。
 - 方式选择：原来信的时间加 `reply_window` 未过期时回复原消息，否则直接发到会话并在正文前加“回复：<原消息开头 30 字>”（自定）。`proactive` 为 `none` 且窗口已过时，记录保留 `queued`，`im_deliveries.waiting_contact` 置真，收信流程在发布下一封来信前先触发这些记录发送。
-- 进度：同一来信的 `progress` 在 10 秒窗口内只发最后一条，被合并的记录状态为 `delivered`、`im_deliveries.mode` 为 `merged`（自定）。第一条按回复发出并记下平台消息 ID，之后用“更新已发消息”。编辑次数或流式时限用尽，或适配器返回已用尽时，`im_deliveries.update_exhausted` 置真，后续进度记 `failed`（错误码 `update_exhausted`）不再发送。平台是流式的时候，最终回复用同一条流式消息收尾。
-- 请求键：`idempotent_send` 为真时用 `ao-<入口名>-<出站记录 ID>`，长度超过平台上限时用它的 SHA-256 前 32 位十六进制（自定）。有效期内的 `Transient` 和 `Unknown` 都重试。没有请求键时，交给适配器前先持久化 `im_deliveries.attempt_mode`。适配器明确未接受才清尝试并重试；回执未知或重启后发现未结算尝试均记 `unknown` 不再发送。投递状态和尝试清理在同一事务结算。
+- 进度：同一来信的 `progress` 在 10 秒窗口内只发最后一条，被合并的记录状态为 `delivered`、`im_deliveries.mode` 为 `merged`（自定）。第一条按回复发出并记下平台消息 ID，之后用“更新已发消息”。编辑次数或流式时限用尽，或适配器返回已用尽时，`im_deliveries.update_exhausted` 置真，后续进度记 `failed`（错误码 `update_exhausted`）不再发送。同批里已有最终回复时，前面仍在排队的进度也合并。平台是流式的时候，最终回复用同一条流式消息收尾。
+- 请求键：`idempotent_send` 为真时用 `ao-<入口名>-<出站记录 ID>`，长度超过平台上限时用它的 SHA-256 前 32 位十六进制（自定）。每次交给适配器前先持久化 `im_deliveries.attempt_mode`。适配器明确未接受时可以退避重试。回执未知或重启后发现未结算尝试，只有非进度消息在请求键仍有效且原发送方式不变时才会重试。去重有效期从出站记录的时间起算，每次重试前重新判断，超期后记 `unknown`。投递状态和尝试清理在同一事务结算。
 - 限流：`RateLimited` 按 `retry_after` 暂停该会话队列，没有时按 1、2、4、8 秒退避，最长 60 秒（自定）。
 - 长度：超过 `max_text_bytes` 时在 UTF-8 字符边界截断并追加说明和会话页链接。
-- `outbox.status` 允许 `failed`，`store.rs` 中出站状态的校验同步放开。
+- `outbox.status` 允许 `failed`，`store.rs` 中出站状态的校验同步放开。会话分页和 SSE 的 `update` 事件向管理页提供已知的 `error_code`（平台数字码、HTTP 状态码或固定的错误名称），不展示适配器的原始错误文字。
 - 不能主动发的平台：窗口外的回复记 `im_deliveries.waiting_contact = 1`。同一路由收到新信时，收信流程在发布新信前先按新信发出这些回复，`mode` 记为 `backlog`。
 
 ## 飞书适配器
 
 - **令牌**。`POST https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal`，剩余不足 30 分钟时刷新，HTTP 401 或令牌失效错误时立即刷新重试一次。
-- **长连接**。按 [oapi-sdk-go `9e68d3f` 的 ws 包](https://github.com/larksuite/oapi-sdk-go/tree/9e68d3f/ws)：`POST https://open.feishu.cn/callback/ws/endpoint`，正文为 `AppID` 和 `AppSecret`，取得连接地址和 `ClientConfig`（重连次数、重连间隔、重连随机量、心跳间隔）。帧是 protobuf 消息 `Frame`（`SeqID`、`LogID`、`service`、`method`、`headers`、`payload_encoding`、`payload_type`、`payload`、`LogIDNew`）。字段少，在 `ws.rs` 里手写编解码，不引入 protobuf 依赖（自定）。
+- **长连接**。按 [oapi-sdk-go `9e68d3f` 的 ws 包](https://github.com/larksuite/oapi-sdk-go/tree/9e68d3f/ws)：`POST https://open.feishu.cn/callback/ws/endpoint`，正文为 `AppID` 和 `AppSecret`，取得连接地址和 `ClientConfig`（重连次数、重连间隔、重连随机量、心跳间隔）。帧是 protobuf 消息 `Frame`（`SeqID`、`LogID`、`service`、`method`、`headers`、`payload_encoding`、`payload_type`、`payload`、`LogIDNew`）。字段少，在 `frame.rs` 里手写编解码，不引入 protobuf 依赖（自定）。
 - **帧处理**。控制帧处理 `ping`/`pong`，按 `PingInterval` 发送 `ping`。数据帧按头部 `type` 区分 `event` 和 `card`，首版只处理 `event`，`card` 回 200 不处理。按 `message_id`、`sum`、`seq` 拼接分包。处理完把原帧的 `payload` 换成 `{"code":200}`，头部加 `biz_rt`，原样发回作为确认。处理出错时回 `{"code":500}`。
 - **收信**。只处理 `im.message.receive_v1` 和机器人进群、退群事件。正文按 `message_type` 解析：`text` 取 `text` 并替换 `@_user_N`；`post` 优先读 `content_v2`，没有时读 `content`，转纯文本，`img`、`media` 转附件引用；`image`、`file`、`audio`、`media` 转附件引用；`sticker`、`merge_forward` 等写成说明。
 - **附件**。`GET /open-apis/im/v1/messages/{message_id}/resources/{key}?type=image|file`，响应体流式写入。
@@ -209,30 +209,30 @@ sequenceDiagram
 
 企业微信附件的下载地址和 `aeskey` 是临时凭据，只在内存队列中，不写 `im_pending`（自定）。Main 在下载前重启时这些附件记为过期。
 
-## 测试计划
+## 测试
 
 | 验收 | 测试 |
 | --- | --- |
 | A91 | `tests/a91_im_entry.rs`：用实现 `Adapter` 的模拟适配器跑完整收信流程，检查密钥加密、接口不回显密钥、未绑定和机器人消息、去重和确认时机、正文不触发管理接口 |
-| A92 | 同文件：绑定冲突、换绑、归档释放、管理实例绑定的群会话和指定人员、审计 |
+| A92 | `tests/a92_im_bindings.rs`：绑定冲突、换绑、归档释放、管理实例绑定的群会话和指定人员、审计 |
 | A93 | `tests/a93_im_outbound.rs`：三组能力的模拟适配器，覆盖回复、直接发送、进度合并和更新上限、请求键重发、`unknown`、`failed`、限流、积压后发出、引用作答、截断 |
-| A94 | `tests/a94_im_attach.rs`：本机和模拟远端节点的写入、文件名清理、格式判断、上限、去重、节点离线和停用时的等待、空间不足、页面读取的响应头；检查模型请求不含文件字节 |
+| A94 | `tests/a94_im_attach.rs`、`tests/a74_remote_execution.rs`：本机和模拟远端节点的写入、文件名清理、格式判断、上限、去重、节点离线和停用时的等待、空间不足、页面读取的响应头；检查模型请求不含文件字节 |
 | A95 | `tests/a95_feishu.rs`：本地 WSS 模拟飞书长连接和 HTTP 接口，覆盖帧编解码、分包、心跳、重连参数、确认帧、各消息类型、资源下载、错误分类。真实应用的实测另记 |
 | A96 | `tests/a96_wecom.rs`：本地 WSS 模拟智能机器人长连接，覆盖订阅、心跳、被踢、各消息类型、AES-256-CBC 解密、24 小时内外的发送方式、流式进度、本地限流。真实机器人的实测另记 |
 
-前端的 `web/tests/e2e/im.spec.ts` 在窄屏下用拦截的接口走一遍“消息入口”页：新建和修改入口（密钥只写不回显，修改时留空不提交）、群会话绑定到普通实例（管理实例不出现在选项里）、私聊绑定到管理实例、从被拒记录加入指定人员、设置称呼、解除绑定。换绑没有单独的操作，用解除后再绑定完成。会话视图来信气泡的附件显示由 `web/tests/unit/imAttachments.test.ts` 覆盖判断规则（哪些显示缩略图、哪些可下载、说明行和地址），没有端到端用例。
+前端的 `web/tests/e2e/im.spec.ts` 在窄屏下用拦截的接口走一遍“消息入口”页：新建和修改入口（密钥只写不回显，修改时留空不提交）、群会话绑定到普通实例（管理实例不出现在选项里）、私聊绑定到管理实例、从被拒记录加入指定人员、设置称呼、解除绑定。换绑没有单独的操作，用解除后再绑定完成。会话视图来信气泡的附件显示由 `web/tests/unit/imAttachments.test.ts` 覆盖判断规则（哪些显示缩略图、哪些可下载、说明行和地址），`web/tests/e2e/admin.spec.ts` 使用模拟的会话记录验证 `written` 附件的缩略图、下载链接和投递失败的原因。
 
 ## 自定的默认值
 
 1. 密钥用 `<data_dir>/keys/im.key` 加 AES-256-GCM 加密，附加数据为入口名。
 2. 来信在附件写入工作区后才进入会话记录，`insert_inbound` 拆成两步。
-3. 附件库保留到写入工作区后 30 天。
+3. 附件库从同一内容最近一次成功下载起保留 30 天。
 4. 文件名清理规则和 120 字节上限，同名加 `-2` 后缀。
 5. 按文件头识别的格式清单。
 6. 窗口外直接发送时正文前加“回复：<原消息开头 30 字>”。
 7. 限流退避 1、2、4、8 秒，最长 60 秒；企业微信在本地按平台上限计数。
 8. 飞书帧手写编解码，不引入 protobuf 依赖；企业微信解密新增 `aes`、`cbc` 依赖。
-9. 节点协议新增 `WsAction::InboxPut`，文件内容走独立数据流，协议版本加一。
+9. `WsAction::InboxPut` 的分块内容由 Base64 编码后随工作区请求发送。
 10. 企业微信附件的临时地址和密钥只在内存中，Main 在下载前重启即记为过期。
 11. 管理接口不用幂等键，靠 `PUT`、`DELETE` 的语义和入口名唯一。
 12. 即时消息路由与实例设置的入口共用 `instance_routes`：实例设置只替换非即时消息路由，归档解除绑定且恢复时不还原。

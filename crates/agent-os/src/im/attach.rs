@@ -235,6 +235,9 @@ pub fn read_chunks(
     chunk: usize,
     mut f: impl FnMut(u64, &[u8], bool) -> Result<(), crate::memory::MemoryError>,
 ) -> Result<(), crate::memory::MemoryError> {
+    if chunk == 0 {
+        return Err(std::io::Error::other("附件分块不能为零").into());
+    }
     let mut file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
     let mut buf = vec![0u8; chunk];
@@ -249,6 +252,9 @@ pub fn read_chunks(
             filled += n;
         }
         let last = offset + filled as u64 >= len;
+        if !last && filled < chunk {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+        }
         f(offset, &buf[..filled], last)?;
         offset += filled as u64;
         if last {

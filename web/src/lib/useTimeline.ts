@@ -66,11 +66,11 @@ export function useTimeline(id: Ref<string>, opts: TimelineOptions = {}) {
     })
     src.addEventListener('update', (ev) => {
       if (gen !== generation) return
-      const u = JSON.parse((ev as MessageEvent).data) as { seq: number; status: string }
+      const u = JSON.parse((ev as MessageEvent).data) as Pick<MessageOutItem, 'seq' | 'status' | 'error_code'>
       const idx = items.value.findIndex((x) => x.seq === u.seq)
       if (idx >= 0 && items.value[idx].type === 'message.out') {
         const next = items.value.slice()
-        next[idx] = { ...(next[idx] as MessageOutItem), status: u.status }
+        next[idx] = { ...(next[idx] as MessageOutItem), status: u.status, error_code: u.error_code }
         items.value = next
       }
     })

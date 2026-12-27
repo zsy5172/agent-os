@@ -1,7 +1,7 @@
 ---
 doc_status: implemented
 doc_owner: agent-os
-status_reviewed: 2026-12-19
+status_reviewed: 2026-12-27
 ---
 
 # 管理端前端实现
@@ -93,10 +93,10 @@ scripts/build-web.sh    pnpm install --frozen-lockfile 与 pnpm build，输出 w
 ### 数据流
 
 1. 进入会话页时请求 `timeline?limit=200`，得到最近的项和 `latest_seq`。
-2. 用 `EventSource` 打开 `stream?after=<latest_seq>`。初次连接用查询参数给出起点，断线后浏览器自动带 `Last-Event-ID` 重连，服务按序号续发。会话记录以 `seq` 为键存放，重复的项直接忽略，因此不丢不重。
+2. 用 `EventSource` 打开 `stream?after=<latest_seq>`。初次连接用查询参数给出起点，断线后浏览器自动带 `Last-Event-ID` 重连，服务按序号续发。会话记录以 `seq` 为键存放，相同序号保留后到的版本。
 3. `item` 事件追加一项，`update` 事件按 `seq` 改写出站回执状态，`state` 事件更新实例摘要。
 4. 连接被关闭且浏览器不再重连时（例如会话过期），重新读取登录状态，未登录则跳到登录页，否则 3 秒后从当前最大序号重新连接。
-5. 向上滚动到顶部时请求 `timeline?before=<最小 seq>`，`has_more` 为假时停止。
+5. 向上滚动到顶部时请求 `timeline?before=<最小 seq>`，`has_more` 为假时停止。首屏或历史分页读取失败时，可点击页面上的重试按钮。
 
 ### 对话视图
 
@@ -104,8 +104,8 @@ scripts/build-web.sh    pnpm install --frozen-lockfile 与 pnpm build，输出 w
 
 | 会话项 | 显示 |
 | --- | --- |
-| `message.in` | 气泡靠右。`console` 来信标“管理员”，其他入口标入口名，来自其他实例的消息标发送实例并可跳转 |
-| `message.out` | 气泡靠左。`progress` 为浅色小气泡，`ask` 加“提问”标记。气泡下显示回复的消息、入口和回执状态 |
+| `message.in` | 气泡靠右。即时消息附件写入工作区后状态为 `written`，显示缩略图或下载链接。若工作区写入失败而 Main 仍有原件，提供下载并注明原因。`console` 来信标“管理员”，其他入口标入口名，来自其他实例的消息标发送实例并可跳转 |
+| `message.out` | 气泡靠左。`progress` 为浅色小气泡，`ask` 加“提问”标记。气泡下显示回复的消息、入口和回执状态。即时消息投递失败时显示原因或平台错误码 |
 | `script`、`observation`、`job` | 两次气泡之间的连续项合并为一个“执行过程”块，标题写脚本数量和最后的退出码，默认折叠 |
 | `generation` | 已取消或失败的生成显示为灰色一行和原因 |
 | `system` | 居中分隔线，文字用该项的终端渲染结果去掉方括号。压缩标记可展开全文 |

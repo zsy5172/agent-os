@@ -213,6 +213,33 @@ test('记忆条目新建、修改、冲突与删除', async ({ page, baseURL }) 
   expect(problems).toEqual([])
 })
 
+test('即时消息展示写入工作区的附件和平台投递失败原因', async ({ page, baseURL }) => {
+  const problems = watch(page, baseURL!)
+  await login(page)
+  const api = `/api/instances/${instanceId}`
+  const image = 'a'.repeat(64)
+  const log = 'b'.repeat(64)
+  await page.route(`**${api}/timeline?*`, route => route.fulfill({ json: {
+    latest_seq: 2, has_more: false, items: [
+      { seq: 1, type: 'message.in', source: 'mock', from: '测试', message_id: 'm1', at: '2026-12-21T10:00:00Z',
+        body: '文件', attachments: [
+          { idx: 1, digest: image, name: 'logo.png', state: 'written', kind: '图片', mime: 'image/png' },
+          { idx: 2, digest: log, name: 'build.log', state: 'written', kind: '文件', mime: 'text/plain' },
+        ] },
+      { seq: 2, type: 'message.out', kind: 'reply', body: '回复', status: 'failed',
+        at: '2026-12-21T10:00:01Z', error_code: '230002' },
+    ],
+  } }))
+  await page.route(`**${api}/attachments/${image}`, route => route.fulfill({
+    contentType: 'image/png', body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64'),
+  }))
+  await page.goto(`/i/${instanceId}`)
+  await expect(page.getByRole('img', { name: 'logo.png' })).toHaveAttribute('src', `${api}/attachments/${image}`)
+  await expect(page.getByRole('link', { name: /build\.log/ })).toHaveAttribute('href', `${api}/attachments/${log}`)
+  await expect(page.getByText('发送失败：平台错误码 230002')).toBeVisible()
+  expect(problems).toEqual([])
+})
+
 test('停止与归档需要确认', async ({ page, baseURL }) => {
   const problems = watch(page, baseURL!)
   await login(page)

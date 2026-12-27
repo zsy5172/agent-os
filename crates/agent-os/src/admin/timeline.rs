@@ -201,9 +201,13 @@ pub async fn stream(
                     }
                 }
                 Ok(Notice::Update { seq, status, .. }) => {
-                    let ev = Event::default()
-                        .event("update")
-                        .data(json!({"seq": seq, "status": status}).to_string());
+                    let mut data = json!({"seq": seq, "status": status});
+                    if status == "failed"
+                        && let Ok(Some(code)) = Store::delivery_failure(&st.store.conn(), seq)
+                    {
+                        data["error_code"] = json!(code);
+                    }
+                    let ev = Event::default().event("update").data(data.to_string());
                     if tx.send(Ok(ev)).await.is_err() {
                         return;
                     }

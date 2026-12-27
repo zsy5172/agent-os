@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { BackendTurnItem, TimelineItem } from '@/api/types'
-import { groupBlocks, mergeItems, systemText, terminalLines, terminalText, turnText } from '@/lib/timeline'
+import { deliveryText, groupBlocks, mergeItems, systemText, terminalLines, terminalText, turnText } from '@/lib/timeline'
 
 const at = '2026-12-17T00:00:00Z'
 const msgIn = (seq: number, body = 'hi'): TimelineItem => ({
@@ -81,4 +81,11 @@ describe('终端视图', () => {
   it('系统事件去掉方括号', () => {
     expect(systemText({ type: 'system', seq: 1, at, terminal: '[系统已启动]\n', kind: 'booted' })).toBe('系统已启动')
   })
+})
+
+it('会话页显示投递失败的原因，成功的回执不再显示旧原因', () => {
+  expect(deliveryText({ status: 'failed', error_code: '230002' })).toContain('平台错误码 230002')
+  expect(deliveryText({ status: 'failed', error_code: 'chat_unavailable' })).toContain('机器人已离开会话')
+  expect(deliveryText({ status: 'failed' })).toBe('发送失败')
+  expect(deliveryText({ status: 'delivered', error_code: '230002' })).toBe('已送达')
 })

@@ -345,9 +345,36 @@ impl Store {
                     |r| r.get(0),
                 )
                 .optional()?;
+            if status.as_deref() == Some("failed")
+                && let Some(code) = Self::delivery_failure(&conn, row.seq)?
+            {
+                row.payload["error_code"] = json!(code);
+            }
             row.payload["status"] = json!(status);
         }
         Ok(rows)
+    }
+
+    /// 页面和 SSE 只给出已知的原因或数字错误码，不透传适配器的原始错误文字。
+    pub(crate) fn delivery_failure(conn: &Conn, seq: i64) -> Result<Option<String>> {
+        let code: Option<String> = conn
+            .query_row(
+                "SELECT d.error_code FROM outbox o JOIN im_deliveries d ON d.outbox_id=o.id
+             WHERE o.timeline_seq=?1 AND o.status='failed'",
+                [seq],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(code.filter(|code| {
+            matches!(
+                code.as_str(),
+                "chat_unavailable" | "update_exhausted" | "no_target" | "bad_chat_key"
+            ) || code.parse::<i64>().is_ok()
+                || code
+                    .strip_prefix("http_")
+                    .is_some_and(|s| s.parse::<u16>().is_ok())
+        }))
     }
 
     pub fn latest_seq(&self, instance: &str) -> Result<i64> {

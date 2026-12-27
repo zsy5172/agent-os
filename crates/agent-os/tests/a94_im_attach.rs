@@ -193,6 +193,8 @@ async fn attachments_land_in_workspace_inbox() {
     let atts = msg["attachments"]
         .as_array()
         .unwrap_or_else(|| panic!("{msg}"));
+    assert_eq!(atts[0]["state"], "written");
+    assert_eq!(atts[0]["mime"], "image/png");
     let png = atts[0]["digest"].as_str().unwrap();
     let log = atts[1]["digest"].as_str().unwrap();
     let r = c

@@ -124,18 +124,35 @@ pub struct Shared {
     /// 同一来信进度的最短间隔，默认 10 秒（22）。测试可以调小。
     progress_every: std::sync::Mutex<Option<std::time::Duration>>,
     /// 同一 Main 的入口替换或积压刷新不能重复发送同一条出站记录。
-    active_sends: std::sync::Mutex<std::collections::HashSet<i64>>,
+    active_sends: Active,
+    /// 恢复待处理来信时，不与已经持有平台临时附件地址的任务重复写入工作区。
+    active_inbound: Active,
+    /// 入口任务切换和补发积压时也维持同一会话串行。
+    chat_locks: std::sync::Mutex<
+        std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>,
+    >,
 }
 
-pub(crate) struct SendGuard<'a> {
-    shared: &'a Shared,
+type Active = Arc<std::sync::Mutex<std::collections::HashSet<i64>>>;
+
+struct Claim {
+    active: Active,
     id: i64,
 }
 
-impl Drop for SendGuard<'_> {
+impl Claim {
+    fn take(active: &Active, id: i64) -> Option<Self> {
+        let mut ids = active.lock().unwrap_or_else(|e| e.into_inner());
+        ids.insert(id).then(|| Self {
+            active: active.clone(),
+            id,
+        })
+    }
+}
+
+impl Drop for Claim {
     fn drop(&mut self) {
-        self.shared
-            .active_sends
+        self.active
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.id);
@@ -143,9 +160,15 @@ impl Drop for SendGuard<'_> {
 }
 
 impl Shared {
-    pub(crate) fn claim_send(&self, id: i64) -> Option<SendGuard<'_>> {
-        let mut active = self.active_sends.lock().unwrap_or_else(|e| e.into_inner());
-        active.insert(id).then(|| SendGuard { shared: self, id })
+    fn chat_lock(&self, route: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.chat_locks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(lock) = locks.get(route).and_then(std::sync::Weak::upgrade) {
+            return lock;
+        }
+        locks.retain(|_, lock| lock.strong_count() != 0);
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(route.into(), Arc::downgrade(&lock));
+        lock
     }
 
     pub fn status(&self, entry: &str) -> Option<EntryStatus> {

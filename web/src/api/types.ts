@@ -303,7 +303,7 @@ export interface MessageInItem extends ItemBase {
   attachments?: ImAttachment[]
 }
 
-/** 即时消息来信里的一个附件（22）。`state` 为 `stored` 时可用 `digest` 读原件。 */
+/** 即时消息来信里的一个附件（22）。有原件时可用 `digest` 读取，写入工作区后状态为 `written`。 */
 export interface ImAttachment {
   idx: number
   kind: string
@@ -323,7 +323,8 @@ export interface MessageOutItem extends ItemBase {
   out_id: string
   reply_to: string | null
   route: string | null
-  status: 'queued' | 'delivered' | 'unknown' | string
+  status: 'queued' | 'delivered' | 'unknown' | 'failed' | string
+  error_code?: string
   to_instance?: string
 }
 
