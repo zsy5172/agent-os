@@ -42,12 +42,15 @@ impl std::fmt::Debug for ImageSlot {
 
 /// 一条对话消息。`call` 在 assistant 消息上是这条脚本的 `bash` 调用 ID，在 user
 /// 消息上是这段终端记录回答的调用；`phase` 只用于 assistant 消息（Responses）。
+/// 其他字段都是中性内容，哪个型号都能用；`native` 是同一路由产生的原样输出，有它时
+/// 整条照原样重放，不再从中性内容构造。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message {
     pub role: Role,
     pub text: String,
     pub call: Option<String>,
     pub phase: Option<String>,
+    pub native: Option<Value>,
     pub images: Vec<ImageSlot>,
 }
 
@@ -58,6 +61,7 @@ impl Message {
             text: text.into(),
             call: None,
             phase: None,
+            native: None,
             images: Vec::new(),
         }
     }
@@ -68,6 +72,7 @@ impl Message {
             text: text.into(),
             call: None,
             phase: None,
+            native: None,
             images: Vec::new(),
         }
     }
@@ -83,6 +88,13 @@ pub struct ChatRequest {
 }
 
 impl ChatRequest {
+    /// 全部改用中性内容。
+    pub fn drop_native(&mut self) {
+        for m in &mut self.messages {
+            m.native = None;
+        }
+    }
+
     pub fn image_dispositions(&self) -> Vec<Value> {
         self.messages
             .iter()
@@ -201,12 +213,14 @@ impl ChatRequest {
 }
 
 /// 一次请求的用量。`input_tokens` 是整个提示词的 token 数，含命中缓存的部分；
-/// `cached_tokens` 是其中从提供方缓存读取的部分，提供方没有返回时为空。
+/// `cached_tokens` 是其中从提供方缓存读取的部分；`reasoning_tokens` 是输出里用于推理的
+/// 部分。提供方没有返回时为空。
 #[derive(Debug, Clone, Default)]
 pub struct Usage {
     pub input_tokens: Option<u64>,
     pub cached_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
 }
 
 /// 一次生成得到的脚本。
@@ -217,6 +231,8 @@ pub struct Script {
     pub call: Option<String>,
     /// Responses 消息阶段，只在回答带阶段字段时有值。
     pub phase: Option<String>,
+    /// 提供方的原样输出，见 [`native_output`]。
+    pub native: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -291,6 +307,9 @@ pub enum ProviderError {
     Fatal(String),
     #[error("提供方拒绝图片附件")]
     ImageRejected,
+    /// 原样重放的推理被拒：换过密钥，中转换了上游账户，或者对话的前文变过。
+    #[error("提供方不接受带回的推理")]
+    NativeRejected,
 }
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
@@ -447,6 +466,23 @@ impl Client {
             {
                 return Err(ProviderError::ImageRejected);
             }
+            if matches!(status.as_u16(), 400 | 422)
+                && req.messages.iter().any(|m| m.native.is_some())
+                && serde_json::from_str::<Value>(&text).is_ok_and(|v| {
+                    let error = &v["error"];
+                    matches!(
+                        error["code"].as_str(),
+                        Some("invalid_encrypted_content" | "item_conflict")
+                    ) || error["message"].as_str().is_some_and(|m| {
+                        let m = m.to_ascii_lowercase();
+                        ["encrypted", "reasoning", "thinking"]
+                            .iter()
+                            .any(|w| m.contains(w))
+                    })
+                })
+            {
+                return Err(ProviderError::NativeRejected);
+            }
             // A provider can quote part of the request in its error reply; do not record
             // transformed file bytes or any portion of an image data URL in host logs.
             let detail: String = if used_image {
@@ -471,11 +507,15 @@ impl Client {
         }
         let v: Value = serde_json::from_str(&text)
             .map_err(|_| ProviderError::Fatal("响应不是 JSON".into()))?;
-        Ok(match conn.kind {
+        let mut out = match conn.kind {
             ProviderKind::Openai => parse_openai(&v, req.bash_tool),
             ProviderKind::Anthropic => parse_anthropic(&v, req.bash_tool),
             ProviderKind::Responses => parse_responses(&v, req.bash_tool),
-        })
+        };
+        if let Kind::Script(s) = &mut out.kind {
+            s.native = native_output(conn.kind, &v);
+        }
+        Ok(out)
     }
 }
 
@@ -510,6 +550,12 @@ fn tool_arguments(body: &str) -> String {
 /// 重放时实际使用的调用 ID：只有开启工具时才按工具调用重放。
 fn call_of(req: &ChatRequest, m: &Message) -> Option<String> {
     if req.bash_tool { m.call.clone() } else { None }
+}
+
+/// Anthropic 只接受字母、数字、`_` 和 `-`；窗口里可能有换型号之前别家给的 ID。
+fn anthropic_call_id(id: String) -> String {
+    let ok = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    id.replace(|c| !ok(c), "_")
 }
 
 fn wire_body(kind: ProviderKind, model: &str, req: &ChatRequest) -> Value {
@@ -577,6 +623,10 @@ fn images_present(m: &Message) -> bool {
 fn openai_body(model: &str, req: &ChatRequest) -> Value {
     let mut messages = vec![json!({"role": "system", "content": req.system})];
     for m in &req.messages {
+        if let Some(native) = &m.native {
+            messages.push(native.clone());
+            continue;
+        }
         let call = call_of(req, m);
         let separates_images = m.role == Role::User && call.is_some() && images_present(m);
         messages.push(match (m.role, call) {
@@ -642,7 +692,9 @@ fn anthropic_body(model: &str, req: &ChatRequest) -> Value {
     let mut messages: Vec<Value> = req
         .messages
         .iter()
-        .map(|m| match (m.role, call_of(req, m)) {
+        .map(|m| match (m.role, call_of(req, m).map(anthropic_call_id)) {
+            (Role::Assistant, _) if m.native.is_some() =>
+                json!({"role": "assistant", "content": m.native}),
             (Role::Assistant, Some(id)) => json!({
                 "role": "assistant",
                 "content": [{"type": "tool_use", "id": id, "name": TOOL, "input": {"script": m.text}}],
@@ -683,6 +735,10 @@ fn anthropic_body(model: &str, req: &ChatRequest) -> Value {
 fn responses_body(model: &str, req: &ChatRequest) -> Value {
     let mut input = Vec::new();
     for m in &req.messages {
+        if let Some(Value::Array(items)) = &m.native {
+            input.extend(items.iter().cloned());
+            continue;
+        }
         let call = call_of(req, m);
         let separates_images = m.role == Role::User && call.is_some() && images_present(m);
         input.push(match (m.role, call) {
@@ -762,7 +818,7 @@ fn tool_outcome(calls: &[Call], text: String, usage: Usage) -> Outcome {
                 Kind::Script(Script {
                     body: o["script"].as_str().unwrap_or("").to_string(),
                     call: Some(c.id.to_string()),
-                    phase: None,
+                    ..Default::default()
                 })
             }
             _ => Kind::Conflict("bash 调用的参数不是只含字符串 script 的对象".into()),
@@ -795,6 +851,7 @@ fn parse_openai(v: &Value, tool: bool) -> Outcome {
         input_tokens: v["usage"]["prompt_tokens"].as_u64(),
         cached_tokens: v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64(),
         output_tokens: v["usage"]["completion_tokens"].as_u64(),
+        reasoning_tokens: v["usage"]["completion_tokens_details"]["reasoning_tokens"].as_u64(),
     };
     let choice = &v["choices"][0];
     let text = choice["message"]["content"].as_str().unwrap_or("");
@@ -836,6 +893,7 @@ fn parse_anthropic(v: &Value, tool: bool) -> Outcome {
             .map(|n| n + read.unwrap_or(0) + written.unwrap_or(0)),
         cached_tokens: read,
         output_tokens: v["usage"]["output_tokens"].as_u64(),
+        reasoning_tokens: None,
     };
     match v["stop_reason"].as_str() {
         Some("max_tokens") => return Outcome::new(Kind::Truncated, usage),
@@ -868,6 +926,7 @@ fn parse_responses(v: &Value, tool: bool) -> Outcome {
         input_tokens: v["usage"]["input_tokens"].as_u64(),
         cached_tokens: v["usage"]["input_tokens_details"]["cached_tokens"].as_u64(),
         output_tokens: v["usage"]["output_tokens"].as_u64(),
+        reasoning_tokens: v["usage"]["output_tokens_details"]["reasoning_tokens"].as_u64(),
     };
     if v["status"] == "incomplete" {
         return match v["incomplete_details"]["reason"].as_str() {
@@ -939,8 +998,8 @@ fn parse_responses(v: &Value, tool: bool) -> Outcome {
             [t] => Outcome::new(
                 Kind::Script(Script {
                     body: (*t).clone(),
-                    call: None,
                     phase: Some("final_answer".into()),
+                    ..Default::default()
                 }),
                 usage,
             ),
@@ -961,6 +1020,56 @@ fn parse_responses(v: &Value, tool: bool) -> Outcome {
     };
     out.commentary = commentary;
     out
+}
+
+/// 回答里有只对提供方有意义的推理时，返回可以原样重放的整段输出：Responses 的输出项、
+/// Anthropic 的内容块、chat completions 的 assistant 消息。没有这种推理时返回 `None`，
+/// 脚本原文等中性内容已经够重放。
+fn native_output(kind: ProviderKind, v: &Value) -> Option<Value> {
+    let filled = |v: &Value, k: &str| v[k].as_str().is_some_and(|s| !s.is_empty());
+    match kind {
+        ProviderKind::Responses => {
+            // `store: false` 时提供方不保存输出项，没有加密内容的推理带回去也没用。
+            let opaque = |i: &Value| filled(i, "encrypted_content");
+            let items = v["output"].as_array()?;
+            if !items.iter().any(|i| i["type"] == "reasoning" && opaque(i)) {
+                return None;
+            }
+            let items = items
+                .iter()
+                .filter(|i| i["type"] != "reasoning" || opaque(i))
+                .cloned()
+                .map(|mut i| {
+                    // 带着 ID 时提供方会去找它保存的那一项，中转换过账户就冲突。
+                    if let Some(o) = i.as_object_mut() {
+                        o.retain(|k, v| k != "id" && !v.is_null());
+                    }
+                    i
+                });
+            Some(items.collect())
+        }
+        ProviderKind::Anthropic => {
+            let mut blocks = v["content"].as_array()?.iter();
+            blocks
+                .any(|b| match b["type"].as_str() {
+                    Some("thinking") => filled(b, "signature"),
+                    Some("redacted_thinking") => filled(b, "data"),
+                    _ => false,
+                })
+                .then(|| v["content"].clone())
+        }
+        ProviderKind::Openai => {
+            let mut m = v["choices"][0]["message"].as_object()?.clone();
+            m.retain(|_, v| !v.is_null());
+            m.insert("role".into(), json!("assistant"));
+            let m = Value::Object(m);
+            let details = m["reasoning_details"].as_array();
+            (filled(&m, "reasoning_content")
+                || filled(&m, "reasoning")
+                || details.is_some_and(|d| !d.is_empty()))
+            .then_some(m)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1268,6 +1377,85 @@ mod tests {
         assert!(conflict(&two));
         let none = parse_responses(&resp(vec![]), false);
         assert!(matches!(none.kind, Kind::Empty));
+    }
+
+    /// 三种接口：回答里有提供方专用的推理时整段原样重放；没有就用中性内容。
+    #[test]
+    fn native_output_is_replayed_as_it_came() {
+        let send = |kind, native: Option<Value>| {
+            let mut req = replay_request(true);
+            req.messages[1].native = native;
+            wire_body(kind, "m", &req)
+        };
+        let args = r#"{"script": "ls\n"}"#;
+
+        // Responses：说明文字、阶段都在；去掉 ID 和 null；没有加密内容的推理不带。
+        let call = json!({"type": "function_call", "id": "fc_1", "call_id": "c1", "name": "bash", "arguments": args});
+        let item = json!({"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "x", "status": null});
+        let plain = json!({"type": "reasoning", "id": "rs_2", "summary": []});
+        let note = msg(Some("commentary"), json!([text_part("先看看目录")]));
+        let v = resp(vec![item, plain.clone(), note.clone(), call.clone()]);
+        let b = send(
+            ProviderKind::Responses,
+            native_output(ProviderKind::Responses, &v),
+        );
+        assert_eq!(
+            b["input"].as_array().unwrap()[1..4],
+            [
+                json!({"type": "reasoning", "summary": [], "encrypted_content": "x"}),
+                note,
+                json!({"type": "function_call", "call_id": "c1", "name": "bash", "arguments": args}),
+            ]
+        );
+        assert_eq!(b["input"][4]["type"], "function_call_output");
+        let v = resp(vec![plain, call]);
+        assert_eq!(native_output(ProviderKind::Responses, &v), None);
+
+        let content = json!([
+            {"type": "thinking", "thinking": "", "signature": "s"},
+            {"type": "text", "text": "先看看目录"},
+            {"type": "tool_use", "id": "c1", "name": "bash", "input": {"script": "ls\n"}},
+        ]);
+        let v = json!({"content": content});
+        let b = send(
+            ProviderKind::Anthropic,
+            native_output(ProviderKind::Anthropic, &v),
+        );
+        assert_eq!(
+            b["messages"][1],
+            json!({"role": "assistant", "content": content})
+        );
+        assert_eq!(b["messages"][2]["content"][0]["tool_use_id"], "c1");
+        let v = json!({"content": [{"type": "text", "text": "ls"}]});
+        assert_eq!(native_output(ProviderKind::Anthropic, &v), None);
+
+        let message = json!({"role": "assistant", "content": null, "reasoning_content": "想一想",
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": args}}]});
+        let v = json!({"choices": [{"message": message}]});
+        let b = send(
+            ProviderKind::Openai,
+            native_output(ProviderKind::Openai, &v),
+        );
+        assert_eq!(b["messages"][2]["reasoning_content"], "想一想");
+        assert_eq!(b["messages"][2]["tool_calls"], message["tool_calls"]);
+        assert_eq!(b["messages"][3]["tool_call_id"], "c1");
+        let v = json!({"choices": [{"message": {"role": "assistant", "content": "ls"}}]});
+        assert_eq!(native_output(ProviderKind::Openai, &v), None);
+    }
+
+    /// 换到 Anthropic 时，窗口里别家给的调用 ID 改成它接受的字符，调用和结果仍然对应。
+    #[test]
+    fn foreign_call_ids_fit_anthropic() {
+        let mut req = replay_request(true);
+        for m in &mut req.messages[1..3] {
+            m.call = Some("functions.bash:0".into());
+        }
+        let b = anthropic_body("m", &req);
+        assert_eq!(b["messages"][1]["content"][0]["id"], "functions_bash_0");
+        assert_eq!(
+            b["messages"][2]["content"][0]["tool_use_id"],
+            "functions_bash_0"
+        );
     }
 
     /// 01：有阶段字段时 final_answer 是脚本，commentary 只记录。

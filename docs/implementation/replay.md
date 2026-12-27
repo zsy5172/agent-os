@@ -116,7 +116,7 @@ agent-os replay case.json --write case.trace.json    # 写出轨迹
 | `reply-and-wait` | 启动通知、来信、回复、`agent wait` 后零推理 |
 | `continue-until-wait` | 脚本不等待时循环继续，观察（标准输出、标准错误、退出码）进入下一次上下文；记忆快照在窗口开头 |
 | `not-executed` | 截断和拒绝的回答不派发、不执行，之后没有新事件就不再请求；新来信照常处理（`anthropic` 连接） |
-| `responses-phase` | `responses` 带阶段回答：commentary 只记录，`final_answer` 是脚本，下一次请求按阶段重放 |
+| `responses-phase` | `responses` 带阶段回答：commentary 只记录，`final_answer` 是脚本，下一次请求原样重放整段输出，含加密推理 |
 | `bash-tool` | `openai` 的单一 `bash` 工具：脚本记录带调用 ID，下一次请求按工具调用和调用结果重放 |
 
 ## 实现记录

@@ -6,13 +6,14 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use crate::config::ModelConnection;
 use crate::memory::MemoryError;
 use crate::prompt::system_prompt;
 use crate::render::{PROMPT, render};
 use crate::store::{Instance, Store, StoreError, TimelineRow};
 
-use super::provider::{ChatRequest, ImageSlot, Message};
-use super::store_ext::LoopState;
+use super::provider::{ChatRequest, ImageSlot, Message, Role};
+use super::store_ext::{LoopState, Route};
 
 /// 估计 token 数：字节数除以 3（自定）。
 pub fn estimate(bytes: usize) -> u64 {
@@ -109,8 +110,7 @@ pub fn build(
     store: &Arc<Store>,
     inst: &Instance,
     st: &LoopState,
-    max_tokens: u64,
-    bash_tool: bool,
+    conn: &ModelConnection,
 ) -> crate::store::Result<Built> {
     let upto = store.latest_timeline_seq(&inst.id)?;
     let rows = store.window_rows(&inst.id, st.window_start, upto)?;
@@ -131,18 +131,30 @@ pub fn build(
         }
     }
     let system = system_prompt(inst);
-    let messages = transcript(&head, &rows);
-    let bytes = system.len() + messages.iter().map(|m| m.text.len()).sum::<usize>();
+    let mut messages = transcript(&head, &rows);
+    let mut natives = store.native_outputs(&inst.id, &Route::new(conn, &inst.model))?;
+    let scripts = rows.iter().filter(|r| r.kind == "script");
+    let answers = messages.iter_mut().filter(|m| m.role == Role::Assistant);
+    let mut tokens = 0;
+    for (r, m) in scripts.zip(answers) {
+        let id = r.payload["script_id"].as_str().unwrap_or("");
+        if let Some(n) = natives.remove(id) {
+            tokens += n.tokens;
+            m.native = Some(n.output);
+        }
+    }
+    let neutral = messages.iter().filter(|m| m.native.is_none());
+    tokens += estimate(system.len() + neutral.map(|m| m.text.len()).sum::<usize>());
     Ok(Built {
         request: ChatRequest {
             system,
             messages,
-            max_tokens,
-            bash_tool,
+            max_tokens: conn.max_output_tokens,
+            bash_tool: conn.bash_tool(&inst.model),
         },
         upto,
         had_wake,
-        tokens: estimate(bytes),
+        tokens,
         snapshot_digest: digest,
     })
 }
@@ -434,7 +446,6 @@ mod tests {
         assert!(t.starts_with("[最早的 ") && t.len() < 10_200, "{}", t.len());
         assert!(t.contains("\n99 x") && !t.contains("\n1 x"));
     }
-    use crate::runtime::provider::Role;
     use serde_json::json;
 
     fn row(seq: i64, kind: &str, payload: serde_json::Value) -> TimelineRow {

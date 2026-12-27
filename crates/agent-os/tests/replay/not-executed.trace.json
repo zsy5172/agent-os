@@ -168,7 +168,8 @@
         "usage": {
           "cached_tokens": null,
           "input_tokens": 0,
-          "output_tokens": 0
+          "output_tokens": 0,
+          "reasoning_tokens": null
         }
       },
       "seq": 2,
@@ -201,7 +202,8 @@
         "usage": {
           "cached_tokens": null,
           "input_tokens": 0,
-          "output_tokens": 0
+          "output_tokens": 0,
+          "reasoning_tokens": null
         }
       },
       "seq": 4,
@@ -233,7 +235,8 @@
         "usage": {
           "cached_tokens": null,
           "input_tokens": 0,
-          "output_tokens": 0
+          "output_tokens": 0,
+          "reasoning_tokens": null
         }
       },
       "seq": 6,

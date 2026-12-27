@@ -2,6 +2,7 @@
 //! 之间切换。任务不持有数据库事务或全局锁等待模型。
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -15,10 +16,13 @@ use crate::util::parse_time;
 use super::Settings;
 use super::context::{self, Built};
 use super::provider::{ChatRequest, Client, Kind, Outcome, ProviderError, Usage};
-use super::store_ext::{Dispatch, Foreground, ROUND_LIMIT};
+use super::store_ext::{Dispatch, Foreground, Native, ROUND_LIMIT, Route};
 
 /// 连续这么多个脚本只打印文字、又没有新事件时，视为等待。
 const TALK_LIMIT: usize = 3;
+/// 一个窗口里原样重放被拒这么多次，就不再保存附件：提供方多半一直不接受。只被拒一次
+/// 可能是中转换了上游账户，之后的回答仍然能重放。
+const NATIVE_REJECTIONS: u32 = 2;
 const RETRY_MIN: Duration = Duration::from_secs(5);
 const RETRY_MAX: Duration = Duration::from_secs(600);
 
@@ -50,6 +54,8 @@ pub struct AgentLoop {
     pub sup: Arc<dyn Supervisor>,
     pub client: Arc<Client>,
     pub settings: Arc<Settings>,
+    /// 当前窗口里原样重放被拒的次数。
+    pub native_rejected: AtomicU32,
 }
 
 /// 一次压缩的结果。
@@ -61,6 +67,8 @@ enum Compact {
     Retry(Retry),
 }
 
+// 一次只有一个，用完就丢，不必装箱。
+#[allow(clippy::large_enum_variant)]
 enum Gen {
     Done(Result<Outcome, ProviderError>),
     Cancelled,
@@ -165,6 +173,7 @@ fn usage_json(u: &Usage) -> serde_json::Value {
         "input_tokens": u.input_tokens,
         "cached_tokens": u.cached_tokens,
         "output_tokens": u.output_tokens,
+        "reasoning_tokens": u.reasoning_tokens,
     })
 }
 
@@ -336,13 +345,7 @@ impl AgentLoop {
         };
         let decision = st.decision;
         let ctx = conn.context_tokens.max(1000);
-        let mut built = match context::build(
-            &self.store,
-            &inst,
-            &st,
-            conn.max_output_tokens,
-            conn.bash_tool(&inst.model),
-        ) {
+        let mut built = match context::build(&self.store, &inst, &st, &conn) {
             Ok(b) => b,
             Err(e) => {
                 tracing::warn!(instance = %self.id, "请求构造失败：{e}");
@@ -364,14 +367,7 @@ impl AgentLoop {
                 Compact::Retry(r) => return Some(r),
             }
             st = self.store.loop_state(&self.id).ok()?;
-            built = context::build(
-                &self.store,
-                &inst,
-                &st,
-                conn.max_output_tokens,
-                conn.bash_tool(&inst.model),
-            )
-            .ok()?;
+            built = context::build(&self.store, &inst, &st, &conn).ok()?;
             built
                 .request
                 .project_images(&self.store, &conn, &inst.model, &rejected);
@@ -419,14 +415,7 @@ impl AgentLoop {
                         Compact::Retry(r) => return Some(r),
                     }
                     st = self.store.loop_state(&self.id).ok()?;
-                    built = context::build(
-                        &self.store,
-                        &inst,
-                        &st,
-                        conn.max_output_tokens,
-                        conn.bash_tool(&inst.model),
-                    )
-                    .ok()?;
+                    built = context::build(&self.store, &inst, &st, &conn).ok()?;
                     built
                         .request
                         .project_images(&self.store, &conn, &inst.model, &rejected);
@@ -468,6 +457,16 @@ impl AgentLoop {
                     rejected.extend(ids);
                     media_retry = true;
                     built.request.reject_images(&rejected);
+                    continue;
+                }
+                Gen::Done(Err(e @ ProviderError::NativeRejected)) => {
+                    tracing::warn!(instance = %self.id, connection = conn.name, "{e}，去掉后重试");
+                    if self.store.forget_native(&self.id).is_err() {
+                        return Some(Retry::BACKOFF);
+                    }
+                    self.native_rejected.fetch_add(1, Ordering::Relaxed);
+                    // 去掉之后不会再报这个错误，不会反复重试。
+                    built.request.drop_native();
                     continue;
                 }
                 Gen::Done(Err(ProviderError::Retryable {
@@ -627,6 +626,16 @@ impl AgentLoop {
             return None;
         };
         let command = first_line(&body);
+        let replayable = self.native_rejected.load(Ordering::Relaxed) < NATIVE_REJECTIONS;
+        let native = script.native.filter(|_| replayable).map(|output| Native {
+            route: Route::new(conn, &inst.model),
+            tokens: outcome
+                .usage
+                .output_tokens
+                .filter(|n| *n > 0)
+                .unwrap_or_else(|| context::estimate(output.to_string().len())),
+            output,
+        });
         let prepared = self.store.prepare_dispatch(
             &self.id,
             &Dispatch {
@@ -640,6 +649,7 @@ impl AgentLoop {
                 had_wake: built.had_wake,
                 tool_call: script.call.as_deref(),
                 message_phase: script.phase.as_deref(),
+                native: native.as_ref(),
             },
         );
         let job = match prepared {
@@ -820,7 +830,7 @@ impl AgentLoop {
             b,
             &summary,
         ) {
-            Ok(true) => {}
+            Ok(true) => self.native_rejected.store(0, Ordering::Relaxed),
             Ok(false) => tracing::info!(instance = %self.id, "实例已变化，丢弃这次压缩"),
             Err(e) => tracing::warn!(instance = %self.id, "写入压缩结果失败：{e}"),
         }

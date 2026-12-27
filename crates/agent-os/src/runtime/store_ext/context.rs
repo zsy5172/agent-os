@@ -2,6 +2,9 @@
 
 use super::*;
 
+const FORGET_NATIVE: &str =
+    "UPDATE scripts SET native=NULL WHERE instance_id=?1 AND native IS NOT NULL";
+
 impl Store {
     pub fn loop_state(&self, id: &str) -> Result<LoopState> {
         self.conn()
@@ -85,6 +88,26 @@ impl Store {
         Ok(rows)
     }
 
+    /// 这条路由能重放的附件，按脚本 ID。
+    pub fn native_outputs(&self, id: &str, route: &Route) -> Result<HashMap<String, Native>> {
+        let conn = self.conn();
+        let rows = conn
+            .prepare("SELECT id, native FROM scripts WHERE instance_id=?1 AND native IS NOT NULL")?
+            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<db::Result<Vec<(String, String)>>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(script, v)| Some((script, serde_json::from_str::<Native>(&v).ok()?)))
+            .filter(|(_, n)| n.route == *route)
+            .collect())
+    }
+
+    /// 提供方拒绝后丢掉已有的附件，之后的请求不再带，免得每一轮都先失败一次。
+    pub fn forget_native(&self, id: &str) -> Result<()> {
+        self.conn().execute(FORGET_NATIVE, [id])?;
+        Ok(())
+    }
+
     /// 一次生成结束且不派发脚本（失败、截断、拒绝、没有正文）：在同一事务里写生成
     /// 记录并把交付位置推进到 `upto`。请求里含新的唤醒记录时，连续轮数复位。
     pub fn finish_generation(
@@ -158,6 +181,8 @@ impl Store {
             if n != 1 {
                 return Ok(false);
             }
+            // 新窗口里没有这些脚本了，附件用不上。
+            tx.execute(FORGET_NATIVE, [id])?;
             let seq = crate::store::insert_system(&tx, id, &payload, false, false)?;
             tx.commit()?;
             seq

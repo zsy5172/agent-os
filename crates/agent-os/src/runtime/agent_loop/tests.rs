@@ -30,6 +30,7 @@ async fn env() -> Env {
             foreground_timeout: Duration::from_secs(120),
             message_grace: Duration::from_secs(10),
         }),
+        native_rejected: Default::default(),
     };
     Env {
         fx,
@@ -103,7 +104,7 @@ impl Env {
         self.fx.store.get_instance(&self.fx.id).unwrap()
     }
     fn built(&self) -> Built {
-        context::build(&self.fx.store, &self.inst(), &self.st(), 1024, false).unwrap()
+        context::build(&self.fx.store, &self.inst(), &self.st(), &self.conn).unwrap()
     }
     async fn compact(&self) -> Compact {
         let (inst, st, built) = (self.inst(), self.st(), self.built());
@@ -224,6 +225,50 @@ async fn summary_continues_the_main_request_then_falls_back() {
     assert_ne!(text(&reqs[1], 0), main.system);
 }
 
+/// 原样输出只给产生它的路由重放，换了型号用中性内容；计入长度估计，压缩后清掉。
+#[tokio::test]
+async fn native_output_stays_with_its_route_and_window() {
+    let e = env().await;
+    e.fx.message("a", "请整理示例日志。");
+    let output =
+        serde_json::json!({"role": "assistant", "content": "ls", "reasoning_content": "想"});
+    let mut o = text("ls");
+    if let Kind::Script(s) = &mut o.kind {
+        s.native = Some(output.clone());
+    }
+    o.usage.output_tokens = Some(5000);
+    let (st, b) = (e.st(), e.built());
+    let retry = e.lp.finish(&e.inst(), &e.conn, st.decision, &b, o).await;
+    assert!(retry.is_none());
+    let sent = || {
+        let b = e.built();
+        let answer = b.request.messages.into_iter().nth(1).unwrap();
+        assert_eq!(answer.text, "ls", "中性内容一直都在");
+        (answer.native, b.tokens)
+    };
+    let (kept, tokens) = sent();
+    assert_eq!(kept, Some(output));
+    let set_model = |m: &str| {
+        let conn = e.fx.store.conn();
+        let sql = "UPDATE instances SET model=?1 WHERE id=?2";
+        conn.execute(sql, [m, &e.fx.id]).unwrap();
+    };
+    let model = e.inst().model;
+    set_model("another-model");
+    let (none, fewer) = sent();
+    assert_eq!(none, None);
+    assert!(fewer + 4990 < tokens, "{fewer} {tokens}");
+    set_model(&model);
+    assert_eq!(sent().1, tokens);
+    let summary = Some("摘要：整理示例日志。".to_string());
+    e.model.summaries.lock().unwrap().push(summary);
+    e.compact().await;
+    let left =
+        e.fx.store
+            .native_outputs(&e.fx.id, &Route::new(&e.conn, &model));
+    assert!(left.unwrap().is_empty());
+}
+
 /// 提供方暂时不可用时不丢上下文：窗口不动，退避后重来。
 #[tokio::test]
 async fn unavailable_provider_postpones_compaction() {
@@ -265,7 +310,7 @@ async fn waiting_without_reply_is_reminded_once() {
     let m = e.fx.message("a", "示例端口是多少？");
     let think = async |body: &str| {
         let st = e.st();
-        let b = context::build(&e.fx.store, &e.inst(), &st, 1024, false).unwrap();
+        let b = context::build(&e.fx.store, &e.inst(), &st, &e.conn).unwrap();
         e.lp.finish(&e.inst(), &e.conn, st.decision, &b, text(body))
             .await
     };
@@ -319,7 +364,7 @@ async fn failed_dispatch_record_does_not_consume_messages() {
     let e = env().await;
     let m = e.fx.message("a", "请列出示例目录。");
     let st = e.st();
-    let built = context::build(&e.fx.store, &e.inst(), &st, 1024, false).unwrap();
+    let built = context::build(&e.fx.store, &e.inst(), &st, &e.conn).unwrap();
     assert!(built.upto >= m.timeline_seq);
     e.fx.fail_inserts("scripts");
     let retry =
@@ -351,7 +396,7 @@ async fn failed_dispatch_record_does_not_consume_messages() {
     // 存储恢复后同一批记录重新生成、派发，交付位置才推进。
     e.fx.heal("scripts");
     let st = e.st();
-    let built = context::build(&e.fx.store, &e.inst(), &st, 1024, false).unwrap();
+    let built = context::build(&e.fx.store, &e.inst(), &st, &e.conn).unwrap();
     let retry =
         e.lp.finish(
             &e.inst(),
@@ -376,7 +421,7 @@ async fn stale_decision_does_not_consume_messages() {
     let e = env().await;
     let m = e.fx.message("a", "请列出示例目录。");
     let st = e.st();
-    let built = context::build(&e.fx.store, &e.inst(), &st, 1024, false).unwrap();
+    let built = context::build(&e.fx.store, &e.inst(), &st, &e.conn).unwrap();
     e.fx.store.bump_decision(&e.fx.id).unwrap();
     let retry =
         e.lp.finish(

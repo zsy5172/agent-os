@@ -169,6 +169,7 @@ impl Manager {
                     sup: self.sup.clone(),
                     client: self.client.clone(),
                     settings: self.settings.clone(),
+                    native_rejected: Default::default(),
                 };
                 tokio::spawn(l.run())
             };

@@ -495,6 +495,7 @@ pub async fn run_case(case: &Case) -> anyhow::Result<Value> {
         sup: sup.clone(),
         client: Arc::new(Client::new()?),
         settings,
+        native_rejected: Default::default(),
     };
     let _loop = AbortOnDrop(tokio::spawn(lp.run()));
 

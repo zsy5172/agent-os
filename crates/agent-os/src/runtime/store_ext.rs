@@ -1,9 +1,13 @@
 //! Runtime 对宿主记录的读写：派发条件、作业事件、观察、转后台、窗口与提醒。
 //! 每个写入在一个短事务里完成，提交后广播通知。
 
+use std::collections::HashMap;
+
 use crate::db::{self, Conn, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::config::{ModelConnection, ProviderKind};
 use crate::store::{Notice, Observation, Result, Store, StoreError, insert_timeline};
 use crate::util::{now, random_id};
 
@@ -81,6 +85,40 @@ pub struct Dispatch<'a> {
     pub tool_call: Option<&'a str>,
     /// Responses 消息阶段（01）：后续请求重放时带上同样的阶段。
     pub message_phase: Option<&'a str>,
+    /// 写出这条脚本的那次回答的原样输出。
+    pub native: Option<&'a Native>,
+}
+
+/// 一次回答的原样输出，作为脚本的附件保存。时间线只记中性内容，换任何型号都能用；
+/// 附件只给产生它的路由重放，其他情况一律忽略，不在型号之间互相转换。它只对提供方
+/// 有用，所以不进时间线：时间线会发给管理页和实例。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Native {
+    pub route: Route,
+    /// 重放时占多少输入 token。
+    pub tokens: u64,
+    pub output: Value,
+}
+
+/// 决定附件能不能用的全部条件。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Route {
+    pub kind: ProviderKind,
+    pub connection: String,
+    pub model: String,
+    /// 工具模式的输出是工具调用，文本模式的是正文，两边不能混用。
+    pub bash_tool: bool,
+}
+
+impl Route {
+    pub fn new(conn: &ModelConnection, model: &str) -> Self {
+        Self {
+            kind: conn.kind,
+            connection: conn.name.clone(),
+            model: model.to_string(),
+            bash_tool: conn.bash_tool(model),
+        }
+    }
 }
 
 /// 观察的附注：顶层退出后仍有进程持有输出（01）。

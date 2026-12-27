@@ -1,6 +1,6 @@
 {
   "name": "responses-phase",
-  "description": "Responses 带阶段回答：commentary 只记录，final_answer 是脚本，下一次请求按阶段重放（合成数据）",
+  "description": "Responses 带阶段回答：commentary 只记录，final_answer 是脚本，下一次请求按阶段重放并带回加密推理（合成数据）",
   "connection": {
     "kind": "responses"
   },
@@ -22,7 +22,8 @@
           {
             "type": "reasoning",
             "id": "rs_1",
-            "summary": []
+            "summary": [],
+            "encrypted_content": "synthetic-encrypted-1"
           },
           {
             "type": "message",
@@ -62,7 +63,8 @@
           {
             "type": "reasoning",
             "id": "rs_2",
-            "summary": []
+            "summary": [],
+            "encrypted_content": "synthetic-encrypted-2"
           },
           {
             "type": "message",

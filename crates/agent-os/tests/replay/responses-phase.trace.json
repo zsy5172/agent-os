@@ -44,6 +44,22 @@
           "type": "message"
         },
         {
+          "encrypted_content": "synthetic-encrypted-1",
+          "summary": [],
+          "type": "reasoning"
+        },
+        {
+          "content": [
+            {
+              "text": "先看看有没有新来信。",
+              "type": "output_text"
+            }
+          ],
+          "phase": "commentary",
+          "role": "assistant",
+          "type": "message"
+        },
+        {
           "content": [
             {
               "text": "agent wait",
@@ -156,7 +172,8 @@
         "usage": {
           "cached_tokens": null,
           "input_tokens": 0,
-          "output_tokens": 0
+          "output_tokens": 0,
+          "reasoning_tokens": null
         }
       },
       "seq": 2,
@@ -207,7 +224,7 @@
         "config_rev": 1,
         "connection": "replay",
         "decision": 0,
-        "estimated_tokens": 830,
+        "estimated_tokens": 935,
         "model": "replay-model",
         "provider": "responses",
         "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
@@ -216,7 +233,8 @@
         "usage": {
           "cached_tokens": null,
           "input_tokens": 0,
-          "output_tokens": 0
+          "output_tokens": 0,
+          "reasoning_tokens": null
         }
       },
       "seq": 6,

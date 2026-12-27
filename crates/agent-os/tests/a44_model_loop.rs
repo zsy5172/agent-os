@@ -248,8 +248,13 @@ async fn agent_reset_rebuilds_with_reason() {
 
 /// 01：`responses` 适配器与单一 `bash` 工具。发两条来信，第二次请求必须按原样重放
 /// 第一条脚本（消息阶段或工具调用），生成记录保存 commentary 和调用旁的文本。
-async fn two_messages(kind: &str, model: &str) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+async fn two_messages(
+    kind: &str,
+    model: &str,
+    reject_reasoning: bool,
+) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
     let (fake, base) = fake_model().await;
+    *fake.reject_reasoning.lock().unwrap() = reject_reasoning;
     let key = fake_key();
     let extra = format!(
         "[[model_connections]]\nname = \"fake\"\nmodels = [\"plain-model\", \"tool-model\"]\n\
@@ -314,7 +319,7 @@ fn of<'a>(rows: &'a [serde_json::Value], kind: &str) -> Vec<&'a serde_json::Valu
 
 #[tokio::test(flavor = "multi_thread")]
 async fn responses_phases_are_recorded_and_replayed() {
-    let (rows, reqs) = two_messages("responses", "plain-model").await;
+    let (rows, reqs) = two_messages("responses", "plain-model", false).await;
     let scripts = of(&rows, "script");
     assert!(scripts.len() >= 2, "{rows:?}");
     assert!(scripts.iter().all(|s| s["message_phase"] == "final_answer"));
@@ -333,15 +338,44 @@ async fn responses_phases_are_recorded_and_replayed() {
     assert!(
         replayed
             .iter()
-            .all(|i| i["phase"] == "final_answer" && i["type"] == "message")
+            .all(|i| i["phase"].is_string() && i["type"] == "message")
     );
-    // commentary 不重放，推理不带回。
-    assert!(!last.to_string().contains("先看看有没有新来信"));
-    assert!(input.iter().all(|i| i["type"] != "reasoning"));
+    // 整段回答原样重放：推理、说明文字、脚本，依次放在一起，不带 ID。加密内容不进时间线。
+    let first = input.iter().position(|i| i["type"] == "reasoning").unwrap();
+    assert_eq!(
+        input[first],
+        json!({"type": "reasoning", "summary": [], "encrypted_content": "enc_1"})
+    );
+    assert_eq!(input[first + 1]["phase"], "commentary");
+    assert_eq!(input[first + 2]["phase"], "final_answer");
+    assert_eq!(input[first + 3]["role"], "user");
+    assert!(!json!(rows).to_string().contains("enc_"));
+}
+
+fn reasoning(req: &serde_json::Value) -> Vec<&str> {
+    let items = req["input"].as_array().unwrap().iter();
+    items
+        .filter_map(|i| i["encrypted_content"].as_str())
+        .collect()
+}
+
+/// 带回的推理被拒绝（换过密钥、网关换了组织）：去掉后重试，被拒的以后也不再带。
+#[tokio::test(flavor = "multi_thread")]
+async fn rejected_reasoning_is_dropped() {
+    let (rows, reqs) = two_messages("responses", "plain-model", true).await;
+    let i = reqs.iter().position(|r| !reasoning(r).is_empty()).unwrap();
+    assert_eq!(reasoning(&reqs[i]), ["enc_1"]);
+    assert!(reasoning(&reqs[i + 1]).is_empty());
+    assert_eq!(reqs[i]["instructions"], reqs[i + 1]["instructions"]);
+    let mut later = reqs[i + 1..].iter();
+    assert!(later.all(|r| !reasoning(r).contains(&"enc_1")));
+    // 被拒不算失败：没有出错的生成记录（来信打断的记为取消）。
+    let gens = of(&rows, "generation");
+    assert!(gens.iter().all(|g| g["error"].is_null()), "{gens:?}");
 }
 
 async fn tool_mode(kind: &str) {
-    let (rows, reqs) = two_messages(kind, "tool-model").await;
+    let (rows, reqs) = two_messages(kind, "tool-model", false).await;
     let scripts = of(&rows, "script");
     assert!(scripts.len() >= 2, "{rows:?}");
     assert!(

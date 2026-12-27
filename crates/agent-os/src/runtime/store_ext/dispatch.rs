@@ -31,8 +31,8 @@ impl Store {
             let job_id = format!("j{next}");
             let script_id = random_id("s");
             tx.execute(
-                "INSERT INTO scripts (instance_id, id, epoch, decision, body, phase, job_id, at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'dispatching', ?6, ?7)",
+                "INSERT INTO scripts (instance_id, id, epoch, decision, body, phase, job_id, at, native)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'dispatching', ?6, ?7, ?8)",
                 params![
                     id,
                     script_id,
@@ -40,7 +40,8 @@ impl Store {
                     d.decision,
                     d.body.as_bytes(),
                     job_id,
-                    ts
+                    ts,
+                    d.native.map(|r| json!(r).to_string()),
                 ],
             )?;
             tx.execute(

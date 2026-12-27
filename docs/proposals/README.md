@@ -1,7 +1,7 @@
 ---
 doc_status: canonical
 doc_owner: agent-os
-status_reviewed: 2026-12-24
+status_reviewed: 2026-12-27
 ---
 
 # Agent OS 提案索引
@@ -14,6 +14,7 @@ Agent OS 是安装在现有 Linux 上的 Rust 应用。管理员在同一服务�
 - [01 · 纯 Bash 协议与模型适配](01-shell-protocol.md)
 - [02 · 终端消息、等待与并发作业](02-terminal-events.md)
 - [15 · 工作约定与长期记忆](15-memory.md)
+- [26 · 同一段对话换着型号用](26-switching-models.md)
 - [21 · GPT-Live 语音对话与任务委派](21-gpt-live.md) · [实现与验证](../implementation/live.md)
 - [22 · 即时消息入口：飞书、企业微信与附件](22-im-entry.md) · [实现计划](../implementation/im-entry.md)
 - [23 · 读取图片、音频等二进制文件](23-media-input.md)

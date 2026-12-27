@@ -570,6 +570,10 @@ CREATE TABLE instance_ports (
   UNIQUE (instance_id, target)
 );
 "#,
+    // 17：模型回答的原样输出（runtime.md“换型号与原样重放”）。
+    r#"
+ALTER TABLE scripts ADD COLUMN native TEXT;
+"#,
 ];
 
 pub const POSTGRES: &[&str] = &[
@@ -1113,5 +1117,9 @@ CREATE TABLE instance_ports (
   created_at TEXT COLLATE "C" NOT NULL,
   UNIQUE (instance_id, target)
 );
+"#,
+    // 17：模型回答的原样输出（runtime.md“换型号与原样重放”）。
+    r#"
+ALTER TABLE scripts ADD COLUMN native TEXT COLLATE "C";
 "#,
 ];

@@ -383,11 +383,22 @@ max_output_tokens = 8192
 - 有任何一项带 `phase` 时按阶段划分：`final_answer` 的文本是脚本；`commentary` 的文本只写进生成记录的 `commentary`，不执行，也不发给用户（自定：01 允许作为进度发出，但进度要指定回复的来信，模型需要时自己用 `agent progress`）。
 - 没有任何阶段字段时，使用唯一一个 `message` 项的正文。
 - 有多个 `final_answer` 项，或没有阶段时有多个 `message` 项，记为协议冲突，不执行，不拼接。
-- `reasoning` 项不执行，也不带回后续请求（自定：`store: false` 且不请求加密推理内容，跨请求不保留推理）。没有注册工具时出现的工具调用项记为协议冲突。
+- `reasoning` 项不执行，随整段输出一起保存和重放，见[下一节](#换型号与原样重放)。没有注册工具时出现的工具调用项记为协议冲突。
 - `status` 为 `incomplete` 时，`incomplete_details.reason` 为 `max_output_tokens` 记为截断，`content_filter` 记为拒绝，其他原因也不执行。
-- 用量取 `usage.input_tokens` 和 `usage.output_tokens`。
+- 用量取 `usage.input_tokens` 和 `usage.output_tokens`，推理用量取 `output_tokens_details.reasoning_tokens`。
 
-脚本来自带 `phase` 的项时，脚本记录保存 `message_phase: "final_answer"`。后续请求重放这条脚本时，assistant 消息带上同样的 `phase`；当时没有阶段字段的脚本按原样不带。
+脚本来自带 `phase` 的项时，脚本记录保存 `message_phase: "final_answer"`。从中性内容重放这条脚本时，assistant 消息带上同样的 `phase`；当时没有阶段字段的脚本按原样不带。
+
+#### 换型号与原样重放
+
+设计见 [26](../proposals/26-switching-models.md)。时间线只存中性内容。回答里有提供方专用的推理时，整段输出另存在 `scripts.native`（迁移 17），带上路由（接口类型、连接、型号、是否工具模式）和占用的 token 数。
+
+- `provider.rs`：`native_output` 判断要不要存、存什么；三个请求构造函数遇到 `Message.native` 时原样放进请求，否则从中性内容构造。
+- `context.rs`：构造请求时只取路由相同的附件。长度估计用附件的 token 数代替脚本原文的字节估计。
+- `agent_loop.rs`：提供方返回 400 或 422，并指明加密内容、条目冲突、推理或思考块有问题时，清掉这个实例的附件，用中性内容重发。一个窗口里被拒两次后不再保存。
+- 不发 `include`：`store: false` 时 `responses` 默认返回 `encrypted_content`，旧型号和部分兼容服务不认识这个参数。
+
+生成记录的用量增加 `reasoning_tokens`，是输出里用于推理的部分，接口没有返回时为空。
 
 #### 单一 bash 工具（可选）
 
@@ -542,13 +553,33 @@ cni_bin_dir = "/usr/lib/cni"
 测试：
 
 - 单元测试：Responses 没有阶段字段、带阶段字段两种回答（01 要求两者都测），聚合字段 `output_text` 不读；多个 `final_answer`、没有阶段时多个 `message`、未完成的三种原因、`refusal` 片段、未注册的工具调用；三种接口的工具模式下恰好一次调用、调用旁的文本、没有调用、两次调用、工具名不对、参数不是 JSON、参数多出字段或类型不对；三种接口按开关重放工具调用和阶段；脚本记录到请求消息的转换；`bash_tool_models` 必须列在 `models` 里。
-- `a44_model_loop` 新增三条：`responses` 带阶段回答两条来信，脚本记录有 `message_phase`，生成记录有 `commentary`，第二次请求按阶段重放、不重放 commentary 和推理；`openai` 与 `responses` 的工具模式各两条来信，脚本记录有调用 ID，第二次请求把第一条脚本重放为工具调用和调用结果。
+- `a44_model_loop` 新增三条：`responses` 带阶段回答两条来信，脚本记录有 `message_phase`，生成记录有 `commentary`，第二次请求按阶段重放；`openai` 与 `responses` 的工具模式各两条来信，脚本记录有调用 ID，第二次请求把第一条脚本重放为工具调用和调用结果。
 
 未覆盖：`anthropic` 的工具模式只有单元测试。阶段字段的实际出现比例和模型对工具的适应程度要按 [12](../proposals/12-implementation-plan.md) 用真实模型试验。
 
 ## 实例出网的放行规则
 
 2026-12-25 在一台 x86_64 Debian 13 宿主（Docker 29.6，`FORWARD` 默认 `DROP`）上核对放行规则：去掉时实例访问外部和同节点互访都超时，加上后虚拟机和容器都能访问外部 HTTPS、局域网和彼此。访问宿主的 22 端口、Docker 容器的内部地址（宿主自己能连）、`169.254.169.254` 仍超时，从模拟的外部网段主动连实例也超时。清空 `AOS-FORWARD` 后 10 秒内补回。一台 ARM64 节点（默认策略为 `ACCEPT`）上访问外部、拒绝访问宿主，以及与它之间的跨节点 TCP 都正常。
+
+## 原样重放的效果（2026-12-27）
+
+模型是 gpt-6-luna，经 New API 的 `responses` 接口。同一道多步推理题（用三个没有刻度的桶量水，每次只执行一步），带和不带原样重放各跑 6 次，每次最多 9 步：
+
+| | 不带推理 | 原样重放 |
+| --- | --- | --- |
+| 第 2 步起，平均每步推理 | 998 token | 66 token |
+| 整次输出，平均 | 8,036 token | 1,902 token |
+| 第 2 步起，输入命中缓存 | 98% | 89% |
+
+- 省下的是重复思考。命中率没有提高：不带推理时，上一次请求的全部输入本来就能命中；带回的推理第一次作为输入时要按新内容计算。
+- 只在推理较多的任务上明显。六步记账任务里每个实例的请求数从 3 到 23 不等，差别被波动盖住，看不出结论。
+- 换用解不开的加密内容时，提供方返回 400 和 `invalid_encrypted_content`。推理项后面缺少对应的输出项时不报错。
+- `anthropic` 和 `openai` 的附件只用合成数据测过，没有接真实服务。
+
+同一次测试发现模型会把脚本写在不执行的地方，处理办法见 [26](../proposals/26-switching-models.md#模型把脚本写错了地方)，尚未实现：
+
+- 文本模式的 8 个实例里，7 个的回答带 `commentary`，多数是脚本；其中 1 个因此什么都没做就说完成，用户没有收到回复。
+- 工具模式的 8 个实例里，4 个在第一步用正文结束，用户没有收到回复。
 
 ## 提示词缓存与压缩（2026-12-26）
 

@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::Json;
 use axum::extract::State;
+use axum::http::StatusCode;
 use axum::routing::post;
 use serde_json::{Value, json};
 
@@ -14,6 +15,8 @@ pub struct Fake {
     pub requests: Arc<Mutex<Vec<Value>>>,
     /// 回复正文前执行的命令，用于测试长时间运行的前台脚本。
     pub before: Arc<Mutex<String>>,
+    /// 下一次带着推理的 Responses 请求回 400：解不开加密内容。
+    pub reject_reasoning: Arc<Mutex<bool>>,
 }
 
 /// 假模型的密钥文件：每个测试程序写一次，放在构建目录里，不会每次测试都留下一个临时目录。
@@ -93,37 +96,52 @@ async fn chat(State(f): State<Fake>, Json(req): Json<Value>) -> Json<Value> {
 
 /// Responses 接口：带消息阶段回答（先一条 commentary，再一条 final_answer）；
 /// 请求注册了工具时用一次 `bash` 调用回答。
-async fn responses(State(f): State<Fake>, Json(req): Json<Value>) -> Json<Value> {
+async fn responses(
+    State(f): State<Fake>,
+    Json(req): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let script = next_script(&f, &req);
     let tools = has_tools(&req);
+    let reasoned = req["input"]
+        .as_array()
+        .is_some_and(|i| i.iter().any(|v| v["type"] == "reasoning"));
     let n = {
         let mut r = f.requests.lock().unwrap();
         r.push(req);
         r.len()
     };
+    if reasoned && std::mem::take(&mut *f.reject_reasoning.lock().unwrap()) {
+        let error = json!({"type": "invalid_request_error", "code": "invalid_encrypted_content",
+            "message": "The encrypted content could not be verified."});
+        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": error}))));
+    }
+    let reasoning = json!({"type": "reasoning", "id": format!("rs_{n}"), "summary": [],
+        "encrypted_content": format!("enc_{n}"), "status": null});
     let commentary = json!({"type": "message", "role": "assistant", "phase": "commentary",
         "content": [{"type": "output_text", "text": "先看看有没有新来信。"}]});
     let output = if tools {
         vec![
+            reasoning,
             commentary,
             json!({"type": "function_call", "id": format!("fc_{n}"), "call_id": format!("call_{n}"),
                 "name": "bash", "arguments": json!({"script": script}).to_string()}),
         ]
     } else {
         vec![
-            json!({"type": "reasoning", "id": "rs_1", "summary": []}),
+            reasoning,
             commentary,
             json!({"type": "message", "role": "assistant", "phase": "final_answer",
                 "content": [{"type": "output_text", "text": script}]}),
         ]
     };
-    Json(json!({
+    Ok(Json(json!({
         "id": format!("resp_{n}"),
         "object": "response",
         "status": "completed",
         "output": output,
-        "usage": {"input_tokens": 100, "output_tokens": 20}
-    }))
+        "usage": {"input_tokens": 100, "output_tokens": 20,
+            "output_tokens_details": {"reasoning_tokens": 12}}
+    })))
 }
 
 pub async fn fake_model() -> (Fake, String) {
