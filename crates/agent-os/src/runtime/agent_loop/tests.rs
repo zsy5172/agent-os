@@ -358,6 +358,39 @@ async fn waiting_without_reply_is_reminded_once() {
     assert_eq!(e.fx.store.remind_unanswered(&e.fx.id, false).unwrap(), None);
 }
 
+/// 提醒之后写错了回复命令（正文写成参数），同一段脚本里的 `agent wait` 再拦一次；之后
+/// 单独等待照常放行。
+#[tokio::test]
+async fn unsent_reply_is_reminded_again() {
+    let e = env().await;
+    let m = e.fx.message("a", "示例端口是多少？");
+    let mid = &m.message_id;
+    let run = async |body: &str| {
+        let st = e.st();
+        let b = context::build(&e.fx.store, &e.inst(), &st, &e.conn).unwrap();
+        assert!(
+            e.lp.finish(&e.inst(), &e.conn, st.decision, &b, text(body))
+                .await
+                .is_none()
+        );
+        // 脚本里的 `agent wait` 走到这里。
+        e.fx.store.remind_unanswered(&e.fx.id, false).unwrap()
+    };
+    let first = run("ls\nagent wait").await.unwrap();
+    assert!(first.contains("对方看不到脚本的输出"), "{first}");
+    assert!(
+        first.contains(&format!("agent reply --to {mid} <<'EOF'")),
+        "{first}"
+    );
+    let wrong = format!("agent reply --to {mid} \"端口是 8080\"\nagent wait");
+    for _ in 0..2 {
+        let again = run(&wrong).await.unwrap();
+        assert!(again.contains("刚才的回复没有发出去"), "{again}");
+        assert_eq!(e.fx.store.remind_unanswered(&e.fx.id, false).unwrap(), None);
+    }
+    assert_eq!(run("agent wait").await, None);
+}
+
 /// 回答里没有可执行的内容（26）：最近的来信没有回复时提醒一次并再请求，之后不再请求。
 #[tokio::test]
 async fn unexecuted_answer_is_reminded_once() {

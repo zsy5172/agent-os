@@ -152,9 +152,9 @@ impl Store {
 
     /// 最近一条交给模型、需要回复的来信还没有任何回复时，返回提醒的文字；同一条只返回
     /// 一次。模型有时把答复打印到终端就去等待，对方看不到脚本的输出。`unexecuted`：答复
-    /// 写在了不执行的地方（26）。
+    /// 写在了不执行的地方（26）。提醒之后又有脚本试着回复而没有发出时，再提醒一次。
     pub fn remind_unanswered(&self, id: &str, unexecuted: bool) -> Result<Option<String>> {
-        let (seq, mid) = {
+        let (seq, mid, script, unsent) = {
             let conn = self.conn();
             let st = conn.prepare(
                 "SELECT t.seq, t.payload FROM timeline t JOIN instances i ON i.id = t.instance_id
@@ -184,19 +184,40 @@ impl Store {
             if answered {
                 return Ok(None);
             }
-            (seq, mid)
+            let last: Option<(i64, String)> = conn
+                .query_row(
+                    "SELECT seq, json_extract(payload,'$.body') FROM timeline
+                     WHERE instance_id=?1 AND type='script' ORDER BY seq DESC LIMIT 1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let (script, body) = last.unwrap_or_default();
+            // 走到这里说明没有回复记录：脚本里有回复命令，就是没有发出去。
+            let unsent = script > seq
+                && body.contains(&mid)
+                && ["agent reply", "agent progress", "agent ask"]
+                    .iter()
+                    .any(|c| body.contains(c));
+            (seq, mid, script, unsent)
         };
         let mut done = self.reminded.lock().unwrap_or_else(|e| e.into_inner());
-        if done.insert(id.to_string(), seq) == Some(seq) {
+        if let Some(&(letter, at)) = done.get(id)
+            && letter == seq
+            && !(unsent && script > at)
+        {
             return Ok(None);
         }
+        done.insert(id.to_string(), (seq, script));
         let hidden = if unexecuted {
             "。刚才的回答没有可执行的内容，正文和说明文字都不会执行，对方也看不到"
+        } else if unsent {
+            "，刚才的回复没有发出去"
         } else {
             "，对方看不到脚本的输出"
         };
         Ok(Some(format!(
-            "{mid} 还没有回复{hidden}。先用 agent reply --to {mid} 回复，再 agent wait；还没有结果或不用回复，就再执行一次 agent wait"
+            "{mid} 还没有回复{hidden}。先用 agent reply --to {mid} <<'EOF' 回复，正文从下一行开始，最后一行只写 EOF，再 agent wait；还没有结果或不用回复，就再执行一次 agent wait"
         )))
     }
 

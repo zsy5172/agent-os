@@ -341,8 +341,8 @@ pub struct Store {
     data_dir: PathBuf,
     /// 远端实例的工作区经节点访问（18）。没有设置时只有本机工作区。
     workspaces: std::sync::OnceLock<std::sync::Arc<dyn crate::memory::WorkspaceOpener>>,
-    /// 各实例已经提醒过“还没有回复”的来信（timeline 序号），同一条只提醒一次。
-    pub(crate) reminded: Mutex<std::collections::HashMap<String, i64>>,
+    /// 各实例已经提醒过“还没有回复”的来信和提醒时最近的脚本（timeline 序号）。
+    pub(crate) reminded: Mutex<std::collections::HashMap<String, (i64, i64)>>,
 }
 
 impl Store {
