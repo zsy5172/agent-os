@@ -1135,7 +1135,7 @@ short line
         std::os::unix::fs::symlink(t2.join("real"), t2.join("link")).unwrap();
         // 换当前目录只影响这个线程。
         std::thread::spawn(move || {
-            assert_eq!(unsafe { libc::unshare(libc::CLONE_FS) }, 0);
+            idmap::unshare_fs().unwrap();
             let seen = |p: &str| idmap::in_parent(&t2.join(p), |n| Ok(n.exists()));
             assert!(seen("real/f").unwrap());
             assert!(seen("link/f").is_err());

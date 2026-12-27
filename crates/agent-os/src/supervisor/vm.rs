@@ -18,6 +18,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use rustix::thread::{self, Gid, LinkNameSpaceType, Uid};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -198,14 +199,16 @@ pub async fn vsock_connect(sock: &Path, port: u32) -> io::Result<UnixStream> {
 
 /// 带重试的连接：daemon 刚启动时端口可能还没有监听。
 async fn vsock_connect_retry(sock: &Path, port: u32, within: Duration) -> io::Result<UnixStream> {
-    let deadline = Instant::now() + within;
-    loop {
-        match vsock_connect(sock, port).await {
-            Ok(s) => return Ok(s),
-            Err(e) if Instant::now() >= deadline => return Err(e),
-            Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+    tokio::time::timeout(within, async {
+        loop {
+            match vsock_connect(sock, port).await {
+                Ok(s) => return s,
+                Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+            }
         }
-    }
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("连接实例端口 {port} 超时")))
 }
 
 /// 连接上的“进程”：结束即中止转发并关闭连接，等待即等转发结束。
@@ -234,10 +237,12 @@ impl Proc for ConnProc {
         if let Some(c) = self.code {
             return Ok(c);
         }
-        let c = match self.done.take() {
+        // 等待可能被 timeout 或 select! 取消，下一次仍要能读到退出码。
+        let c = match self.done.as_mut() {
             Some(rx) => rx.await.unwrap_or(None),
             None => None,
         };
+        self.done = None;
         self.code = Some(c);
         Ok(c)
     }
@@ -282,6 +287,9 @@ pub async fn exec_io(mut stream: UnixStream, argv: &[String]) -> io::Result<Exec
         argv: argv.to_vec(),
     })
     .map_err(io::Error::other)?;
+    if req.len() >= vsock::MAX_REQUEST {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "执行请求过长"));
+    }
     stream.write_all(format!("{req}\n").as_bytes()).await?;
     let (mut srd, mut swr) = stream.into_split();
     let (host_in, mut pipe_in) = tokio::io::duplex(64 * 1024);
@@ -302,6 +310,7 @@ pub async fn exec_io(mut stream: UnixStream, argv: &[String]) -> io::Result<Exec
                 }
                 EXIT if d.len() == 4 => {
                     code = Some(i32::from_be_bytes([d[0], d[1], d[2], d[3]]));
+                    break;
                 }
                 _ => {}
             }
@@ -402,8 +411,8 @@ pub fn parse_http(buf: &[u8]) -> io::Result<(u16, Vec<u8>)> {
         .ok_or_else(bad)?;
     let body = &buf[end + 4..];
     let body = match content_length(head) {
-        Some(n) if n <= body.len() => &body[..n],
-        _ => body,
+        Some(n) => body.get(..n).ok_or_else(bad)?,
+        None => body,
     };
     Ok((code, body.to_vec()))
 }
@@ -418,30 +427,12 @@ fn start_time(pid: u32) -> Option<u64> {
     rest.split_whitespace().nth(19)?.parse().ok()
 }
 
-fn cstr(p: &Path) -> io::Result<std::ffi::CString> {
-    use std::os::unix::ffi::OsStrExt;
-    std::ffi::CString::new(p.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "路径含空字符"))
-}
-
 /// 把单个文件绑定挂到另一处（系统盘交给 Cloud Hypervisor 用）。
 fn bind_file(src: &Path, dst: &Path) -> io::Result<()> {
     if !dst.exists() {
         std::fs::File::create(dst)?;
     }
-    let (s, d) = (cstr(src)?, cstr(dst)?);
-    let r = unsafe {
-        libc::mount(
-            s.as_ptr(),
-            d.as_ptr(),
-            std::ptr::null(),
-            libc::MS_BIND,
-            std::ptr::null(),
-        )
-    };
-    if r < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    rustix::mount::mount_bind(src, dst)?;
     Ok(())
 }
 
@@ -450,9 +441,7 @@ fn open_tap(netns: &Path, name: &str) -> io::Result<OwnedFd> {
     let netns = std::fs::File::open(netns)?;
     let name = name.to_string();
     std::thread::spawn(move || -> io::Result<OwnedFd> {
-        if unsafe { libc::setns(netns.as_raw_fd(), libc::CLONE_NEWNET) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        thread::move_into_link_name_space(netns.as_fd(), Some(LinkNameSpaceType::Network))?;
         let tun = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -469,8 +458,9 @@ fn open_tap(netns: &Path, name: &str) -> io::Result<OwnedFd> {
             _pad: [0; 22],
         };
         req.name[..name.len().min(15)].copy_from_slice(&name.as_bytes()[..name.len().min(15)]);
-        const TUNSETIFF: libc::c_ulong = 0x400454ca;
-        if unsafe { libc::ioctl(tun.as_raw_fd(), TUNSETIFF as _, &mut req) } < 0 {
+        const _: () = assert!(size_of::<IfReq>() == size_of::<libc::ifreq>());
+        // SAFETY: TUNSETIFF 读写 ifreq；名称以 NUL 结尾，剩余字段全部初始化。
+        if unsafe { libc::ioctl(tun.as_raw_fd(), libc::TUNSETIFF as _, &mut req) } < 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(OwnedFd::from(tun))
@@ -574,6 +564,67 @@ fn mkdir_mode(p: &Path, mode: u32) -> io::Result<()> {
         .mode(mode)
         .create(p)?;
     std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode))
+}
+
+/// 仅供 pre_exec，不能分配内存。
+fn enter_cgroup(procs: &std::fs::File) -> io::Result<()> {
+    rustix::process::setsid()?;
+    if rustix::io::write(procs, b"0")? != 1 {
+        return Err(io::Error::from_raw_os_error(libc::EIO));
+    }
+    Ok(())
+}
+
+fn drop_ids(uid: Uid, gid: Gid, groups: &[Gid]) -> io::Result<()> {
+    thread::set_thread_groups(groups)?;
+    thread::set_thread_res_gid(gid, gid, gid)?;
+    thread::set_thread_res_uid(uid, uid, uid)?;
+    Ok(())
+}
+
+/// 按本代 cgroup 清理，不依赖可能被重用的进程号。
+fn kill_cgroup(dir: &Path) -> io::Result<()> {
+    use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
+    use std::io::Write;
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join("cgroup.kill"))
+    {
+        Ok(mut f) => return f.write_all(b"1"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    // 较早的 cgroup v2 没有 cgroup.kill。取 pidfd 后再核对一次归属。
+    let path = dir.join("cgroup.procs");
+    let procs = match std::fs::read_to_string(&path) {
+        Ok(procs) => procs,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for p in procs.lines() {
+        let Some(pid) = p
+            .parse::<i32>()
+            .ok()
+            .filter(|p| *p > 0)
+            .and_then(Pid::from_raw)
+        else {
+            continue;
+        };
+        let fd = match pidfd_open(pid, PidfdFlags::empty()) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::SRCH) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if std::fs::read_to_string(&path)?
+            .lines()
+            .any(|current| current == p)
+            && let Err(e) = pidfd_send_signal(fd, Signal::KILL)
+            && e != rustix::io::Errno::SRCH
+        {
+            return Err(e.into());
+        }
+    }
+    Ok(())
 }
 
 impl VmLauncher {
@@ -713,11 +764,11 @@ impl VmLauncher {
         readonly: bool,
         listen: OwnedFd,
         userns: std::os::fd::BorrowedFd<'_>,
-        procs: RawFd,
+        procs: &std::fs::File,
         log: &Path,
     ) -> io::Result<u32> {
-        let ns = userns.as_raw_fd();
-        let lfd = listen.as_raw_fd();
+        let ns = userns.try_clone_to_owned()?;
+        let procs = procs.try_clone()?;
         let logf = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -728,30 +779,17 @@ impl VmLauncher {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(logf);
+        // SAFETY: pre_exec 只用系统调用，不分配内存。传入的描述符由闭包持有，
+        // 3 在其他操作完成后才交给 virtiofsd，随后立即 exec 或退出。
         unsafe {
             cmd.pre_exec(move || {
-                libc::setsid();
-                if libc::write(procs, b"0".as_ptr().cast(), 1) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                if libc::setns(ns, libc::CLONE_NEWUSER) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                if libc::setgroups(0, std::ptr::null()) < 0
-                    || libc::setresgid(0, 0, 0) < 0
-                    || libc::setresuid(0, 0, 0) < 0
-                {
-                    return Err(io::Error::last_os_error());
-                }
-                if libc::dup2(lfd, 3) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
+                enter_cgroup(&procs)?;
+                thread::move_into_link_name_space(ns.as_fd(), Some(LinkNameSpaceType::User))?;
+                drop_ids(Uid::ROOT, Gid::ROOT, &[])?;
+                crate::util::inherit_fd3(listen.as_raw_fd())
             });
         }
-        let child = cmd.spawn()?;
-        drop(listen);
-        Ok(reap(child))
+        Ok(reap(cmd.spawn()?))
     }
 
     /// 启动 Cloud Hypervisor：以实例编号段的最后一个编号运行，补充组为 `/dev/kvm` 的属组。
@@ -760,11 +798,13 @@ impl VmLauncher {
         args: &[String],
         uid: u32,
         tap: Option<&OwnedFd>,
-        procs: RawFd,
+        procs: &std::fs::File,
         log: &Path,
     ) -> io::Result<u32> {
-        let kvm_gid = std::fs::metadata("/dev/kvm")?.gid();
-        let tfd = tap.map(|t| t.as_raw_fd());
+        let kvm_gid = Gid::from_raw(std::fs::metadata("/dev/kvm")?.gid());
+        let (uid, gid) = (Uid::from_raw(uid), Gid::from_raw(uid));
+        let tap = tap.map(OwnedFd::try_clone).transpose()?;
+        let procs = procs.try_clone()?;
         let logf = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -775,26 +815,15 @@ impl VmLauncher {
             .stdin(Stdio::null())
             .stdout(logf.try_clone()?)
             .stderr(logf);
+        // SAFETY: 只用异步信号安全的系统调用。tap 和 cgroup 文件由闭包持有，
+        // 3 交给 Cloud Hypervisor 后立即 exec 或退出。
         unsafe {
             cmd.pre_exec(move || {
-                libc::setsid();
-                if libc::write(procs, b"0".as_ptr().cast(), 1) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                let groups = [kvm_gid as libc::gid_t];
-                if libc::setgroups(1, groups.as_ptr()) < 0
-                    || libc::setresgid(uid, uid, uid) < 0
-                    || libc::setresuid(uid, uid, uid) < 0
-                {
-                    return Err(io::Error::last_os_error());
-                }
-                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                if let Some(fd) = tfd
-                    && libc::dup2(fd, 3) < 0
-                {
-                    return Err(io::Error::last_os_error());
+                enter_cgroup(&procs)?;
+                drop_ids(uid, gid, &[kvm_gid])?;
+                thread::set_no_new_privs(true)?;
+                if let Some(fd) = &tap {
+                    crate::util::inherit_fd3(fd.as_raw_fd())?;
                 }
                 Ok(())
             });
@@ -827,18 +856,9 @@ impl VmLauncher {
     }
 
     async fn kill_all(&self, rid: &str) {
-        if let Some((_, _, fs)) = self.pids(rid) {
-            if let Some(pid) = self.vmm_alive(rid) {
-                unsafe { libc::kill(pid as i32, libc::SIGKILL) };
-            }
-            for p in fs {
-                // virtiofsd 在 Cloud Hypervisor 断开后自行退出；还在的直接结束。
-                if std::fs::read_to_string(format!("/proc/{p}/cmdline"))
-                    .is_ok_and(|c| c.contains("virtiofsd"))
-                {
-                    unsafe { libc::kill(p as i32, libc::SIGKILL) };
-                }
-            }
+        // 启动中途失败时还没有进程记录，但已启动的 virtiofsd 都在本代 cgroup 里。
+        if let Err(e) = kill_cgroup(&self.cgroup(rid)) {
+            tracing::warn!(runtime_id = rid, error = %e, "无法结束虚拟机进程组");
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -1147,8 +1167,8 @@ impl Launcher for VmLauncher {
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        if let Some(pid) = self.vmm_alive(runtime_id) {
-            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        if self.vmm_alive(runtime_id).is_some() {
+            kill_cgroup(&self.cgroup(runtime_id)).map_err(fail)?;
         }
         Ok(())
     }
@@ -1296,7 +1316,7 @@ impl VmLauncher {
                     ro,
                     l,
                     ns.as_fd(),
-                    procs.as_raw_fd(),
+                    &procs,
                     &logs.join(format!("virtiofsd-{tag}.log")),
                 )
                 .map_err(|e| fail(format!("无法启动 virtiofsd：{e}")))?;
@@ -1338,7 +1358,7 @@ impl VmLauncher {
                 &args,
                 uid,
                 tap.as_ref().map(|(fd, _)| fd),
-                procs.as_raw_fd(),
+                &procs,
                 &logs.join("cloud-hypervisor.log"),
             )
             .map_err(|e| fail(format!("无法启动 Cloud Hypervisor：{e}")))?;
@@ -1465,6 +1485,7 @@ mod tests {
             204
         );
         assert!(parse_http(b"garbage").is_err());
+        assert!(parse_http(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort").is_err());
     }
 
     #[test]
@@ -1564,6 +1585,48 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(code, 204);
+    }
+
+    #[tokio::test]
+    async fn stalled_vsock_handshake_respects_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("vsock.sock");
+        let _listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            vsock_connect_retry(&sock, PORT_BRIDGE, Duration::from_millis(50)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn cancelled_wait_keeps_the_exit_code_and_does_not_require_eof() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let mut io = exec_io(client, &["true".into()]).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), io.child.wait())
+                .await
+                .is_err()
+        );
+        vsock::write_frame(&mut server, EXIT, &42i32.to_be_bytes())
+            .await
+            .unwrap();
+        let code = tokio::time::timeout(Duration::from_secs(2), io.child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(code, Some(42));
+        assert_eq!(io.child.wait().await.unwrap(), code);
+    }
+
+    #[test]
+    fn cleanup_does_not_require_a_complete_pid_record() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("cgroup.kill"), "").unwrap();
+        kill_cgroup(d.path()).unwrap();
+        assert_eq!(std::fs::read(d.path().join("cgroup.kill")).unwrap(), b"1");
     }
 
     #[tokio::test]

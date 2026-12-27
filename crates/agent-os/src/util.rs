@@ -40,3 +40,24 @@ pub fn random_id(prefix: &str) -> String {
 pub fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
+
+/// 让即将执行的程序从描述符 3 取得文件或套接字。源本来就是 3 时，dup2 不会
+/// 清除 CLOEXEC，必须单独处理。
+///
+/// # Safety
+/// 只能在子进程的 pre_exec 最后调用。源描述符仍须有效，原来的 3 可以被覆盖，
+/// 此后直到 exec 或退出不能再访问它原先指向的文件。
+pub(crate) unsafe fn inherit_fd3(src: std::os::fd::RawFd) -> std::io::Result<()> {
+    // SAFETY: 调用者保证描述符 3 可以交给子程序使用。两个调用都异步信号安全。
+    let r = unsafe {
+        if src == 3 {
+            libc::fcntl(src, libc::F_SETFD, 0)
+        } else {
+            libc::dup2(src, 3)
+        }
+    };
+    if r < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}

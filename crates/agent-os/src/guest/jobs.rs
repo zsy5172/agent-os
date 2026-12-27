@@ -5,7 +5,7 @@
 //! 之后仍持有管道的后台进程的输出只排空，不保存（01）。
 
 use std::collections::{BTreeMap, VecDeque};
-use std::os::fd::OwnedFd;
+use std::os::fd::AsRawFd;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -704,25 +704,13 @@ fn spawn(
         Some(p) => Some(std::fs::File::open(p)?),
         None => None,
     };
-    let raw3 = file.as_ref().map(|f| {
-        use std::os::fd::AsRawFd;
-        f.as_raw_fd()
-    });
-    // SAFETY: 子进程里只调用 setsid 和 dup2 两个异步信号安全的系统调用。
+    // SAFETY: 只执行异步信号安全的系统调用。闭包持有源文件，3 是脚本专用的
+    // 描述符，替换后立即 exec 或退出。
     unsafe {
         cmd.pre_exec(move || {
             rustix::process::setsid()?;
-            if let Some(src) = raw3 {
-                use std::os::fd::{BorrowedFd, FromRawFd};
-                let fd = BorrowedFd::borrow_raw(src);
-                if src == 3 {
-                    rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::empty())?;
-                } else {
-                    let mut dst = OwnedFd::from_raw_fd(3);
-                    let r = rustix::io::dup2(fd, &mut dst);
-                    std::mem::forget(dst);
-                    r?;
-                }
+            if let Some(src) = &file {
+                crate::util::inherit_fd3(src.as_raw_fd())?;
             }
             Ok(())
         });
