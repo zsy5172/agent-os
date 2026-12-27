@@ -17,7 +17,19 @@ async fn letter(
     msg_id: &str,
     body: &str,
 ) -> String {
-    mock.inject(text("c1", ChatKind::P2p, "u-1", msg_id, body))
+    chat_letter(h, c, mock, id, "c1", msg_id, body).await
+}
+
+async fn chat_letter(
+    h: &Harness,
+    c: &Client,
+    mock: &MockAdapter,
+    id: &str,
+    chat: &str,
+    msg_id: &str,
+    body: &str,
+) -> String {
+    mock.inject(text(chat, ChatKind::P2p, "u-1", msg_id, body))
         .await
         .unwrap();
     for _ in 0..200 {
@@ -304,4 +316,27 @@ async fn stream_does_not_send_delayed_progress_after_final_reply() {
     assert_eq!(sent.len(), 2);
     assert_eq!(sent[1].text, "已完成");
     assert_eq!(sent[1].mode, SendMode::Update);
+}
+
+#[tokio::test]
+async fn feishu_limits_each_chat_independently() {
+    let (h, mock, c, id) = setup_with(agent_os::im::feishu::capabilities()).await;
+    bind(&c, &mock, "c2", ChatKind::P2p, &id, "第二个会话").await;
+    let first = letter(&h, &c, &mock, &id, "f1", "一").await;
+    let second = chat_letter(&h, &c, &mock, &id, "c2", "f2", "二").await;
+    let st = &h.state.store;
+    let start = std::time::Instant::now();
+    for _ in 0..5 {
+        st.record_outbound(&id, "reply", &first, "前五条").unwrap();
+    }
+    let (sixth, _) = st.record_outbound(&id, "reply", &first, "第六条").unwrap();
+    let (other, _) = st
+        .record_outbound(&id, "reply", &second, "另一个会话")
+        .unwrap();
+    wait_status(&h, &other, "delivered").await;
+    wait_status(&h, &sixth, "delivered").await;
+    assert!(start.elapsed() >= Duration::from_secs(1));
+    let sent = mock.sent();
+    assert_eq!(sent.len(), 7);
+    assert_eq!(sent.last().unwrap().text, "第六条");
 }

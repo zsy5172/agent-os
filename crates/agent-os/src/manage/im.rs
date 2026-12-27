@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use super::{Actor, Control, forbidden};
 use crate::admin::{ApiError, ApiResult};
-use crate::db::{OptionalExtension, params};
+use crate::db::{Conn, OptionalExtension, params};
 use crate::im::{self, secret};
 use crate::util::now;
 
@@ -64,6 +64,21 @@ pub struct EntryRow {
     pub updated_by: String,
 }
 
+// 检查和写入共用 Store 的连接锁。允许预先保存停用的备用入口。
+fn check_active_bot(db: &Conn, name: &str, adapter: &str, public_id: &str) -> ApiResult<()> {
+    let count: i64 = db.query_row(
+        "SELECT COUNT(*) FROM im_entries WHERE name<>?1 AND adapter=?2 AND public_id=?3 AND enabled=1",
+        params![name, adapter, public_id], |r| r.get(0),
+    )?;
+    if count != 0 {
+        return Err(ApiError::conflict(
+            "bot_already_enabled",
+            "同一机器人已有启用的入口，请先停用原入口",
+        ));
+    }
+    Ok(())
+}
+
 fn check_public_id(v: &str) -> ApiResult<()> {
     if v.is_empty() || v.len() > 200 || !v.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(ApiError::bad_request(
@@ -108,7 +123,10 @@ fn check_label(v: &Option<String>) -> ApiResult<()> {
 
 impl Control {
     pub fn im_entry_rows(&self) -> ApiResult<Vec<EntryRow>> {
-        let conn = self.store.conn();
+        Self::entry_rows(&self.store.conn())
+    }
+
+    fn entry_rows(conn: &Conn) -> ApiResult<Vec<EntryRow>> {
         let rows = conn
             .prepare(
                 "SELECT name, adapter, public_id, secret, max_attachment_bytes, enabled,
@@ -204,7 +222,11 @@ impl Control {
         let max = n.max_attachment_bytes.unwrap_or(im::DEFAULT_MAX_ATTACHMENT);
         check_max(max)?;
         let enc = self.encrypt_secret(&n.name, &n.secret)?;
-        let res = self.store.conn().execute(
+        let conn = self.store.conn();
+        if n.enabled.unwrap_or(true) {
+            check_active_bot(&conn, &n.name, &n.adapter, &n.public_id)?;
+        }
+        let res = conn.execute(
             "INSERT INTO im_entries (name, adapter, public_id, secret, max_attachment_bytes,
                enabled, updated_at, updated_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
@@ -218,6 +240,7 @@ impl Control {
                 actor.label()
             ],
         );
+        drop(conn);
         match res {
             Ok(_) => {}
             Err(e) if e.is_unique_violation() => {
@@ -239,7 +262,6 @@ impl Control {
     /// `PUT /api/im/entries/{name}`。密钥整体替换，接口从不返回密钥。
     pub fn update_im_entry(&self, actor: &Actor, name: &str, p: EntryPatch) -> ApiResult<Value> {
         admin_only(actor)?;
-        let cur = self.im_entry_row(name)?;
         if let Some(v) = &p.public_id {
             check_public_id(v)?;
         }
@@ -249,23 +271,37 @@ impl Control {
         if let Some(v) = p.max_attachment_bytes {
             check_max(v)?;
         }
-        let secret = match &p.secret {
-            Some(v) => Some(self.encrypt_secret(name, v)?),
-            None => cur.secret.clone(),
-        };
-        self.store.conn().execute(
+        let replacement = p
+            .secret
+            .as_deref()
+            .map(|v| self.encrypt_secret(name, v))
+            .transpose()?;
+        let conn = self.store.conn();
+        let cur = Self::entry_rows(&conn)?
+            .into_iter()
+            .find(|e| e.name == name)
+            .ok_or_else(ApiError::not_found)?;
+        let secret = replacement.or(cur.secret);
+        let enabled = p.enabled.unwrap_or(cur.enabled);
+        let public_id = p.public_id.as_deref().unwrap_or(&cur.public_id);
+        // 不改变旧部署的启用状态，只检查新启用或更换机器人。
+        if enabled && (!cur.enabled || public_id != cur.public_id) {
+            check_active_bot(&conn, name, &cur.adapter, public_id)?;
+        }
+        conn.execute(
             "UPDATE im_entries SET public_id=?2, secret=?3, max_attachment_bytes=?4, enabled=?5,
                updated_at=?6, updated_by=?7 WHERE name=?1",
             params![
                 name,
-                p.public_id.clone().unwrap_or(cur.public_id.clone()),
+                public_id,
                 secret,
                 p.max_attachment_bytes.unwrap_or(cur.max_attachment_bytes),
-                p.enabled.unwrap_or(cur.enabled) as i64,
+                enabled as i64,
                 now(),
                 actor.label()
             ],
         )?;
+        drop(conn);
         let mut detail = json!({"entry": name});
         if p.secret.is_some() {
             detail["secret"] = json!("已更换");

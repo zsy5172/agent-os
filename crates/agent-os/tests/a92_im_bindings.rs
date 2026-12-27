@@ -231,3 +231,55 @@ async fn manager_binding_requires_private_chat_and_named_operators() {
     assert!(audit.contains("im.operators.set"));
     assert!(audit.contains("im.names.set"));
 }
+
+#[tokio::test]
+async fn one_enabled_entry_per_bot_allows_disabled_standby() {
+    let h = Harness::start().await;
+    let c = h.admin().await;
+    let first = "/api/im/entries/first";
+    let second = "/api/im/entries/second";
+    assert!(new_entry(&c, "first").await.status.is_success());
+    assert!(
+        put(&c, first, json!({"enabled": true}))
+            .await
+            .status
+            .is_success()
+    );
+    let conflict = c
+        .post(
+            "/api/im/entries",
+            json!({"name":"second","adapter":"feishu",
+        "public_id":"cli_test","secret":"synthetic"}),
+        )
+        .await;
+    assert_eq!(conflict.code(), "bot_already_enabled");
+    assert!(new_entry(&c, "second").await.status.is_success());
+    assert_eq!(
+        put(&c, second, json!({"enabled": true})).await.code(),
+        "bot_already_enabled"
+    );
+    assert!(
+        put(&c, second, json!({"enabled": true, "public_id": "other"}))
+            .await
+            .status
+            .is_success()
+    );
+    assert_eq!(
+        put(&c, second, json!({"public_id": "cli_test"}))
+            .await
+            .code(),
+        "bot_already_enabled"
+    );
+    assert!(
+        put(&c, first, json!({"enabled": false}))
+            .await
+            .status
+            .is_success()
+    );
+    assert!(
+        put(&c, second, json!({"public_id": "cli_test"}))
+            .await
+            .status
+            .is_success()
+    );
+}

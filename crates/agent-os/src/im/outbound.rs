@@ -44,8 +44,15 @@ pub struct Outbox {
     backoff: Mutex<HashMap<String, (Instant, u32)>>,
     /// 每条来信上一次发出进度的时刻。
     last_progress: Mutex<HashMap<i64, Instant>>,
-    /// 本地按会话计数（适配器声明了 `rate` 时）：最近一小时的发送时刻。
+    /// 本入口按会话记录发送时刻。
     sent: Mutex<HashMap<String, Vec<Instant>>>,
+}
+
+/// 距离倒数第 max 个请求离开窗口还有多久。每个会话串行发送，时间戳按序追加。
+fn window_wait(times: &[Instant], now: Instant, seconds: u64, max: u32) -> Option<Duration> {
+    let start = *times.get(times.len().checked_sub(max as usize)?)?;
+    let wait = Duration::from_secs(seconds).saturating_sub(now.duration_since(start));
+    (!wait.is_zero()).then_some(wait)
 }
 
 impl Outbox {
@@ -191,31 +198,29 @@ impl Outbox {
             .remove(chat);
     }
 
-    /// 本地限频：达到每分钟或每小时上限时返回需要等待的时长。
+    /// 达到本地上限时只让当前会话退避，不阻塞同一入口的其他会话。
     fn local_limit(&self, chat: &str) -> Option<Duration> {
-        let (per_min, per_hour) = self.adapter.capabilities().rate?;
-        let mut s = self.sent.lock().unwrap_or_else(|e| e.into_inner());
-        let v = s.entry(chat.to_string()).or_default();
-        let t = Instant::now();
-        v.retain(|x| t.duration_since(*x) < Duration::from_secs(3600));
-        let last_min = v
-            .iter()
-            .filter(|x| t.duration_since(**x) < Duration::from_secs(60))
-            .count();
-        if last_min as u32 >= per_min {
-            let oldest = v
-                .iter()
-                .find(|x| t.duration_since(**x) < Duration::from_secs(60))?;
-            return Some(Duration::from_secs(60).saturating_sub(t.duration_since(*oldest)));
+        let caps = self.adapter.capabilities();
+        let mut sent = self.sent.lock().unwrap_or_else(|e| e.into_inner());
+        let times = sent.get_mut(chat)?;
+        let now = Instant::now();
+        let keep = Duration::from_secs(if caps.rate.is_some() { 3600 } else { 1 });
+        times.retain(|t| now.duration_since(*t) < keep);
+        let mut wait = None;
+        if let Some(max) = caps.per_second {
+            wait = window_wait(times, now, 1, max);
         }
-        if v.len() as u32 >= per_hour {
-            return Some(Duration::from_secs(3600).saturating_sub(t.duration_since(v[0])));
+        if let Some((minute, hour)) = caps.rate {
+            wait = wait
+                .max(window_wait(times, now, 60, minute))
+                .max(window_wait(times, now, 3600, hour));
         }
-        None
+        wait
     }
 
     fn note_sent(&self, chat: &str) {
-        if self.adapter.capabilities().rate.is_some() {
+        let caps = self.adapter.capabilities();
+        if caps.rate.is_some() || caps.per_second.is_some() {
             self.sent
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())

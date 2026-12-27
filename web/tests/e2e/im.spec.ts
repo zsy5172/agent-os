@@ -87,6 +87,8 @@ test('narrow admin can add an IM entry, bind chats and choose management operato
   const groupRow = page.getByRole('listitem').filter({ has: page.getByText('研发群', { exact: true }) })
   await groupRow.getByRole('button', { name: '绑定', exact: true }).click()
   const binding = page.getByRole('form', { name: '会话绑定' })
+  await expect(binding).toContainText('所有会话成员都能看到')
+  await expect(binding).toContainText('收到的附件会存入实例工作区')
   await expect(binding.getByRole('option', { name: /管理实例/ })).toHaveCount(0)
   await binding.getByLabel('目标实例').selectOption('plain')
   await binding.getByRole('button', { name: '保存绑定' }).click()

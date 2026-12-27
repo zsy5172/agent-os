@@ -72,6 +72,7 @@ pub fn capabilities() -> Capabilities {
         },
         max_text_bytes: 20480,
         idempotent_send: None,
+        per_second: None,
         rate: Some((30, 1000)),
         max_file_bytes: 100 * 1024 * 1024,
     }

@@ -40,6 +40,8 @@ pub struct Capabilities {
     pub max_text_bytes: usize,
     /// 发送接口按请求键去重的有效期和请求键长度上限。
     pub idempotent_send: Option<(Duration, usize)>,
+    /// 每会话在滚动的一秒内可发送的请求数。
+    pub per_second: Option<u32>,
     /// 每会话的发送上限：每分钟、每小时。适配器自己计数时入口层不再计数。
     pub rate: Option<(u32, u32)>,
     /// 单个附件的平台上限。

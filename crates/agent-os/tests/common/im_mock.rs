@@ -38,6 +38,7 @@ impl MockAdapter {
             update: Update::Edit { max: 3 },
             max_text_bytes: 200,
             idempotent_send: Some((Duration::from_secs(3600), 50)),
+            per_second: None,
             rate: None,
             max_file_bytes: 1024 * 1024,
         }
@@ -54,6 +55,7 @@ impl MockAdapter {
             },
             max_text_bytes: 20480,
             idempotent_send: None,
+            per_second: None,
             rate: Some((30, 1000)),
             max_file_bytes: 1024 * 1024,
         }
@@ -68,6 +70,7 @@ impl MockAdapter {
             update: Update::None,
             max_text_bytes: 2000,
             idempotent_send: None,
+            per_second: None,
             rate: None,
             max_file_bytes: 1024 * 1024,
         }

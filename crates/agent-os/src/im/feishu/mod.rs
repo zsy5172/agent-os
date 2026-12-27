@@ -82,6 +82,7 @@ pub fn capabilities() -> Capabilities {
         update: Update::Edit { max: 20 },
         max_text_bytes: 140_000,
         idempotent_send: Some((Duration::from_secs(3600), 50)),
+        per_second: Some(5),
         rate: None,
         max_file_bytes: 100 * 1024 * 1024,
     }

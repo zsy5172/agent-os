@@ -222,6 +222,7 @@ async function saveNames() {
             <input v-model.number="entryForm.max_attachment_bytes" type="number" min="1" :max="MAX_BYTES" step="1" required>
           </label>
           <label class="im-toggle"><input v-model="entryForm.enabled" type="checkbox">启用入口</label>
+          <small class="muted">同一个机器人只能在一个 Main 上启用一个入口。</small>
         </div>
         <div class="im-actions">
           <button type="submit" class="btn primary">保存入口</button>
@@ -267,6 +268,7 @@ async function saveNames() {
       <form v-if="binding" aria-label="会话绑定" @submit.prevent="saveBinding">
         <h3>绑定：{{ binding.chat.label || binding.chat.chat_key }}</h3>
         <fieldset :disabled="busy">
+          <p>实例的回复会发到这个外部会话，所有会话成员都能看到。收到的附件会存入实例工作区。</p>
           <label>目标实例
             <select v-model="binding.instance" :disabled="!!binding.chat.instance_id" required>
               <option value="">请选择</option>
