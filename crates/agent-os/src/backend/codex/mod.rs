@@ -773,6 +773,7 @@ mod tests {
             context_tokens: 1,
             max_output_tokens: 1,
             bash_tool_models: vec![],
+            bash_text_models: vec![],
             media: Default::default(),
             max_request_attachment_bytes: None,
         };

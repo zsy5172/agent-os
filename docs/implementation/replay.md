@@ -47,10 +47,11 @@
 }
 ```
 
-- `connection`：`kind` 为 `openai`、`anthropic` 或 `responses`，`bash_tool` 对应 `bash_tool_models`。默认 `openai`、关闭。
+- `connection`：`kind` 为 `openai`、`anthropic` 或 `responses`，默认 `openai`。`bash_tool` 为 `true` 或 `false` 时对应 `bash_tool_models`、`bash_text_models`，不写时用接口的默认值。`image` 对应型号能看图片。
+- `connections`：中途可以换到的其他连接（[26](../proposals/26-switching-models.md)），名字到上面同样内容的映射。`connection` 的名字固定是 `replay`。每个连接的型号名是“连接名 + `-model`”，从请求里的 `model` 就能看出发给了谁（自定）。
 - `prompt`、`workspace`：实例提示词和工作区里的文件（相对路径，只能是普通文件）。`prompt` 不写时用默认提示词，自动记忆开启，与管理端新建实例的默认值相同（自定）。
-- `events`：按顺序执行，每个事件之后一直运行到循环空闲（见下文）。`boot` 只能是第一个事件，表示实例首次启动（写 `system.booted`）；不写时第一个事件之前自动加上（自定）。`message` 是一条管理端来信（来源 `console`），`at` 是来信时刻，默认 `2026-12-15T09:00:00.000Z`，`from` 是发信人，默认 `admin`。
-- `responses`：模型的回答，按请求顺序使用。`text` 按连接类型包装成普通文本回答（用量记为 0）；`raw` 原样作为响应正文，用来构造截断、拒绝、消息阶段、工具调用等回答。
+- `events`：按顺序执行，每个事件之后一直运行到循环空闲（见下文）。`boot` 只能是第一个事件，表示实例首次启动（写 `system.booted`）；不写时第一个事件之前自动加上（自定）。`message` 是一条管理端来信（来源 `console`），`at` 是来信时刻，默认 `2026-12-15T09:00:00.000Z`，`from` 是发信人，默认 `admin`。`{"switch": {"connection": "claude"}}` 把实例换到另一个连接和它的型号，和管理员保存实例配置走同一个函数；它不叫醒模型，下一条来信的请求用新连接。
+- `responses`：模型的回答，按请求顺序使用，用量记为 0。`text` 按收到请求的接口包装成普通文本回答。`script` 按接口和传送方式包装成可执行的回答：请求带工具时是一次 `bash` 调用，否则是正文；`openai` 和 `responses` 的调用 ID 带 `:`，用来检查换到 `anthropic` 时的替换。`script` 旁边写 `think` 时附上只有这家认得的推理：`reasoning_content`、带签名的 `thinking` 块或 `encrypted_content`（自定）。`raw` 原样作为响应正文，用来构造截断、拒绝、消息阶段、工具调用等回答。
 - `receipts`：作业回执，按派发顺序使用。`calls` 是脚本里依次执行的 `agent` 子命令（参数和标准输入），由宿主接口真实处理；它们的输出依次进入观察，后面接 `stdout`、`stderr`；`exit` 不写时取最后一个调用的退出码，没有调用时为 0，和 Bash 一样（自定）。
 
 文本里的 `{m1}`、`{m2}`……代表第 1、2 条来信的消息 ID，在回答和回执里替换。消息 ID 是 `m` 加事件序号，启动通知占第一个事件序号，所以第 1 条来信的 ID 是 `m2`。
@@ -118,13 +119,15 @@ agent-os replay case.json --write case.trace.json    # 写出轨迹
 | `not-executed` | 截断和拒绝的回答不派发、不执行，之后没有新事件就不再请求；新来信照常处理（`anthropic` 连接） |
 | `responses-phase` | `responses` 带阶段回答：commentary 只记录，`final_answer` 是脚本，下一次请求原样重放整段输出，含加密推理 |
 | `bash-tool` | `openai` 的单一 `bash` 工具：脚本记录带调用 ID，下一次请求按工具调用和调用结果重放 |
+| `switch-tools` | 三种接口都用工具模式，按 `openai`、`anthropic`、`responses`、`anthropic`、`openai`、`responses`、`openai` 的顺序换，两两切换都经过，也都换回来过 |
+| `switch-default` | 同样的顺序，传送方式用各接口的默认值：`responses` 的工具调用在另外两家的请求里是普通文本，换回来仍是调用 |
 
 ## 实现记录
 
 - `src/replay.rs`：用例（`load_case`）、回放服务、回放驱动（`ReplaySup`，实现 `Supervisor`，`dispatch` 同步写回执）、空闲判断、轨迹规范化、`diff` 和命令入口 `run_cli`。
 - `Store::insert_inbound_at`：与 `insert_inbound` 相同，另把来信时刻写进记录的 `sent_at`；渲染本来就优先用 `sent_at`（实例间消息的原发送时间，17）。
 - `main.rs`：子命令 `replay`。
-- `tests/replay/`：5 个用例和期望轨迹；`tests/a20_replay.rs`：逐个回放两次并与期望比较，另测回答用完、回执用完和回答剩余三种失败。
+- `tests/replay/`：7 个用例和期望轨迹；`tests/a20_replay.rs`：逐个回放两次并与期望比较，另测回答用完、回执用完和回答剩余三种失败。两个换连接的用例另外逐个检查请求：工具调用和结果成对相邻，`anthropic` 的调用 ID 只含它接受的字符，每份推理只出现在产生它的连接的请求里，并且一份不少（A128）。
 - 回放只用 SQLite，并且不需要沙箱、root 或网络，CI 的普通测试步骤就会运行它。
 
 ## 限制

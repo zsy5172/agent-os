@@ -16,7 +16,7 @@
       "max_tokens": 1024,
       "messages": [
         {
-          "content": "sha256:102af56b57b59d139b63815596012debb40fc6a6463d351a196a1274149e5c59",
+          "content": "sha256:f9f800136dff2cf16a6dd4f0458dc60e5fb481205fb5520fd3ca62caa2ef0988",
           "role": "system"
         },
         {
@@ -32,7 +32,7 @@
       "tools": [
         {
           "function": {
-            "description": "在终端执行一段 Bash 脚本。script 是脚本原文，与直接回答脚本相同。",
+            "description": "在终端执行一段 Bash 脚本。script 是脚本原文，不加 Markdown 围栏。",
             "name": "bash",
             "parameters": {
               "additionalProperties": false,
@@ -55,7 +55,7 @@
       "max_tokens": 1024,
       "messages": [
         {
-          "content": "sha256:102af56b57b59d139b63815596012debb40fc6a6463d351a196a1274149e5c59",
+          "content": "sha256:f9f800136dff2cf16a6dd4f0458dc60e5fb481205fb5520fd3ca62caa2ef0988",
           "role": "system"
         },
         {
@@ -90,7 +90,7 @@
       "tools": [
         {
           "function": {
-            "description": "在终端执行一段 Bash 脚本。script 是脚本原文，与直接回答脚本相同。",
+            "description": "在终端执行一段 Bash 脚本。script 是脚本原文，不加 Markdown 围栏。",
             "name": "bash",
             "parameters": {
               "additionalProperties": false,
@@ -113,7 +113,7 @@
       "max_tokens": 1024,
       "messages": [
         {
-          "content": "sha256:102af56b57b59d139b63815596012debb40fc6a6463d351a196a1274149e5c59",
+          "content": "sha256:f9f800136dff2cf16a6dd4f0458dc60e5fb481205fb5520fd3ca62caa2ef0988",
           "role": "system"
         },
         {
@@ -167,7 +167,7 @@
       "tools": [
         {
           "function": {
-            "description": "在终端执行一段 Bash 脚本。script 是脚本原文，与直接回答脚本相同。",
+            "description": "在终端执行一段 Bash 脚本。script 是脚本原文，不加 Markdown 围栏。",
             "name": "bash",
             "parameters": {
               "additionalProperties": false,
@@ -267,7 +267,7 @@
         "config_rev": 1,
         "connection": "replay",
         "decision": 0,
-        "estimated_tokens": 787,
+        "estimated_tokens": 807,
         "model": "replay-model",
         "provider": "openai",
         "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
@@ -328,7 +328,7 @@
         "config_rev": 1,
         "connection": "replay",
         "decision": 0,
-        "estimated_tokens": 829,
+        "estimated_tokens": 849,
         "model": "replay-model",
         "provider": "openai",
         "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
@@ -377,7 +377,7 @@
         "config_rev": 1,
         "connection": "replay",
         "decision": 0,
-        "estimated_tokens": 847,
+        "estimated_tokens": 867,
         "model": "replay-model",
         "provider": "openai",
         "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",

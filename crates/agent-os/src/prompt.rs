@@ -4,6 +4,17 @@ use std::sync::OnceLock;
 
 use crate::store::Instance;
 
+/// 默认提示词里说明脚本写在哪里的两行（01）。型号改用 `bash` 工具传送脚本时换成
+/// [`TOOL_RULE`]。
+pub const TEXT_RULE: &str = "你的回答正文将作为一个 Bash 脚本原样运行。始终只输出 Bash。
+不要加 Markdown 围栏。解释可以写成 Bash 注释。
+";
+
+/// 工具模式下的说明（26）。
+pub const TOOL_RULE: &str = "用 bash 工具执行脚本，每次回答只调用一次，参数 script 就是脚本原文。
+回答正文不会执行，也没有人看到：要对用户说的话写进脚本，用 agent reply 发出。
+";
+
 pub const BASE_PROMPT: &str = "这是你的 Linux 电脑，你拥有 root 权限。
 你的回答正文将作为一个 Bash 脚本原样运行。始终只输出 Bash。
 不要加 Markdown 围栏。解释可以写成 Bash 注释。
@@ -115,9 +126,12 @@ pub fn default_prompt() -> String {
 }
 
 /// 下一次请求使用的系统提示词。关闭自动记忆时去掉记忆说明（15），
-/// 拥有管理权时在末尾附加管理说明（17）。
-pub fn system_prompt(inst: &Instance) -> String {
-    let base = base_prompt(inst);
+/// 拥有管理权时在末尾附加管理说明（17）。`bash_tool` 是当前型号用 `bash` 工具传送脚本。
+pub fn system_prompt(inst: &Instance, bash_tool: bool) -> String {
+    let mut base = base_prompt(inst);
+    if bash_tool {
+        base = with_tool_rule(&base);
+    }
     if !inst.can_manage && !inst.has_hardware {
         return base;
     }
@@ -132,6 +146,14 @@ pub fn system_prompt(inst: &Instance) -> String {
         s.push_str(manager_note());
     }
     s
+}
+
+/// 把“正文就是脚本”换成“用工具”（26）。管理员改过那两行时不动原文，附上说明。
+fn with_tool_rule(prompt: &str) -> String {
+    if prompt.contains(TEXT_RULE) {
+        return prompt.replacen(TEXT_RULE, TOOL_RULE, 1);
+    }
+    format!("{}\n\n{TOOL_RULE}", prompt.trim_end_matches('\n'))
 }
 
 fn base_prompt(inst: &Instance) -> String {
@@ -164,6 +186,22 @@ mod tests {
         assert!(
             !all.contains("agent wait") && !all.contains("作业结束"),
             "{all}"
+        );
+    }
+
+    /// 工具模式不能再说正文会执行（26）；管理员写的内容不动。
+    #[test]
+    fn tool_mode_replaces_the_text_rule() {
+        let p = with_tool_rule(&default_prompt());
+        assert!(
+            p.contains(TOOL_RULE) && !p.contains("回答正文将作为"),
+            "{p}"
+        );
+        assert_eq!(p.replace(TOOL_RULE, TEXT_RULE), default_prompt());
+        let edited = "你的回答正文将作为一个 Bash 脚本原样运行。只写日报。\n";
+        assert_eq!(
+            with_tool_rule(edited),
+            format!("{}\n\n{TOOL_RULE}", edited.trim_end())
         );
     }
 

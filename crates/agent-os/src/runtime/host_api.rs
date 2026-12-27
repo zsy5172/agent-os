@@ -489,7 +489,7 @@ impl HostApi for Api {
                 }
             }
             ["wait"] => match job {
-                Some(_) if let Ok(Some(text)) = self.store.remind_unanswered(instance) => {
+                Some(_) if let Ok(Some(text)) = self.store.remind_unanswered(instance, false) => {
                     CallReply::err(1, format!("agent: {text}\n"))
                 }
                 Some(j) => match self.store.set_wait(instance, &j) {

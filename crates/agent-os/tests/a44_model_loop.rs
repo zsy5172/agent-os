@@ -258,7 +258,7 @@ async fn two_messages(
     let key = fake_key();
     let extra = format!(
         "[[model_connections]]\nname = \"fake\"\nmodels = [\"plain-model\", \"tool-model\"]\n\
-         bash_tool_models = [\"tool-model\"]\nkind = \"{kind}\"\n\
+         bash_tool_models = [\"tool-model\"]\nbash_text_models = [\"plain-model\"]\nkind = \"{kind}\"\n\
          base_url = \"{base}\"\napi_key_file = \"{}\"\n",
         key.display()
     );

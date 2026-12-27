@@ -60,6 +60,39 @@ fn snapshot(
     }
 }
 
+/// 把生成期间写入的记录移到脚本的观察后面（26）。它们的序号在脚本之前，模型写这条脚本时
+/// 却没有看到；留在原处的话，脚本前面的内容就和那次请求不一样了，提供方校验推理的前文时
+/// 会拒绝。没有这类记录时顺序不变。
+fn as_seen(rows: Vec<TimelineRow>) -> Vec<TimelineRow> {
+    let mut out: Vec<TimelineRow> = Vec::with_capacity(rows.len());
+    let mut late: Vec<TimelineRow> = Vec::new();
+    for r in rows {
+        match r.kind.as_str() {
+            "script" => {
+                // 上一条脚本没有观察（例如换代），移走的记录不能再往后拖。
+                out.append(&mut late);
+                // 生成记录与脚本在同一事务写入，紧挨着脚本。
+                if let Some(upto) = out
+                    .last()
+                    .filter(|g| g.kind == "generation")
+                    .and_then(|g| g.payload["upto"].as_i64())
+                {
+                    let seen = out.iter().rposition(|x| x.seq <= upto).map_or(0, |i| i + 1);
+                    late = out.split_off(seen);
+                }
+                out.push(r);
+            }
+            "observation" => {
+                out.push(r);
+                out.append(&mut late);
+            }
+            _ => out.push(r),
+        }
+    }
+    out.append(&mut late);
+    out
+}
+
 /// 把窗口内的记录分成对话消息。脚本记录带 `tool_call` 时，assistant 消息带上调用
 /// ID，下一段终端记录（到下一个提示符为止）作为这次调用的结果；带 `message_phase`
 /// 时 assistant 消息带上同样的阶段（01）。
@@ -113,7 +146,7 @@ pub fn build(
     conn: &ModelConnection,
 ) -> crate::store::Result<Built> {
     let upto = store.latest_timeline_seq(&inst.id)?;
-    let rows = store.window_rows(&inst.id, st.window_start, upto)?;
+    let rows = as_seen(store.window_rows(&inst.id, st.window_start, upto)?);
     let had_wake = store.has_wake_after(&inst.id, st.delivered_seq)?;
     let (snap, digest) = snapshot(store, inst, st)?;
     let mut head = String::new();
@@ -130,7 +163,7 @@ pub fn build(
             head.push('\n');
         }
     }
-    let system = system_prompt(inst);
+    let system = system_prompt(inst, conn.bash_tool(&inst.model));
     let mut messages = transcript(&head, &rows);
     let mut natives = store.native_outputs(&inst.id, &Route::new(conn, &inst.model))?;
     let scripts = rows.iter().filter(|r| r.kind == "script");

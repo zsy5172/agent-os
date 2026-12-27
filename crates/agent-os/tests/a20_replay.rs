@@ -104,3 +104,89 @@ async fn native_image_compares_digest_without_printing_media_bytes() {
             .any(|v| v["type"] == "media.attempt")
     );
 }
+
+/// 换连接后的请求（26、A128）：接口类型由请求形状判断；工具调用和结果成对、紧挨着；
+/// `anthropic` 的调用 ID 只有它接受的字符；推理只发给产生它的连接，而且一份不少。
+#[tokio::test(flavor = "multi_thread")]
+async fn switching_connections_keeps_requests_valid() {
+    for name in ["switch-tools", "switch-default"] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/replay/{name}.json"));
+        let case = load_case(&path).unwrap();
+        let trace = run_case(&case).await.unwrap();
+        let mut thoughts: Vec<(String, String)> = Vec::new();
+        for (i, (req, answer)) in trace["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(&case.responses)
+            .enumerate()
+        {
+            let at = format!("{name} 第 {} 次请求", i + 1);
+            let conn = req["model"].as_str().unwrap().strip_suffix("-model");
+            let conn = conn.unwrap().to_string();
+            let text = req.to_string();
+            for (from, think) in &thoughts {
+                assert_eq!(text.contains(think), *from == conn, "{at}：{think}");
+            }
+            let agent_os::replay::Response::Script {
+                think: Some(think), ..
+            } = answer
+            else {
+                panic!("{at}：用例里的回答都带推理");
+            };
+            assert!(think.contains(&conn), "{at}：{think}");
+            thoughts.push((conn, think.clone()));
+
+            // 按顺序取出调用（true）和结果（false）。
+            let mut calls: Vec<(bool, &str)> = Vec::new();
+            if let Some(items) = req["input"].as_array() {
+                for x in items {
+                    match x["type"].as_str().unwrap() {
+                        "function_call" => calls.push((true, x["call_id"].as_str().unwrap())),
+                        "function_call_output" => {
+                            calls.push((false, x["call_id"].as_str().unwrap()));
+                        }
+                        "message" | "reasoning" => {}
+                        other => panic!("{at}：{other}"),
+                    }
+                }
+            } else {
+                for m in req["messages"].as_array().unwrap() {
+                    if m["role"] == "tool" {
+                        calls.push((false, m["tool_call_id"].as_str().unwrap()));
+                    }
+                    for c in m["tool_calls"].as_array().into_iter().flatten() {
+                        calls.push((true, c["id"].as_str().unwrap()));
+                    }
+                    for b in m["content"].as_array().into_iter().flatten() {
+                        match b["type"].as_str().unwrap() {
+                            "tool_use" => calls.push((true, b["id"].as_str().unwrap())),
+                            "tool_result" => {
+                                calls.push((false, b["tool_use_id"].as_str().unwrap()));
+                            }
+                            "text" | "thinking" => {}
+                            other => panic!("{at}：{other}"),
+                        }
+                    }
+                }
+            }
+            for pair in calls.chunks(2) {
+                assert!(
+                    matches!(pair, [(true, a), (false, b)] if a == b),
+                    "{at}：调用和结果不成对 {calls:?}"
+                );
+            }
+            // 文本模式的请求没有工具，历史里的调用都写成普通文本。
+            assert!(req["tools"].is_array() || calls.is_empty(), "{at}");
+            assert!(name != "switch-tools" || calls.len() == 2 * i, "{at}");
+            if req["system"].is_array() {
+                let ok = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+                assert!(
+                    calls.iter().all(|(_, id)| id.chars().all(ok)),
+                    "{at}：{calls:?}"
+                );
+            }
+        }
+        assert_eq!(trace["outbound"].as_array().unwrap().len(), 7);
+    }
+}

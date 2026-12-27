@@ -85,6 +85,8 @@ pub struct Dispatch<'a> {
     pub tool_call: Option<&'a str>,
     /// Responses 消息阶段（01）：后续请求重放时带上同样的阶段。
     pub message_phase: Option<&'a str>,
+    /// 紧跟在脚本后面的一条说明，不唤醒模型。
+    pub note: Option<&'a str>,
     /// 写出这条脚本的那次回答的原样输出。
     pub native: Option<&'a Native>,
 }

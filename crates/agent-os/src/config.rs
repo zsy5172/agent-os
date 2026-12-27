@@ -626,9 +626,14 @@ pub struct ModelConnection {
     pub context_tokens: u64,
     #[serde(default = "default_max_output")]
     pub max_output_tokens: u64,
-    /// 改用单一 `bash` 工具传送脚本的模型（01），必须同时列在 `models` 里。默认为空。
+    /// 用单一 `bash` 工具传送脚本的模型（01），必须同时列在 `models` 里。`responses`
+    /// 接口默认都用（26）。
     #[serde(default)]
     pub bash_tool_models: Vec<String>,
+    /// 把脚本写在回答正文里的模型，必须同时列在 `models` 里。`openai` 和 `anthropic`
+    /// 接口默认都是。
+    #[serde(default)]
+    pub bash_text_models: Vec<String>,
     /// Explicitly enabled native input media, keyed by model ID.
     #[serde(default)]
     pub media: std::collections::BTreeMap<String, Vec<String>>,
@@ -646,7 +651,11 @@ impl ModelConnection {
 
     /// 该模型是否用单一 `bash` 工具传送脚本。
     pub fn bash_tool(&self, model: &str) -> bool {
-        self.bash_tool_models.iter().any(|m| m == model)
+        let listed = |l: &[String]| l.iter().any(|m| m == model);
+        match self.kind {
+            ProviderKind::Responses => !listed(&self.bash_text_models),
+            _ => listed(&self.bash_tool_models),
+        }
     }
 }
 
@@ -1101,9 +1110,21 @@ impl Config {
                     );
                 }
             }
-            if let Some(m) = c.bash_tool_models.iter().find(|m| !c.models.contains(m)) {
+            for (key, list) in [
+                ("bash_tool_models", &c.bash_tool_models),
+                ("bash_text_models", &c.bash_text_models),
+            ] {
+                if let Some(m) = list.iter().find(|m| !c.models.contains(m)) {
+                    bail!("模型连接 {} 的 {key} 里的 {m} 不在 models 里", c.name);
+                }
+            }
+            if let Some(m) = c
+                .bash_tool_models
+                .iter()
+                .find(|m| c.bash_text_models.contains(m))
+            {
                 bail!(
-                    "模型连接 {} 的 bash_tool_models 里的 {m} 不在 models 里",
+                    "模型连接 {} 的 {m} 不能同时列在 bash_tool_models 和 bash_text_models 里",
                     c.name
                 );
             }
@@ -1326,15 +1347,33 @@ mod tests {
 
     #[test]
     fn bash_tool_models_must_be_listed() {
-        let base =
-            "[[model_connections]]\nname = \"r\"\nkind = \"responses\"\nmodels = [\"a\", \"b\"]\n";
-        let c = Config::parse(&format!("{base}bash_tool_models = [\"b\"]\n")).unwrap();
-        let m = &c.model_connections[0];
-        assert_eq!(m.kind, ProviderKind::Responses);
-        assert!(m.bash_tool("b") && !m.bash_tool("a"));
-        assert!(!Config::parse(base).unwrap().model_connections[0].bash_tool("a"));
-        let e = Config::parse(&format!("{base}bash_tool_models = [\"c\"]\n")).unwrap_err();
-        assert!(format!("{e:#}").contains("bash_tool_models"), "{e:#}");
+        let conn = |kind: &str, rest: &str| {
+            Config::parse(&format!(
+                "[[model_connections]]\nname = \"r\"\nkind = \"{kind}\"\nmodels = [\"a\", \"b\"]\n{rest}"
+            ))
+            .map(|c| c.model_connections[0].clone())
+        };
+        // `responses` 默认用工具，其他接口默认写在正文里；两个列表改变默认值（26）。
+        for (kind, tool) in [("openai", false), ("anthropic", false), ("responses", true)] {
+            assert_eq!(conn(kind, "").unwrap().bash_tool("a"), tool, "{kind}");
+            let c = conn(
+                kind,
+                "bash_tool_models = [\"a\"]\nbash_text_models = [\"b\"]\n",
+            );
+            let c = c.unwrap();
+            assert!(c.bash_tool("a") && !c.bash_tool("b"), "{kind}");
+            for (key, bad) in [
+                ("bash_tool_models", "bash_tool_models = [\"c\"]\n"),
+                ("bash_text_models", "bash_text_models = [\"c\"]\n"),
+                (
+                    "不能同时",
+                    "bash_text_models = [\"b\"]\nbash_tool_models = [\"b\"]\n",
+                ),
+            ] {
+                let e = conn(kind, bad).unwrap_err();
+                assert!(format!("{e:#}").contains(key), "{e:#}");
+            }
+        }
     }
 
     #[test]

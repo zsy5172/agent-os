@@ -62,8 +62,10 @@ models = ["example-model"]
 # context_tokens = 128000
 # max_output_tokens = 8192
 # http_proxy = "http://127.0.0.1:7890"  # 不写时按 HTTPS_PROXY 等环境变量，"" 表示直连
-# 个别模型无法稳定输出纯 Bash 时，改用唯一一个 bash 工具传送脚本（默认关闭，01）。
-# bash_tool_models = ["example-model"]
+# 脚本怎样传送（01）：kind = "responses" 默认用唯一一个 bash 工具，其他两种默认写在回答正文里。
+# 个别型号要改时列在这里，必须同时列在 models 里。
+# bash_tool_models = ["example-model"]     # 用 bash 工具
+# bash_text_models = ["example-model"]     # 写在正文里
 
 [database]
 # 不写本节时使用数据目录中的 SQLite（<data_dir>/agent-os.db）。

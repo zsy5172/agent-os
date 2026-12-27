@@ -315,7 +315,7 @@ async fn waiting_without_reply_is_reminded_once() {
             .await
     };
     // 还没交给模型的来信不提醒。
-    assert_eq!(e.fx.store.remind_unanswered(&e.fx.id).unwrap(), None);
+    assert_eq!(e.fx.store.remind_unanswered(&e.fx.id, false).unwrap(), None);
     assert!(think("ls").await.is_none());
     assert!(e.st().delivered_seq >= m.timeline_seq);
     assert!(think("exit 0").await.is_none());
@@ -344,14 +344,149 @@ async fn waiting_without_reply_is_reminded_once() {
     // 新的来信重新提醒；回复过就不提醒。
     let n = e.fx.message("b", "再说一遍。");
     assert!(think("ls").await.is_none());
-    let t = e.fx.store.remind_unanswered(&e.fx.id).unwrap().unwrap();
+    let t =
+        e.fx.store
+            .remind_unanswered(&e.fx.id, false)
+            .unwrap()
+            .unwrap();
     assert!(t.contains(&format!("agent reply --to {}", n.message_id)));
     let k = e.fx.message("c", "谢谢。");
     assert!(think("true").await.is_none());
     e.fx.store
         .record_outbound_keyed(&e.fx.id, "reply", &k.message_id, "不客气", None)
         .unwrap();
-    assert_eq!(e.fx.store.remind_unanswered(&e.fx.id).unwrap(), None);
+    assert_eq!(e.fx.store.remind_unanswered(&e.fx.id, false).unwrap(), None);
+}
+
+/// 回答里没有可执行的内容（26）：最近的来信没有回复时提醒一次并再请求，之后不再请求。
+#[tokio::test]
+async fn unexecuted_answer_is_reminded_once() {
+    let e = env().await;
+    let answer = async |commentary: Option<&str>, prose: Option<&str>| {
+        let st = e.st();
+        let b = context::build(&e.fx.store, &e.inst(), &st, &e.conn).unwrap();
+        let mut o = text("");
+        o.kind = Kind::Empty;
+        o.commentary = commentary.map(str::to_string);
+        o.text = prose.map(str::to_string);
+        e.lp.finish(&e.inst(), &e.conn, st.decision, &b, o).await
+    };
+    let has_wake = || {
+        e.fx.store
+            .has_wake_after(&e.fx.id, e.st().delivered_seq)
+            .unwrap()
+    };
+    // 工具模式只写了正文。
+    let m = e.fx.message("a", "示例端口是多少？");
+    assert!(answer(None, Some("端口是 8080。")).await.is_none());
+    let t = e.request_text();
+    let want = format!(
+        "[{} 还没有回复。刚才的回答没有可执行的内容，正文和说明文字都不会执行",
+        m.message_id
+    );
+    assert!(t.contains(&want), "{t}");
+    assert!(
+        !t.contains("说明文字（commentary）") && !t.contains("8080"),
+        "{t}"
+    );
+    assert!(has_wake());
+    assert!(answer(None, Some("端口是 8080。")).await.is_none());
+    assert!(!has_wake(), "同一封来信只提醒一次");
+    assert_eq!(e.st().state, "waiting");
+
+    // 文本模式只有说明文字：注明没有执行，也提醒。
+    e.fx.message("b", "记到文件里。");
+    assert!(answer(Some("echo 8080 > port"), None).await.is_none());
+    let t = e.request_text();
+    assert_eq!(t.matches(COMMENTARY_NOTE).count(), 1, "{t}");
+    assert_eq!(t.matches("没有可执行的内容").count(), 2, "{t}");
+    assert!(has_wake());
+    assert!(e.sup.dispatched.lock().unwrap().is_empty());
+}
+
+/// 文本模式的说明文字没有执行，注明在脚本后面；空白和工具模式不注明（26）。
+#[tokio::test]
+async fn commentary_is_noted_after_the_script() {
+    let e = env().await;
+    e.fx.message("a", "示例");
+    let run = async |conn: &ModelConnection, commentary: &str| {
+        let st = e.st();
+        let b = context::build(&e.fx.store, &e.inst(), &st, conn).unwrap();
+        let mut o = text("ls");
+        o.commentary = Some(commentary.into());
+        assert!(
+            e.lp.finish(&e.inst(), conn, st.decision, &b, o)
+                .await
+                .is_none()
+        );
+        let text = e.built().request.messages.last().unwrap().text.clone();
+        let job = e.sup.dispatched.lock().unwrap().last().unwrap().0.clone();
+        e.fx.store
+            .job_top_exit(&e.fx.id, &job, Some(0), None, 0, false)
+            .unwrap();
+        text
+    };
+    let note = format!("[{COMMENTARY_NOTE}]\n");
+    assert!(!run(&e.conn, " \n").await.contains(&note));
+    let mut tool = e.conn.clone();
+    tool.bash_tool_models = tool.models.clone();
+    assert!(!run(&tool, "先看看目录").await.contains(&note));
+    let last = run(&e.conn, "先看看目录").await;
+    assert!(last.starts_with(&note), "{last}");
+    assert!(!last.contains("先看看目录"));
+}
+
+/// 生成期间写入的记录排到这条脚本的结果后面，前文和生成时逐字节相同（26）。
+#[tokio::test]
+async fn records_written_while_generating_follow_the_result() {
+    let e = env().await;
+    let round = async |during: &str| {
+        let st = e.st();
+        let before = context::build(&e.fx.store, &e.inst(), &st, &e.conn).unwrap();
+        if !during.is_empty() {
+            let notice = json!({"kind": "notice", "text": during});
+            e.fx.store
+                .record_system(&e.fx.id, notice, true, true)
+                .unwrap();
+        }
+        assert!(
+            e.lp.finish(&e.inst(), &e.conn, st.decision, &before, text("ls"))
+                .await
+                .is_none()
+        );
+        before.request.messages
+    };
+    let finish = |job: &str| {
+        e.fx.store
+            .append_job_output(&e.fx.id, job, 1, "stdout", b"a.txt\n")
+            .unwrap();
+        e.fx.store
+            .job_top_exit(&e.fx.id, job, Some(0), None, 1, false)
+            .unwrap();
+    };
+    e.fx.message("a", "示例");
+    let mut sent = Vec::new();
+    for during in ["", "后台任务结束", ""] {
+        sent.push(round(during).await);
+        let job = e.sup.dispatched.lock().unwrap().last().unwrap().0.clone();
+        finish(&job);
+    }
+    sent.push(e.built().request.messages);
+    for w in sent.windows(2) {
+        let n = w[0].len();
+        assert_eq!(w[0][..], w[1][..n], "前文变了");
+        assert_eq!(w[1].len(), n + 2);
+    }
+    let after = &sent[2].last().unwrap().text;
+    let (out, late) = (after.find("a.txt"), after.find("后台任务结束"));
+    assert!(out.is_some() && out < late, "{after}");
+
+    // 还没有结果时排在窗口末尾；管理端的顺序不变。
+    round("又一个任务结束").await;
+    let msgs = e.built().request.messages;
+    assert!(msgs.last().unwrap().text.starts_with("[又一个任务结束]"));
+    let rows = e.fx.store.window_rows(&e.fx.id, 0, i64::MAX).unwrap();
+    assert!(rows.windows(2).all(|w| w[0].seq < w[1].seq));
 }
 
 fn text(s: &str) -> Outcome {

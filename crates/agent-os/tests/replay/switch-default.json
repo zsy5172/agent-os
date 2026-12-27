@@ -1,0 +1,253 @@
+{
+  "name": "switch-default",
+  "description": "三种接口都按默认的传送方式，两两切换再换回来：工具调用在文本模式下变成普通文本，换回来仍是调用（合成数据）",
+  "connection": {
+    "kind": "openai"
+  },
+  "connections": {
+    "claude": {
+      "kind": "anthropic"
+    },
+    "luna": {
+      "kind": "responses"
+    }
+  },
+  "events": [
+    {
+      "message": {
+        "body": "第 1 件示例任务",
+        "at": "2026-12-15T10:01:00.000Z"
+      }
+    },
+    {
+      "switch": {
+        "connection": "claude"
+      }
+    },
+    {
+      "message": {
+        "body": "第 2 件示例任务",
+        "at": "2026-12-15T10:02:00.000Z"
+      }
+    },
+    {
+      "switch": {
+        "connection": "luna"
+      }
+    },
+    {
+      "message": {
+        "body": "第 3 件示例任务",
+        "at": "2026-12-15T10:03:00.000Z"
+      }
+    },
+    {
+      "switch": {
+        "connection": "claude"
+      }
+    },
+    {
+      "message": {
+        "body": "第 4 件示例任务",
+        "at": "2026-12-15T10:04:00.000Z"
+      }
+    },
+    {
+      "switch": {
+        "connection": "replay"
+      }
+    },
+    {
+      "message": {
+        "body": "第 5 件示例任务",
+        "at": "2026-12-15T10:05:00.000Z"
+      }
+    },
+    {
+      "switch": {
+        "connection": "luna"
+      }
+    },
+    {
+      "message": {
+        "body": "第 6 件示例任务",
+        "at": "2026-12-15T10:06:00.000Z"
+      }
+    },
+    {
+      "switch": {
+        "connection": "replay"
+      }
+    },
+    {
+      "message": {
+        "body": "第 7 件示例任务",
+        "at": "2026-12-15T10:07:00.000Z"
+      }
+    }
+  ],
+  "responses": [
+    {
+      "script": "agent wait",
+      "think": "synthetic-replay-0"
+    },
+    {
+      "script": "agent reply --to {m1} <<'EOF'\n第 1 件完成\nEOF\nagent wait",
+      "think": "synthetic-replay-1"
+    },
+    {
+      "script": "agent reply --to {m2} <<'EOF'\n第 2 件完成\nEOF\nagent wait",
+      "think": "synthetic-claude-2"
+    },
+    {
+      "script": "agent reply --to {m3} <<'EOF'\n第 3 件完成\nEOF\nagent wait",
+      "think": "synthetic-luna-3"
+    },
+    {
+      "script": "agent reply --to {m4} <<'EOF'\n第 4 件完成\nEOF\nagent wait",
+      "think": "synthetic-claude-4"
+    },
+    {
+      "script": "agent reply --to {m5} <<'EOF'\n第 5 件完成\nEOF\nagent wait",
+      "think": "synthetic-replay-5"
+    },
+    {
+      "script": "agent reply --to {m6} <<'EOF'\n第 6 件完成\nEOF\nagent wait",
+      "think": "synthetic-luna-6"
+    },
+    {
+      "script": "agent reply --to {m7} <<'EOF'\n第 7 件完成\nEOF\nagent wait",
+      "think": "synthetic-replay-7"
+    }
+  ],
+  "receipts": [
+    {
+      "calls": [
+        {
+          "args": [
+            "wait"
+          ]
+        }
+      ]
+    },
+    {
+      "calls": [
+        {
+          "args": [
+            "reply",
+            "--to",
+            "{m1}"
+          ],
+          "stdin": "第 1 件完成\n"
+        },
+        {
+          "args": [
+            "wait"
+          ]
+        }
+      ]
+    },
+    {
+      "calls": [
+        {
+          "args": [
+            "reply",
+            "--to",
+            "{m2}"
+          ],
+          "stdin": "第 2 件完成\n"
+        },
+        {
+          "args": [
+            "wait"
+          ]
+        }
+      ]
+    },
+    {
+      "calls": [
+        {
+          "args": [
+            "reply",
+            "--to",
+            "{m3}"
+          ],
+          "stdin": "第 3 件完成\n"
+        },
+        {
+          "args": [
+            "wait"
+          ]
+        }
+      ]
+    },
+    {
+      "calls": [
+        {
+          "args": [
+            "reply",
+            "--to",
+            "{m4}"
+          ],
+          "stdin": "第 4 件完成\n"
+        },
+        {
+          "args": [
+            "wait"
+          ]
+        }
+      ]
+    },
+    {
+      "calls": [
+        {
+          "args": [
+            "reply",
+            "--to",
+            "{m5}"
+          ],
+          "stdin": "第 5 件完成\n"
+        },
+        {
+          "args": [
+            "wait"
+          ]
+        }
+      ]
+    },
+    {
+      "calls": [
+        {
+          "args": [
+            "reply",
+            "--to",
+            "{m6}"
+          ],
+          "stdin": "第 6 件完成\n"
+        },
+        {
+          "args": [
+            "wait"
+          ]
+        }
+      ]
+    },
+    {
+      "calls": [
+        {
+          "args": [
+            "reply",
+            "--to",
+            "{m7}"
+          ],
+          "stdin": "第 7 件完成\n"
+        },
+        {
+          "args": [
+            "wait"
+          ]
+        }
+      ]
+    }
+  ]
+}

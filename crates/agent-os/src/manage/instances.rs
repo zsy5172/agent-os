@@ -830,7 +830,13 @@ impl Control {
     pub async fn prompt_preview(&self, actor: &Actor, id: &str) -> ApiResult<Value> {
         self.authorize(actor)?;
         let inst = self.store.get_instance(id)?;
-        let system_prompt = prompt::system_prompt(&inst);
+        let bash_tool = self
+            .config()
+            .model_connections
+            .iter()
+            .find(|c| c.name == inst.model_connection)
+            .is_some_and(|c| c.bash_tool(&inst.model));
+        let system_prompt = prompt::system_prompt(&inst, bash_tool);
         let snapshot = match self.store.window_memory_snapshot(id)? {
             Some((digest, text, at)) => {
                 json!({"source": "window", "digest": digest, "text": text, "created_at": at})

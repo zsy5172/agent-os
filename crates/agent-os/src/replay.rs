@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use async_trait::async_trait;
 use axum::Json;
-use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::post;
 use base64::Engine as _;
@@ -27,12 +26,13 @@ use crate::runtime::agent_loop::AgentLoop;
 use crate::runtime::host_api::Api;
 use crate::runtime::provider::Client;
 use crate::runtime::store_ext::ROUND_LIMIT;
-use crate::store::{Inbound, Network, NewInstance, RuntimeSettings, Store};
+use crate::store::{Inbound, InstancePatch, Network, NewInstance, RuntimeSettings, Store};
 use crate::supervisor::{BootInfo, DriverError, HostApi, StartRequest, Stats, Supervisor};
 
 /// 来信时刻的默认值。
 pub const DEFAULT_AT: &str = "2026-12-15T09:00:00.000Z";
-const MODEL: &str = "replay-model";
+/// `connection` 的名字。
+const MAIN: &str = "replay";
 const POLL: Duration = Duration::from_millis(20);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -44,6 +44,9 @@ pub struct Case {
     pub description: String,
     #[serde(default)]
     pub connection: CaseConnection,
+    /// 中途可以换到的其他连接（26），按名字在 `switch` 事件里引用。
+    #[serde(default)]
+    pub connections: BTreeMap<String, CaseConnection>,
     /// 实例提示词，不写时用默认提示词（与管理端新建实例相同）。
     #[serde(default)]
     pub prompt: Option<String>,
@@ -62,10 +65,47 @@ pub struct Case {
 pub struct CaseConnection {
     #[serde(default)]
     pub kind: ProviderKind,
+    /// 不写时按接口的默认值（26）。
     #[serde(default)]
-    pub bash_tool: bool,
+    pub bash_tool: Option<bool>,
     #[serde(default)]
     pub image: bool,
+}
+
+impl CaseConnection {
+    /// 用例里的连接对应的配置；型号按名字区分，请求里因此看得出发给了谁。
+    fn config(&self, name: &str, base_url: &str, key: &Path) -> ModelConnection {
+        let model = model_of(name);
+        let listed = |want: bool| {
+            (self.bash_tool == Some(want))
+                .then(|| model.clone())
+                .into_iter()
+                .collect()
+        };
+        ModelConnection {
+            name: name.into(),
+            models: vec![model.clone()],
+            kind: self.kind,
+            base_url: Some(base_url.into()),
+            api_key_env: None,
+            api_key_file: Some(key.into()),
+            http_proxy: None,
+            context_tokens: 128_000,
+            max_output_tokens: 1024,
+            bash_tool_models: listed(true),
+            bash_text_models: listed(false),
+            media: if self.image {
+                [(model, vec!["image".into()])].into_iter().collect()
+            } else {
+                Default::default()
+            },
+            max_request_attachment_bytes: None,
+        }
+    }
+}
+
+fn model_of(connection: &str) -> String {
+    format!("{connection}-model")
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -81,6 +121,8 @@ pub enum Event {
         #[serde(default)]
         from: Option<String>,
     },
+    /// 把实例换到 `connections` 里的连接，`replay` 是换回 `connection`（26）。
+    Switch { connection: String },
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -88,6 +130,12 @@ pub enum Event {
 pub enum Response {
     /// 按连接类型包装成普通文本回答。
     Text { text: String },
+    /// 按连接类型和传送方式包装成一条可执行的脚本，`think` 是只有这家认得的推理。
+    Script {
+        script: String,
+        #[serde(default)]
+        think: Option<String>,
+    },
     /// 原样作为响应正文。
     Raw { raw: Value },
 }
@@ -131,6 +179,15 @@ pub fn load_case(path: &Path) -> anyhow::Result<Case> {
         if i > 0 && matches!(e, Event::Boot {}) {
             bail!("boot 只能是第一个事件");
         }
+        if let Event::Switch { connection: c } = e
+            && c != MAIN
+            && !case.connections.contains_key(c)
+        {
+            bail!("connections 里没有连接 {c}");
+        }
+    }
+    if case.connections.contains_key(MAIN) {
+        bail!("连接名 {MAIN} 留给 connection");
     }
     for p in case.workspace.keys() {
         let ok = !p.is_empty()
@@ -181,21 +238,92 @@ fn wrap(kind: ProviderKind, text: &str) -> Value {
     }
 }
 
+/// 可执行的回答。`n` 是第几次请求；`openai` 和 `responses` 的调用 ID 带 `:`，换到
+/// `anthropic` 时必须替换（26）。
+fn wrap_script(
+    kind: ProviderKind,
+    tool: bool,
+    n: usize,
+    script: &str,
+    think: Option<&str>,
+) -> Value {
+    let args = json!({"script": script});
+    match kind {
+        ProviderKind::Openai => {
+            let mut v = wrap(kind, script);
+            let m = &mut v["choices"][0]["message"];
+            if let Some(t) = think {
+                m["reasoning_content"] = json!(t);
+            }
+            if tool {
+                m["content"] = Value::Null;
+                m["tool_calls"] = json!([{"id": format!("call:{n}"), "type": "function",
+                    "function": {"name": "bash", "arguments": args.to_string()}}]);
+                v["choices"][0]["finish_reason"] = json!("tool_calls");
+            }
+            v
+        }
+        ProviderKind::Anthropic => {
+            let mut v = wrap(kind, script);
+            if tool {
+                v["content"] = json!([{"type": "tool_use", "id": format!("toolu_{n}"),
+                    "name": "bash", "input": args}]);
+                v["stop_reason"] = json!("tool_use");
+            }
+            if let (Some(t), Some(blocks)) = (think, v["content"].as_array_mut()) {
+                blocks.insert(
+                    0,
+                    json!({"type": "thinking", "thinking": "", "signature": t}),
+                );
+            }
+            v
+        }
+        ProviderKind::Responses => {
+            let mut v = wrap(kind, script);
+            if tool {
+                v["output"] = json!([{"type": "function_call", "id": format!("fc_{n}"),
+                    "call_id": format!("call:{n}"), "name": "bash", "arguments": args.to_string()}]);
+            }
+            if let (Some(t), Some(items)) = (think, v["output"].as_array_mut()) {
+                items.insert(
+                    0,
+                    json!({"type": "reasoning", "id": format!("rs_{n}"),
+                    "summary": [], "encrypted_content": t}),
+                );
+            }
+            v
+        }
+    }
+}
+
 // ---- 回放服务 ----
 
 #[derive(Default)]
 struct Model {
-    queue: Mutex<VecDeque<Value>>,
+    queue: Mutex<VecDeque<Response>>,
     requests: Mutex<Vec<Value>>,
     ids: Arc<Mutex<Vec<String>>>,
     inflight: AtomicUsize,
     exhausted: AtomicBool,
 }
 
-async fn answer(State(m): State<Arc<Model>>, Json(req): Json<Value>) -> (StatusCode, Json<Value>) {
+async fn answer(
+    m: Arc<Model>,
+    kind: ProviderKind,
+    Json(req): Json<Value>,
+) -> (StatusCode, Json<Value>) {
     m.inflight.fetch_add(1, Ordering::SeqCst);
-    m.requests.lock().unwrap().push(req);
-    let next = m.queue.lock().unwrap().pop_front();
+    let tool = req["tools"].is_array();
+    let n = {
+        let mut all = m.requests.lock().unwrap();
+        all.push(req);
+        all.len()
+    };
+    let next = m.queue.lock().unwrap().pop_front().map(|r| match r {
+        Response::Text { text } => wrap(kind, &text),
+        Response::Script { script, think } => wrap_script(kind, tool, n, &script, think.as_deref()),
+        Response::Raw { raw } => raw,
+    });
     let out = match next {
         Some(v) => {
             let ids = m.ids.lock().unwrap().clone();
@@ -385,22 +513,18 @@ pub async fn run_case(case: &Case) -> anyhow::Result<Value> {
     let ids: Arc<Mutex<Vec<String>>> = Arc::default();
     let model = Arc::new(Model {
         ids: ids.clone(),
+        queue: Mutex::new(case.responses.iter().cloned().collect()),
         ..Default::default()
     });
-    {
-        let mut q = model.queue.lock().unwrap();
-        for r in &case.responses {
-            q.push_back(match r {
-                Response::Text { text } => wrap(case.connection.kind, text),
-                Response::Raw { raw } => raw.clone(),
-            });
-        }
+    let mut app = axum::Router::new();
+    for (path, kind) in [
+        ("/v1/chat/completions", ProviderKind::Openai),
+        ("/v1/messages", ProviderKind::Anthropic),
+        ("/v1/responses", ProviderKind::Responses),
+    ] {
+        let m = model.clone();
+        app = app.route(path, post(move |req| answer(m.clone(), kind, req)));
     }
-    let app = axum::Router::new()
-        .route("/v1/chat/completions", post(answer))
-        .route("/v1/messages", post(answer))
-        .route("/v1/responses", post(answer))
-        .with_state(model.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let server = tokio::spawn(async move {
@@ -410,28 +534,11 @@ pub async fn run_case(case: &Case) -> anyhow::Result<Value> {
 
     let key = dir.join("key");
     std::fs::write(&key, "synthetic-replay-key\n")?;
-    let conn = ModelConnection {
-        name: "replay".into(),
-        models: vec![MODEL.into()],
-        kind: case.connection.kind,
-        base_url: Some(format!("http://{addr}/v1")),
-        api_key_env: None,
-        api_key_file: Some(key),
-        http_proxy: None,
-        context_tokens: 128_000,
-        max_output_tokens: 1024,
-        bash_tool_models: if case.connection.bash_tool {
-            vec![MODEL.into()]
-        } else {
-            vec![]
-        },
-        media: if case.connection.image {
-            [(MODEL.into(), vec!["image".into()])].into_iter().collect()
-        } else {
-            Default::default()
-        },
-        max_request_attachment_bytes: None,
-    };
+    let base_url = format!("http://{addr}/v1");
+    let conns = std::iter::once((MAIN, &case.connection))
+        .chain(case.connections.iter().map(|(n, c)| (n.as_str(), c)))
+        .map(|(name, c)| c.config(name, &base_url, &key))
+        .collect();
 
     // 数据库和实例。
     let store = Arc::new(Store::new(
@@ -442,8 +549,8 @@ pub async fn run_case(case: &Case) -> anyhow::Result<Value> {
         name: "replay".into(),
         description: String::new(),
         backend: "native".into(),
-        model_connection: "replay".into(),
-        model: MODEL.into(),
+        model_connection: MAIN.into(),
+        model: model_of(MAIN),
         prompt: case
             .prompt
             .clone()
@@ -481,7 +588,7 @@ pub async fn run_case(case: &Case) -> anyhow::Result<Value> {
         exhausted: AtomicBool::new(false),
     });
     let settings = Arc::new(Settings {
-        models: RwLock::new(vec![conn]),
+        models: RwLock::new(conns),
         foreground_timeout: Duration::from_secs(120),
         message_grace: Duration::from_secs(10),
     });
@@ -544,8 +651,24 @@ pub async fn run_case(case: &Case) -> anyhow::Result<Value> {
     states.push(state_entry(&store, &inst.id, "boot")?);
     let mut n = 0;
     for e in &case.events {
-        let Event::Message { body, at, from } = e else {
-            continue;
+        let (body, at, from) = match e {
+            Event::Boot {} => continue,
+            Event::Switch { connection } => {
+                let cur = store.get_instance(&inst.id)?;
+                let patch = InstancePatch {
+                    model_connection: Some(connection.clone()),
+                    model: Some(model_of(connection)),
+                    ..Default::default()
+                };
+                store.update_instance(&inst.id, cur.config_rev, patch)?;
+                states.push(state_entry(
+                    &store,
+                    &inst.id,
+                    &format!("switch {connection}"),
+                )?);
+                continue;
+            }
+            Event::Message { body, at, from } => (body, at, from),
         };
         n += 1;
         let label = format!("m{n}");

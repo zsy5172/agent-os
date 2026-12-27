@@ -681,6 +681,7 @@ mod tests {
                     had_wake: false,
                     tool_call: None,
                     message_phase: None,
+                    note: None,
                     native: None,
                 },
             )

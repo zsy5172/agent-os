@@ -23,6 +23,9 @@ const TALK_LIMIT: usize = 3;
 /// 一个窗口里原样重放被拒这么多次，就不再保存附件：提供方多半一直不接受。只被拒一次
 /// 可能是中转换了上游账户，之后的回答仍然能重放。
 const NATIVE_REJECTIONS: u32 = 2;
+/// 文本模式的回答带说明文字时写给模型的提示：实测有的模型把脚本写在这里，以为已经执行（26）。
+const COMMENTARY_NOTE: &str =
+    "说明文字（commentary）没有执行，执行的只有最后的回答（final_answer）";
 const RETRY_MIN: Duration = Duration::from_secs(5);
 const RETRY_MAX: Duration = Duration::from_secs(600);
 
@@ -577,6 +580,12 @@ impl AgentLoop {
         if let Some(t) = &outcome.text {
             generation["text"] = json!(t);
         }
+        // 工具模式里说明文字和调用是分开的，模型不会弄混。
+        let note = outcome
+            .commentary
+            .as_ref()
+            .filter(|c| !built.request.bash_tool && !c.trim().is_empty())
+            .map(|_| COMMENTARY_NOTE);
         // 没事可做，等同于 agent wait；连续几次只打印文字也一样。
         let talk = matches!(&outcome.kind, Kind::Script(s) if is_talk(&s.body));
         let repeated = || {
@@ -592,6 +601,7 @@ impl AgentLoop {
             // 刚收到新事件时照常执行：模型可能把要说的话写成了注释，下一轮能发现没有回复。
             Kind::Script(s) if !idle => s,
             other => {
+                let empty = matches!(other, Kind::Empty);
                 generation["status"] = json!("not_executed");
                 generation["reason"] = json!(match other {
                     Kind::Script(_) if talk => {
@@ -610,8 +620,12 @@ impl AgentLoop {
                     tracing::warn!(instance = %self.id, "生成记录写入失败：{e}");
                     return Some(Retry::BACKOFF);
                 }
-                if idle {
-                    self.remind(true);
+                if let Some(text) = note {
+                    let notice = json!({"kind": "notice", "text": text});
+                    let _ = self.store.record_system(&self.id, notice, false, false);
+                }
+                if idle || empty {
+                    self.remind(true, empty);
                 }
                 let _ = self.store.set_loop_state(&self.id, self.epoch, "waiting");
                 return None;
@@ -649,6 +663,7 @@ impl AgentLoop {
                 had_wake: built.had_wake,
                 tool_call: script.call.as_deref(),
                 message_phase: script.phase.as_deref(),
+                note,
                 native: native.as_ref(),
             },
         );
@@ -665,7 +680,7 @@ impl AgentLoop {
         };
         // 提醒与脚本的输出一起交给下一轮。
         if talk {
-            self.remind(false);
+            self.remind(false, false);
         }
         match self
             .sup
@@ -681,9 +696,10 @@ impl AgentLoop {
         None
     }
 
-    /// 最近一条来信还没有回复时写一条提醒，同一条来信只提醒一次。
-    fn remind(&self, wake: bool) {
-        if let Ok(Some(text)) = self.store.remind_unanswered(&self.id) {
+    /// 最近一条来信还没有回复时写一条提醒，同一条来信只提醒一次。`unexecuted`：刚才的
+    /// 回答没有可执行的内容。
+    fn remind(&self, wake: bool, unexecuted: bool) {
+        if let Ok(Some(text)) = self.store.remind_unanswered(&self.id, unexecuted) {
             let notice = json!({"kind": "notice", "text": text});
             let _ = self.store.record_system(&self.id, notice, wake, true);
         }

@@ -64,6 +64,13 @@ impl Store {
                 payload["message_phase"] = json!(p);
             }
             let seq = insert_timeline(&tx, id, "script", &ts, &payload)?;
+            let note = d
+                .note
+                .map(|text| {
+                    let notice = json!({"kind": "notice", "text": text});
+                    crate::store::insert_system(&tx, id, &notice, false, false)
+                })
+                .transpose()?;
             tx.execute(
                 "UPDATE instances SET state='executing', updated_at=?2 WHERE id=?1",
                 params![id, ts],
@@ -76,11 +83,15 @@ impl Store {
                     seq,
                 },
                 generation_seq,
+                note,
             )
         };
-        let (out, generation_seq) = out;
+        let (out, generation_seq, note) = out;
         self.item(id, generation_seq);
         self.item(id, out.seq);
+        if let Some(seq) = note {
+            self.item(id, seq);
+        }
         self.notify(Notice::State {
             instance: id.into(),
         });
@@ -140,8 +151,9 @@ impl Store {
     }
 
     /// 最近一条交给模型、需要回复的来信还没有任何回复时，返回提醒的文字；同一条只返回
-    /// 一次。模型有时把答复打印到终端就去等待，对方看不到脚本的输出。
-    pub fn remind_unanswered(&self, id: &str) -> Result<Option<String>> {
+    /// 一次。模型有时把答复打印到终端就去等待，对方看不到脚本的输出。`unexecuted`：答复
+    /// 写在了不执行的地方（26）。
+    pub fn remind_unanswered(&self, id: &str, unexecuted: bool) -> Result<Option<String>> {
         let (seq, mid) = {
             let conn = self.conn();
             let st = conn.prepare(
@@ -178,8 +190,13 @@ impl Store {
         if done.insert(id.to_string(), seq) == Some(seq) {
             return Ok(None);
         }
+        let hidden = if unexecuted {
+            "。刚才的回答没有可执行的内容，正文和说明文字都不会执行，对方也看不到"
+        } else {
+            "，对方看不到脚本的输出"
+        };
         Ok(Some(format!(
-            "{mid} 还没有回复，对方看不到脚本的输出。先用 agent reply --to {mid} 回复，再 agent wait；还没有结果或不用回复，就再执行一次 agent wait"
+            "{mid} 还没有回复{hidden}。先用 agent reply --to {mid} 回复，再 agent wait；还没有结果或不用回复，就再执行一次 agent wait"
         )))
     }
 

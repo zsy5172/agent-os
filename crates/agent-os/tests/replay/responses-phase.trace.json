@@ -73,7 +73,7 @@
         {
           "content": [
             {
-              "text": "[exit 0]\nMessage from admin@console on console at 12:00 ...\n[id=m2]\n请确认示例任务\nEOF\nroot@device:/workspace# ",
+              "text": "[说明文字（commentary）没有执行，执行的只有最后的回答（final_answer）]\n[exit 0]\nMessage from admin@console on console at 12:00 ...\n[id=m2]\n请确认示例任务\nEOF\nroot@device:/workspace# ",
               "type": "input_text"
             }
           ],
@@ -142,7 +142,7 @@
     },
     {
       "after": "m1",
-      "delivered_seq": 5,
+      "delivered_seq": 6,
       "rounds": 1,
       "state": "waiting"
     }
@@ -194,6 +194,14 @@
     },
     {
       "payload": {
+        "kind": "notice",
+        "text": "说明文字（commentary）没有执行，执行的只有最后的回答（final_answer）"
+      },
+      "seq": 4,
+      "type": "system"
+    },
+    {
+      "payload": {
         "background": null,
         "exit": 0,
         "job_id": "j1",
@@ -203,7 +211,7 @@
         "stdout": "",
         "truncated_total": null
       },
-      "seq": 4,
+      "seq": 5,
       "type": "observation"
     },
     {
@@ -215,7 +223,7 @@
         "sent_at": "2026-12-15T12:00:00.000Z",
         "source": "console"
       },
-      "seq": 5,
+      "seq": 6,
       "type": "message.in"
     },
     {
@@ -224,12 +232,12 @@
         "config_rev": 1,
         "connection": "replay",
         "decision": 0,
-        "estimated_tokens": 935,
+        "estimated_tokens": 967,
         "model": "replay-model",
         "provider": "responses",
         "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
         "status": "ok",
-        "upto": 5,
+        "upto": 6,
         "usage": {
           "cached_tokens": null,
           "input_tokens": 0,
@@ -237,7 +245,7 @@
           "reasoning_tokens": null
         }
       },
-      "seq": 6,
+      "seq": 7,
       "type": "generation"
     },
     {
@@ -250,8 +258,16 @@
         "phase": "dispatching",
         "script_id": "<s2>"
       },
-      "seq": 7,
+      "seq": 8,
       "type": "script"
+    },
+    {
+      "payload": {
+        "kind": "notice",
+        "text": "说明文字（commentary）没有执行，执行的只有最后的回答（final_answer）"
+      },
+      "seq": 9,
+      "type": "system"
     },
     {
       "payload": {
@@ -261,7 +277,7 @@
         "reply_to": "m2",
         "route": "console"
       },
-      "seq": 8,
+      "seq": 10,
       "type": "message.out"
     },
     {
@@ -275,7 +291,7 @@
         "stdout": "delivered r1\n",
         "truncated_total": null
       },
-      "seq": 9,
+      "seq": 11,
       "type": "observation"
     }
   ]

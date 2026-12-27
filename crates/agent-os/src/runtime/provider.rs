@@ -532,7 +532,7 @@ fn without_url(e: reqwest::Error) -> String {
 }
 
 const TOOL: &str = "bash";
-const TOOL_DESCRIPTION: &str = "在终端执行一段 Bash 脚本。script 是脚本原文，与直接回答脚本相同。";
+const TOOL_DESCRIPTION: &str = "在终端执行一段 Bash 脚本。script 是脚本原文，不加 Markdown 围栏。";
 
 fn tool_parameters() -> Value {
     json!({
@@ -1239,6 +1239,7 @@ mod tests {
             context_tokens: 1000,
             max_output_tokens: 10,
             bash_tool_models: vec![],
+            bash_text_models: vec![],
             media: Default::default(),
             max_request_attachment_bytes: None,
         };
