@@ -235,14 +235,32 @@ impl Tasks {
         Instant::now().saturating_duration_since(self.heard.max(self.playing))
     }
 
-    /// 用户最后一句是在告别。
+    /// 用户最后一句是在告别。漏听只是多等一会儿（没有人说话照样会挂断），听错却打断对话，
+    /// 所以否定、转述和提问都不算。
     pub fn farewell(&self) -> bool {
-        let line: String = self.line.chars().filter(|c| c.is_alphanumeric()).collect();
-        line.chars().count() <= 16
-            && !line.ends_with('吗')
-            && ["再见", "拜拜", "挂断", "挂了吧", "挂电话", "退下"]
-                .iter()
-                .any(|w| line.contains(w))
+        let has = |s: &str, words: &[&str]| words.iter().any(|w| s.contains(w));
+        let mut parts = self.line.split(|c: char| !c.is_alphanumeric());
+        let size = self.line.chars().filter(|c| c.is_alphanumeric()).count();
+        let asked = ["翻译", "怎么", "意思", "为什么", "什么时候", "刚才"];
+        if size > 16 || has(&self.line, &asked) {
+            return false;
+        }
+        parts.any(|part| {
+            let said = |word: &&str| {
+                let (before, _) = part.split_once(word)?;
+                Some(before.replace("别的", ""))
+            };
+            let hang = ["挂断", "挂了吧", "挂电话", "退下"].iter().find_map(said);
+            let bye = ["再见", "拜拜"].iter().find_map(said);
+            !part.ends_with('吗')
+                && (hang.is_some_and(|b| !b.ends_with('没') && !has(&b, &["别", "不", "等", "再"]))
+                    || bye.is_some_and(|b| {
+                        !has(
+                            &b,
+                            &["说", "讲", "写", "念", "唱", "放", "首", "叫", "跟", "帮"],
+                        )
+                    }))
+        })
     }
 
     /// 投递到期的委派，取回实例的进度、提问和回复。
@@ -439,6 +457,16 @@ mod tests {
             ("昨天跟他说再见了吗？", false),
             ("帮我写一封邮件，结尾跟大家说一声再见，语气轻松一点", false),
             ("看一下磁盘", false),
+            ("没别的事了挂断吧", true),
+            ("不用了，退下吧。", true),
+            ("那我先挂了，拜拜！", true),
+            ("先别挂断。", false),
+            ("不要挂电话", false),
+            ("帮我翻译一下再见。", false),
+            ("等我回来再挂断", false),
+            ("“再见”用英语怎么说？", false),
+            ("刚才为什么挂断了", false),
+            ("放一首再见", false),
         ] {
             assert_eq!(talk(&[(Role::User, 1, line)]).farewell(), want, "{line}");
         }
