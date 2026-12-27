@@ -19,6 +19,7 @@ use crate::util::{now, random_token};
 
 pub const MANIFEST: &str = "agent-os-backup.json";
 pub const FORMAT: u32 = 1;
+const MAX_MANIFEST: usize = 1 << 20;
 /// 系统部分是虚拟机系统盘的备份（25）。单独编号，不认识系统盘的旧版本会拒绝，不会把它
 /// 恢复到错误的位置。
 pub const FORMAT_IMAGE: u32 = 2;
@@ -249,6 +250,14 @@ fn write_part<W: Write>(
     })
 }
 
+fn check_disk(dir: &Path) -> Result<()> {
+    let disk = dir.join("system.img");
+    if !std::fs::symlink_metadata(&disk).is_ok_and(|m| m.is_file() && m.len() > 0) {
+        bail!("缺少虚拟机系统盘或文件为空：{}", disk.display());
+    }
+    Ok(())
+}
+
 /// 把各部分写进 `out`。`out` 已存在时拒绝；先写同目录的临时文件，完成后改名。
 pub fn write_archive(out: &Path, id: &Identity, parts: &[(Part, PathBuf)]) -> Result<Summary> {
     if parts.is_empty() {
@@ -261,7 +270,13 @@ pub fn write_archive(out: &Path, id: &Identity, parts: &[(Part, PathBuf)]) -> Re
         parts: parts.iter().map(|(p, _)| p.name().to_string()).collect(),
         ..Default::default()
     };
-    for (part, dir) in parts {
+    for (n, (part, dir)) in parts.iter().enumerate() {
+        if parts[..n].iter().any(|(p, _)| p == part) {
+            bail!("重复的备份部分 {}", part.name());
+        }
+        if *part == Part::System && id.system_format == SystemFormat::Ext4Image {
+            check_disk(dir)?;
+        }
         prescan(*part, dir, &mut sum.skipped)?;
     }
     let system_format = parts
@@ -301,26 +316,33 @@ pub fn write_archive(out: &Path, id: &Identity, parts: &[(Part, PathBuf)]) -> Re
             .custom_flags(libc_nofollow())
             .open(&tmp)
             .with_context(|| format!("创建 {}", tmp.display()))?;
-        let zst = out.extension().is_some_and(|e| e == "zst");
-        let w: Box<dyn Write> = if zst {
-            Box::new(zstd::stream::write::Encoder::new(f.try_clone()?, 3)?.auto_finish())
-        } else {
-            Box::new(f.try_clone()?)
+        let mut write = |w: &mut dyn Write| -> Result<()> {
+            let mut b = tar::Builder::new(w);
+            let body = serde_json::to_vec_pretty(&manifest)?;
+            if body.len() > MAX_MANIFEST {
+                bail!("备份清单超过 1 MiB");
+            }
+            let mut h = Header::new_gnu();
+            h.set_entry_type(EntryType::Regular);
+            h.set_mode(0o600);
+            h.set_size(body.len() as u64);
+            h.set_mtime(0);
+            b.append_data(&mut h, MANIFEST, &body[..])?;
+            for (part, dir) in parts {
+                write_part(&mut b, *part, dir, &mut sum)?;
+            }
+            b.finish()?;
+            Ok(())
         };
-        let mut b = tar::Builder::new(w);
-        let body = serde_json::to_vec_pretty(&manifest)?;
-        let mut h = Header::new_gnu();
-        h.set_entry_type(EntryType::Regular);
-        h.set_mode(0o600);
-        h.set_size(body.len() as u64);
-        h.set_mtime(0);
-        b.append_data(&mut h, MANIFEST, &body[..])?;
-        for (part, dir) in parts {
-            write_part(&mut b, *part, dir, &mut sum)?;
+        if out.extension().is_some_and(|e| e == "zst") {
+            // 析构时自动收尾会丢掉最后写入的错误，损坏的文件不能改名为正式备份。
+            let mut encoder = zstd::stream::write::Encoder::new(&f, 3)?;
+            encoder.include_checksum(true)?;
+            write(&mut encoder)?;
+            encoder.finish()?;
+        } else {
+            write(&mut &f)?;
         }
-        let mut w = b.into_inner()?;
-        w.flush()?;
-        drop(w);
         f.sync_all()?;
         rustix::fs::renameat_with(
             rustix::fs::CWD,
@@ -361,11 +383,22 @@ fn take_manifest<R: Read>(entry: Option<io::Result<tar::Entry<'_, R>>>) -> Resul
     {
         bail!("归档的第一个条目不是 {MANIFEST}，不是 agent-os 备份");
     }
+    if e.size() > MAX_MANIFEST as u64 {
+        bail!("备份清单超过 1 MiB");
+    }
     let mut buf = Vec::new();
-    (&mut e).take(1 << 20).read_to_end(&mut buf)?;
+    e.read_to_end(&mut buf)?;
     let m: Manifest = serde_json::from_slice(&buf).context("清单格式不对")?;
     if !matches!(m.format, FORMAT | FORMAT_IMAGE) {
         bail!("不支持的备份格式 {}", m.format);
+    }
+    if (m.format == FORMAT_IMAGE) != (m.system_format == Some(SystemFormat::Ext4Image)) {
+        bail!("系统盘格式与备份格式号不符");
+    }
+    for (n, part) in m.parts.iter().enumerate() {
+        if Part::parse(part).is_none() || m.parts[..n].contains(part) {
+            bail!("未知或重复的备份部分 {part}");
+        }
     }
     Ok(m)
 }
@@ -453,6 +486,7 @@ fn ensure_dirs(root: BorrowedFd<'_>, rel: &[&std::ffi::OsStr]) -> Result<OwnedFd
 fn restore_entries<R: Read>(
     entries: tar::Entries<'_, R>,
     stages: &mut [Stage],
+    available: &[Part],
     sum: &mut Summary,
 ) -> Result<()> {
     for e in entries {
@@ -463,6 +497,9 @@ fn restore_entries<R: Read>(
             safefs::safe_components(&raw).with_context(|| format!("归档条目名越界：{shown}"))?;
         let part = Part::parse(&comps[0].to_string_lossy())
             .with_context(|| format!("归档条目不属于任何部分：{shown}"))?;
+        if !available.contains(&part) {
+            bail!("归档条目不在清单中：{shown}");
+        }
         let rel_comps = &comps[1..];
         let rel: PathBuf = rel_comps.iter().collect();
         let ty = e.header().entry_type();
@@ -481,7 +518,9 @@ fn restore_entries<R: Read>(
         match ty {
             EntryType::Directory => {
                 if rel_comps.is_empty() {
-                    stage.root = Some(meta);
+                    if stage.root.replace(meta).is_some() {
+                        bail!("{shown}：重复的根目录");
+                    }
                 } else {
                     ensure_dirs(root, rel_comps).with_context(ctx)?;
                     stage.dirs.push(meta);
@@ -518,6 +557,9 @@ fn restore_entries<R: Read>(
                 .with_context(ctx)?;
                 let mut f = File::from(fd);
                 let n = copy_sparse(&mut e, &mut f).with_context(ctx)?;
+                if n != e.size() {
+                    bail!("{shown}：文件未写完整");
+                }
                 apply_fd(f.as_fd(), &meta).with_context(ctx)?;
                 sum.bytes += n;
             }
@@ -605,32 +647,50 @@ pub fn restore(
     parts: &[Part],
     targets: &dyn Fn(Part) -> PathBuf,
 ) -> Result<Summary> {
-    let manifest = read_manifest(from)?;
-    if manifest.instance != instance {
-        bail!("备份属于实例 {}，不是 {instance}", manifest.instance);
-    }
-    let available: Vec<Part> = manifest
-        .parts
-        .iter()
-        .filter_map(|p| Part::parse(p))
-        .collect();
-    let chosen: Vec<Part> = if parts.is_empty() {
-        available.clone()
-    } else {
-        for p in parts {
-            if !available.contains(p) {
-                bail!("备份中没有 {}", p.name());
-            }
-        }
-        parts.to_vec()
-    };
-    if chosen.is_empty() {
-        bail!("备份中没有可恢复的内容");
-    }
+    restore_checked(from, instance, parts, |_| Ok(()), |p, _| targets(p))
+}
+
+fn restore_checked(
+    from: &Path,
+    instance: &str,
+    parts: &[Part],
+    check: impl FnOnce(&Manifest) -> Result<()>,
+    targets: impl Fn(Part, SystemFormat) -> PathBuf,
+) -> Result<Summary> {
+    // 验证和解包共用一次打开的文件，保证读到的是同一份备份。
     let mut stages = Vec::new();
     let res = (|| -> Result<Summary> {
+        let mut ar = open_archive(from)?;
+        let mut entries = ar.entries()?;
+        let manifest = take_manifest(entries.next())?;
+        check(&manifest)?;
+        let format = manifest.system_format.unwrap_or(SystemFormat::Directory);
+        if manifest.instance != instance {
+            bail!("备份属于实例 {}，不是 {instance}", manifest.instance);
+        }
+        let available: Vec<Part> = manifest
+            .parts
+            .iter()
+            .filter_map(|p| Part::parse(p))
+            .collect();
+        let chosen: Vec<Part> = if parts.is_empty() {
+            available.clone()
+        } else {
+            for (n, p) in parts.iter().enumerate() {
+                if parts[..n].contains(p) {
+                    bail!("重复的恢复部分 {}", p.name());
+                }
+                if !available.contains(p) {
+                    bail!("备份中没有 {}", p.name());
+                }
+            }
+            parts.to_vec()
+        };
+        if chosen.is_empty() {
+            bail!("备份中没有可恢复的内容");
+        }
         for part in &chosen {
-            let target = targets(*part);
+            let target = targets(*part, format);
             let parent = target
                 .parent()
                 .context("目标目录没有上级目录")?
@@ -662,11 +722,27 @@ pub fn restore(
             skipped: manifest.skipped.clone(),
             ..Default::default()
         };
-        let mut ar = open_archive(from)?;
-        let mut entries = ar.entries()?;
-        take_manifest(entries.next())?;
-        restore_entries(entries, &mut stages, &mut sum)?;
+        restore_entries(entries, &mut stages, &available, &mut sum)?;
+        // tar 遇到第一个全零块或 EOF 都会停止。核对第二个结束块并读完压缩流，
+        // 否则在两个条目之间截断的备份也会替换原目录。
+        let mut reader = ar.into_inner();
+        let mut block = [0; 512];
+        reader.read_exact(&mut block).context("缺少备份结束块")?;
+        if block != [0; 512] {
+            bail!("备份结束块无效");
+        }
+        while let n @ 1.. = reader.read(&mut block)? {
+            if block[..n].iter().any(|b| *b != 0) {
+                bail!("备份结束后仍有数据");
+            }
+        }
         for s in &mut stages {
+            if s.root.is_none() {
+                bail!("备份缺少 {} 的根目录", s.part.name());
+            }
+            if s.part == Part::System && format == SystemFormat::Ext4Image {
+                check_disk(&s.dir)?;
+            }
             finish_stage(s)?;
         }
         Ok(sum)
@@ -921,23 +997,34 @@ pub fn run_backup(config: &Path, instance: &str, out: &Path, only: Option<Part>)
 /// `agent-os restore`。
 pub fn run_restore(config: &Path, instance: &str, from: &Path, only: Option<Part>) -> Result<()> {
     let c = context(config, instance)?;
-    let m = read_manifest(from)?;
-    if m.workspace_id != c.workspace_id {
-        bail!(
-            "备份的工作区 {} 与实例当前的工作区 {} 不同",
-            m.workspace_id,
-            c.workspace_id
-        );
-    }
-    let format = m.system_format.unwrap_or(SystemFormat::Directory);
-    if only != Some(Part::Workspace) && m.parts.iter().any(|p| p == Part::System.name()) {
-        check_target(&c.id, &c.dir, c.isolation, format)?;
-    }
     let parts: Vec<Part> = only.into_iter().collect();
-    let sum = restore(from, &c.id, &parts, &|p| match p {
-        Part::Workspace => c.workspace.clone(),
-        Part::System => format.dir(&c.dir),
-    })?;
+    let sum = restore_checked(
+        from,
+        &c.id,
+        &parts,
+        |m| {
+            if m.workspace_id != c.workspace_id {
+                bail!(
+                    "备份的工作区 {} 与实例当前的工作区 {} 不同",
+                    m.workspace_id,
+                    c.workspace_id
+                );
+            }
+            if only != Some(Part::Workspace) && m.parts.iter().any(|p| p == Part::System.name()) {
+                check_target(
+                    &c.id,
+                    &c.dir,
+                    c.isolation,
+                    m.system_format.unwrap_or(SystemFormat::Directory),
+                )?;
+            }
+            Ok(())
+        },
+        |p, format| match p {
+            Part::Workspace => c.workspace.clone(),
+            Part::System => format.dir(&c.dir),
+        },
+    )?;
     print_summary(from, &sum)
 }
 
@@ -997,6 +1084,41 @@ mod sparse_tests {
         );
         assert_eq!(current_format(dir, Some(Isolation::Kvm)), Some(Ext4Image));
         assert_eq!(Ext4Image.dir(dir), dir.join("disk"));
+    }
+
+    #[test]
+    fn incomplete_archives_leave_original_in_place() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = d.path().join("workspace");
+        std::fs::create_dir(&ws).unwrap();
+        std::fs::write(ws.join("data"), b"old").unwrap();
+        let id = Identity {
+            instance: "inst-a",
+            name: "a",
+            workspace_id: "ws-a",
+            isolation: None,
+            system_format: SystemFormat::Directory,
+        };
+        for name in ["full.tar", "full.tar.zst"] {
+            let full = d.path().join(name);
+            write_archive(&full, &id, &[(Part::Workspace, ws.clone())]).unwrap();
+            let bytes = std::fs::read(&full).unwrap();
+            std::fs::write(ws.join("data"), b"current").unwrap();
+            let cuts = if name.ends_with(".zst") {
+                vec![bytes.len() - 1]
+            } else {
+                // 文件条目前、文件中间、两个结束块之间。
+                vec![bytes.len() - 2048, bytes.len() - 1535, bytes.len() - 512]
+            };
+            for len in cuts {
+                std::fs::write(&full, &bytes[..len]).unwrap();
+                assert!(restore(&full, id.instance, &[], &|_| ws.clone()).is_err());
+                assert_eq!(std::fs::read(ws.join("data")).unwrap(), b"current");
+            }
+            std::fs::write(&full, &bytes).unwrap();
+            restore(&full, id.instance, &[], &|_| ws.clone()).unwrap();
+            assert_eq!(std::fs::read(ws.join("data")).unwrap(), b"old");
+        }
     }
 
     #[test]

@@ -380,6 +380,11 @@ async fn a21_restore_rejects_escaping_entries() {
     std::fs::create_dir(&outside).unwrap();
 
     let cases: Vec<(&str, Vec<Raw<'_>>)> = vec![
+        ("no-root", vec![]),
+        (
+            "duplicate-root",
+            vec![(b"workspace", 'd', b""), (b"workspace", 'd', b"")],
+        ),
         ("dotdot", vec![(b"workspace/../escape", 'f', b"x")]),
         ("absolute", vec![(b"/workspace/x", 'f', b"x")]),
         ("other-part", vec![(b"elsewhere/x", 'f', b"x")]),
