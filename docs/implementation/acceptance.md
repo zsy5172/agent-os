@@ -44,7 +44,7 @@ status_reviewed: 2026-12-27
 | A28 | `tests/a122_container.rs`（固定地址与联网） | 同一节点上互相访问见 [Runtime 的放行规则记录](runtime.md#实例出网的放行规则) |
 | A29 | `tests/a02_daemon.rs`、`tests/a10_reconnect.rs` | |
 | A30 | `tests/a02_daemon.rs`、`src/supervisor/conn.rs` | |
-| A31 | `tests/a39_instances.rs`、`tests/a122_container.rs`、`tests/a10_reconnect.rs` | 缺：真实的宿主重启 |
+| A31 | `tests/a39_instances.rs`、`tests/a122_container.rs`、`tests/a10_reconnect.rs` | 节点重启见[节点记录](nodes.md#不同版本一起工作2026-12-27)。缺：Main 所在宿主的重启 |
 | A32 | `tests/a02_daemon.rs`、`src/guest/vsock.rs` | |
 | A33 | `tests/a122_container.rs`、`tests/a121_vm.rs`、`src/supervisor/network.rs`、`src/relay/rules.rs` | |
 | A34 | `tests/a122_container.rs`、`tests/a121_vm.rs` | |
@@ -79,7 +79,7 @@ status_reviewed: 2026-12-27
 | A94 | `tests/a94_im_attach.rs`、`tests/a74_remote_execution.rs` | |
 | A95 | `tests/a95_feishu.rs` | 缺：真实的飞书应用 |
 | A96 | `tests/a96_wecom.rs` | 缺：真实的企业微信机器人 |
-| A97、A98、A100 | `tests/a97_media.rs`、`src/media.rs`、`src/runtime/provider.rs` | 缺：真实模型收音频和 PDF |
+| A97、A98、A100 | `tests/a97_media.rs`、`src/media.rs`、`src/runtime/provider.rs` | [真实模型和浏览器的记录](native-media.md#验证)。缺：接受音频的型号 |
 | A99 | `src/backend/codex/relay.rs`、`tests/a53_codex_peers.rs` | [记录](agent-backends.md#真实-codex-验证记录) |
 | A101、A102 | `web/tests/e2e/pwa.spec.ts` | 缺：各浏览器的安装入口，随 A107 |
 | A103 | `web/tests/e2e/screens.spec.ts`、`web/tests/e2e/pwa.spec.ts` | 缺：真机的安全区和软键盘 |
@@ -111,9 +111,9 @@ status_reviewed: 2026-12-27
 
 - **手机和电脑上的通知**（A101、A103、A107）：安装、授权、送达、点开，以及独立窗口的安全区和软键盘。
 - **飞书和企业微信**（A95、A96）：真实的应用和机器人各收发一次文字、图片和文件。
-- **真实模型**（A97、A98、A127、A128）：接收音频和 PDF 的型号、Claude 官方接口、带 `reasoning_content` 的型号。对话视图里的音频播放和 PDF 下载也要在浏览器里看一次。
+- **真实模型**（A97、A98、A127、A128）：接受音频的型号、Claude 官方接口、带 `reasoning_content` 的型号。
 - **GPT-Live**（A86–A90、A126）：语音质量、插话、委派时机和计费。
 - **Codex 账号**（A61、A68）：官方地址的 `api_key` 账号、真实限流、两个账号之间切换。
 - **硬件**（A111、A113–A115）：真实的 U 盘和摄像头、板载串口、RS232 的接收。
-- **宿主**（A17、A31、A120、A121）：真实重启后自动恢复、ARM64 上的虚拟机、长时间运行。
-- **节点**（A74–A79）：跨公网的节点；v0.3.0 发行包的节点连接新版本的 Main。
+- **宿主**（A17、A31、A120、A121）：Main 所在的宿主真实重启后自动恢复、ARM64 上的虚拟机、长时间运行。
+- **节点**（A74–A79）：跨公网的节点。

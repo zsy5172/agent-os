@@ -11,6 +11,7 @@ use serde_json::json;
 use crate::lifecycle::Lifecycle;
 use crate::manage::Control;
 use crate::media::{Accept, Kind, Meta};
+use crate::protocol::{fit, json_len};
 use crate::render::render;
 use crate::store::{ResetGate, Store, StoreError};
 use crate::supervisor::{CallReply, HostApi};
@@ -137,20 +138,18 @@ impl Api {
             Ok(r) => r,
             Err(e) => return CallReply::err(1, format!("agent: {e}\n")),
         };
+        let full = rows.len() as i64 >= HISTORY_LIMIT;
+        let rows = rows.iter().map(|r| (r.seq, render(r))).collect();
+        let (rows, cut) = fit(rows, |(_, text): &(i64, String)| text.len() + 32);
         let mut out = String::new();
-        let mut last = after;
-        for r in &rows {
-            last = r.seq;
-            let text = render(r);
-            if text.is_empty() {
-                continue;
-            }
-            out.push_str(&format!("[seq {}]\n", r.seq));
-            out.push_str(&text);
+        for (seq, text) in rows.iter().filter(|(_, text)| !text.is_empty()) {
+            out.push_str(&format!("[seq {seq}]\n{text}"));
         }
-        if rows.len() as i64 >= HISTORY_LIMIT {
+        if full || cut {
             out.push_str(&format!(
-                "[已显示 {HISTORY_LIMIT} 条，继续: agent history --after {last}]\n"
+                "[已显示 {} 条，继续: agent history --after {}]\n",
+                rows.len(),
+                rows.last().map_or(after, |r| r.0)
             ));
         }
         CallReply::ok(out)
@@ -273,6 +272,14 @@ impl Api {
         };
         match self.store.job_output(instance, id, after, READ_BLOCKS) {
             Ok((blocks, gaps)) => {
+                let full = blocks.len() as i64 >= READ_BLOCKS;
+                let (blocks, cut) = fit(blocks, |b| json_len(&b.data) + 32);
+                // 后面还有时，缺失区间也只给到这里，其余的由下一次查询给出。
+                let more = full || cut;
+                let end = match blocks.last() {
+                    Some(b) if more => b.block,
+                    _ => i64::MAX,
+                };
                 let state = match (job.state.as_str(), job.exit_code, &job.signal) {
                     ("running", ..) => "running".to_string(),
                     (_, Some(c), _) => format!("done, exit {c}"),
@@ -285,12 +292,14 @@ impl Api {
                     .collect();
                 let gaps: Vec<_> = gaps
                     .into_iter()
-                    .filter(|g| g.1 > after)
+                    .filter(|g| g.1 > after && g.0 <= end)
                     .map(|g| json!([g.0, g.1]))
                     .collect();
                 CallReply {
                     code: 0,
-                    meta: Some(json!({"blocks": blocks, "gaps": gaps, "state": state})),
+                    meta: Some(
+                        json!({"blocks": blocks, "gaps": gaps, "state": state, "more": more}),
+                    ),
                     ..Default::default()
                 }
             }

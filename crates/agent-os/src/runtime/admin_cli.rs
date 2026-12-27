@@ -16,6 +16,7 @@ use crate::manage::instances::{CreateReq, OpReq, PatchReq};
 use crate::manage::memory::{Pre, parse_file};
 use crate::manage::peers::{Outgoing, render_out};
 use crate::manage::{Actor, Control, stored_result};
+use crate::protocol::{fit, json_len};
 use crate::render::{escape, render};
 use crate::store::{AGENT, StoreError};
 use crate::supervisor::CallReply;
@@ -1233,7 +1234,7 @@ fn history(ctl: &Control, actor: &Actor, a: &Args, id: &str) -> R {
     a.only(&["--after", "--last"])?;
     let after = a.int("--after")?;
     let last = a.int("--last")?;
-    let (rows, more) = match (after, last) {
+    let (mut rows, more) = match (after, last) {
         (Some(_), Some(_)) => return Err(usage("--after 与 --last 只能给一个")),
         (None, Some(n)) => {
             let n = n.clamp(1, HISTORY_LIMIT);
@@ -1243,6 +1244,17 @@ fn history(ctl: &Control, actor: &Actor, a: &Args, id: &str) -> R {
             api(ctl.timeline(actor, id, None, Some(after.unwrap_or(0)), HISTORY_LIMIT))?
         }
     };
+    // `--last` 保留最新的，否则保留最早的，其余的留给下一次查询。
+    if last.is_some() {
+        rows.reverse();
+    }
+    let (mut rows, cut) = fit(rows, |r| {
+        json_len(&crate::admin::timeline::item_json(r)) + 32
+    });
+    if last.is_some() {
+        rows.reverse();
+    }
+    let more = more || cut;
     if a.json() {
         let items: Vec<Value> = rows.iter().map(crate::admin::timeline::item_json).collect();
         return Ok(out(
@@ -1268,7 +1280,8 @@ fn history(ctl: &Control, actor: &Actor, a: &Args, id: &str) -> R {
     }
     if more && last.is_none() {
         t.push_str(&format!(
-            "[已显示 {HISTORY_LIMIT} 条，继续: agent admin history {id} --after {last_seq}]\n"
+            "[已显示 {} 条，继续: agent admin history {id} --after {last_seq}]\n",
+            rows.len()
         ));
     }
     if t.is_empty() {
@@ -1279,9 +1292,9 @@ fn history(ctl: &Control, actor: &Actor, a: &Args, id: &str) -> R {
 
 fn jobs(ctl: &Control, actor: &Actor, a: &Args, id: &str) -> R {
     a.only(&[])?;
-    let jobs = api(ctl.jobs(actor, id))?;
+    let (jobs, cut) = fit(api(ctl.jobs(actor, id))?, |j| json_len(j) + 64);
     let v = serde_json::to_value(&jobs).unwrap_or_default();
-    Ok(out(a.json(), &v, || {
+    let mut reply = out(a.json(), &v, || {
         if jobs.is_empty() {
             return "没有作业\n".into();
         }
@@ -1303,19 +1316,31 @@ fn jobs(ctl: &Control, actor: &Actor, a: &Args, id: &str) -> R {
             })
             .collect();
         table(&["ID", "状态", "退出", "开始", "命令"], &rows)
-    }))
+    });
+    if cut {
+        reply.stderr = format!("[只列出最近的 {} 个作业]\n", jobs.len());
+    }
+    Ok(reply)
 }
 
 fn job_read(ctl: &Control, actor: &Actor, a: &Args, id: &str, job: &str) -> R {
     a.only(&["--after"])?;
     let after = a.int("--after")?.unwrap_or(-1);
-    let (j, blocks, gaps) = api(ctl.job_output(actor, id, job, after, 1000))?;
+    const BLOCKS: i64 = 1000;
+    let (j, blocks, mut gaps) = api(ctl.job_output(actor, id, job, after, BLOCKS))?;
+    let full = blocks.len() as i64 >= BLOCKS;
+    let (blocks, cut) = fit(blocks, |b| json_len(&b.data) + 96);
+    let more = full || cut;
     let next = blocks.last().map(|b| b.block);
+    if let Some(n) = next.filter(|_| more) {
+        gaps.retain(|g| g.0 <= n);
+    }
     let v = json!({
         "job": j,
         "blocks": blocks.iter().map(|b| json!({"block": b.block, "stream": b.stream, "data": b.data})).collect::<Vec<_>>(),
         "gaps": gaps.iter().map(|(f, t)| json!({"from": f, "to": t})).collect::<Vec<_>>(),
         "next_after": next,
+        "has_more": more,
     });
     Ok(out(a.json(), &v, || {
         let mut t = String::new();
@@ -1336,7 +1361,8 @@ fn job_read(ctl: &Control, actor: &Actor, a: &Args, id: &str, job: &str) -> R {
         };
         t.push_str(&format!("[job {} {state}", j.job_id));
         if let Some(n) = next {
-            t.push_str(&format!(", next --after {n}"));
+            let hint = if more { "还有更多" } else { "next" };
+            t.push_str(&format!(", {hint} --after {n}"));
         }
         t.push_str("]\n");
         t

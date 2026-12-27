@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 
 use tokio::net::UnixStream;
 
-use crate::protocol::{Frame, Msg, read_frame, write_frame};
+use crate::protocol::{Frame, MAX_FRAME, Msg, read_frame, write_frame};
 
 pub const HELP: &str = "agent：本机与 Agent OS 宿主之间的接口
 
@@ -308,6 +308,10 @@ pub fn main(args: Vec<String>) -> i32 {
             return 2;
         }
     };
+    if stdin.len() > MAX_FRAME - 64 * 1024 {
+        eprintln!("agent: 正文太长，最多 960 KiB。大的内容写成文件，正文里给出路径");
+        return 2;
+    }
     if let Some(k) = &key {
         eprintln!("[key {k}]");
     }

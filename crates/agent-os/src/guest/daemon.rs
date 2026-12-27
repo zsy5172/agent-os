@@ -498,17 +498,15 @@ impl Daemon {
             return;
         };
         let r = self.cli(args, job, payload).await;
-        let _ = write_frame(
-            &mut wr,
-            &Frame::with(
-                Msg::CliOut {
-                    code: r.code,
-                    stderr: r.stderr,
-                },
-                r.stdout,
-            ),
-        )
-        .await;
+        let (code, stderr) = (r.code, r.stderr);
+        let mut f = Frame::with(Msg::CliOut { code, stderr }, r.stdout);
+        if !f.fits() {
+            f = Frame::new(Msg::CliOut {
+                code: 1,
+                stderr: "agent: 结果超过 1 MiB，没有返回。请缩小查询范围\n".into(),
+            });
+        }
+        let _ = write_frame(&mut wr, &f).await;
     }
 
     async fn cli(&self, args: Vec<String>, job: Option<String>, stdin: Vec<u8>) -> Reply {
@@ -592,6 +590,8 @@ impl Daemon {
         let mut stderr = String::new();
         let mut last = after;
         let online = remote.code == 0 || remote.code == 1;
+        let mut more = false;
+        let mut size = 0;
         if remote.code == 0
             && let Some(meta) = &remote.meta
         {
@@ -604,7 +604,9 @@ impl Daemon {
                     stdout.extend_from_slice(data.as_bytes());
                 }
                 last = last.max(n);
+                size += protocol::json_len(&data);
             }
+            more = meta["more"] == true;
             for g in meta["gaps"].as_array().into_iter().flatten() {
                 stderr.push_str(&format!(
                     "[blocks {}-{} lost]\n",
@@ -619,7 +621,18 @@ impl Daemon {
                 Reply::err(remote.code, &remote.stderr)
             };
         }
-        for (n, stream, data) in self.jobs.spooled(id, last) {
+        // 宿主还有没给完的块时先不接本地的，否则中间会漏掉一段。
+        let spooled = if more {
+            Vec::new()
+        } else {
+            self.jobs.spooled(id, last)
+        };
+        for (n, stream, data) in spooled {
+            size += protocol::json_len(&String::from_utf8_lossy(&data));
+            if size > protocol::MAX_FRAME * 3 / 4 && last > after {
+                more = true;
+                break;
+            }
             match stream {
                 Stream::Stdout => stdout.extend_from_slice(&data),
                 Stream::Stderr => stderr.push_str(&String::from_utf8_lossy(&data)),
@@ -643,7 +656,9 @@ impl Daemon {
                 .unwrap_or_default(),
         };
         // 还在运行时说明会被叫醒：只给“接着看”的命令，模型会每隔几秒就查一次。
-        stderr.push_str(&if state == "running" {
+        stderr.push_str(&if more {
+            format!("[job {id} {state}，后面还有输出: agent job read {id} --after {last}]\n")
+        } else if state == "running" {
             format!(
                 "[job {id} running，结束时会叫醒你：没有别的事就 agent wait，不用反复查看；之后的输出: agent job read {id} --after {last}]\n"
             )

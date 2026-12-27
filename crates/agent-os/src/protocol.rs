@@ -11,6 +11,8 @@ pub const VERSION_MIN: u32 = 3;
 pub const VERSION_MAX: u32 = 3;
 /// 帧总长度上限（不含长度字段本身）。
 pub const MAX_FRAME: usize = 1 << 20;
+/// 一次查询最多放多少正文，按写成 JSON 后的长度算（自定）。其余的留给下一次查询。
+pub const MAX_REPLY: usize = MAX_FRAME / 2;
 /// 输出块的最大字节数。
 pub const CHUNK: usize = 64 * 1024;
 
@@ -197,6 +199,11 @@ impl Frame {
         Self { msg, payload }
     }
 
+    /// 能不能放进一帧。
+    pub fn fits(&self) -> bool {
+        json_len(&self.msg) + self.payload.len() + 4 <= MAX_FRAME
+    }
+
     pub fn encode(&self) -> std::io::Result<Vec<u8>> {
         let head = serde_json::to_vec(&self.msg)?;
         let total = 4 + head.len() + self.payload.len();
@@ -213,6 +220,27 @@ impl Frame {
         out.extend_from_slice(&self.payload);
         Ok(out)
     }
+}
+
+/// 写成 JSON 后的字节数。
+pub fn json_len(v: &impl Serialize) -> usize {
+    serde_json::to_vec(v).map_or(usize::MAX / 2, |b| b.len())
+}
+
+/// 从头取到 `MAX_REPLY` 为止，至少取一个。第二个值是后面还有没有。
+pub fn fit<T>(mut items: Vec<T>, len: impl Fn(&T) -> usize) -> (Vec<T>, bool) {
+    let mut total = 0;
+    let keep = items
+        .iter()
+        .take_while(|i| {
+            total += len(i);
+            total <= MAX_REPLY
+        })
+        .count()
+        .max(1);
+    let more = items.len() > keep;
+    items.truncate(keep);
+    (items, more)
 }
 
 fn invalid(msg: &str) -> std::io::Error {
@@ -271,6 +299,24 @@ pub fn negotiate(min: u32, max: u32) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replies_stay_within_a_frame() {
+        let big = "页\n".repeat(MAX_REPLY / 16);
+        let (some, more) = fit(vec![&big; 9], json_len);
+        assert!(more && some.len() > 1 && some.len() < 9);
+        assert!(some.iter().map(json_len).sum::<usize>() <= MAX_REPLY);
+        // 一个就超过时也要给，否则永远读不到后面。
+        let huge = "x".repeat(MAX_REPLY + 1);
+        assert_eq!(fit(vec![&huge; 2], |s| s.len()).0.len(), 1);
+        assert!(!fit(vec!["a", "b"], |s| s.len()).1);
+        assert!(fit(Vec::<&str>::new(), |s| s.len()).0.is_empty());
+
+        let f = |n: usize| Frame::with(Msg::Ping { n: 1 }, vec![0; n]);
+        let head = json_len(&f(0).msg) + 4;
+        assert!(f(MAX_FRAME - head).fits() && f(MAX_FRAME - head).encode().is_ok());
+        assert!(!f(MAX_FRAME - head + 1).fits() && f(MAX_FRAME - head + 1).encode().is_err());
+    }
 
     #[tokio::test]
     async fn roundtrip_and_partial() {

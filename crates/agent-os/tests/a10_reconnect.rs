@@ -259,6 +259,24 @@ async fn a08_results_are_bounded() {
     eventually_for(LIMIT, || async { next().is_some() }).await;
     let sent = next().unwrap();
     assert!(sent.len() < 200 << 10, "{}", sent.len());
+
+    // 实例里分几次读完，每次都说明后面还有没有；超过一帧的内容不会断开连接。
+    let pages = format!(
+        ": pages\nn=0\nk=0\n: > all\nwhile [ -n \"$n\" ]; do\n  \
+         agent job read {j} --after $n >> all 2> err || break\n  k=$((k+1))\n  \
+         n=$(sed -n 's/.*后面还有输出: .* --after \\([0-9]*\\)]$/\\1/p' err)\ndone\necho \"pages=$k\"\n"
+    );
+    fake.on("第三件", &pages);
+    say(&c, &id, "k-3", "第三件").await;
+    let (p, o) = finished(&h, &id, ": pages").await;
+    assert_eq!(o["exit"], 0, "{o}");
+    let k = output(&h, &id, &p);
+    let k: u32 = k.trim().strip_prefix("pages=").unwrap().parse().unwrap();
+    assert!(k > 1, "{k}");
+    let read = std::fs::read_to_string(h.workspace(&id).join("all")).unwrap();
+    assert!(read == full, "{} / {}", read.len(), full.len());
+    let err = std::fs::read_to_string(h.workspace(&id).join("err")).unwrap();
+    assert!(err.contains("ERR-MARK") && !err.contains("宿主"), "{err}");
 }
 
 /// A10、A27：脚本运行中 bridge 反复被杀。脚本只执行一次，输出不缺不重，观察只有一条，代次不变；

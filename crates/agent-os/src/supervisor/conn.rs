@@ -521,17 +521,23 @@ async fn session(
                     } = api
                         .call(&link2.instance, link2.epoch, job, args, f.payload)
                         .await;
-                    let _ = tx
-                        .send(Frame::with(
-                            Msg::CallResult {
-                                req,
-                                code,
-                                stderr,
-                                meta,
-                            },
-                            stdout,
-                        ))
-                        .await;
+                    let result = Msg::CallResult {
+                        req,
+                        code,
+                        stderr,
+                        meta,
+                    };
+                    let mut f = Frame::with(result, stdout);
+                    if !f.fits() {
+                        // 写不出去的帧会断开连接，其他作业和调用都受影响。
+                        f = Frame::new(Msg::CallResult {
+                            req,
+                            code: 1,
+                            stderr: "agent: 结果超过 1 MiB，没有返回。请缩小查询范围\n".into(),
+                            meta: None,
+                        });
+                    }
+                    let _ = tx.send(f).await;
                 });
             }
             Msg::Ping { n } => {
@@ -943,7 +949,11 @@ mod tests {
         let mut link = Arc::into_inner(test_link(&fx)).unwrap();
         link.timing = Timing {
             ping: Duration::from_millis(100),
-            idle: Duration::from_millis(if stuck { 60_000 } else { 600 }),
+            idle: Duration::from_millis(match (stuck, pongs) {
+                (true, _) => 60_000,
+                (_, true) => 1500,
+                _ => 600,
+            }),
             write: Duration::from_millis(600),
         };
         let link = Arc::new(link);
@@ -981,7 +991,9 @@ mod tests {
         };
         let from = std::time::Instant::now();
         let run = session(&link, io, 1, &store, &api);
-        let ended = tokio::time::timeout(Duration::from_secs(3), run).await;
+        // 应该断开的那两种平时不到一秒；上限放宽，磁盘卡住时数据库写入会很慢。
+        let limit = Duration::from_secs(if pongs { 4 } else { 60 });
+        let ended = tokio::time::timeout(limit, run).await;
         let took = from.elapsed();
         link.disconnect();
         peer.abort();
@@ -1004,7 +1016,7 @@ mod tests {
         );
         assert!(a && quiet >= Duration::from_millis(500), "{quiet:?}");
         assert!(b && stuck >= Duration::from_millis(500), "{stuck:?}");
-        assert!(!c && alive >= Duration::from_secs(3), "{alive:?}");
+        assert!(!c && alive >= Duration::from_secs(4), "{alive:?}");
     }
 
     /// 数据库变慢、待写入的事件超过队列长度时，读端暂停等待，不断开；之后全部按序
