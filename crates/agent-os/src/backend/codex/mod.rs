@@ -70,7 +70,7 @@ pub struct EnvBinding {
     pub env: Env,
     relay: Relay,
     /// 已在哪个连接上注册（连接重启后要重新注册）。
-    registered: Mutex<Option<u64>>,
+    registered: tokio::sync::Mutex<Option<u64>>,
 }
 
 impl EnvBinding {
@@ -162,7 +162,7 @@ impl Hub {
             return;
         }
         let mut slots = lock(&self.slots);
-        if slots.contains_key(id) {
+        if self.closing() || slots.contains_key(id) {
             return;
         }
         let (conn, _) = watch::channel(None);
@@ -182,7 +182,8 @@ impl Hub {
     pub async fn remove_account(&self, id: &str) {
         let slot = lock(&self.slots).remove(id);
         if let Some(s) = slot {
-            let _ = s.stop.send(true);
+            // 新建账号的驱动可能还没第一次运行，没有订阅者时也要保留停止信号。
+            s.stop.send_replace(true);
             if let Some(c) = s.conn.send_replace(None) {
                 c.kill().await;
             }
@@ -454,7 +455,12 @@ impl Hub {
         };
         drop(envs);
         let key = conn.serial;
-        if *lock(&b.registered) != Some(key) {
+        // 同一实例的 L2 与 L3 可以同时要求注册。同一连接的后到者复用第一次的结果。
+        let mut registered = b.registered.lock().await;
+        if b.relay.revoked() || conn.rpc.is_closed() {
+            return Err("执行环境或账号连接已关闭".into());
+        }
+        if *registered != Some(key) {
             conn.request(
                 "environment/add",
                 json!({
@@ -466,8 +472,9 @@ impl Hub {
             .await?;
             conn.request("environment/info", json!({"environmentId": b.env.id}))
                 .await?;
-            *lock(&b.registered) = Some(key);
+            *registered = Some(key);
         }
+        drop(registered);
         Ok((b, conn))
     }
 
@@ -628,7 +635,7 @@ impl Hub {
                 cwd: WORKSPACE.to_string(),
             },
             relay,
-            registered: Mutex::new(None),
+            registered: tokio::sync::Mutex::new(None),
         })
     }
 }
@@ -682,6 +689,19 @@ mod tests {
     fn status(t: &T) -> (String, Option<String>) {
         let a = t.fx.store.codex_account("a1").unwrap();
         (a.status, a.diagnostic)
+    }
+
+    #[tokio::test]
+    async fn stopping_before_the_first_poll_does_not_spawn_an_account() {
+        let t = setup();
+        t.hub.ensure_account("a1");
+        let slot = lock(&t.hub.slots)["a1"].clone();
+        t.hub.shutdown().await;
+        assert!(*slot.stop.borrow());
+        t.hub.ensure_account("a1");
+        assert!(lock(&t.hub.slots).is_empty());
+        tokio::task::yield_now().await;
+        assert!(t.fake.calls("initialize").is_empty());
     }
 
     #[tokio::test]
@@ -809,6 +829,20 @@ mod tests {
             })
             .unwrap()
             .id
+    }
+
+    #[tokio::test]
+    async fn concurrent_main_and_sub_sessions_register_the_same_environment_once() {
+        let t = setup();
+        t.fake.log_in("e@example.com");
+        t.hub.ensure_account("a1");
+        t.hub.wait_conn("a1", Duration::from_secs(2)).await.unwrap();
+        let bind = || t.hub.env(&t.fx.id, t.fx.epoch, "a1");
+        let (main, sub) = tokio::join!(bind(), bind());
+        assert!(Arc::ptr_eq(&main.unwrap().0, &sub.unwrap().0));
+        assert_eq!(t.fake.calls("environment/add").len(), 1);
+        assert_eq!(t.fake.calls("environment/info").len(), 1);
+        t.hub.shutdown().await;
     }
 
     #[tokio::test]

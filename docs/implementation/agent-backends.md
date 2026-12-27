@@ -174,7 +174,7 @@ include_local = false
 
 L2 和 L3 共用。
 
-1. **注册**：上节的中继与 `environment/add`。
+1. **注册**。L2 和 L3 共用上节的中继。同一实例代次并发绑定时，各会话在同一账号连接上共用一次成功的 `environment/add` 和 `environment/info`，连接更换后重新注册。
 2. **选定**：
    - 新线程：`thread/start`，`cwd` 为工作目录（主线程 `/workspace`），`approvalPolicy: "never"`，`sandbox: "danger-full-access"`，`developerInstructions` 见[开发者说明](#开发者说明)，`environments: [{environmentId, cwd}]`。随后 `thread/memoryMode/set {mode: "disabled"}`。
    - 已有线程：核对会话的账号和账号身份与当前一致。`thread/read` 看线程是否已载入，未载入时 `thread/resume`，同时重新带上 `developerInstructions`：Codex 不保存开发者说明，不带就会在恢复后的第一次压缩时丢掉。确认没有进行中的回合后，`thread/settings/update {environments: [本代环境]}` 选回唯一环境。线程还有进行中的回合时先不选回、不核对：对账接上本会话的回合，等它结束后重新走选定和核对；不是本会话的回合时等它结束，期间不派发。
