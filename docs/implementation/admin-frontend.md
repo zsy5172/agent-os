@@ -147,7 +147,7 @@ scripts/build-web.sh    pnpm install --frozen-lockfile 与 pnpm build，输出 w
 
 - 主操作按钮按状态切换：运行中显示“停止”，停用时显示“启动”，其余操作在“更多”菜单。
 - 每次点击生成新的幂等键，接口返回 202 后每秒读取 `GET /api/operations/{op}`，直到结束。返回 409 和在途操作时改为跟踪在途操作。
-- 停止以 `stop_timed_out` 结束时提示并提供“强制停止”（`force: true`）。
+- 停止以 `stop_timed_out` 结束时提示并提供“强制停止”（`force: true`）。不强制停止时，实例自己退出后宿主会把原来的操作接着做完（[启动与停止](runtime.md#启动与停止)）。
 - 重建系统的确认对话框列出会丢失的内容，提交 `confirm: true`。归档要求输入实例显示名，提交 `confirm_name`。
 - 取消作业先确认，成功后作业表刷新。
 

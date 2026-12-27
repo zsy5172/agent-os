@@ -29,6 +29,9 @@ fn recovery_slots(ordinary_empty: bool, reset_empty: bool) -> (usize, usize) {
 const CRASH_LIMIT: usize = 5;
 const CRASH_WINDOW_SECS: i64 = 30 * 60;
 
+/// 停止超时后，隔多久看一次沙箱是否已自己退出（自定）。
+const EXIT_POLL: Duration = Duration::from_secs(2);
+
 pub const KINDS: &[&str] = &["start", "stop", "restart", "reset", "archive"];
 
 pub struct Lifecycle {
@@ -91,23 +94,55 @@ impl Lifecycle {
         if created {
             let this = self.clone();
             let op2 = op.clone();
-            tokio::spawn(async move { this.run(op2).await });
+            tokio::spawn(async move {
+                if this.run(&op2).await {
+                    this.resume_after_exit(op2).await;
+                }
+            });
         }
         Ok((op, created))
     }
 
-    async fn run(&self, op: Operation) {
+    /// 停止超时后沙箱往往稍晚一点自己退出。等它退出后把原来的操作接着做完，否则实例一直
+    /// 停在 `stopping` 或 `resetting`。期间有了新的操作就由新的操作处理。
+    async fn resume_after_exit(self: Arc<Self>, op: Operation) {
+        let id = &op.instance_id;
+        loop {
+            tokio::time::sleep(EXIT_POLL).await;
+            let waiting = self
+                .store
+                .get_instance(id)
+                .is_ok_and(|i| matches!(i.state.as_str(), "stopping" | "resetting"));
+            if !waiting || !self.store.is_last_operation(&op).unwrap_or(false) {
+                return;
+            }
+            if !self.sup.has_exited(id).await {
+                continue;
+            }
+            tracing::info!(instance = %id, op = %op.id, "沙箱在停止超时后已退出，继续 {}", op.kind);
+            let (actor, key) = (format!("system:{id}"), format!("resume-{}", op.id));
+            if let Err(e) = self.submit(id, &op.kind, &actor, &key, op.params.clone()) {
+                tracing::warn!(instance = %id, op = %op.id, "没有继续停止超时的操作：{e:?}");
+            }
+            return;
+        }
+    }
+
+    /// 执行并记录结果。因停止超时而失败时返回真。
+    async fn run(&self, op: &Operation) -> bool {
         let turn = self.turn(&op.instance_id);
         let _turn = turn.lock().await;
-        let res = self.execute(&op).await;
+        let res = self.execute(op).await;
+        let timed_out = matches!(res, Err(OpError::StopTimedOut));
         let _ = match res {
-            Ok(result) => self.store.finish_operation(&op, true, Some(&result), None),
+            Ok(result) => self.store.finish_operation(op, true, Some(&result), None),
             Err(e) => {
                 tracing::warn!(op = %op.id, instance = %op.instance_id, "操作失败：{e}");
                 self.store
-                    .finish_operation(&op, false, None, Some(&e.to_string()))
+                    .finish_operation(op, false, None, Some(&e.to_string()))
             }
         };
+        timed_out
     }
 
     async fn execute(&self, op: &Operation) -> Result<String, OpError> {
@@ -747,6 +782,8 @@ mod tests {
         state_gate: Mutex<Option<(String, Arc<tokio::sync::Semaphore>)>>,
         /// 设置时清理沙箱会删掉这个数据目录里的 bundle，与真实启动器一样。
         data_dir: Mutex<Option<std::path::PathBuf>>,
+        /// 设置时与虚拟机一样：收到通知后不马上退出，自己退出之后再通知会报错。
+        slow_exit: std::sync::atomic::AtomicBool,
         /// 正在启动的个数、同时启动的最大个数、总次数。启动耗时 100 毫秒，然后失败。
         launches: Mutex<(u32, u32, u32)>,
     }
@@ -793,7 +830,13 @@ mod tests {
                 .unwrap_or(SandboxState::Missing)
         }
         async fn kill(&self, runtime_id: &str, _force: bool) -> Result<(), DriverError> {
+            let slow = self.slow_exit.load(std::sync::atomic::Ordering::SeqCst);
             if let Some(s) = self.sandboxes.lock().unwrap().get_mut(runtime_id) {
+                match (slow, *s) {
+                    (true, SandboxState::Running) => return Ok(()),
+                    (true, _) => return Err(DriverError::Failed("Connection refused".into())),
+                    _ => {}
+                }
                 *s = SandboxState::Stopped;
             }
             Ok(())
@@ -853,6 +896,63 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         panic!("操作 {kind} 没有结束");
+    }
+
+    /// 停止超时后沙箱才自己退出：原来的操作接着做完，不停在 `stopping`。期间再点一次停止，
+    /// 沙箱已经不在了也算成功。
+    #[tokio::test]
+    async fn stop_finishes_when_the_sandbox_exits_late() {
+        for (kind, again) in [("stop", false), ("archive", false), ("stop", true)] {
+            let fx = fixture();
+            let launcher = Arc::new(FakeLauncher::default());
+            let set = |s| {
+                launcher
+                    .sandboxes
+                    .lock()
+                    .unwrap()
+                    .insert(fx.runtime_id.clone(), s)
+            };
+            set(SandboxState::Running);
+            launcher
+                .slow_exit
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let sup = SandboxSupervisor::new(
+                fx.store.clone(),
+                launcher.clone(),
+                Arc::new(NoApi),
+                tx,
+                Duration::from_millis(100),
+            );
+            let _ = sup.adopt(&fx.id, fx.epoch, &fx.runtime_id).await;
+            assert!(sup.is_alive(&fx.id));
+            let lc = Lifecycle::new(fx.store.clone(), sup.clone(), Duration::from_millis(300));
+
+            let op = finished(&lc, &fx.id, kind, "k1").await;
+            assert_eq!(op.error.as_deref(), Some("stop_timed_out"));
+            assert_eq!(fx.store.get_instance(&fx.id).unwrap().state, "stopping");
+
+            set(SandboxState::Stopped);
+            if again {
+                let op = finished(&lc, &fx.id, kind, "k2").await;
+                assert_eq!(op.phase, "succeeded", "{:?}", op.error);
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            let done = |i: &Instance| i.state == "stopped" && i.archived == (kind == "archive");
+            while !done(&fx.store.get_instance(&fx.id).unwrap()) {
+                assert!(tokio::time::Instant::now() < deadline, "{kind} 没有做完");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(!sup.is_alive(&fx.id));
+            assert!(launcher.sandboxes.lock().unwrap().is_empty(), "已清理");
+            // 管理员已经处理过的，不再自动重复一次。
+            tokio::time::sleep(EXIT_POLL + Duration::from_millis(500)).await;
+            let resumed = fx
+                .store
+                .operation_by_key(&format!("system:{}", fx.id), &format!("resume-{}", op.id))
+                .unwrap();
+            assert_eq!(resumed.is_some(), !again);
+        }
     }
 
     struct NoApi;

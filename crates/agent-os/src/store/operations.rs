@@ -198,6 +198,22 @@ impl Store {
             .optional()?)
     }
 
+    /// `op` 之后这个实例没有再提交过别的生命周期操作。
+    pub fn is_last_operation(&self, op: &Operation) -> Result<bool> {
+        let last: Option<String> = self
+            .conn()
+            .query_row(
+                &format!(
+                    "SELECT id FROM operations WHERE instance_id=?1 AND {LIFECYCLE_FILTER}
+                     ORDER BY started_at DESC, rowid DESC LIMIT 1"
+                ),
+                [&op.instance_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(last.as_deref() == Some(op.id.as_str()))
+    }
+
     pub fn recent_operations(&self, instance: &str, limit: i64) -> Result<Vec<Operation>> {
         let conn = self.conn();
         let v = conn

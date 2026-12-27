@@ -131,6 +131,11 @@ pub trait Supervisor: Send + Sync {
     async fn start(&self, req: StartRequest) -> Result<BootInfo, DriverError>;
     async fn stop(&self, instance: &str, force: bool, timeout: Duration)
     -> Result<(), DriverError>;
+    /// 停止超时之后，沙箱是否已经自己退出。节点离线、查不到时返回假。
+    async fn has_exited(&self, instance: &str) -> bool {
+        let _ = instance;
+        false
+    }
     async fn cancel_job(&self, instance: &str, job_id: &str) -> Result<(), DriverError>;
     /// 新来信已入库。等待中的实例应被唤醒。
     fn wake(&self, instance: &str, inbound: &Inbound, source: &str, body: &str);

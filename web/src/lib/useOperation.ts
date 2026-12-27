@@ -58,6 +58,6 @@ export function useOperation(onFinished?: (op: Operation) => void) {
 }
 
 export function failureText(op: Operation): string {
-  if (op.error === 'stop_timed_out') return '停止超时，可以强制停止'
+  if (op.error === 'stop_timed_out') return '停止超时，可以强制停止，也可以等它自己退出'
   return op.error ? `操作失败：${op.error}` : '操作失败'
 }

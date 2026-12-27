@@ -183,7 +183,12 @@ impl Supervisor for SandboxSupervisor {
             return Ok(());
         };
         link.begin_stop();
-        self.launcher.kill(&link.runtime_id, force).await?;
+        // 上次停止超时后沙箱可能已经自己退出，这时通知不到它不算失败，继续清理。
+        if let Err(e) = self.launcher.kill(&link.runtime_id, force).await
+            && !self.launcher.state(&link.runtime_id).await.is_gone()
+        {
+            return Err(e);
+        }
         let wait = if force {
             Duration::from_secs(10)
         } else {
@@ -198,6 +203,13 @@ impl Supervisor for SandboxSupervisor {
         self.launcher.destroy(instance, &link.runtime_id).await;
         self.detach(instance, &link);
         Ok(())
+    }
+
+    async fn has_exited(&self, instance: &str) -> bool {
+        match self.link(instance) {
+            Some(link) => self.launcher.state(&link.runtime_id).await.is_gone(),
+            None => true,
+        }
     }
 
     async fn cancel_job(&self, instance: &str, job_id: &str) -> Result<(), DriverError> {
