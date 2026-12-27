@@ -205,7 +205,7 @@ impl Store {
             .query_row(
                 &format!(
                     "SELECT id FROM operations WHERE instance_id=?1 AND {LIFECYCLE_FILTER}
-                     ORDER BY started_at DESC LIMIT 1"
+                     ORDER BY started_at DESC, finished_at DESC, id DESC LIMIT 1"
                 ),
                 [&op.instance_id],
                 |r| r.get(0),

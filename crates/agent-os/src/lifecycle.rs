@@ -109,20 +109,29 @@ impl Lifecycle {
         let id = &op.instance_id;
         loop {
             tokio::time::sleep(EXIT_POLL).await;
-            let waiting = self
-                .store
-                .get_instance(id)
-                .is_ok_and(|i| matches!(i.state.as_str(), "stopping" | "resetting"));
-            if !waiting || !self.store.is_last_operation(&op).unwrap_or(false) {
-                return;
+            // 节点查询可能很慢。等它返回后再和管理员的操作串行核对，以免重新执行已被
+            // 新操作取代的归档或重建。锁内不等网络，新提交的操作由在途检查互斥。
+            let exited = self.sup.has_exited(id).await;
+            let turn = self.turn(id);
+            let _turn = turn.lock().await;
+            match self.store.get_instance(id) {
+                Ok(i) if !matches!(i.state.as_str(), "stopping" | "resetting") => return,
+                Err(StoreError::NotFound) => return,
+                Err(_) => continue,
+                _ => {}
             }
-            if !self.sup.has_exited(id).await {
-                continue;
+            match self.store.is_last_operation(&op) {
+                Ok(false) => return,
+                Ok(true) if exited => {}
+                _ => continue,
             }
             tracing::info!(instance = %id, op = %op.id, "沙箱在停止超时后已退出，继续 {}", op.kind);
             let (actor, key) = (format!("system:{id}"), format!("resume-{}", op.id));
             if let Err(e) = self.submit(id, &op.kind, &actor, &key, op.params.clone()) {
                 tracing::warn!(instance = %id, op = %op.id, "没有继续停止超时的操作：{e:?}");
+                if matches!(e, OpConflict::Store(_)) {
+                    continue;
+                }
             }
             return;
         }
