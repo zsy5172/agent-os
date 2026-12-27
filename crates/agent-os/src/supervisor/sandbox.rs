@@ -142,11 +142,13 @@ impl Supervisor for SandboxSupervisor {
             return Err(DriverError::Unavailable(p));
         }
         // 旧代未确认退出时保留它的连接和现场，绝不能让两代同时使用同一个工作区。
-        self.stop(&req.instance, true, Duration::from_secs(10)).await?;
+        self.stop(&req.instance, true, Duration::from_secs(10))
+            .await?;
         let launched = self.launcher.launch(&req).await?;
         let link = self.attach(&req.instance, req.epoch, &req.runtime_id, launched.clone());
         if !link.connected(self.ready_timeout).await {
-            self.stop(&req.instance, true, Duration::from_secs(10)).await?;
+            self.stop(&req.instance, true, Duration::from_secs(10))
+                .await?;
             return Err(DriverError::Failed(
                 "agent.service 未就绪，请检查 systemd 镜像和工具版本".into(),
             ));
