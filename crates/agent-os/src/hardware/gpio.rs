@@ -555,6 +555,12 @@ pub fn make_all_safe() {
     }
 }
 
+/// 启用前看引脚是否被内核或别的程序占着。停用后本程序仍占着引脚（保持安全值），这不算占用：
+/// 重新接通时按新参数再申请。
+pub fn taken(key: &str, used: impl FnOnce() -> io::Result<bool>) -> bool {
+    find(key).is_none() && used().unwrap_or(false)
+}
+
 pub fn find(key: &str) -> Option<Arc<Hold>> {
     holds()
         .lock()
@@ -688,6 +694,22 @@ mod tests {
         make_all_safe();
         assert_eq!(*line.value.lock().unwrap(), 1);
         assert_eq!(h.ops().last().unwrap().op, "safe");
+    }
+
+    #[test]
+    fn a_line_held_by_this_program_can_be_enabled_again() {
+        assert!(taken("gpio-test-taken", || Ok(true)));
+        assert!(!taken("gpio-test-taken", || Ok(false)));
+        let open = || Ok(Arc::new(FakeLine::default()) as Arc<dyn Line>);
+        let h = hold("gpio-test-taken", &out_params(10), open).unwrap();
+        h.revoke();
+        // 停用后内核仍报告占用，但占着它的是本程序。
+        assert!(!taken("gpio-test-taken", || Ok(true)));
+        let mut p = out_params(10);
+        p.direction = Direction::In;
+        let h2 = hold("gpio-test-taken", &p, open).unwrap();
+        assert!(!Arc::ptr_eq(&h, &h2));
+        assert_eq!(h2.params.direction, Direction::In);
     }
 
     #[test]

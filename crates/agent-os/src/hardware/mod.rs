@@ -754,11 +754,13 @@ pub fn check_added(
             if c.lines.is_some_and(|n| number >= n) {
                 return Err(format!("引脚号超出范围（共 {} 个）", c.lines.unwrap_or(0)));
             }
-            if !sim && gpio::line_used(&format!("/dev/{}", c.dev), number).unwrap_or(false) {
+            let key = pin_key(c, number);
+            let used = || gpio::line_used(&format!("/dev/{}", c.dev), number);
+            if !sim && gpio::taken(&key, used) {
                 return Err("内核在用".into());
             }
             Ok(Checked {
-                key: Some(pin_key(c, number)),
+                key: Some(key),
                 kind,
                 label: "GPIO".into(),
                 detail: format!("{} 第 {number} 脚", c.label),
