@@ -49,8 +49,13 @@ impl Store {
             .prepare("SELECT id FROM instances ORDER BY id")?
             .query_map((), |r| r.get(0))?
             .collect::<db::Result<_>>()?;
-        let before =
-            |days: u32| (days > 0).then(|| fmt_time(at - chrono::Duration::days(days.into())));
+        let before = |days: u32| {
+            if days == 0 {
+                return None;
+            }
+            at.checked_sub_signed(chrono::Duration::days(days.into()))
+                .map(fmt_time)
+        };
         let (old_output, old_rows) = (before(cfg.job_output_days), before(cfg.history_days));
         let cap = i64::try_from(cfg.job_output_bytes).unwrap_or(i64::MAX);
         let mut sum = Purged::default();
@@ -172,7 +177,7 @@ impl Store {
             .conn()
             .prepare(
                 "SELECT DISTINCT json_extract(payload,'$.job_id') FROM timeline
-                 WHERE instance_id=?1 AND seq>?2 AND type IN ('job','observation')",
+                 WHERE instance_id=?1 AND seq>?2 AND type IN ('script','job','observation')",
             )?
             .query_map(params![id, boundary], |r| r.get(0))?
             .collect::<db::Result<_>>()?;
@@ -250,7 +255,13 @@ impl Store {
                 )
                 .optional()?)
         };
-        let Some((cut, at)) = last(boundary)? else {
+        // 系统时钟回拨、异步写入都可能使时间与序号顺序不同。只清理连续到期的前缀。
+        let fresh: Option<i64> = conn.query_row(
+            "SELECT MIN(seq) FROM timeline WHERE instance_id=?1 AND seq<=?2 AND at>=?3",
+            params![id, boundary, cutoff],
+            |r| r.get(0),
+        )?;
+        let Some((cut, at)) = last(fresh.map_or(boundary, |seq| seq - 1))? else {
             return Ok(None);
         };
         let nearest = |sql: &str| -> Result<Option<(i64, Value)>> {
@@ -277,7 +288,7 @@ impl Store {
         let Some((cut, cut_at)) = self.purge_cut(id, cutoff)? else {
             return Ok(());
         };
-        let keep = self.purge_keep(id)?;
+        let keep = self.purge_keep(id, cut)?;
         let marker_body = json!({
             "kind": "purged",
             "text": format!("更早的记录已超过 {days} 天的保留期，已清理"),
@@ -378,7 +389,7 @@ impl Store {
             )?
             .query_map(params![id, cut_at], |r| r.get(0))?
             .collect::<db::Result<_>>()?;
-        for job in jobs {
+        for job in jobs.into_iter().filter(|j| !keep.jobs.contains(j)) {
             sum.bytes += self.drop_head(id, &job, i64::MAX, i64::MAX, 0)?;
             let mut conn = self.conn();
             let tx = conn.transaction()?;
@@ -432,7 +443,7 @@ impl Store {
     }
 
     /// 仍被引用的会话记录。
-    fn purge_keep(&self, id: &str) -> Result<Keep> {
+    fn purge_keep(&self, id: &str, cut: i64) -> Result<Keep> {
         let conn = self.conn();
         let epoch = conn.query_row("SELECT epoch FROM instances WHERE id=?1", [id], |r| {
             r.get(0)
@@ -470,16 +481,32 @@ impl Store {
                 .query_map([id], |r| r.get(0))?
                 .collect::<db::Result<_>>()?)
         };
+        let mut jobs = names(
+            "SELECT j.job_id FROM jobs j LEFT JOIN scripts s
+               ON j.instance_id=s.instance_id AND j.job_id=s.job_id
+             WHERE j.instance_id=?1 AND (j.state='running' OR s.phase='dispatching')",
+        )?;
+        let mut scripts = names(
+            "SELECT s.id FROM scripts s LEFT JOIN jobs j
+               ON j.instance_id=s.instance_id AND j.job_id=s.job_id
+             WHERE s.instance_id=?1 AND (s.phase='dispatching' OR j.state='running')",
+        )?;
+        // 输出入库、观察写入与时间线边界未必同一时刻。早于截止时间的脚本和作业
+        // 也可能仍被窗口内的观察引用，不能只按 ended_at 和 at 删掉它们。
+        for row in conn.query(
+            "SELECT DISTINCT json_extract(payload,'$.job_id'), json_extract(payload,'$.script_id')
+             FROM timeline WHERE instance_id=?1 AND seq>?2 AND type IN ('script','job','observation')",
+            params![id, cut],
+        )? {
+            jobs.extend(row.get::<Option<String>>(0)?);
+            scripts.extend(row.get::<Option<String>>(1)?);
+        }
         Ok(Keep {
             epoch,
             seqs,
+            jobs,
+            scripts,
             events: open.iter().filter_map(|o| o.1).collect(),
-            jobs: names("SELECT job_id FROM jobs WHERE instance_id=?1 AND state='running'")?,
-            scripts: names(
-                "SELECT s.id FROM scripts s LEFT JOIN jobs j
-                   ON j.instance_id=s.instance_id AND j.job_id=s.job_id
-                 WHERE s.instance_id=?1 AND (s.phase='dispatching' OR j.state='running')",
-            )?,
         })
     }
 

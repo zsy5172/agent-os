@@ -383,3 +383,46 @@ fn attachment_files_go_with_the_last_reference() {
             .is_err()
     );
 }
+
+#[test]
+fn history_preserves_referenced_jobs_and_handles_clock_changes() {
+    let fx = fixture();
+    job(&fx, "j1", 2, 12, true);
+    job(&fx, "j2", 1, 10, true);
+    window(&fx);
+    // 观察稍后写入，结束时间在边界之前，观察仍在当前窗口中。
+    {
+        let mut conn = fx.store.conn();
+        let tx = conn.transaction().unwrap();
+        insert_timeline(&tx, &fx.id, "observation", &now(), &json!({"job_id":"j1"})).unwrap();
+        tx.commit().unwrap();
+    }
+    age(&fx, 100);
+    assert_eq!(
+        purge(&fx, &cfg(u32::MAX, 256 * MIB, u32::MAX)),
+        Purged::default()
+    );
+    purge(&fx, &cfg(0, 256 * MIB, 90));
+    assert_eq!(output(&fx, "j1").0, [1, 2]);
+    assert!(fx.store.get_job(&fx.id, "j1").is_ok());
+    assert!(matches!(
+        fx.store.get_job(&fx.id, "j2"),
+        Err(StoreError::NotFound)
+    ));
+
+    job(&fx, "j3", 1, 10, true);
+    job(&fx, "j4", 1, 10, true);
+    window(&fx);
+    age(&fx, 100);
+    fx.store.conn().execute(
+        "UPDATE timeline SET at=?2 WHERE instance_id=?1 AND json_extract(payload,'$.job_id')='j3'",
+        params![fx.id, now()],
+    ).unwrap();
+    purge(&fx, &cfg(0, 256 * MIB, 90));
+    assert!(fx.store.get_job(&fx.id, "j3").is_ok());
+    assert!(fx.store.get_job(&fx.id, "j4").is_ok());
+    assert!(matches!(
+        fx.store.get_job(&fx.id, "j1"),
+        Err(StoreError::NotFound)
+    ));
+}
