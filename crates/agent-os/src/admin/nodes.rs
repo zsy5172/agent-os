@@ -193,6 +193,17 @@ pub async fn eject_hardware(
     Ok(Json(state.ctl.eject_hardware(&a.actor(), &hw).await?))
 }
 
+pub async fn list_usbip_devices(
+    State(state): State<Arc<AppState>>,
+    a: Authed,
+    Path(id): Path<String>,
+    Body(b): Body<Value>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(
+        state.ctl.list_usbip_devices(&a.actor(), &id, &b).await?,
+    ))
+}
+
 pub async fn add_usbip_source(
     State(state): State<Arc<AppState>>,
     a: Authed,

@@ -7,7 +7,9 @@ use serde_json::{Value, json};
 
 use super::{Actor, Control, forbidden};
 use crate::admin::{ApiError, ApiResult};
+use crate::hardware::source::{self, Remote, Source};
 use crate::hardware::{Catalog, Kind};
+use crate::node::rpc::Req;
 use crate::store::{HardwareRow, NewHardware, StoreError};
 use crate::supervisor::nodes::LOCAL;
 
@@ -38,8 +40,8 @@ pub fn valid_name(n: &str) -> bool {
         && !n.ends_with('-')
 }
 
-fn source_of(s: &crate::store::UsbipSource) -> crate::hardware::source::Source {
-    crate::hardware::source::Source {
+fn source_of(s: &crate::store::UsbipSource) -> Source {
+    Source {
         host: s.host.clone(),
         port: s.port,
         busid: s.busid.clone(),
@@ -369,44 +371,114 @@ impl Control {
         Ok(self.hardware_view(&self.store.get_hardware(&h.id)?))
     }
 
-    /// 在节点上探测 USB/IP 来源。
-    async fn probe_on_node(
+    /// 读取设备列表和检查已选设备共用本机权限检查与节点答复校验。
+    async fn usbip_query<T: serde::de::DeserializeOwned + Send + 'static>(
         &self,
         node: &str,
-        src: &crate::hardware::source::Source,
-    ) -> ApiResult<Value> {
-        let refused = |r: String| unprocessable("hardware_refused", r);
-        let v = if node == LOCAL {
+        req: Req,
+        local: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+    ) -> ApiResult<T> {
+        if node == LOCAL {
             let cfg = self.config();
-            let hw = cfg.runtime.hardware.clone();
+            let hw = &cfg.runtime.hardware;
             if !hw.allows(Kind::Usb) || !hw.allow_usbip {
                 return Err(unprocessable(
                     "hardware_usbip_closed",
                     "节点未开放 USB/IP 来源",
                 ));
             }
-            let s = src.clone();
-            let r = tokio::task::spawn_blocking(move || crate::hardware::source::probe(&s))
+            return tokio::task::spawn_blocking(local)
                 .await
                 .map_err(ApiError::internal)?
-                .map_err(|e| refused(e.to_string()))?;
-            serde_json::to_value(r).unwrap_or(Value::Null)
-        } else {
-            let launcher = self
-                .node_hub()
-                .and_then(|h| h.launcher(node))
-                .ok_or_else(|| unprocessable("node_offline", format!("节点 {node} 未连接")))?;
-            launcher
-                .hardware_call(crate::node::rpc::Req::UsbipProbe {
-                    source: src.clone(),
-                })
-                .await
-                .map_err(|e| unprocessable("node_offline", e.to_string()))?
-        };
-        if let Some(r) = v.get("refused").and_then(Value::as_str) {
-            return Err(refused(r.to_string()));
+                .map_err(|e| unprocessable("hardware_refused", e.to_string()));
         }
-        Ok(v)
+        let launcher = self
+            .node_hub()
+            .and_then(|h| h.launcher(node))
+            .ok_or_else(|| unprocessable("node_offline", format!("节点 {node} 未连接")))?;
+        let listing = matches!(req, Req::UsbipList { .. });
+        let v = launcher.hardware_call(req).await.map_err(|e| {
+            if e.is_node_offline() {
+                unprocessable("node_offline", e.to_string())
+            } else if listing {
+                unprocessable("hardware_refused", "节点无法列出设备，可手动填写总线号")
+            } else {
+                unprocessable("hardware_refused", e.to_string())
+            }
+        })?;
+        if let Some(r) = v.get("refused").and_then(Value::as_str) {
+            let code = if v["code"] == "hardware_usbip_closed" {
+                "hardware_usbip_closed"
+            } else {
+                "hardware_refused"
+            };
+            return Err(unprocessable(code, r));
+        }
+        serde_json::from_value(v)
+            .map_err(|_| unprocessable("hardware_refused", "节点的 USB/IP 答复无效"))
+    }
+
+    async fn probe_on_node(&self, node: &str, src: &Source) -> ApiResult<Remote> {
+        let s = src.clone();
+        self.usbip_query(
+            node,
+            Req::UsbipProbe {
+                source: src.clone(),
+            },
+            move || source::probe(&s),
+        )
+        .await
+    }
+
+    fn usbip_address(&self, actor: &Actor, node: &str, body: &Value) -> ApiResult<(String, u16)> {
+        admin_only(actor)?;
+        let n = self.store.get_node(node)?;
+        if n.status != "active" {
+            return Err(unprocessable("node_offline", "节点已撤销或退出"));
+        }
+        if self
+            .hardware_catalog(node)
+            .is_some_and(|c| !c.allow_usbip || !c.allow.contains(&Kind::Usb))
+        {
+            return Err(unprocessable(
+                "hardware_usbip_closed",
+                "节点未开放 USB/IP 来源",
+            ));
+        }
+        let host = body["host"].as_str().unwrap_or_default().trim().to_string();
+        let port = match body.get("port") {
+            None | Some(Value::Null) => 3240,
+            Some(v) => v
+                .as_u64()
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|&p| p != 0)
+                .ok_or_else(|| invalid("port 须在 1–65535"))?,
+        };
+        if !source::valid_address(&host, port) {
+            return Err(invalid("地址只能是主机名或 IP"));
+        }
+        Ok((host, port))
+    }
+
+    /// `POST /api/nodes/{id}/usbip/list`：只列出设备，不登记或导入。
+    pub async fn list_usbip_devices(
+        &self,
+        actor: &Actor,
+        node: &str,
+        body: &Value,
+    ) -> ApiResult<Value> {
+        let (host, port) = self.usbip_address(actor, node, body)?;
+        let items = self
+            .usbip_query(
+                node,
+                Req::UsbipList {
+                    host: host.clone(),
+                    port,
+                },
+                move || source::list(&host, port),
+            )
+            .await?;
+        Ok(json!({"items": items}))
     }
 
     /// `POST /api/nodes/{id}/usbip`：登记 USB/IP 来源（第 5 批）。
@@ -416,26 +488,10 @@ impl Control {
         node: &str,
         body: &Value,
     ) -> ApiResult<Value> {
-        admin_only(actor)?;
-        let n = self.store.get_node(node)?;
-        if n.status != "active" {
-            return Err(unprocessable("node_offline", "节点已撤销或退出"));
-        }
-        if self.hardware_catalog(node).is_some_and(|c| !c.allow_usbip) {
-            return Err(unprocessable(
-                "hardware_usbip_closed",
-                "节点未开放 USB/IP 来源",
-            ));
-        }
-        let src = crate::hardware::source::Source {
-            host: body["host"].as_str().unwrap_or_default().trim().to_string(),
-            port: match body.get("port") {
-                None | Some(Value::Null) => 3240,
-                Some(v) => v
-                    .as_u64()
-                    .and_then(|p| u16::try_from(p).ok())
-                    .ok_or_else(|| invalid("port 须在 1–65535"))?,
-            },
+        let (host, port) = self.usbip_address(actor, node, body)?;
+        let src = Source {
+            host,
+            port,
             busid: body["busid"]
                 .as_str()
                 .unwrap_or_default()
@@ -456,8 +512,8 @@ impl Control {
             host: src.host.clone(),
             port: src.port,
             busid: src.busid.clone(),
-            vendor: r["vendor"].as_str().unwrap_or_default().to_string(),
-            product: r["product"].as_str().unwrap_or_default().to_string(),
+            vendor: r.vendor,
+            product: r.product,
             added_at: crate::util::now(),
         };
         self.store.insert_usbip_source(&row).map_err(|e| match e {
@@ -577,7 +633,7 @@ impl Control {
         {
             // USB/IP 来源：再探测一次（第 5 批）。
             let r = self.probe_on_node(node, &source_of(&s)).await?;
-            if r["vendor"] != s.vendor.as_str() || r["product"] != s.product.as_str() {
+            if r.vendor != s.vendor || r.product != s.product {
                 return Err(unprocessable(
                     "hardware_refused",
                     "来源上的设备与登记时不同",

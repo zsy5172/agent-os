@@ -996,6 +996,17 @@ async fn a118_usbip_source_on_remote_node() {
     }
     let r = c
         .post(
+            &format!("/api/nodes/{na}/usbip/list"),
+            json!({"host":"127.0.0.1","port":sport}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(
+        r.body,
+        json!({"items":[{"busid":"3-2","vendor":0x4321,"product":0x8765}]})
+    );
+    let r = c
+        .post(
             &format!("/api/nodes/{na}/usbip"),
             json!({"host": "127.0.0.1", "port": sport, "busid": "3-2"}),
         )

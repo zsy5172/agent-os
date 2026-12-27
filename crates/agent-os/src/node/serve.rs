@@ -611,21 +611,19 @@ impl Executor {
                 ok(serde_json::to_value(crate::machine::read(&self.data_dir))
                     .unwrap_or(Value::Null))
             }
-            Req::UsbipProbe { source } => {
-                let (cfg, _) = self.hardware.clone();
-                if !cfg.allows(crate::hardware::Kind::Usb) || !cfg.allow_usbip {
-                    return ok(json!({"refused": "节点未开放 USB/IP 来源"}));
+            Req::UsbipList { host, port } => {
+                if !crate::hardware::source::valid_address(&host, port) {
+                    return invalid("来源的地址或端口无效");
                 }
+                self.usbip_query(move || crate::hardware::source::list(&host, port))
+                    .await
+            }
+            Req::UsbipProbe { source } => {
                 if !source.valid() {
                     return invalid("来源的地址或总线号无效");
                 }
-                match tokio::task::spawn_blocking(move || crate::hardware::source::probe(&source))
+                self.usbip_query(move || crate::hardware::source::probe(&source))
                     .await
-                {
-                    Ok(Ok(r)) => ok(serde_json::to_value(r).unwrap_or(Value::Null)),
-                    Ok(Err(e)) => ok(json!({"refused": e.to_string()})),
-                    Err(e) => invalid(&e.to_string()),
-                }
             }
             Req::HwEject {
                 instance,
@@ -642,6 +640,23 @@ impl Executor {
                 }
             }
             Req::Bridge { .. } | Req::Exec { .. } => invalid("流的用途不对"),
+        }
+    }
+
+    async fn usbip_query<T: Serialize + Send + 'static>(
+        &self,
+        query: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+    ) -> Reply {
+        let cfg = &self.hardware.0;
+        if !cfg.allows(crate::hardware::Kind::Usb) || !cfg.allow_usbip {
+            return ok(
+                json!({"refused": "节点未开放 USB/IP 来源", "code": "hardware_usbip_closed"}),
+            );
+        }
+        match tokio::task::spawn_blocking(query).await {
+            Ok(Ok(r)) => ok(serde_json::to_value(r).unwrap_or(Value::Null)),
+            Ok(Err(e)) => ok(json!({"refused": e.to_string()})),
+            Err(e) => invalid(&e.to_string()),
         }
     }
 

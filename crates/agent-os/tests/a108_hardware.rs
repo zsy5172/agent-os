@@ -367,6 +367,10 @@ async fn a108_owner_limits() {
     );
     // 节点所有者关掉了 USB/IP 来源。
     let r = c
+        .post("/api/nodes/local/usbip/list", json!({"host":"127.0.0.1"}))
+        .await;
+    assert_eq!(r.code(), "hardware_usbip_closed", "{}", r.text);
+    let r = c
         .post(
             "/api/nodes/local/usbip",
             json!({"host": "127.0.0.1", "port": 3240, "busid": "1-1"}),
@@ -608,6 +612,33 @@ async fn a118_usbip_source() {
     let (port, _srv) = agent_os::hardware::source::fake_server("1-1.2", 0x1234, 0x5678).unwrap();
     let h = Harness::start().await;
     let c = h.admin().await;
+    let list = "/api/nodes/local/usbip/list";
+    let agent = agent_os::manage::Actor::Agent {
+        id: "inst-manager".into(),
+        epoch: 1,
+    };
+    let err = h
+        .state
+        .ctl
+        .list_usbip_devices(&agent, "local", &json!({"host":"127.0.0.1","port":port}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "admin_only");
+    for body in [
+        json!({"host": "invalid host"}),
+        json!({"host":"127.0.0.1","port":0}),
+        json!({"host":"127.0.0.1","port":65536}),
+    ] {
+        let r = c.post(list, body).await;
+        assert_eq!(r.code(), "invalid_request", "{}", r.text);
+    }
+    let r = c.post(list, json!({"host":"127.0.0.1", "port":port})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(
+        r.body,
+        json!({"items":[{"busid":"1-1.2","vendor":0x1234,"product":0x5678}]})
+    );
+    // 读取列表不登记，下方第一次添加仍会成功。
     let add = |body: Value| {
         let c = &c;
         async move { c.post("/api/nodes/local/usbip", body).await }

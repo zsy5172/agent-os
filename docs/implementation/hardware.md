@@ -318,8 +318,9 @@ Main 的接通器（`manage/hwlink.rs`）每 5 秒核对一次，授权、收回
 
 没有节点程序的机器（另一台装了 `usbipd` 的电脑、USB/IP 服务器盒子）上的 USB 设备，由管理员登记为某个节点的来源。这个节点代替来源充当 A：自己完成 USB/IP 的导入，只转发数据阶段，设备不进入节点内核。
 
+- **列出设备**。登录的管理员可向 `POST /api/nodes/{id}/usbip/list` 提交 `{"host":"usb.example","port":3240}`，端口可省略，默认 3240。所选节点只向指定的服务器请求一次 `OP_REQ_DEVLIST`，最多接受 256 台设备，只返回可登记的总线号与数字格式的厂商号、产品号，例如 `{"items":[{"busid":"1-1.2","vendor":1027,"product":24577}]}`。读取列表不登记、不导入设备。远端使用 `usbip_list {host, port}`，旧节点不支持时仍可手填总线号。节点未开放 USB 或关闭 `allow_usbip` 时，列出和添加均返回 422 `hardware_usbip_closed`。
 - **添加**。`POST /api/nodes/{id}/usbip`，`{"host", "port"（默认 3240）, "busid"}`，只接受管理员。节点的 `allow_usbip` 为假时返回 422 `hardware_usbip_closed`。Main 先让节点探测：`usbip_probe {host, port, busid}`，节点用 TCP 连接来源（5 秒超时），发 `OP_REQ_DEVLIST`，在列表里找这个总线号，答复厂商号、产品号和各接口的类。找不到或连不上时返回 422 `hardware_refused`。成功后写 `usbip_sources`，`id` 就是硬件 ID：`hw_id("usb", "usbip:<host>:<port>:<busid>")`。同一来源再添加返回 409 `usbip_exists`。
-- **显示和启用**。节点的硬件列表把来源并进 `devices`：种类 `usb`，标签按接口类给出（与识别相同），说明为“USB/IP <host>:<port> 总线 <busid>”，带 `source` 字段。启用、授权、网卡选项与本机的 USB 设备相同；启用时 Main 再探测一次，不再走节点的识别检查。
+- **显示和启用**。节点的硬件列表把来源并进 `devices`：种类 `usb`，标签为“USB/IP 来源”，说明为“USB/IP <host>:<port> 总线 <busid> · <vendor>:<product>”，带 `source` 字段。启用、授权、网卡选项与本机的 USB 设备相同；启用时 Main 再探测一次，不再走节点的识别检查。
 - **移除**。`DELETE /api/usbip/{source}`：已启用的来源返回 409 `hardware_enabled`，先停用再移除。
 - **导出**。`hw_export` 增加可选的 `source {host, port, busid}`。节点连接来源，发 `OP_REQ_IMPORT`，状态为 0 时读出总线号、设备号、速度、厂商号和产品号，核对厂商号和产品号与登记时一致，之后这条 TCP 连接就是数据阶段，接到硬件流上。节点的 `allow_usbip` 为假时拒绝。连接断开即断开，不重试同一条连接，由接通器按 10 秒的间隔重新导入。
 - **安全**。节点按管理员填写的地址发起连接，等于让管理员借节点访问它所在网络里的这个地址和端口；节点所有者可以用 `allow_usbip = false` 关掉。来源和节点之间的 USB/IP 不加密，只应在可信的网络里使用。

@@ -239,6 +239,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/instances/{id}/hardware", get(nodes::instance_hardware))
         .route("/hardware/{hw}/activity", get(nodes::hardware_activity))
         .route("/hardware/{hw}/eject", post(nodes::eject_hardware))
+        .route("/nodes/{id}/usbip/list", post(nodes::list_usbip_devices))
         .route("/nodes/{id}/usbip", post(nodes::add_usbip_source))
         .route(
             "/usbip/{source}",

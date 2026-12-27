@@ -40,32 +40,38 @@ impl Source {
 
     /// 地址只能是主机名或 IP，总线号形如 `1-1.2`。
     pub fn valid(&self) -> bool {
-        let host_ok = !self.host.is_empty()
-            && self.host.len() <= 253
-            && self.host.bytes().all(|b| {
-                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']')
-            });
-        let bus_ok = !self.busid.is_empty()
-            && self.busid.len() < 32
-            && self
-                .busid
-                .bytes()
-                .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'.'));
-        host_ok && bus_ok && self.port != 0
+        valid_address(&self.host, self.port) && valid_busid(&self.busid)
     }
+}
 
-    fn connect(&self) -> io::Result<TcpStream> {
-        let host = self.host.trim_start_matches('[').trim_end_matches(']');
-        let addr = (host, self.port)
-            .to_socket_addrs()?
-            .next()
-            .ok_or_else(|| io::Error::other("地址解析不到"))?;
-        let s = TcpStream::connect_timeout(&addr, TIMEOUT)?;
-        s.set_read_timeout(Some(TIMEOUT))?;
-        s.set_write_timeout(Some(TIMEOUT))?;
-        s.set_nodelay(true)?;
-        Ok(s)
-    }
+pub(crate) fn valid_address(host: &str, port: u16) -> bool {
+    port != 0
+        && !host.is_empty()
+        && host.len() <= 253
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
+}
+
+fn valid_busid(busid: &str) -> bool {
+    !busid.is_empty()
+        && busid.len() < 32
+        && busid
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'.'))
+}
+
+fn connect(host: &str, port: u16) -> io::Result<TcpStream> {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let addr = (host, port)
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| io::Error::other("地址解析不到"))?;
+    let s = TcpStream::connect_timeout(&addr, TIMEOUT)?;
+    s.set_read_timeout(Some(TIMEOUT))?;
+    s.set_write_timeout(Some(TIMEOUT))?;
+    s.set_nodelay(true)?;
+    Ok(s)
 }
 
 /// 已登记的来源：导出时连同登记时的厂商号和产品号一起交给节点。
@@ -195,9 +201,31 @@ pub fn import(rw: &mut (impl Read + Write), busid: &str) -> io::Result<DeviceInf
     })
 }
 
+/// 供管理员选择的条目。节点只向 Main 返回登记所需的字段。
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ListedDevice {
+    busid: String,
+    vendor: u16,
+    product: u16,
+}
+
+pub(crate) fn list(host: &str, port: u16) -> io::Result<Vec<ListedDevice>> {
+    devlist(&mut connect(host, port)?)?
+        .into_iter()
+        .filter(|d| valid_busid(&d.busid))
+        .map(|d| {
+            Ok(ListedDevice {
+                busid: d.busid,
+                vendor: u16::from_str_radix(&d.vendor, 16).map_err(io::Error::other)?,
+                product: u16::from_str_radix(&d.product, 16).map_err(io::Error::other)?,
+            })
+        })
+        .collect()
+}
+
 /// 探测：连上来源，在设备列表里找这个总线号。
 pub fn probe(src: &Source) -> io::Result<Remote> {
-    let mut s = src.connect()?;
+    let mut s = connect(&src.host, src.port)?;
     devlist(&mut s)?
         .into_iter()
         .find(|d| d.busid == src.busid)
@@ -207,7 +235,7 @@ pub fn probe(src: &Source) -> io::Result<Remote> {
 /// 导出：导入后把 TCP 连接接到一对 Unix 套接字的一端，返回另一端。厂商号和产品号须与
 /// 登记时一致。
 pub fn export(src: &Source, vendor: &str, product: &str) -> io::Result<(DeviceInfo, UnixStream)> {
-    let mut tcp = src.connect()?;
+    let mut tcp = connect(&src.host, src.port)?;
     let info = import(&mut tcp, &src.busid)?;
     if info.vendor != vendor || info.product != product {
         return Err(io::Error::other("来源上的设备与登记时不同"));

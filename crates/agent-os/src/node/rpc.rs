@@ -76,6 +76,11 @@ pub enum Req {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<crate::hardware::source::Registered>,
     },
+    /// 只读取指定 USB/IP 来源的导出列表。
+    UsbipList {
+        host: String,
+        port: u16,
+    },
     /// 探测 USB/IP 来源（第 5 批）。
     UsbipProbe {
         #[serde(flatten)]
@@ -160,6 +165,7 @@ impl Req {
             Req::HwStop { .. } => "hw_stop",
             Req::HwActivity { .. } => "hw_activity",
             Req::HwEject { .. } => "hw_eject",
+            Req::UsbipList { .. } => "usbip_list",
             Req::UsbipProbe { .. } => "usbip_probe",
             Req::Machine {} => "machine",
         }
