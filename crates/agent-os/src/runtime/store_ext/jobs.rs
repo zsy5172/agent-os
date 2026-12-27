@@ -17,24 +17,7 @@ impl Store {
     }
 
     pub fn job_gap(&self, id: &str, job: &str, from: i64, to: i64) -> Result<()> {
-        let conn = self.conn();
-        let have: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM job_output WHERE instance_id=?1 AND job_id=?2 AND block BETWEEN ?3 AND ?4",
-            params![id, job, from, to],
-            |r| r.get(0),
-        )?;
-        let dup: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM job_output_gaps WHERE instance_id=?1 AND job_id=?2 AND from_block=?3 AND to_block=?4",
-            params![id, job, from, to],
-            |r| r.get(0),
-        )?;
-        if have == 0 && dup == 0 {
-            conn.execute(
-                "INSERT INTO job_output_gaps (instance_id, job_id, from_block, to_block) VALUES (?1, ?2, ?3, ?4)",
-                params![id, job, from, to],
-            )?;
-        }
-        Ok(())
+        self.add_job_output_gap(id, job, from, to)
     }
 
     /// 本代尚未结算的作业，以及能补发时的决策代号与脚本原文（04）。
@@ -61,11 +44,7 @@ impl Store {
 
     /// 无法补发、daemon 也不认识的作业：结果未知。
     pub fn settle_unknown_job(&self, id: &str, job: &str) -> Result<()> {
-        let last: i64 = self.conn().query_row(
-            "SELECT COALESCE(MAX(block),0) FROM job_output WHERE instance_id=?1 AND job_id=?2",
-            params![id, job],
-            |r| r.get(0),
-        )?;
+        let last = Self::output_cursor(&self.conn(), id, job)?;
         self.job_top_exit(id, job, None, Some("unknown"), last, false)
     }
 
@@ -95,6 +74,11 @@ impl Store {
             let Some((state, foreground, _kind)) = row else {
                 return Ok(());
             };
+            if cursor < 0 || cursor != Self::output_cursor(&tx, id, job)? {
+                return Err(StoreError::Conflict(
+                    "作业退出游标与已提交的输出不符".into(),
+                ));
+            }
             let script: Option<String> = tx
                 .query_row(
                     "SELECT id FROM scripts WHERE instance_id=?1 AND job_id=?2 AND phase='dispatching'",
@@ -105,7 +89,7 @@ impl Store {
             tx.execute(
                 "UPDATE jobs SET state=CASE WHEN state='running' AND ?5='unknown' THEN 'interrupted' WHEN state='running' THEN 'done' ELSE state END,
                    ended_at=COALESCE(ended_at, ?3), exit_code=COALESCE(exit_code, ?4),
-                   signal=COALESCE(signal, ?5), cursor=?6, foreground=0
+                   signal=COALESCE(signal, ?5), cursor=?6, final_block=?6, foreground=0
                  WHERE instance_id=?1 AND job_id=?2",
                 params![id, job, ts, exit, signal, cursor],
             )?;
@@ -162,11 +146,7 @@ impl Store {
             let Some(script_id) = script else {
                 return Ok(false);
             };
-            let cursor: i64 = tx.query_row(
-                "SELECT COALESCE(MAX(block), 0) FROM job_output WHERE instance_id=?1 AND job_id=?2",
-                params![id, job],
-                |r| r.get(0),
-            )?;
+            let cursor = Self::output_cursor(&tx, id, job)?;
             let obs = observation(&tx, id, job, &script_id, cursor, None, None, Some(reason))?;
             tx.execute(
                 "UPDATE scripts SET phase='background' WHERE instance_id=?1 AND id=?2",

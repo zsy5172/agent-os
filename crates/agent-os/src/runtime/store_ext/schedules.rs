@@ -63,6 +63,20 @@ impl Store {
         let seq = {
             let mut conn = self.conn();
             let tx = conn.transaction()?;
+            // 读计划与投递之间，管理员可能已停止实例，脚本也可能已删除
+            // 计划，或另一轮检查先推进了 next_at。与写事件放在同一事务核对。
+            let current = tx
+                .query_row(
+                    "SELECT 1 FROM schedules s JOIN instances i ON s.instance_id=i.id
+                 WHERE s.id=?1 AND s.instance_id=?2 AND s.next_at=?3 AND i.enabled=1
+                   AND i.state IN ('waiting','thinking','executing')",
+                    params![s.id, s.instance_id, s.next_at],
+                    |_| Ok(()),
+                )
+                .optional()?;
+            if current.is_none() {
+                return Ok(());
+            }
             let payload = json!({
                 "kind": "schedule",
                 "schedule_id": s.id,

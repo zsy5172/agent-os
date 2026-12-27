@@ -48,19 +48,24 @@ fn due(s: &ScheduleRow, now: DateTime<Utc>) -> Option<(DateTime<Utc>, u64, Optio
     if s.kind == "at" {
         return Some((first, 0, None));
     }
-    let tz = s.tz.as_deref().unwrap_or("UTC");
+    // 停机时间可能超过十万次周期。只解析一次，并按原时区逐次计数，不能
+    // 提前截断，否则下一轮检查又会投递停机期间的另一条提醒。
+    let cron = parse_cron(&s.spec).ok()?;
+    let tz = parse_tz(s.tz.as_deref().unwrap_or("UTC")).ok()?;
     let mut latest = first;
     let mut skipped = 0u64;
-    let mut next = next_cron(&s.spec, tz, first);
-    while let Some(n) = next {
-        if n > now || skipped > 100_000 {
-            break;
+    for occurrence in cron.iter_after(first.with_timezone(&tz)) {
+        let n = occurrence.with_timezone(&Utc);
+        if n > now {
+            return Some((latest, skipped, Some(n)));
+        }
+        if n <= latest {
+            return None;
         }
         latest = n;
         skipped += 1;
-        next = next_cron(&s.spec, tz, n);
     }
-    Some((latest, skipped, next))
+    Some((latest, skipped, None))
 }
 
 /// 一轮检查：为运行中的实例触发到期的提醒。
@@ -73,6 +78,9 @@ pub fn tick(store: &Store, now: DateTime<Utc>) {
 /// 触发 `rows` 里到期的提醒。同一批计划投递几次，每个实例的每个时刻都只收到一次。
 pub fn fire(store: &Store, rows: Vec<ScheduleRow>, now: DateTime<Utc>) {
     for s in rows {
+        if parse_time(&s.next_at).is_none_or(|at| at > now) {
+            continue;
+        }
         let running = store
             .get_instance(&s.instance_id)
             .is_ok_and(|i| i.enabled && i.is_running());
@@ -92,7 +100,7 @@ pub fn fire(store: &Store, rows: Vec<ScheduleRow>, now: DateTime<Utc>) {
 pub fn spawn(store: Arc<Store>) {
     tokio::spawn(async move {
         loop {
-            tick(&store, Utc::now());
+            crate::db::blocking(|| tick(&store, Utc::now()));
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     });
@@ -135,5 +143,56 @@ mod tests {
             fmt_time(next.unwrap()),
             fmt_time(parse_at("2026-12-15T05:00:00Z").unwrap())
         );
+    }
+
+    #[test]
+    fn long_downtime_still_fires_once() {
+        let fx = crate::testutil::fixture();
+        let first = parse_at("2026-01-01T00:00:00Z").unwrap();
+        fx.store
+            .add_schedule(
+                &fx.id,
+                "cron",
+                "* * * * *",
+                Some("UTC"),
+                "m",
+                &fmt_time(first),
+            )
+            .unwrap();
+        let rows = fx.store.list_schedules(Some(&fx.id)).unwrap();
+        let at = first + chrono::Duration::minutes(100_005);
+        let (due_at, skipped, next) = due(&rows[0], at).unwrap();
+        assert_eq!((due_at, skipped), (at, 100_005));
+        assert_eq!(next, Some(at + chrono::Duration::minutes(1)));
+    }
+
+    #[test]
+    fn stale_delivery_cannot_resurrect_or_rewind_a_schedule() {
+        let fx = crate::testutil::fixture();
+        let store = &fx.store;
+        let first = parse_at("2026-01-01T00:00:00Z").unwrap();
+        let sid = store
+            .add_schedule(&fx.id, "cron", "* * * * *", None, "m", &fmt_time(first))
+            .unwrap();
+        let list = || store.list_schedules(Some(&fx.id)).unwrap();
+        let stale = list();
+        let before = store.latest_timeline_seq(&fx.id).unwrap();
+        store.set_state(&fx.id, "stopped", None).unwrap();
+        store
+            .fire_schedule(&stale[0], &fmt_time(first), 0, None)
+            .unwrap();
+        assert_eq!(store.latest_timeline_seq(&fx.id).unwrap(), before);
+        store.set_state(&fx.id, "waiting", None).unwrap();
+        let at = first + chrono::Duration::minutes(10);
+        fire(store, stale.clone(), at);
+        let sent = store.latest_timeline_seq(&fx.id).unwrap();
+        assert!(sent > before);
+        fire(store, stale, first);
+        let rows = list();
+        assert_eq!(rows[0].next_at, fmt_time(at + chrono::Duration::minutes(1)));
+        assert!(store.remove_schedule(&fx.id, &sid).unwrap());
+        fire(store, rows, at + chrono::Duration::minutes(2));
+        assert_eq!(store.latest_timeline_seq(&fx.id).unwrap(), sent);
+        assert!(list().is_empty());
     }
 }

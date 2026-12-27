@@ -164,6 +164,29 @@ impl Store {
     }
 }
 
+/// 只需观察的首尾，各多存四个字节，保证截取位置附近的 UTF-8 字符始终完整。
+/// 同一字符可能横跨两块，留到读取完毕后统一解码。
+#[derive(Default)]
+struct Excerpt {
+    bytes: Vec<u8>,
+    total: u64,
+}
+
+impl Excerpt {
+    fn append(&mut self, data: &[u8]) {
+        const KEEP: usize = OBS_KEEP + 4;
+        self.total += data.len() as u64;
+        self.bytes.extend_from_slice(data);
+        if self.bytes.len() > 2 * KEEP {
+            self.bytes.drain(KEEP..self.bytes.len() - KEEP);
+        }
+    }
+
+    fn finish(&self) -> (String, bool) {
+        truncate_stream(&String::from_utf8_lossy(&self.bytes))
+    }
+}
+
 /// 以序号不大于 `cursor` 的已提交输出构造观察。
 #[allow(clippy::too_many_arguments)]
 fn observation(
@@ -176,22 +199,29 @@ fn observation(
     signal: Option<&str>,
     background: Option<&str>,
 ) -> Result<Observation> {
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    {
-        let stmt = tx.prepare(
-            "SELECT stream, data FROM job_output WHERE instance_id=?1 AND job_id=?2 AND block<=?3
-             ORDER BY block",
-        )?;
-        let rows = stmt.query_map(params![id, job, cursor], |r| {
-            Ok((r.get::<String>(0)?, r.get::<Vec<u8>>(1)?))
+    let mut out = Excerpt::default();
+    let mut err = Excerpt::default();
+    // 两种数据库的 query_map 都会先读完整个结果集。单块最多 64 KiB，
+    // 每批只取 32 块，避免大输出在退出时占用几份完整的内存副本。
+    let stmt = tx.prepare(
+        "SELECT block, stream, data FROM job_output WHERE instance_id=?1 AND job_id=?2
+         AND block>?3 AND block<=?4 ORDER BY block LIMIT 32",
+    )?;
+    let mut after = -1i64;
+    while after < cursor {
+        let rows = stmt.query_map(params![id, job, after, cursor], |r| {
+            Ok((r.get::<i64>(0)?, r.get::<String>(1)?, r.get::<Vec<u8>>(2)?))
         })?;
+        if rows.len() == 0 {
+            break;
+        }
         for row in rows {
-            let (stream, data) = row?;
+            let (block, stream, data) = row?;
+            after = block;
             if stream == "stderr" {
-                err.extend_from_slice(&data);
+                err.append(&data);
             } else {
-                out.extend_from_slice(&data);
+                out.append(&data);
             }
         }
     }
@@ -202,9 +232,9 @@ fn observation(
         )?
         .query_map(params![id, job, cursor], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<db::Result<_>>()?;
-    let total = (out.len() + err.len()) as u64;
-    let (stdout, t1) = truncate_stream(&String::from_utf8_lossy(&out));
-    let (stderr, t2) = truncate_stream(&String::from_utf8_lossy(&err));
+    let total = out.total + err.total;
+    let (stdout, t1) = out.finish();
+    let (stderr, t2) = err.finish();
     let mut notes = Vec::new();
     for (a, b) in merge_gaps(gaps) {
         notes.push(if a == b {
@@ -249,7 +279,7 @@ pub(crate) fn merge_gaps(mut v: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
     let mut out: Vec<(i64, i64)> = Vec::new();
     for (a, b) in v {
         match out.last_mut() {
-            Some(last) if a <= last.1 + 1 => last.1 = last.1.max(b),
+            Some(last) if a <= last.1.saturating_add(1) => last.1 = last.1.max(b),
             _ => out.push((a, b)),
         }
     }
@@ -313,6 +343,18 @@ mod tests {
         let st = fx.store.loop_state(&fx.id).unwrap();
         assert_eq!(st.window_start, 5);
         assert_eq!(st.window_summary.as_deref(), Some("摘要"));
+    }
+
+    #[test]
+    fn excerpt_matches_full_output_across_block_boundaries() {
+        let s = "示例🙂".repeat(100_000);
+        let mut excerpt = Excerpt::default();
+        for part in s.as_bytes().chunks(8191) {
+            excerpt.append(part);
+            assert!(excerpt.bytes.len() <= 2 * OBS_KEEP + 8);
+        }
+        assert_eq!(excerpt.total, s.len() as u64);
+        assert_eq!(excerpt.finish(), truncate_stream(&s));
     }
 
     #[test]
