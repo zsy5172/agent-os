@@ -168,6 +168,7 @@ const TURN_PHASE: Record<string, string> = {
 const TURN_REASON: Record<string, string> = {
   explicit_reply: '已单独回复或追问',
   no_target: '没有要回复的来信',
+  ambiguous: '几个人的来信都在等回复，分不清回答哪一封',
   message_missing: '原来信已不存在',
   instance_missing: '实例已不存在',
   'peer: not_found': '接收实例不存在',

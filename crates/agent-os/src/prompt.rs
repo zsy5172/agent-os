@@ -149,7 +149,7 @@ pub fn system_prompt(inst: &Instance, bash_tool: bool) -> String {
     s
 }
 
-/// 把“正文就是脚本”换成“用工具”（26）。管理员改过那两行时不动原文，附上说明。
+/// 把“正文就是脚本”换成“用工具”（26）。管理员改过那两行时不动原文，附上说明，并写明以它为准。
 fn with_tool_rule(prompt: &str) -> String {
     if prompt.contains(TEXT_RULE) {
         return prompt.replacen(TEXT_RULE, TOOL_RULE, 1).replacen(
@@ -158,7 +158,13 @@ fn with_tool_rule(prompt: &str) -> String {
             1,
         );
     }
-    format!("{}\n\n{TOOL_RULE}", prompt.trim_end_matches('\n'))
+    let prompt = prompt.trim_end_matches('\n');
+    let over = if prompt.contains("回答正文将作为") {
+        "上面把回答正文当成脚本的说明不适用，按下面的方式执行。\n"
+    } else {
+        ""
+    };
+    format!("{prompt}\n\n{over}{TOOL_RULE}")
 }
 
 fn base_prompt(inst: &Instance) -> String {
@@ -213,9 +219,12 @@ mod tests {
         assert!(p.contains("直接写最终答案"));
         assert!(!p.contains("用 agent reply 回复用户"));
         let edited = "你的回答正文将作为一个 Bash 脚本原样运行。只写日报。\n";
+        let p = with_tool_rule(edited);
+        assert!(p.starts_with(edited.trim_end()) && p.ends_with(TOOL_RULE));
+        assert!(p.contains("当成脚本的说明不适用"), "{p}");
         assert_eq!(
-            with_tool_rule(edited),
-            format!("{}\n\n{TOOL_RULE}", edited.trim_end())
+            with_tool_rule("只写日报。\n"),
+            format!("只写日报。\n\n{TOOL_RULE}")
         );
     }
 

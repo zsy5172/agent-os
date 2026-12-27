@@ -182,6 +182,43 @@ async fn second_compaction_sees_previous_summary() {
     assert!(reqs[1].contains("顺便把示例表格转成 CSV。"));
 }
 
+/// 还没有回复的来信，隔了几次压缩仍附着原文；回复过就不再带。截断的摘要也一样，且不重复。
+#[tokio::test]
+async fn unanswered_letters_survive_every_compaction() {
+    let e = env().await;
+    let task = e.fx.message("a", "每天九点生成日报，表头用“日期、金额”。");
+    let done = e.fx.message("b", "几点了？");
+    let compact = async |n: &str, summary: Option<&str>| {
+        e.fx.message(n, "谢谢。");
+        if let Some(s) = summary {
+            e.model
+                .summaries
+                .lock()
+                .unwrap()
+                .push(Some(format!("摘要：{s}")));
+        }
+        e.compact().await;
+        e.st().window_summary.unwrap()
+    };
+    let body = "表头用“日期、金额”";
+    assert!(compact("c", Some("第一份")).await.contains(body));
+    e.fx.store
+        .record_outbound(&e.fx.id, "reply", &done.message_id, "九点")
+        .unwrap();
+    let sum = compact("d", Some("第二份")).await;
+    assert!(sum.contains(body) && !sum.contains("几点了"), "{sum}");
+    assert!(e.model.summary_requests()[1].contains(&task.message_id));
+    // 两种摘要请求都失败，走确定性截断。
+    let sum = compact("e", None).await;
+    assert!(sum.contains("第二份"));
+    assert_eq!(sum.matches(body).count(), 1, "{sum}");
+    e.fx.store
+        .record_outbound(&e.fx.id, "reply", &task.message_id, "已设好")
+        .unwrap();
+    let sum = compact("f", Some("第四份")).await;
+    assert!(!sum.contains(body), "{sum}");
+}
+
 /// 审查 P1：摘要请求失败时，确定性截断也要继承上一份摘要。
 #[tokio::test]
 async fn fallback_summary_carries_previous_summary() {
@@ -217,7 +254,7 @@ async fn summary_continues_the_main_request_then_falls_back() {
     ]);
     e.compact().await;
     let sum = e.st().window_summary.unwrap();
-    assert!(sum.starts_with("用户要整理示例日志。\n[还没有用 agent reply"));
+    assert!(sum.starts_with("用户要整理示例日志。\n[还没有回复过的来信，原文]\n"));
     assert!(sum.contains("请整理示例日志。"), "来信原文附在后面");
     let reqs = e.model.requests.lock().unwrap().clone();
     assert_eq!(reqs.len(), 2);
@@ -837,7 +874,10 @@ async fn tool_env() -> Env {
 impl Env {
     async fn reply(&self, b: &Built, decision: i64) -> Option<Retry> {
         let mut o = text("");
-        o.kind = Kind::Reply("cat result".into());
+        o.kind = Kind::Reply {
+            text: "cat result".into(),
+            phase: Some("final_answer".into()),
+        };
         self.lp
             .finish(&self.inst(), &self.conn, decision, b, o)
             .await
@@ -986,6 +1026,126 @@ async fn native_reply_after_empty_reminder_keeps_target_but_other_wakes_clear_it
         assert_eq!(e.generation()["reason"], "no_target");
         assert_eq!(e.out_count(), 1);
     }
+}
+
+/// 回答没有发出去时模型要知道：委派出去的事办完了，它把结果直接写成回答，用户却收不到。
+/// 每次唤醒只提醒一次，提醒里写明能回复哪一封。
+#[tokio::test]
+async fn native_reply_without_a_reader_is_reported_once() {
+    let e = tool_env().await;
+    let (s, id) = (&e.fx.store, &e.fx.id);
+    let has_wake = || s.has_wake_after(id, e.st().delivered_seq).unwrap();
+    // 没有任何来信可以回复：不提醒。
+    s.record_system(id, json!({"kind":"schedule","text":"到时间"}), true, true)
+        .unwrap();
+    e.reply(&e.built(), e.st().decision).await;
+    assert!(!has_wake());
+
+    let boss = e.fx.manager();
+    let m = e.fx.message("a", "查一下两边的磁盘");
+    for answered in [false, true] {
+        if answered {
+            s.record_outbound(id, "reply", &m.message_id, "已经在查")
+                .unwrap();
+            let due = json!({"kind":"schedule","text":"到时间"});
+            s.record_system(id, due, true, true).unwrap();
+        } else {
+            e.receive_from_peer(&boss, "reply");
+        }
+        e.reply(&e.built(), e.st().decision).await;
+        let g = e.generation();
+        assert_eq!(
+            (&g["reason"], &g["reminded"]),
+            (&json!("no_target"), &json!(true))
+        );
+        assert!(has_wake());
+        let b = e.built();
+        let n = b.request.messages.len();
+        assert_eq!(b.request.messages[n - 2].text, "cat result");
+        assert_eq!(
+            b.request.messages[n - 2].phase.as_deref(),
+            Some("final_answer")
+        );
+        let notice = &b.request.messages[n - 1].text;
+        let to = format!("agent reply --to {} <<'EOF'", m.message_id);
+        assert!(
+            notice.contains("没有发给任何人") && notice.contains(&to),
+            "{notice}"
+        );
+        // 提醒之后仍直接写回答，不再提醒，也不列进后面的请求。
+        e.reply(&b, e.st().decision).await;
+        assert_eq!(e.generation()["reason"], "no_target");
+        assert!(e.generation().get("reminded").is_none());
+        assert!(!has_wake());
+        assert_eq!(e.built().request.messages.len(), n);
+    }
+}
+
+/// 几个人同时在等回复时不猜收件人。生成期间到的来信在请求里排到脚本结果后面，模型看到的最后
+/// 一封和时间线上的最后一封可以不是同一封。
+#[tokio::test]
+async fn native_reply_never_guesses_between_people() {
+    let e = tool_env().await;
+    let (s, id) = (&e.fx.store, &e.fx.id);
+    let boss = e.fx.manager();
+    let user = e.fx.message("a", "先看看目录");
+    let run = async |during: &dyn Fn() -> String, after: &dyn Fn(), job: &str| {
+        let b = e.built();
+        let other = during();
+        let mut tool = text("ls");
+        if let Kind::Script(script) = &mut tool.kind {
+            script.call = Some(format!("tool-{job}"));
+        }
+        e.lp.finish(&e.inst(), &e.conn, e.st().decision, &b, tool)
+            .await;
+        after();
+        s.job_top_exit(id, job, Some(0), None, 0, false).unwrap();
+        other
+    };
+    let from_boss = || e.receive_from_peer(&boss, "ask").message_id.unwrap();
+    let again = || {
+        e.fx.message("b", "顺便看看磁盘");
+    };
+    let task = run(&from_boss, &again, "j1").await;
+    let seen = e.request_text();
+    assert!(seen.find("看看结果").unwrap() > seen.find("顺便看看磁盘").unwrap());
+    e.reply(&e.built(), e.st().decision).await;
+    let g = e.generation();
+    assert_eq!(
+        (&g["reason"], &g["delivered"]),
+        (&json!("ambiguous"), &json!(false))
+    );
+    assert_eq!(e.out_count(), 0);
+    let notice = e.request_text();
+    assert!(
+        notice.contains(&format!("{}、{task}", user.message_id)),
+        "{notice}"
+    );
+
+    // 先单独回复了后来的那一封，再直接写回答：不能当成重复的答复悄悄丢掉。
+    s.record_outbound(id, "ask", &task, "哪个目录？").unwrap();
+    let late = e.receive_from_peer(&boss, "send").message_id.unwrap();
+    s.record_outbound(id, "reply", &late, "好").unwrap();
+    e.reply(&e.built(), e.st().decision).await;
+    let g = e.generation();
+    assert_eq!(
+        (&g["reason"], &g["reminded"]),
+        (&json!("explicit_reply"), &json!(true))
+    );
+    assert!(
+        e.request_text()
+            .contains(&format!("最近的来信已经回复过，{}、", user.message_id))
+    );
+
+    // 停下来之后的新来信只有一个人，照常直接回复；同一个人连着写的几封也一起答复。
+    e.fx.message("c", "还有内存");
+    let last = e.fx.message("d", "还有温度");
+    e.reply(&e.built(), e.st().decision).await;
+    let g = e.generation();
+    assert_eq!(
+        (&g["auto_reply_to"], &g["delivered"]),
+        (&json!(last.message_id), &json!(true))
+    );
 }
 
 #[tokio::test]

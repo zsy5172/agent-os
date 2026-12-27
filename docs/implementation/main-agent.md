@@ -189,7 +189,7 @@ EOF
 
 ### 自动回复规则
 
-`manage::peers::auto_reply_allowed(source, kind)` 接受用户来信（`console` 和网关入口）、`send` 和 `ask`。原生工具模式和 Codex 主后端共用出站处理，已有针对目标的回复或提问（包括暂停投递的消息）时跳过。收到 `reply`、`progress` 和系统事件时，不把最终回答自动转发给其他人。向指定用户汇报仍可用 `agent reply`。见 [Runtime](runtime.md#单一-bash-工具)。
+`manage::peers::auto_reply_allowed(source, kind)` 接受用户来信（`console` 和网关入口）、`send` 和 `ask`。原生工具模式和 Codex 主后端共用出站处理，已有针对目标的回复或提问（包括暂停投递的消息）时跳过。收到 `reply`、`progress` 和系统事件时，不把最终回答自动转发给其他人，原生 Agent 会收到一次提醒，由它用 `agent reply` 指定收件人。见 [Runtime](runtime.md#单一-bash-工具)。
 
 ### 暂停与恢复
 

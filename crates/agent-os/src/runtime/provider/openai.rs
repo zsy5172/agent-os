@@ -118,6 +118,11 @@ impl super::Client {
             let response = match result {
                 Ok(value) => {
                     if no_reasoning && !known {
+                        tracing::warn!(
+                            connection = route.0,
+                            model = route.1,
+                            "这个型号在 Chat Completions 上用工具必须关掉推理，已经关掉；要保留推理，把连接的 kind 改成 responses"
+                        );
                         self.chat_without_reasoning
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -279,7 +284,7 @@ mod tests {
         };
         for model in ["first", "first", "second"] {
             let out = client.complete(&conn, model, &req).await.unwrap();
-            assert!(matches!(out.kind, super::super::Kind::Reply(_)));
+            assert!(matches!(out.kind, super::super::Kind::Reply { .. }));
         }
         assert!(matches!(
             client.complete(&conn, "third", &req).await,

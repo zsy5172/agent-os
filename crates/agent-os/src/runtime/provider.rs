@@ -298,8 +298,8 @@ pub struct Script {
 pub enum Kind {
     /// 可执行的脚本。
     Script(Script),
-    /// 工具模式下没有调用工具的完整终答。
-    Reply(String),
+    /// 工具模式下没有调用工具的完整终答。`phase` 同 [`Script::phase`]。
+    Reply { text: String, phase: Option<String> },
     /// 长度截断，不执行（A07）。
     Truncated,
     /// 提供方拒绝回答。
@@ -345,7 +345,7 @@ impl Outcome {
     pub fn into_plain_text(self) -> Option<String> {
         match self.kind {
             Kind::Script(s) if s.call.is_none() => Some(s.body),
-            Kind::Reply(text) => Some(text),
+            Kind::Reply { text, .. } => Some(text),
             _ => None,
         }
     }
@@ -545,18 +545,7 @@ impl HttpResponse {
             }
             if matches!(status.as_u16(), 400 | 422)
                 && req.messages.iter().any(|m| m.native.is_some())
-                && serde_json::from_str::<Value>(&text).is_ok_and(|v| {
-                    let error = &v["error"];
-                    matches!(
-                        error["code"].as_str(),
-                        Some("invalid_encrypted_content" | "item_conflict")
-                    ) || error["message"].as_str().is_some_and(|m| {
-                        let m = m.to_ascii_lowercase();
-                        ["encrypted", "reasoning", "thinking"]
-                            .iter()
-                            .any(|w| m.contains(w))
-                    })
-                })
+                && native_rejection(&text)
             {
                 return Err(ProviderError::NativeRejected);
             }
@@ -588,6 +577,38 @@ impl HttpResponse {
         }
         serde_json::from_str(&text).map_err(|_| ProviderError::Fatal("响应不是 JSON".into()))
     }
+}
+
+/// 4xx 说的是不是带回的推理。提供方的说法不统一，漏认时这个窗口再也发不出请求，所以提到推理
+/// 就算；说的是请求里的推理设置（强度、预算）时不算，去掉历史推理也没有用（A129）。
+fn native_rejection(body: &str) -> bool {
+    let v: Value = serde_json::from_str(body).unwrap_or_default();
+    let error = &v["error"];
+    if matches!(
+        error["code"].as_str(),
+        Some("invalid_encrypted_content" | "item_conflict")
+    ) {
+        return true;
+    }
+    let m = error["message"].as_str().unwrap_or("").to_ascii_lowercase();
+    let setting = match error["param"].as_str().filter(|p| !p.is_empty()) {
+        Some(p) => !p.starts_with("input") && !p.starts_with("messages"),
+        None => {
+            let names = [
+                "reasoning_effort",
+                "reasoning effort",
+                "reasoning.effort",
+                "reasoning.summary",
+                "budget_tokens",
+                "thinking.type",
+            ];
+            !m.contains("messages") && names.iter().any(|w| m.contains(w))
+        }
+    };
+    !setting
+        && ["encrypted", "reasoning", "thinking"]
+            .iter()
+            .any(|w| m.contains(w))
 }
 
 /// 429 中明确的额度耗尽不能按短时限流反复重试。
@@ -1103,7 +1124,7 @@ fn text_outcome(text: String, usage: Usage, tool: bool) -> Outcome {
     if text.trim().is_empty() {
         Outcome::new(Kind::Empty, usage)
     } else if tool {
-        Outcome::new(Kind::Reply(text), usage)
+        Outcome::new(Kind::Reply { text, phase: None }, usage)
     } else {
         Outcome::plain(text, usage)
     }
@@ -1287,8 +1308,10 @@ fn parse_responses(v: &Value, tool: bool) -> Outcome {
             (None, _) => Outcome::new(Kind::Empty, usage),
             (Some((phase, text)), None) => {
                 let mut out = text_outcome(text, usage, tool);
-                if let Kind::Script(script) = &mut out.kind {
-                    script.phase = phase.map(str::to_owned);
+                if let Kind::Script(Script { phase: p, .. }) | Kind::Reply { phase: p, .. } =
+                    &mut out.kind
+                {
+                    *p = phase.map(str::to_owned);
                 }
                 out
             }
@@ -1352,6 +1375,91 @@ fn native_output(kind: ProviderKind, v: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 只有说到历史推理的错误才清掉附件，推理设置写错不算（A129）。
+    #[test]
+    fn only_errors_about_replayed_reasoning_drop_it() {
+        let body = |code: Value, param: Value, message: &str| {
+            json!({"error": {"code": code, "param": param, "message": message}}).to_string()
+        };
+        let null = Value::Null;
+        for (code, param, message, want) in [
+            (
+                json!("invalid_encrypted_content"),
+                null.clone(),
+                "bad",
+                true,
+            ),
+            (json!("item_conflict"), json!("input"), "duplicate", true),
+            (
+                null.clone(),
+                json!("input[2].encrypted_content"),
+                "Invalid encrypted content",
+                true,
+            ),
+            (
+                null.clone(),
+                null.clone(),
+                "messages.1.content.0: Invalid `signature` in `thinking` block",
+                true,
+            ),
+            (
+                null.clone(),
+                null.clone(),
+                "messages.1: thinking.type is not allowed here",
+                true,
+            ),
+            (
+                null.clone(),
+                json!("messages.[1].reasoning_content"),
+                "property 'reasoning_content' is unsupported",
+                true,
+            ),
+            (
+                null.clone(),
+                json!(""),
+                "Item 'rs_1' of type 'reasoning' was provided without its following item",
+                true,
+            ),
+            (
+                json!("unsupported_parameter"),
+                json!("reasoning.effort"),
+                "reasoning.effort is not supported",
+                false,
+            ),
+            (
+                null.clone(),
+                json!("reasoning_effort"),
+                "Function tools with reasoning_effort are not supported",
+                false,
+            ),
+            (
+                null.clone(),
+                null.clone(),
+                "max_tokens must be greater than thinking.budget_tokens",
+                false,
+            ),
+            (
+                null.clone(),
+                null.clone(),
+                "Unsupported reasoning effort: xhigh",
+                false,
+            ),
+            (
+                null.clone(),
+                json!("model"),
+                "The model does not exist",
+                false,
+            ),
+        ] {
+            assert_eq!(
+                native_rejection(&body(code, param, message)),
+                want,
+                "{message}"
+            );
+        }
+        assert!(!native_rejection("reasoning"));
+    }
 
     /// 充当代理：收一条请求，返回请求行和 `Proxy-Authorization`，回一个最短的模型响应。
     async fn one_proxied_request(l: tokio::net::TcpListener) -> (String, bool) {
@@ -2110,7 +2218,7 @@ mod tests {
             parse_responses(&resp(vec![msg(None, json!([text_part(answer)]))]), true),
             parse_anthropic(&claude, true),
         ] {
-            assert!(matches!(&out.kind, Kind::Reply(s) if s == answer));
+            assert!(matches!(&out.kind, Kind::Reply { text, .. } if text == answer));
             assert_eq!(out.into_plain_text().as_deref(), Some(answer));
         }
         assert!(matches!(

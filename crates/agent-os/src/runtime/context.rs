@@ -58,9 +58,11 @@ fn snapshot(
     }
 }
 
-/// 已交给发件箱的原生终答。显式回复已有脚本，不重复插入。跳过投递的答案也不假装已发出。
+/// 原生的直接回复：已交给发件箱的，和没有发出、后面跟着提醒的。其余跳过投递的不列出，
+/// 模型不会以为已经发出。
 fn direct_answer(row: &TimelineRow) -> Option<&str> {
-    if row.kind == "generation" && row.payload["delivered"] == true {
+    let p = &row.payload;
+    if row.kind == "generation" && (p["delivered"] == true || p["reminded"] == true) {
         row.payload["final_answer"].as_str()
     } else {
         None
@@ -114,7 +116,10 @@ pub fn transcript(head: &str, rows: &[TimelineRow]) -> Vec<Message> {
             user.text.push_str(PROMPT);
             msgs.push(std::mem::replace(&mut user, Message::user("")));
             if let Some(text) = direct_answer(r) {
-                msgs.push(Message::assistant(text));
+                msgs.push(Message {
+                    phase: r.payload["message_phase"].as_str().map(str::to_string),
+                    ..Message::assistant(text)
+                });
                 continue;
             }
             let call = r.payload["tool_call"].as_str().map(str::to_string);
@@ -201,20 +206,29 @@ pub fn wants_reply(payload: &serde_json::Value) -> bool {
     crate::manage::peers::auto_reply_allowed(of("source"), of("kind"))
 }
 
-/// 本段记录里尚未回复的来信：没有 `reply` 以它为回复对象。
-fn unanswered(rows: &[TimelineRow]) -> Vec<&TimelineRow> {
+/// 尚未回复的来信：没有 `reply` 以它为回复对象。`earlier` 是更早的窗口里还没有回复的，
+/// 排在本窗口的前面。
+pub fn unanswered<'a>(earlier: &'a [TimelineRow], rows: &'a [TimelineRow]) -> Vec<&'a TimelineRow> {
     let replied: HashSet<&str> = rows
         .iter()
         .filter(|r| r.kind == "message.out" && r.payload["kind"].as_str() == Some("reply"))
         .filter_map(|r| r.payload["reply_to"].as_str())
         .collect();
-    rows.iter()
+    earlier
+        .iter()
+        .chain(rows)
         .filter(|r| {
             r.kind == "message.in"
                 && wants_reply(&r.payload)
                 && !replied.contains(r.payload["message_id"].as_str().unwrap_or(""))
         })
         .collect()
+}
+
+/// 压缩记录里保存的来信序号，供下一次压缩再取原文。
+pub fn seqs(letters: &[&TimelineRow]) -> Vec<i64> {
+    let recent = &letters[letters.len().saturating_sub(LETTERS)..];
+    recent.iter().map(|r| r.seq).collect()
 }
 
 fn ids(rows: &[&TimelineRow]) -> String {
@@ -240,23 +254,20 @@ const SUMMARY_KEEP: &str = "保留：当前用户目标与用户的要求、纠�
 /// 沿用对话的摘要请求里，回答开头必须有的标记，防止把脚本或普通回复当成摘要。
 const SUMMARY_MARK: &str = "摘要：";
 
-fn open_items(rows: &[TimelineRow], open_jobs: &[String]) -> String {
+fn open_items(letters: &[&TimelineRow], open_jobs: &[String]) -> String {
     let jobs = if open_jobs.is_empty() {
         "无".to_string()
     } else {
         open_jobs.join(" ")
     };
-    format!(
-        "未结束的作业：{jobs}\n本段记录里尚未回复的来信：{}\n",
-        ids(&unanswered(rows))
-    )
+    format!("未结束的作业：{jobs}\n尚未回复的来信：{}\n", ids(letters))
 }
 
 /// 沿用对话的摘要请求（04）：`main` 是刚构造好的主请求，前面的内容一个字节都不改，
 /// 只在末尾加上摘要要求，提供方的提示词缓存因此能命中之前各次请求写入的前缀。
 pub fn continued_summary_request(
     main: &ChatRequest,
-    rows: &[TimelineRow],
+    letters: &[&TimelineRow],
     open_jobs: &[String],
 ) -> ChatRequest {
     let text = format!(
@@ -265,7 +276,7 @@ pub fn continued_summary_request(
 用纯文本写一份摘要，第一行只写“{SUMMARY_MARK}”，从第二行开始写内容，取代开头的 \
 [压缩摘要]（如果有）。记忆文件里已经有的内容不用重复。{SUMMARY_KEEP}\n{}\
 现在只输出摘要，以“{SUMMARY_MARK}”开头。\n",
-        open_items(rows, open_jobs)
+        open_items(letters, open_jobs)
     );
     let mut req = main.clone();
     match req.messages.last_mut() {
@@ -310,13 +321,14 @@ pub fn continued_summary(answer: &str) -> Option<String> {
 }
 
 /// 单独的摘要请求（04），沿用对话的请求没有得到摘要时使用：上一窗口的摘要、本窗口要
-/// 压缩的记录、未结束的作业和本段记录里尚未回复的来信。上一份摘要必须交给摘要模型，
+/// 压缩的记录、未结束的作业和尚未回复的来信。上一份摘要必须交给摘要模型，
 /// 否则第二次压缩会丢掉只存在于第一次摘要里的用户目标。`budget` 是终端记录最多多少字节：
 /// 主请求已经超长时，原样再发一遍只会再超长一次。
 pub fn summary_request(
     inst: &Instance,
     previous: Option<&str>,
     rows: &[TimelineRow],
+    letters: &[&TimelineRow],
     open_jobs: &[String],
     max_tokens: u64,
     budget: Option<usize>,
@@ -337,10 +349,12 @@ pub fn summary_request(
         .iter()
         .map(|r| {
             if let Some(answer) = direct_answer(r) {
-                let mut out = format!(
-                    "[已回复 {}]\n",
-                    r.payload["auto_reply_to"].as_str().unwrap_or_default()
-                );
+                let mut out = if r.payload["delivered"] == true {
+                    let to = r.payload["auto_reply_to"].as_str().unwrap_or_default();
+                    format!("[已回复 {to}]\n")
+                } else {
+                    "[没有发出的回答]\n".to_string()
+                };
                 crate::render::push_body(&mut out, answer);
                 out
             } else {
@@ -353,7 +367,7 @@ pub fn summary_request(
         None => text.push_str(&shown.concat()),
     }
     text.push('\n');
-    text.push_str(&open_items(rows, open_jobs));
+    text.push_str(&open_items(letters, open_jobs));
     ChatRequest {
         system: format!(
             "你在为一个运行在 Linux 终端里的智能体压缩上下文。阅读下面的上一份摘要\
@@ -389,17 +403,19 @@ fn fit(rows: &[String], budget: usize) -> String {
 /// 附在摘要后面的来信原文：最近几条，每条最多多少字节。
 const LETTERS: usize = 10;
 const LETTER_KEEP: usize = 4 * 1024;
+const LETTERS_HEAD: &str = "\n[还没有回复过的来信，原文]\n";
 
-/// 本段记录里还没有用 `agent reply` 回复过的来信原文，附在模型写的摘要后面：正在处理
-/// 的要求不能只剩转述。
-pub fn open_letters(rows: &[TimelineRow]) -> String {
-    let open = unanswered(rows);
-    if open.is_empty() {
+/// 还没有回复过的来信原文，附在模型写的摘要后面：正在处理的要求不能只剩转述，隔了几次压缩
+/// 也一样。窗口小的型号每条少留一些，合计不超过窗口的四分之一。
+pub fn open_letters(letters: &[&TimelineRow], context_tokens: u64) -> String {
+    let recent = &letters[letters.len().saturating_sub(LETTERS)..];
+    if recent.is_empty() {
         return String::new();
     }
-    let mut out = "\n[还没有用 agent reply 回复过的来信，原文]\n".to_string();
-    for r in &open[open.len().saturating_sub(LETTERS)..] {
-        out.push_str(&clip(&render(r), LETTER_KEEP));
+    let room = usize::try_from(context_tokens * 3 / 4).unwrap_or(usize::MAX) / recent.len();
+    let mut out = LETTERS_HEAD.to_string();
+    for r in recent {
+        out.push_str(&clip(&render(r), room.min(LETTER_KEEP)));
     }
     out
 }
@@ -427,9 +443,12 @@ fn clip(s: &str, keep: usize) -> String {
 pub fn fallback_summary(
     previous: Option<&str>,
     rows: &[TimelineRow],
+    letters: &[&TimelineRow],
     open_jobs: &[String],
 ) -> String {
     let mut out = String::new();
+    // 上一份摘要后面附的来信原文，仍没有回复的在下面重新列出。
+    let previous = previous.map(|p| p.split(LETTERS_HEAD).next().unwrap_or(p));
     if let Some(p) = previous {
         out.push_str("上一份摘要：\n");
         let p = clip(p, PREVIOUS_KEEP);
@@ -439,19 +458,11 @@ pub fn fallback_summary(
         }
     }
     let msgs: Vec<&TimelineRow> = rows.iter().filter(|r| r.kind == "message.in").collect();
-    let recent: HashSet<i64> = msgs[msgs.len().saturating_sub(10)..]
-        .iter()
-        .map(|r| r.seq)
-        .collect();
-    let open: Vec<&TimelineRow> = unanswered(rows);
-    let open_seqs: HashSet<i64> = open[open.len().saturating_sub(20)..]
-        .iter()
-        .map(|r| r.seq)
-        .collect();
-    let shown: Vec<&&TimelineRow> = msgs
-        .iter()
-        .filter(|r| recent.contains(&r.seq) || open_seqs.contains(&r.seq))
-        .collect();
+    let recent = &msgs[msgs.len().saturating_sub(10)..];
+    let open = &letters[letters.len().saturating_sub(20)..];
+    let mut shown: Vec<&TimelineRow> = recent.iter().chain(open).copied().collect();
+    shown.sort_by_key(|r| r.seq);
+    shown.dedup_by_key(|r| r.seq);
     if !shown.is_empty() {
         out.push_str("最近的来信与尚未回复的来信：\n");
         for r in shown {
@@ -532,10 +543,11 @@ mod tests {
             bash_tool,
         };
         let jobs = ["j3".to_string()];
+        let letters = unanswered(&[], &rows);
         // 文本模式接在最后一条 user 消息后面，前面的字节不变。
         let (a, b) = (
             main(false),
-            continued_summary_request(&main(false), &rows, &jobs),
+            continued_summary_request(&main(false), &letters, &jobs),
         );
         assert_eq!((&a.system, a.messages.len()), (&b.system, b.messages.len()));
         assert_eq!(a.messages[..2], b.messages[..2]);
@@ -544,7 +556,7 @@ mod tests {
         // 工具模式另起一条，工具结果不变。
         let (a, b) = (
             main(true),
-            continued_summary_request(&main(true), &rows, &jobs),
+            continued_summary_request(&main(true), &letters, &jobs),
         );
         assert_eq!(a.messages[..], b.messages[..3]);
         assert_eq!((b.messages.len(), &b.messages[3].call), (4, &None));

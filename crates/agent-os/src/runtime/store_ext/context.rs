@@ -53,6 +53,17 @@ pub(super) fn cancel_if_interrupted(
     )?))
 }
 
+fn timeline_row(r: &db::Row) -> db::Result<crate::store::TimelineRow> {
+    let payload: String = r.get(4)?;
+    Ok(crate::store::TimelineRow {
+        seq: r.get(0)?,
+        instance_id: r.get(1)?,
+        kind: r.get(2)?,
+        at: r.get(3)?,
+        payload: serde_json::from_str(&payload).unwrap_or(Value::Null),
+    })
+}
+
 impl Store {
     pub fn loop_state(&self, id: &str) -> Result<LoopState> {
         self.conn()
@@ -117,16 +128,7 @@ impl Store {
                 "SELECT seq, instance_id, type, at, payload FROM timeline
                  WHERE instance_id=?1 AND seq>?2 AND seq<=?3 ORDER BY seq",
             )?
-            .query_map(params![id, after, upto], |r| {
-                let payload: String = r.get(4)?;
-                Ok(crate::store::TimelineRow {
-                    seq: r.get(0)?,
-                    instance_id: r.get(1)?,
-                    kind: r.get(2)?,
-                    at: r.get(3)?,
-                    payload: serde_json::from_str(&payload).unwrap_or(Value::Null),
-                })
-            })?
+            .query_map(params![id, after, upto], timeline_row)?
             .collect::<db::Result<_>>()?;
         Ok(rows)
     }
@@ -267,6 +269,41 @@ impl Store {
             seq,
         });
         Ok(true)
+    }
+
+    /// 上一次压缩时还没有回复的来信里，到现在仍没有回复的。`window_start` 是当前窗口的起点；
+    /// 窗口不是由压缩开始的，就没有。
+    pub fn earlier_letters(
+        &self,
+        id: &str,
+        window_start: i64,
+    ) -> Result<Vec<crate::store::TimelineRow>> {
+        let conn = self.conn();
+        let payload: Option<String> = conn
+            .query_row(
+                "SELECT payload FROM timeline WHERE instance_id=?1 AND type='system' AND seq>?2
+                   AND json_extract(payload,'$.kind')='compacted'
+                   AND CAST(json_extract(payload,'$.to') AS BIGINT)=?2 ORDER BY seq DESC LIMIT 1",
+                params![id, window_start],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let v: Value = payload.map_or(Ok(Value::Null), |p| serde_json::from_str(&p))?;
+        let mut out = Vec::new();
+        for seq in v["open_letters"].as_array().into_iter().flatten() {
+            let row = conn
+                .query_row(
+                    "SELECT t.seq, t.instance_id, t.type, t.at, t.payload FROM timeline t
+                     WHERE t.instance_id=?1 AND t.seq=?2 AND NOT EXISTS (
+                       SELECT 1 FROM outbox o WHERE o.instance_id=t.instance_id AND o.kind='reply'
+                         AND o.reply_to=CAST(json_extract(t.payload,'$.event_seq') AS BIGINT))",
+                    params![id, seq.as_i64()],
+                    timeline_row,
+                )
+                .optional()?;
+            out.extend(row);
+        }
+        Ok(out)
     }
 
     pub fn set_window_snapshot(&self, id: &str, snapshot: i64) -> Result<()> {

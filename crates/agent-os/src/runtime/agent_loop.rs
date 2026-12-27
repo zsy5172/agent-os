@@ -653,14 +653,15 @@ impl AgentLoop {
         let script = match outcome.kind {
             // 刚收到新事件时照常执行：模型可能把要说的话写成了注释，下一轮能发现没有回复。
             Kind::Script(s) if !idle => s,
-            Kind::Reply(body) if built.request.bash_tool => {
+            Kind::Reply { text, phase } if built.request.bash_tool => {
                 let reply = NativeReply {
                     epoch: self.epoch,
                     decision,
                     upto: built.upto,
                     had_wake: built.had_wake,
                     generation,
-                    body: &body,
+                    body: &text,
+                    phase: phase.as_deref(),
                     peer_limit: self.settings.peer_limit,
                 };
                 if let Err(e) = self.store.finish_native_reply(&self.id, reply) {
@@ -680,7 +681,7 @@ impl AgentLoop {
                     Kind::Truncated => "回答被截断，不执行".to_string(),
                     Kind::Refused => "回答被拒绝，不执行".to_string(),
                     Kind::Empty => "没有脚本，不执行".to_string(),
-                    Kind::Reply(_) => "文本模式不自动投递".to_string(),
+                    Kind::Reply { .. } => "文本模式不自动投递".to_string(),
                     Kind::Conflict(why) => format!("协议冲突，不执行：{why}"),
                 });
                 match self.store.finish_generation(
@@ -851,10 +852,14 @@ impl AgentLoop {
         let Ok(open) = self.store.open_job_cursors(&self.id, self.epoch) else {
             return Compact::Retry(Retry::BACKOFF);
         };
+        let Ok(earlier) = self.store.earlier_letters(&self.id, source.window_start) else {
+            return Compact::Retry(Retry::BACKOFF);
+        };
+        let letters = context::unanswered(&earlier, &rows);
         let previous = source.window_summary.as_deref();
         let mut requests = Vec::new();
         if matches!(mode, CompactMode::Continued) {
-            let req = context::continued_summary_request(&built.request, &rows, &open);
+            let req = context::continued_summary_request(&built.request, &letters, &open);
             requests.push(("continued", req));
         }
         // 提供方已经说过超长：按最坏情况每个 token 一个字节，留出回答的位置。
@@ -865,7 +870,7 @@ impl AgentLoop {
                 usize::try_from(u128::from(bytes) * 9 / 10).unwrap_or(usize::MAX)
             });
             let max = conn.max_output_tokens;
-            let req = context::summary_request(inst, previous, &rows, &open, max, budget);
+            let req = context::summary_request(inst, previous, &rows, &letters, &open, max, budget);
             requests.push(("separate", req));
         }
         let mut attempts = Vec::new();
@@ -914,9 +919,9 @@ impl AgentLoop {
                 if !open.is_empty() {
                     s.push_str(&format!("\n未结束的作业：{}\n", open.join(" ")));
                 }
-                s + &context::open_letters(&rows)
+                s + &context::open_letters(&letters, conn.context_tokens)
             }
-            None => context::fallback_summary(previous, &rows, &open),
+            None => context::fallback_summary(previous, &rows, &letters, &open),
         };
         let text = format!("seq {a}–{b} 已压缩，原文: agent history --after {}", a - 1);
         // 压缩记录与新窗口起点在一个事务里写入，并且只在实例仍是本代、窗口起点没变时
@@ -927,7 +932,8 @@ impl AgentLoop {
             self.epoch,
             st.window_start,
             json!({"kind": "compacted", "text": text, "from": a, "to": b, "summary": summary,
-                   "attempts": attempts, "truncated": truncated}),
+                   "attempts": attempts, "truncated": truncated,
+                   "open_letters": context::seqs(&letters)}),
             b,
             &summary,
         ) {
