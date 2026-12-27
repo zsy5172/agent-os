@@ -3,9 +3,9 @@
 //! 版本目录和最近固定的版本不删除。
 
 use std::collections::HashSet;
+use std::fs::File;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
@@ -17,15 +17,13 @@ pub struct ToolStore {
     root: PathBuf,
     instances: PathBuf,
     current: PathBuf,
-    /// 固定与清理互斥：清理不能删掉刚复制、还没写进 `config.json` 的目录。
-    lock: Mutex<()>,
 }
 
 /// 固定好的一个版本。持有期间清理不会运行。
-pub struct Pinned<'a> {
+pub struct Pinned {
     pub id: String,
     pub dir: PathBuf,
-    _guard: std::sync::MutexGuard<'a, ()>,
+    _guard: File,
 }
 
 enum Entry {
@@ -104,7 +102,10 @@ fn copy_tree(base: &Path, entries: &[(PathBuf, Entry)], dest: &Path) -> Result<(
     for (rel, e) in entries {
         let to = dest.join(rel);
         match e {
-            Entry::Dir(_) => std::fs::DirBuilder::new().mode(0o755).create(&to)?,
+            Entry::Dir(_) => {
+                std::fs::DirBuilder::new().mode(0o755).create(&to)?;
+                std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o755))?;
+            }
             Entry::File(mode) => {
                 std::fs::copy(base.join(rel), &to)?;
                 std::fs::set_permissions(&to, std::fs::Permissions::from_mode(*mode))?;
@@ -124,48 +125,62 @@ const BUNDLE_FILES: [&str; 2] = ["config.json", "vm.json"];
 
 /// bundle 的记录文件中 `/opt/agent-os` 挂载的来源；容器和虚拟机取注解里的版本目录。
 pub fn mounted_tools(config: &Path) -> Option<PathBuf> {
-    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(config).ok()?).ok()?;
+    read_bundle(config).ok().flatten()
+}
+
+fn read_bundle(config: &Path) -> Result<Option<PathBuf>> {
+    let data = match std::fs::read(config) {
+        Ok(data) => data,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let v: serde_json::Value = serde_json::from_slice(&data)?;
     // 容器的挂载来源是映射挂载点，工具版本目录写在注解里（25）。
     if let Some(dir) = v["annotations"][TOOLS_ANNOTATION].as_str() {
-        return Some(PathBuf::from(dir));
+        return Ok(Some(PathBuf::from(dir)));
     }
-    v["mounts"]
-        .as_array()?
-        .iter()
-        .find(|m| m["destination"] == TOOLS_MOUNT)
+    Ok(v["mounts"]
+        .as_array()
+        .and_then(|mounts| mounts.iter().find(|m| m["destination"] == TOOLS_MOUNT))
         .and_then(|m| m["source"].as_str())
-        .map(PathBuf::from)
+        .map(PathBuf::from))
 }
 
 impl ToolStore {
     pub fn new(src: &Path, data_dir: &Path) -> Self {
-        Self {
+        let store = Self {
             src: src.to_path_buf(),
             root: data_dir.join("tools"),
             current: data_dir.join("tools.current"),
             instances: data_dir.join("instances"),
-            lock: Mutex::new(()),
+        };
+        if store.root.is_dir() {
+            store.gc();
         }
+        store
     }
 
-    fn guard(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.lock.lock().unwrap_or_else(|e| e.into_inner())
+    /// 容器和虚拟机各有一个 ToolStore，必须锁同一个目录，直到调用方写好 bundle。
+    fn guard(&self) -> Result<File> {
+        let dir = File::open(&self.root)?;
+        rustix::fs::flock(&dir, rustix::fs::FlockOperation::LockExclusive)?;
+        Ok(dir)
     }
 
     /// 固定当前工具目录。返回的版本在 `Pinned` 释放前不会被清理，调用方应在释放前
     /// 把它写进 bundle。
-    pub fn pin(&self) -> Result<Pinned<'_>> {
-        let guard = self.guard();
+    pub fn pin(&self) -> Result<Pinned> {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&self.root)
+            .context("无法创建工具版本目录")?;
+        let guard = self.guard()?;
         let mut entries = Vec::new();
         walk(&self.src, Path::new(""), &mut entries)?;
         let id = digest(&self.src, &entries)?;
         let dir = self.root.join(&id);
         if !dir.is_dir() {
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&self.root)
-                .context("无法创建工具版本目录")?;
             let tmp = self
                 .root
                 .join(format!(".tmp-{id}-{}", crate::util::random_token(6)));
@@ -193,39 +208,63 @@ impl ToolStore {
     }
 
     /// 所有现存 bundle 引用的版本目录。
-    fn referenced(&self) -> HashSet<PathBuf> {
+    fn referenced(&self) -> Result<HashSet<PathBuf>> {
         let mut out = HashSet::new();
-        let Ok(instances) = std::fs::read_dir(&self.instances) else {
-            return out;
+        let instances = match std::fs::read_dir(&self.instances) {
+            Ok(it) => it,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(e.into()),
         };
-        for inst in instances.flatten() {
-            let Ok(bundles) = std::fs::read_dir(inst.path().join("bundles")) else {
+        for inst in instances {
+            let inst = inst?;
+            if !inst.file_type()?.is_dir() {
                 continue;
+            }
+            let bundles = match std::fs::read_dir(inst.path().join("bundles")) {
+                Ok(it) => it,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
             };
-            for b in bundles.flatten() {
-                let used = BUNDLE_FILES.map(|f| mounted_tools(&b.path().join(f)));
-                out.extend(used.into_iter().flatten());
+            for b in bundles {
+                let b = b?;
+                for f in BUNDLE_FILES {
+                    let path = b.path().join(f);
+                    out.extend(
+                        read_bundle(&path).with_context(|| format!("读取 {}", path.display()))?,
+                    );
+                }
             }
         }
-        out
+        Ok(out)
     }
 
     /// 保留最近固定的版本，删除其它没有被引用的版本目录和残留的临时目录，返回删除的个数。
     pub fn gc(&self) -> usize {
-        let _guard = self.guard();
+        let Ok(_guard) = self.guard() else { return 0 };
         self.gc_locked()
     }
 
     fn gc_locked(&self) -> usize {
-        let current = std::fs::read_to_string(&self.current).ok();
-        let keep = self.referenced();
+        let Ok(current) = std::fs::read_to_string(&self.current) else {
+            return 0;
+        };
+        let keep = match self.referenced() {
+            Ok(keep) => keep,
+            Err(e) => {
+                tracing::warn!("工具引用不完整，跳过清理：{e:#}");
+                return 0;
+            }
+        };
         let Ok(dir) = std::fs::read_dir(&self.root) else {
             return 0;
         };
         let mut removed = 0;
         for e in dir.flatten() {
             let p = e.path();
-            if keep.contains(&p) || current.as_deref().is_some_and(|id| e.file_name() == id) {
+            let name = e.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let version = name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit());
+            if (!version && !name.starts_with(".tmp-")) || keep.contains(&p) || name == current {
                 continue;
             }
             match crate::safefs::remove_tree(&p) {
@@ -361,6 +400,34 @@ mod tests {
         std::fs::write(src.join("bin/agent"), b"agent v2").unwrap();
         assert_ne!(restarted.pin().unwrap().dir, old);
         assert!(!old.exists());
+    }
+
+    #[test]
+    fn launchers_share_the_lock_and_skip_gc_on_incomplete_records() {
+        let t = tempfile::tempdir().unwrap();
+        let src = tools(t.path());
+        let data = t.path().join("data");
+        let container = ToolStore::new(&src, &data);
+        let vm = ToolStore::new(&src, &data);
+        let pin = container.pin().unwrap();
+        let root = File::open(&vm.root).unwrap();
+        assert_eq!(
+            rustix::fs::flock(&root, rustix::fs::FlockOperation::NonBlockingLockExclusive),
+            Err(rustix::io::Errno::WOULDBLOCK)
+        );
+        let old = pin.dir;
+        drop(pin._guard);
+        let config = data.join("instances/i/bundles/e1");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("vm.json"), "{").unwrap();
+        std::fs::write(src.join("bin/agent"), b"agent v2").unwrap();
+        let new = vm.pin().unwrap().dir;
+        assert_ne!(old, new);
+        assert!(old.exists());
+        std::fs::remove_dir_all(config).unwrap();
+        let _restarted = ToolStore::new(&src, &data);
+        assert!(!old.exists());
+        assert!(new.exists());
     }
 
     #[test]

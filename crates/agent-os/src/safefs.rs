@@ -65,12 +65,7 @@ fn open_file_at(dir: BorrowedFd<'_>, name: &OsStr) -> Result<OwnedFd, Errno> {
 
 /// 读取符号链接本身的文本：`O_PATH | O_NOFOLLOW` 取得链接句柄，再以空路径 `readlinkat`。
 pub fn read_link_at(dir: BorrowedFd<'_>, name: &OsStr) -> Result<Vec<u8>, Errno> {
-    let fd = rustix::fs::openat(
-        dir,
-        name,
-        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
+    let fd = open_file_or_path(dir, name)?;
     let st = rustix::fs::fstat(&fd)?;
     if FileType::from_raw_mode(st.st_mode) != FileType::Symlink {
         return Err(Errno::INVAL);
@@ -162,7 +157,7 @@ fn walk_dir(
         match FileType::from_raw_mode(st.st_mode) {
             FileType::Directory => match open_dir_at(dir, &name) {
                 Ok(sub) => {
-                    check_same(&sub, FileType::Directory, &child)?;
+                    let st = check_same(&sub, FileType::Directory, &child)?;
                     f(Item::Dir {
                         rel: &child,
                         stat: &st,
@@ -223,8 +218,17 @@ pub fn show(rel: &Path) -> String {
 /// 宿主自己的目录。`path` 不存在时什么也不做。
 pub fn remove_tree(path: &Path) -> Result<()> {
     let parent = path.parent().context("路径没有上级目录")?;
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
     let name = path.file_name().context("路径没有文件名")?;
-    let pfd = open_root(parent).with_context(|| format!("打开 {}", parent.display()))?;
+    let pfd = match open_root(parent) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("打开 {}", parent.display())),
+    };
     let mut mounts = Vec::new();
     remove_entry(pfd.as_fd(), name, Path::new(name), &mut mounts)
         .with_context(|| format!("删除 {}", path.display()))?;
@@ -287,7 +291,7 @@ fn remove_entry(
     }
 }
 
-/// 只用来判断非目录条目是不是挂载点：`O_PATH` 打开，不读内容。
+/// 用 `O_PATH` 取得条目本身的句柄，不读内容。跨挂载点时报 `EXDEV`。
 fn open_file_or_path(dir: BorrowedFd<'_>, name: &OsStr) -> Result<OwnedFd, Errno> {
     rustix::fs::openat2(
         dir,
@@ -382,6 +386,7 @@ mod tests {
         assert!(std::fs::symlink_metadata(d.join("link")).is_err());
         // 不存在时成功。
         remove_tree(&d.join("none")).unwrap();
+        remove_tree(&d.join("none/child")).unwrap();
         let _ = std::fs::remove_dir_all(&d);
     }
 

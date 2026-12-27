@@ -66,13 +66,38 @@ fn version(bin: &Path) -> Result<String, String> {
     }
 }
 
+/// 无法从 /proc/interrupts 看出中断控制器型号时，检查设备树中已启用的控制器。
+fn has_gic_v3(node: &Path) -> bool {
+    if let Ok(status) = std::fs::read(node.join("status"))
+        && !matches!(status.split(|&b| b == 0).next(), Some(b"ok" | b"okay"))
+    {
+        return false;
+    }
+    if node.join("interrupt-controller").is_file()
+        && std::fs::read(node.join("compatible")).is_ok_and(|v| {
+            v.split(|&b| b == 0)
+                .any(|c| matches!(c, b"arm,gic-v3" | b"arm,gic-v4"))
+        })
+    {
+        return true;
+    }
+    std::fs::read_dir(node).is_ok_and(|mut entries| {
+        entries.any(|e| {
+            e.is_ok_and(|e| e.file_type().is_ok_and(|ty| ty.is_dir()) && has_gic_v3(&e.path()))
+        })
+    })
+}
+
 /// ARM64 上 Cloud Hypervisor 只支持 GICv3（25）。
 fn gic_v3() -> Result<(), String> {
     if std::env::consts::ARCH != "aarch64" {
         return Ok(());
     }
     let irq = std::fs::read_to_string("/proc/interrupts").unwrap_or_default();
-    if irq.contains("GICv3") || irq.contains("GICv4") {
+    if irq.contains("GICv3")
+        || irq.contains("GICv4")
+        || has_gic_v3(Path::new("/sys/firmware/devicetree/base"))
+    {
         return Ok(());
     }
     Err("中断控制器不是 GICv3，Cloud Hypervisor 需要 GICv3".into())
@@ -90,16 +115,19 @@ fn closed_parent(p: &Path) -> Option<&Path> {
 /// `[runtime.vm]` 的程序、内核和模块目录都在，低权限的编号能进入它们所在的目录（25）。
 pub fn vm_files(vm: &crate::config::VmConfig) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
-    for (p, exe) in [
-        (&vm.cloud_hypervisor, true),
-        (&vm.virtiofsd, true),
-        (&vm.kernel, false),
-        (&vm.initrd, false),
-        (&vm.modules, false),
+    for (p, directory, access) in [
+        (&vm.cloud_hypervisor, false, 0o001),
+        (&vm.virtiofsd, false, 0o001),
+        (&vm.kernel, false, 0o004),
+        (&vm.initrd, false, 0o004),
+        (&vm.modules, true, 0o005),
     ] {
-        match std::fs::metadata(p) {
-            Ok(m) if !exe || m.permissions().mode() & 0o111 != 0 => {}
-            _ => return Err(format!("找不到 {}", p.display())),
+        let m = std::fs::metadata(p).map_err(|e| format!("找不到 {}：{e}", p.display()))?;
+        if (directory && !m.is_dir()) || (!directory && !m.is_file()) {
+            return Err(format!("{} 的文件类型不对", p.display()));
+        }
+        if m.permissions().mode() & access != access {
+            return Err(format!("虚拟机程序以低权限运行，用不了 {}", p.display()));
         }
         if let Some(d) = closed_parent(p) {
             return Err(format!(
@@ -264,6 +292,20 @@ mod tests {
 
     fn c(name: &str, ok: bool, detail: &str) -> Value {
         json!({"name": name, "ok": ok, "detail": detail})
+    }
+
+    #[test]
+    fn gic_probe_accepts_only_enabled_v3_controllers() {
+        let root = tempfile::tempdir().unwrap();
+        let node = root.path().join("soc/intc@1000");
+        std::fs::create_dir_all(&node).unwrap();
+        std::fs::write(node.join("interrupt-controller"), "").unwrap();
+        std::fs::write(node.join("compatible"), b"arm,gic-v2\0").unwrap();
+        assert!(!has_gic_v3(root.path()));
+        std::fs::write(node.join("compatible"), b"vendor,gic\0arm,gic-v3\0").unwrap();
+        assert!(has_gic_v3(root.path()));
+        std::fs::write(node.join("status"), b"disabled\0").unwrap();
+        assert!(!has_gic_v3(root.path()));
     }
 
     #[test]
