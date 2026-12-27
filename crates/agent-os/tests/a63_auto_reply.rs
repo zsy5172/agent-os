@@ -18,7 +18,9 @@ fn last_in(h: &Harness, id: &str) -> i64 {
 async fn settled(h: &Harness, id: &str, n: usize) {
     wait("回合全部结算", || async {
         let r = h.requests(id);
-        r.len() >= n && r.iter().all(|(_, p)| p != "pending" && p != "running")
+        r.len() >= n
+            && r.iter()
+                .all(|(_, p)| agent_os::runtime::store_backend::is_terminal(p))
     })
     .await;
 }

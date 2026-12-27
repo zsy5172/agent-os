@@ -4,7 +4,7 @@
 
 mod common;
 
-use agent_os::runtime::store_backend::NewSession;
+use agent_os::runtime::store_backend::{NewSession, QueueTurn, Settle};
 use common::*;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -148,11 +148,32 @@ async fn a66_preview_preflight_and_handoff() {
     );
 
     // 主会话有进行中的请求：409，原会话不变。
+    let start = c.operate(&id, "start", json!({"kind": "start"})).await;
+    let done = c.wait_op(start.body["id"].as_str().unwrap()).await;
+    assert_eq!(done["phase"], "succeeded", "{done}");
     let main = session(&h, &id, "main", "a1");
     let sub = session(&h, &id, "sub", "a1");
-    h.state
-        .store
-        .queue_sub_request(main, h.epoch(&id), "进行中")
+    let store = &h.state.store;
+    assert!(
+        store
+            .queue_sub_request(main, h.epoch(&id), "子任务")
+            .is_err()
+    );
+    let state = store.loop_state(&id).unwrap();
+    let batch = store
+        .next_turn_batch(&id, state.delivered_seq)
+        .unwrap()
+        .unwrap();
+    let main_req = store
+        .queue_turn(&QueueTurn {
+            instance: &id,
+            session: main,
+            epoch: state.epoch,
+            decision: state.decision,
+            batch: &batch,
+            input: "进行中",
+        })
+        .unwrap()
         .unwrap();
     let sub_req = h
         .state
@@ -168,17 +189,17 @@ async fn a66_preview_preflight_and_handoff() {
     assert_eq!(r.code(), "handoff_pending");
     let b = c.get(&format!("{path}/backend")).await.body;
     assert_eq!(b["main_session"]["id"].as_i64(), Some(main));
-    assert_eq!(b["main_session"]["status"], json!("idle"));
+    assert_eq!(b["main_session"]["status"], json!("running"));
     assert_eq!(c.get(&path).await.body["codex_account"], json!("a1"));
 
     // 请求结算后换账号：旧主会话交接，旧账号的子会话关闭，排队的子任务结算为中断。
-    h.state
-        .store
-        .conn()
-        .execute(
-            "UPDATE backend_requests SET phase='completed' WHERE session_id=?1",
-            agent_os::db::params![main],
-        )
+    store
+        .settle(&Settle {
+            request_id: main_req.id,
+            phase: "completed".into(),
+            ..Default::default()
+        })
+        .unwrap()
         .unwrap();
     let r = c
         .patch(&id, rev, json!({"codex_account": "b1-ready"}))
