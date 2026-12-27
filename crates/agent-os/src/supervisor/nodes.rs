@@ -202,6 +202,11 @@ impl Launcher for NodeRouter {
         }
     }
 
+    fn leftover(&self, instance: &str, runtime_id: &str) -> bool {
+        self.for_instance(instance)
+            .is_ok_and(|l| l.leftover(instance, runtime_id))
+    }
+
     async fn stats(&self, runtime_id: &str) -> Option<Stats> {
         self.for_sandbox(runtime_id).ok()?.stats(runtime_id).await
     }

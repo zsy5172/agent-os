@@ -171,6 +171,11 @@ impl Launcher for MultiLauncher {
         }
     }
 
+    fn leftover(&self, instance: &str, runtime_id: &str) -> bool {
+        self.of(runtime_id)
+            .is_ok_and(|l| l.leftover(instance, runtime_id))
+    }
+
     async fn stats(&self, runtime_id: &str) -> Option<Stats> {
         self.of(runtime_id).ok()?.stats(runtime_id).await
     }

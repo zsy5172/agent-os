@@ -1107,6 +1107,20 @@ mod tests {
         );
     }
 
+    /// 清理停在中途：沙箱已经删掉，本代的目录和网络还在。之后的核对接着清完。
+    #[tokio::test]
+    async fn reconcile_finishes_a_cleanup_cut_short() {
+        let fx = fixture();
+        fx.store.set_enabled(&fx.id, false).unwrap();
+        fx.store.set_state(&fx.id, "stopping", None).unwrap();
+        let (launcher, lc, rid) = left_running(&fx, fx.epoch);
+        assert_eq!(rid, fx.runtime_id);
+        launcher.sandboxes.lock().unwrap().clear();
+        lc.reconcile().await.unwrap();
+        assert!(!bundle(fx.dir.path(), &fx.id, &rid).exists());
+        assert_eq!(fx.store.get_instance(&fx.id).unwrap().state, "stopped");
+    }
+
     /// 数据库回退后（18）：核对只暂停，不动比记录新的沙箱；管理员停止时真正停掉它，
     /// 它用过的代次之后不再使用。
     #[tokio::test]

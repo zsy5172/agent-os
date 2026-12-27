@@ -1162,6 +1162,11 @@ impl Launcher for VmLauncher {
         Ok(())
     }
 
+    fn leftover(&self, instance: &str, runtime_id: &str) -> bool {
+        self.bundle_dir(instance, runtime_id).exists()
+    }
+
+    /// bundle 目录最先建、最后删，还在就说明没有清理完，见 `leftover`。
     async fn destroy(&self, instance: &str, runtime_id: &str) {
         self.cleanup(runtime_id, true).await;
         self.cpu

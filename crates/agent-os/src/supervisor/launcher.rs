@@ -159,8 +159,13 @@ pub trait Launcher: Send + Sync {
     }
     /// 请求正常关机或强制终止沙箱。
     async fn kill(&self, runtime_id: &str, force: bool) -> Result<(), DriverError>;
-    /// 删除已停止的沙箱并清理本代网络。
+    /// 删除已停止的沙箱并清理本代网络。可以重复执行。
     async fn destroy(&self, instance: &str, runtime_id: &str);
+    /// 沙箱已经不在时，这一代是否还有没清理完的东西（例如清理途中 Main 被强行结束）。
+    /// 查不了时答有，再清理一次没有坏处。
+    fn leftover(&self, _instance: &str, _runtime_id: &str) -> bool {
+        true
+    }
     async fn stats(&self, runtime_id: &str) -> Option<Stats>;
     /// 服务重启后接回仍在运行的沙箱时，取回它的网络地址等信息。
     async fn adopt(&self, instance: &str, runtime_id: &str) -> Option<Launched> {

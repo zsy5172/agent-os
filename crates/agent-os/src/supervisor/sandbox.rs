@@ -338,7 +338,12 @@ impl Supervisor for SandboxSupervisor {
             return Err(DriverError::Unavailable(p));
         }
         match self.launcher.state(runtime_id).await {
-            SandboxState::Missing => return Ok(()),
+            // 容器先从 runc 删掉，网络命名空间和目录后删。清理停在这中间时接着清完，
+            // 否则它们一直留在宿主上。
+            SandboxState::Missing if !self.launcher.leftover(instance, runtime_id) => {
+                return Ok(());
+            }
+            SandboxState::Missing => {}
             SandboxState::Running => {
                 tracing::warn!(instance, runtime_id, "现场仍有不该运行的沙箱，强制停止");
                 self.launcher.kill(runtime_id, true).await?;
