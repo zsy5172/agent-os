@@ -1,7 +1,7 @@
 ---
 doc_status: implemented
 doc_owner: agent-os
-status_reviewed: 2026-12-15
+status_reviewed: 2026-12-27
 ---
 
 # 管理端后端实现
@@ -61,8 +61,8 @@ name = "default"
 models = ["example-model"]
 ```
 
-- `model_connections` 只登记名称和可选模型名。长期密钥不在本文件，也不出现在任何接口响应中。
-- 收到 `SIGHUP` 时重新读取整个文件，只替换 `[admin]` 中除 `listen` 和 `tls` 以外的字段、`model_connections` 和 `tls = "files"` 的证书。`listen`、`tls` 或 `[runtime]` 变化时记录“需要重启服务”。
+- 这里仅示意 `model_connections` 的名称和可选模型名。真实模型还需按 [Runtime 模型接口](runtime.md#模型接口) 配置接口类型、地址和密钥来源。长期密钥不在本文件，也不出现在任何接口响应中。
+- 收到 `SIGHUP` 时重新读取整个文件，重新载入模型连接和管理端设置，`tls = "files"` 时重新读取证书。`listen`、`tls`、`[runtime]` 或 `[database]` 变化时保留原值，记录“需要重启服务”。
 - `page_ports` 是实例的网页可以申请的端口范围，默认 `"1025-65535"`，见[网页端口](pages.md)。
 - 配置文件不属于 root 或模式宽于 `0640` 时记录警告。
 
@@ -121,8 +121,8 @@ C0 控制字符（换行和制表符除外）显示为 `^X`，DEL 显示为 `^?`
 - **修改配置**。`PATCH` 缺少 `If-Match` 返回 428，修订号不一致返回 409 和当前配置。提示词与模型修改立即产生新的 `config_rev`。基础系统版本、资源和网络存为待应用设置，详情中列出差异，管理员执行“重建系统”时生效。
 - **操作**。`POST .../operations` 需要 `Idempotency-Key`，返回 202 和操作。重复的键返回原操作。同一实例已有操作在途时返回 409 和在途操作。停止超时后操作以 `stop_timed_out` 结束，页面可提交带 `"force": true` 的停止。没有强制停止、沙箱稍后自己退出时，宿主把原来的操作接着做完（[启动与停止](runtime.md#启动与停止)）。`force` 只用于停止、重启、重建和归档。服务端也校验页面上的确认：重建系统要求 `"confirm": true`，归档要求 `confirm_name` 等于实例显示名，否则返回 400 `confirmation_required`。归档保留工作区和会话记录，列表默认不显示，`?archived=true` 可查。
 - **新增的只读接口**。`GET /api/meta` 返回默认提示词、可选模型连接和基础系统，供新建表单使用。`GET /api/instances/{id}/prompt-preview` 返回下一次请求的系统提示词与记忆快照。`GET /api/instances/{id}/memory/snapshot` 返回当前窗口的快照与按磁盘现状生成的快照，供“对照快照”使用。
-- **会话分页**。`timeline` 支持 `before`、`after` 和 `limit`（默认 200，上限 500）。单块输出超过 64 KB 时，条目只带首尾各 8 KB 与总长度，全文用作业输出接口按块读取。`terminal` 字段始终是完整渲染结果。
-- **SSE**。`item` 事件带 `id: <seq>`。出站回执变化发 `update` 事件，实例状态变化发 `state` 事件，这两类不带 ID，不影响续传位置。没有 `Last-Event-ID` 时从当前最新序号之后开始。每个连接从进程内广播读取通知，落后时关闭连接，客户端重连后按序号补读。每 15 秒发送注释行保活。
+- **会话分页**。`timeline` 支持 `before`、`after` 和 `limit`（默认 200，上限 500）。不带分页游标的首屏以本次返回的最后一项序号作为 `latest_seq`（空页为 0），保证并发写入的下一项可以从 SSE 续读。单块输出超过 64 KB 时，条目只带首尾各 8 KB 与总长度，全文用作业输出接口按块读取。`terminal` 字段始终是完整渲染结果。
+- **SSE**。`item` 事件带 `id: <seq>`。出站回执变化发 `update` 事件，实例状态变化发 `state` 事件，这两类不带 ID，不影响续传位置。没有 `Last-Event-ID` 时从当前最新序号之后开始。每个连接从进程内广播读取通知，落后时关闭连接，客户端重连后按序号补读。每 15 秒发送注释行保活。收到本实例的新通知时和每 60 秒核对登录会话，失效时关闭连接。被动接收不延长会话有效期。
 - **记忆写入**。读取最多 1 MB，超过时只显示原因。写入上限 256 KB，超过返回 413。读取返回 `sha256` 作为版本。改写用 `If-Match`，新建条目用 `If-None-Match: *`。新建条目时按 frontmatter 的 `description` 在索引末尾追加一行。删除条目同时删去索引中链接到该文件的行。
 - **安全响应头**。所有响应带 16 的内容安全策略、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer` 和 `X-Frame-Options: DENY`。接口响应带 `Cache-Control: no-store`。
 
@@ -174,7 +174,7 @@ x86_64 Linux 容器，Rust 1.97.0（`rust-toolchain.toml` 固定），`driver = 
 | --- | --- | --- |
 | A38 | `a38_auth.rs`，`cli.rs` | 未配置与无法解析的哈希、明文密码字段、错误用户名与密码返回相同、账号延迟与重启后保留、来源地址封禁与其他地址仍可登录、重新加载后会话失效、两种 Cookie 属性、CSRF 与 Origin、`Host` 与 `public_origin`、`tls = "off"` 的启动条件、可信代理、自签名证书经 TLS 访问且指纹与 `agent-os admin tls-fingerprint` 一致、`serve` 启动与 `SIGTERM` 退出、数据目录锁 |
 | A39 | `a39_instances.rs` | 新建默认值与字段校验、工作区权限、配置冲突与待应用设置、启动停止重启的启动原因、宿主重启后的 `host_reboot`、幂等键、在途冲突、停止超时与强制停止、重建与归档的确认、取消作业写入 `wake=0` 的系统事件 |
-| A40 | `a40_timeline.rs` | ANSI 与控制字符转义、超大输出的首尾与总长度、双向分页、SSE 推送顺序、`Last-Event-ID` 续传不丢不重、作业输出的缺失区间 |
+| A40 | `a40_timeline.rs` | ANSI 与控制字符转义、超大输出的首尾与总长度、双向分页、SSE 推送顺序、`Last-Event-ID` 续传不丢不重、退出登录后流关闭、作业输出的缺失区间 |
 | A41 | `a41_messages.rs` | console 来信的终端格式、回声驱动的 `agent reply` 与已送达、重复 `client_msg_id`、停用实例收信、字段校验 |
 | A42 | `a42_memory.rs` | 新建与改写的版本校验、条目新建与删除同步索引、符号链接、记忆目录被换成链接、目录与 FIFO、256 KB 上限、快照截断提示、整理请求 |
 | A43 | `a43_hardening.rs` | 宿主路径、OCI 配置与运行程序的参数被拒、未列出的记忆文件名、内容安全策略、审计和数据库不含密码、令牌、正文和文件内容、空闲与最长会话 |

@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
-use super::auth::Authed;
+use super::auth::{self, Authed};
 use super::instances::summary;
 use super::{ApiError, ApiResult, AppState, Body};
 use crate::manage::{Actor, Control};
@@ -107,10 +107,17 @@ pub async fn timeline(
         let skip = rows.len().saturating_sub(limit as usize);
         rows.into_iter().skip(skip).collect()
     };
+    // 首屏的游标必须和这一页取自同一次读取。再次查询 MAX(seq) 会跳过
+    // 在读取和渲染之间提交、只应该通过 SSE 送达的新记录。
+    let latest = if q.before.is_none() && q.after.is_none() {
+        rows.last().map_or(0, |r| r.seq)
+    } else {
+        state.store.latest_seq(&id)?
+    };
     Ok(Json(json!({
         "items": rows.iter().map(item_json).collect::<Vec<_>>(),
         "has_more": has_more,
-        "latest_seq": state.store.latest_seq(&id)?,
+        "latest_seq": latest,
     })))
 }
 
@@ -150,7 +157,7 @@ async fn send_after(store: &Store, id: &str, last: &mut i64, tx: &Tx) -> bool {
 
 pub async fn stream(
     State(state): State<Arc<AppState>>,
-    _a: Authed,
+    a: Authed,
     Path(id): Path<String>,
     headers: HeaderMap,
     Query(q): Query<StreamQuery>,
@@ -172,13 +179,22 @@ pub async fn stream(
         if !send_after(&st.store, &id, &mut last, &tx).await {
             return;
         }
+        // 被动接收不延长登录时间。空闲时也要能收回过期的长连接。
+        let mut recheck = tokio::time::interval(Duration::from_secs(60));
+        recheck.tick().await;
         loop {
             let n = tokio::select! {
+                _ = recheck.tick() => {
+                    if !auth::session_alive(&st, &headers, &a.ctx) { return; }
+                    continue;
+                }
                 _ = tx.closed() => return,
                 n = rx.recv() => n,
             };
             match n {
                 Ok(n) if n.instance() != id => {}
+                Ok(Notice::Item { seq, .. }) if seq <= last => {}
+                Ok(_) if !auth::session_alive(&st, &headers, &a.ctx) => return,
                 Ok(Notice::Item { .. }) => {
                     if !send_after(&st.store, &id, &mut last, &tx).await {
                         return;

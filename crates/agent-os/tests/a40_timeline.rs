@@ -167,6 +167,35 @@ async fn stream_sends_new_items_and_resumes_from_last_event_id() {
 }
 
 #[tokio::test]
+async fn logout_ends_the_open_stream_before_the_next_item() {
+    let h = Harness::start().await;
+    let c = h.admin().await;
+    let id = c.create("logout", json!({"start": false})).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut stream = c
+        .req(Method::GET, &format!("/api/instances/{id}/stream"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stream.status(), StatusCode::OK);
+    assert_eq!(
+        c.delete("/api/session", None).await.status,
+        StatusCode::NO_CONTENT
+    );
+    h.state
+        .store
+        .record_system(&id, json!({"kind": "test"}), false, false)
+        .unwrap();
+    let next = tokio::time::timeout(std::time::Duration::from_secs(3), stream.chunk())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(next.is_none());
+}
+
+#[tokio::test]
 async fn job_output_reports_gaps() {
     let h = Harness::start().await;
     let c = h.admin().await;
