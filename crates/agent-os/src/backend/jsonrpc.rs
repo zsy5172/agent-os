@@ -55,6 +55,19 @@ pub struct Notification {
 
 type Pending = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, RpcError>>>>>;
 
+/// 调用方可能在等发送队列或回执时取消整个 future。无论走哪条退出路径，
+/// 关联的发送端都不能留在连接里等一个可能永远不会到达的回执。
+struct PendingRequest<'a> {
+    pending: &'a Pending,
+    id: i64,
+}
+
+impl Drop for PendingRequest<'_> {
+    fn drop(&mut self) {
+        lock(self.pending).remove(&self.id);
+    }
+}
+
 /// 一条 JSON-RPC 连接。克隆共享同一连接。
 #[derive(Clone)]
 pub struct RpcClient {
@@ -120,28 +133,41 @@ impl RpcClient {
         // 写任务。
         let ctx = closed_tx.clone();
         let mut w = writer;
+        let mut read_closed = closed_rx.clone();
         tokio::spawn(async move {
-            while let Some(line) = out_rx.recv().await {
-                if w.write_all(line.as_bytes()).await.is_err()
-                    || w.write_all(b"\n").await.is_err()
-                    || w.flush().await.is_err()
-                {
-                    break;
+            let write = async {
+                while let Some(line) = out_rx.recv().await {
+                    if w.write_all(line.as_bytes()).await.is_err()
+                        || w.write_all(b"\n").await.is_err()
+                        || w.flush().await.is_err()
+                    {
+                        break;
+                    }
                 }
+            };
+            tokio::select! {
+                _ = write => {}
+                _ = read_closed.changed() => {}
             }
-            let _ = w.shutdown().await;
             let _ = ctx.send(true);
+            let _ = w.shutdown().await;
         });
 
         // 读任务。
         let p = pending.clone();
         let n = notify.clone();
-        let reply = out_tx.clone();
+        // 读任务不能自己维持写队列的生命周期。最后一个客户端退出后两端都应关闭。
+        let reply = out_tx.downgrade();
+        let mut write_closed = closed_rx.clone();
         tokio::spawn(async move {
             let mut r = BufReader::new(reader);
             let mut buf = Vec::new();
             loop {
-                match read_line(&mut r, &mut buf, MAX_LINE).await {
+                let line = tokio::select! {
+                    _ = write_closed.changed() => break,
+                    line = read_line(&mut r, &mut buf, MAX_LINE) => line,
+                };
+                match line {
                     Ok(Some(())) => {}
                     Ok(None) => break,
                     Err(e) => {
@@ -165,7 +191,10 @@ impl RpcClient {
                             "code": -32601,
                             "message": format!("agent-os 不处理 {m}"),
                         }});
-                        let _ = reply.send(resp.to_string()).await;
+                        let Some(out) = reply.upgrade() else { break };
+                        if out.send(resp.to_string()).await.is_err() {
+                            break;
+                        }
                     }
                     (Some(id), None) => {
                         let Some(id) = id.as_i64() else { continue };
@@ -235,27 +264,34 @@ impl RpcClient {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         lock(&self.pending).insert(id, tx);
+        let _request = PendingRequest {
+            pending: &self.pending,
+            id,
+        };
         let msg = json!({"id": id, "method": method, "params": params});
-        if self.out.send(msg.to_string()).await.is_err() {
-            lock(&self.pending).remove(&id);
-            return Err(RpcError::Closed);
-        }
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(r)) => r,
-            Ok(Err(_)) => Err(RpcError::Closed),
-            Err(_) => {
-                lock(&self.pending).remove(&id);
-                Err(RpcError::Timeout)
-            }
+        let send_and_wait = async {
+            self.out
+                .send(msg.to_string())
+                .await
+                .map_err(|_| RpcError::Closed)?;
+            rx.await.unwrap_or(Err(RpcError::Closed))
+        };
+        // 排队和等回执共用一个超时。对端发完最后一条响应随即关闭时，先取回执。
+        tokio::select! {
+            biased;
+            result = tokio::time::timeout(timeout, send_and_wait) =>
+                result.unwrap_or(Err(RpcError::Timeout)),
+            _ = self.closed() => Err(RpcError::Closed),
         }
     }
 
     pub async fn notify(&self, method: &str, params: Value) -> Result<(), RpcError> {
         let msg = json!({"method": method, "params": params});
-        self.out
-            .send(msg.to_string())
-            .await
-            .map_err(|_| RpcError::Closed)
+        tokio::select! {
+            biased;
+            _ = self.closed() => Err(RpcError::Closed),
+            sent = self.out.send(msg.to_string()) => sent.map_err(|_| RpcError::Closed),
+        }
     }
 }
 
@@ -347,6 +383,68 @@ mod tests {
             .unwrap_err();
         assert_eq!(e, RpcError::Timeout);
         assert!(e.lost());
+    }
+
+    #[tokio::test]
+    async fn cancelled_request_releases_pending_entry() {
+        let (a, mut peer) = duplex(1024);
+        let (read, write) = tokio::io::split(a);
+        let client = RpcClient::spawn(read, write);
+        {
+            let req = client.request("cancel", Value::Null, Duration::from_secs(60));
+            tokio::pin!(req);
+            let mut reader = BufReader::new(&mut peer);
+            let mut buf = Vec::new();
+            tokio::select! {
+                _ = &mut req => panic!("没有收到回执"),
+                line = read_line(&mut reader, &mut buf, 1024) => assert!(line.unwrap().is_some()),
+            }
+            assert_eq!(lock(&client.pending).len(), 1);
+        }
+        assert!(lock(&client.pending).is_empty());
+        drop(client);
+        let mut buf = Vec::new();
+        let mut reader = BufReader::new(&mut peer);
+        let eof = tokio::time::timeout(
+            Duration::from_secs(1),
+            read_line(&mut reader, &mut buf, 1024),
+        );
+        assert!(eof.await.unwrap().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_write_wakes_pending_request_even_when_reader_is_open() {
+        let (reader, _source) = duplex(1024);
+        let (writer, sink) = duplex(1024);
+        drop(sink);
+        let client = RpcClient::spawn(reader, writer);
+        let req = client.request("ping", Value::Null, Duration::from_secs(60));
+        let result = tokio::time::timeout(Duration::from_secs(1), req)
+            .await
+            .unwrap();
+        assert_eq!(result, Err(RpcError::Closed));
+        assert!(lock(&client.pending).is_empty());
+        assert_eq!(
+            client.notify("ping", Value::Null).await,
+            Err(RpcError::Closed)
+        );
+    }
+
+    #[tokio::test]
+    async fn request_deadline_includes_queue_wait() {
+        let (a, _peer) = duplex(1);
+        let (read, write) = tokio::io::split(a);
+        let client = RpcClient::spawn(read, write);
+        // 写任务会阻塞在第一行，之后的行填满整个队列。
+        for _ in 0..=client.out.max_capacity() {
+            client.notify("fill", Value::Null).await.unwrap();
+        }
+        let req = client.request("ping", Value::Null, Duration::from_millis(20));
+        let result = tokio::time::timeout(Duration::from_secs(1), req)
+            .await
+            .unwrap();
+        assert_eq!(result, Err(RpcError::Timeout));
+        assert!(lock(&client.pending).is_empty());
     }
 
     #[tokio::test]
