@@ -56,12 +56,16 @@ impl Store {
 
     /// 写入实例 `target` 端口的记录；已经有的改用新的端口和名称。
     pub fn save_port(&self, port: u16, instance: &str, target: u16, name: &str) -> Result<()> {
-        self.conn().execute(
+        // 申请者检查过实例后，归档可能已提交并清空了原来的端口。
+        let saved = self.conn().execute(
             "INSERT INTO instance_ports (port, instance_id, target, name, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+             SELECT ?1, id, ?3, ?4, ?5 FROM instances WHERE id = ?2 AND archived = 0
              ON CONFLICT (instance_id, target) DO UPDATE SET port=excluded.port, name=excluded.name",
             params![i64::from(port), instance, i64::from(target), name, now()],
         )?;
+        if saved == 0 {
+            return Err(StoreError::Conflict("archived".into()));
+        }
         Ok(())
     }
 

@@ -62,13 +62,20 @@ impl Control {
         port: Option<u16>,
         name: Option<&str>,
     ) -> ApiResult<Value> {
-        let inst = self.live_instance(instance)?;
-        if inst.runtime_applied.network != Network::Lan {
-            return Err(ApiError::conflict(
-                "no_network",
-                "这台电脑没有联网，不能申请端口",
-            ));
-        }
+        let row = self.reserve_port(actor, instance, target, port, name)?;
+        let mut v = self.port_view(&row);
+        v["reachable"] = json!(self.probe(instance, target).await);
+        Ok(v)
+    }
+
+    fn reserve_port(
+        &self,
+        actor: &Actor,
+        instance: &str,
+        target: u16,
+        port: Option<u16>,
+        name: Option<&str>,
+    ) -> ApiResult<PortRow> {
         let name = name.map(str::trim);
         if name.is_some_and(|n| n.chars().count() > NAME_MAX || n.chars().any(char::is_control)) {
             return Err(ApiError::bad_request(
@@ -83,10 +90,17 @@ impl Control {
                 "管理页没有启动，不能申请端口",
             )
         })?;
+        let _gate = pages.gate.lock().unwrap();
+        let inst = self.live_instance(instance)?;
+        if inst.runtime_applied.network != Network::Lan {
+            return Err(ApiError::conflict(
+                "no_network",
+                "这台电脑没有联网，不能申请端口",
+            ));
+        }
         let range = self.config().admin.page_ports.clone().ok_or_else(|| {
             super::forbidden("pages_off", "管理员关闭了网页端口（page_ports = \"off\"）")
         })?;
-        let gate = pages.gate.lock().await;
         let mine = self.store.instance_ports(instance)?;
         let known = mine.iter().find(|r| r.target == target);
         let port = port.or(known.map(|r| r.port)).unwrap_or(target);
@@ -126,7 +140,7 @@ impl Control {
             if moved {
                 pages.close(port);
             }
-            return Err(e.into());
+            return Err(super::instances::store_err(e));
         }
         if moved {
             if let Some(r) = known {
@@ -140,11 +154,7 @@ impl Control {
                 json!({"port": port, "target": target}),
             );
         }
-        let row = self.store.get_port(port)?.ok_or_else(ApiError::not_found)?;
-        drop(gate);
-        let mut v = self.port_view(&row);
-        v["reachable"] = json!(self.probe(instance, target).await);
-        Ok(v)
+        self.store.get_port(port)?.ok_or_else(ApiError::not_found)
     }
 
     /// 不试着监听就知道不能用的原因。
@@ -207,10 +217,7 @@ impl Control {
 
     /// 收回。`target` 是实例自己的端口。
     pub async fn close_port(&self, actor: &Actor, instance: &str, target: u16) -> ApiResult<Value> {
-        let _gate = match self.pages() {
-            Some(p) => Some(p.gate.lock().await),
-            None => None,
-        };
+        let _gate = self.pages().map(|p| p.gate.lock().unwrap());
         let row = self
             .store
             .instance_ports(instance)?

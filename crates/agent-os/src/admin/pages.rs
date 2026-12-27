@@ -43,8 +43,8 @@ pub struct Pages {
     ips: Vec<IpAddr>,
     admin_port: u16,
     open: Mutex<HashMap<u16, Listener>>,
-    /// 申请和收回依次进行。
-    pub(crate) gate: tokio::sync::Mutex<()>,
+    /// 申请、收回和同步配置依次进行，锁内没有异步操作。
+    pub(crate) gate: Mutex<()>,
 }
 
 impl Pages {
@@ -74,7 +74,6 @@ impl Pages {
                 let changed = tokio::select! {
                     _ = retry.tick() => {
                         let Some(me) = weak.upgrade() else { return };
-                        let _gate = me.gate.lock().await;
                         me.apply(true);
                         continue;
                     }
@@ -87,7 +86,7 @@ impl Pages {
                 };
                 let Some(me) = weak.upgrade() else { return };
                 // 申请时先监听、后写记录，两步之间不能清理。
-                let _gate = me.gate.lock().await;
+                let _gate = me.gate.lock().unwrap();
                 me.sweep(changed.as_deref());
             }
         });
@@ -97,6 +96,7 @@ impl Pages {
     /// 按配置监听已有的记录；`page_ports = "off"` 时全部停下，记录留着。
     /// `again` 是定时重试，不再重复警告。
     pub(super) fn apply(&self, again: bool) {
+        let _gate = self.gate.lock().unwrap();
         let Some(state) = self.state.upgrade() else {
             return;
         };
@@ -134,15 +134,19 @@ impl Pages {
         self.bind(port).is_ok()
     }
 
-    /// 在 `port` 上提供 `instance` 的网页。已经在监听时什么也不做。
+    /// 在 `port` 上提供 `instance` 的网页。已为同一实例监听时什么也不做。
     pub fn listen(&self, port: u16, instance: &str) -> io::Result<()> {
         let state = self
             .state
             .upgrade()
             .ok_or_else(|| io::Error::other("服务正在停止"))?;
         let mut open = self.open.lock().unwrap();
-        if open.contains_key(&port) {
+        if open.get(&port).is_some_and(|l| l.instance == instance) {
             return Ok(());
+        }
+        // 前一实例的归档通知可能尚未处理。先断开旧连接，再为新实例监听。
+        if let Some(previous) = open.remove(&port) {
+            previous.stop();
         }
         let sockets = self.bind(port)?;
         let cancel = CancellationToken::new();
@@ -154,6 +158,7 @@ impl Pages {
                 .fallback(serve)
                 .with_state(Page {
                     state: state.clone(),
+                    instance: instance.to_owned(),
                     port,
                     admin_port: self.admin_port,
                     cancel: cancel.clone(),
@@ -302,6 +307,7 @@ pub(super) fn remember_origin(store: &Store, ctx: &ReqCtx) {
 #[derive(Clone)]
 struct Page {
     state: Arc<AppState>,
+    instance: String,
     port: u16,
     admin_port: u16,
     cancel: CancellationToken,
@@ -325,8 +331,8 @@ async fn serve(State(page): State<Page>, req: Request) -> Response {
         Err(e) => return message(e.status, &e.message),
     }
     let row = match page.state.store.get_port(page.port) {
-        Ok(Some(r)) => r,
-        Ok(None) => return message(StatusCode::NOT_FOUND, "这个端口已经收回。"),
+        Ok(Some(r)) if r.instance_id == page.instance && !page.cancel.is_cancelled() => r,
+        Ok(_) => return message(StatusCode::NOT_FOUND, "这个端口已经收回。"),
         Err(e) => return message(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
     page.forward(req, &seen, &row).await

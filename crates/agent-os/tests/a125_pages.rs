@@ -354,6 +354,8 @@ async fn a125_port_follows_the_instance() {
     // 归档时收回。
     operate(&c, &id, "archive", json!({"confirm_name": "网站"})).await;
     eventually(|| async { tokio::net::TcpStream::connect(&host).await.is_err() }).await;
+    // 模拟申请已开始、保存晚于归档提交。迟到的请求不能把已释放的端口重新写回。
+    assert!(h.state.store.save_port(17802, &id, 8080, "首页").is_err());
     assert!(h.state.store.list_ports().unwrap().is_empty());
 }
 
