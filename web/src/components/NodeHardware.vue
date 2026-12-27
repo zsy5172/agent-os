@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { api } from '@/api'
 import { errorText } from '@/api/client'
-import type { HardwareActivity, HardwareDevice, HardwareEnabled, NodeHardware } from '@/api/types'
+import type { HardwareActivity, HardwareDevice, HardwareEnabled, NodeHardware, UsbipDevice } from '@/api/types'
 import {
   KIND_LABELS,
   deviceState,
@@ -124,13 +124,52 @@ const addingSource = ref(false)
 const srcHost = ref('')
 const srcPort = ref(3240)
 const srcBus = ref('')
-const sourceOk = computed(
+const addressOk = computed(
   () =>
     /^[A-Za-z0-9.:\[\]-]{1,253}$/.test(srcHost.value) &&
-    srcPort.value >= 1 &&
-    srcPort.value <= 65535 &&
-    /^[0-9][0-9.-]{0,30}$/.test(srcBus.value),
+    Number.isInteger(srcPort.value) && srcPort.value >= 1 && srcPort.value <= 65535,
 )
+const sourceOk = computed(() => addressOk.value && /^[0-9][0-9.-]{0,30}$/.test(srcBus.value))
+const offered = ref<UsbipDevice[] | null>(null)
+const listError = ref('')
+const listing = ref(false)
+let lookup: AbortController | undefined
+const listedBus = computed({
+  get: () => offered.value?.some(d => d.busid === srcBus.value) ? srcBus.value : '',
+  set: (value: string) => { srcBus.value = value },
+})
+function usbId(n: number) {
+  return n.toString(16).padStart(4, '0')
+}
+function clearList() {
+  // 切换来源时旧地址的响应和选择均不能用于新地址。
+  if (listedBus.value) srcBus.value = ''
+  lookup?.abort()
+  lookup = undefined
+  listing.value = false
+  listError.value = ''
+  offered.value = null
+}
+watch([() => props.node, addingSource, srcHost, srcPort], clearList, { flush: 'sync' })
+onBeforeUnmount(clearList)
+async function listDevices() {
+  if (busy.value || listing.value || !addressOk.value) return
+  clearList()
+  const request = new AbortController()
+  lookup = request
+  listing.value = true
+  try {
+    const { items } = await api.listUsbipDevices(props.node, { host: srcHost.value, port: srcPort.value }, request.signal)
+    if (!request.signal.aborted) offered.value = items
+  } catch (e) {
+    if (!request.signal.aborted) listError.value = errorText(e)
+  } finally {
+    if (lookup === request) {
+      lookup = undefined
+      listing.value = false
+    }
+  }
+}
 function startSource() {
   addingSource.value = true
   adding.value = null
@@ -310,7 +349,7 @@ async function disable(h: HardwareEnabled) {
 
     <form v-if="addingSource" class="stack card" @submit.prevent="addSource">
       <strong>添加 USB/IP 来源</strong>
-      <p class="small muted">另一台运行 usbipd 的机器上的 USB 设备，由这个节点导入后传给实例。来源和节点之间不加密，只在可信的网络里使用。</p>
+      <p class="small muted">另一台运行 usbipd 的机器上的 USB 设备，由这个节点导入后传给实例。USB/IP 服务没有认证，来源和节点之间不加密，只在可信的局域网里使用。</p>
       <label>
         地址
         <input v-model.trim="srcHost" autocomplete="off" placeholder="例如 192.168.1.20" />
@@ -318,6 +357,22 @@ async function disable(h: HardwareEnabled) {
       <label>
         端口
         <input v-model.number="srcPort" type="number" min="1" max="65535" />
+      </label>
+      <div class="row">
+        <button type="button" class="btn small" :disabled="busy || listing || !addressOk" @click="listDevices">
+          {{ listing ? '正在加载…' : '加载设备列表' }}
+        </button>
+      </div>
+      <p v-if="listError" class="small error" role="alert">加载失败：{{ listError }} 可手动填写总线号。</p>
+      <p v-else-if="offered?.length === 0" class="small muted" role="status">未列出设备。可手动填写总线号。</p>
+      <label v-else-if="offered?.length">
+        可用设备
+        <select v-model="listedBus">
+          <option value="">选择设备或手动填写总线号</option>
+          <option v-for="d in offered" :key="d.busid" :value="d.busid">
+            {{ d.busid }} · {{ usbId(d.vendor) }}:{{ usbId(d.product) }}
+          </option>
+        </select>
       </label>
       <label>
         总线号

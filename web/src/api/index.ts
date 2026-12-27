@@ -7,6 +7,7 @@ import type {
   HardwareEnabled,
   InstanceHardware,
   NodeHardware,
+  UsbipDevice,
   BackendEvent,
   BackendView,
   CodexAccount,
@@ -132,6 +133,8 @@ export const api = {
   instanceHardware: (id: string) => request<InstanceHardware>(`/api/instances/${enc(id)}/hardware`),
   addHardware: (node: string, body: Record<string, unknown>) =>
     request<HardwareEnabled>(`/api/nodes/${enc(node)}/hardware`, { method: 'POST', body }),
+  listUsbipDevices: (node: string, body: { host: string; port?: number }, signal?: AbortSignal) =>
+    request<{ items: UsbipDevice[] }>(`/api/nodes/${enc(node)}/usbip/list`, { method: 'POST', body, signal }),
   addUsbipSource: (node: string, body: { host: string; port: number; busid: string }) =>
     request<{ id: string }>(`/api/nodes/${enc(node)}/usbip`, { method: 'POST', body }),
   removeUsbipSource: (id: string) => request<{ ok: boolean }>(`/api/usbip/${enc(id)}`, { method: 'DELETE' }),

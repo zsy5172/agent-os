@@ -703,6 +703,12 @@ export interface HardwareController {
   registered?: number[]
 }
 
+export interface UsbipDevice {
+  busid: string
+  vendor: number
+  product: number
+}
+
 export interface NodeHardware {
   node_id: string
   online: boolean
