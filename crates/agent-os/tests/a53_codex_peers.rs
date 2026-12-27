@@ -50,6 +50,10 @@ async fn a53_delegation_replies_once_and_ask_is_answered() {
     settled(&h, &a, 1).await;
     settled(&h, &b, 1).await;
 
+    // A99：主后端是 Codex 时用它自己的工具读文件，`agent attach` 返回 3。
+    let r = h.cli(&a, &["attach", "limits"], "").await;
+    assert_eq!(r.code, 3, "{r:?}");
+
     // A 交代任务；B 的最终回答自动回复 A。
     let r = h.cli(&a, &["send", &b, "--key", "k1"], "示例任务").await;
     assert_eq!(r.code, 0, "{r:?}");

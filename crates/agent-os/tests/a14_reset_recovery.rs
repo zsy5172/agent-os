@@ -228,3 +228,39 @@ async fn repeated_agent_resets_back_off_and_pause() {
         settled().await;
     }
 }
+
+/// A12：`agent reset` 只能重置自己，同时来的两次只重建一次，旧代次的请求无效。
+#[tokio::test(flavor = "multi_thread")]
+async fn a12_reset_takes_no_target_and_runs_once() {
+    let h = Harness::start().await;
+    let c = h.admin().await;
+    let a = c.running("甲").await;
+    let b = c.running("乙").await;
+    for args in [
+        vec!["reset", &b],
+        vec!["reset", "--instance", &b],
+        vec!["reset", &a],
+    ] {
+        let r = h.cli(&a, &args, "").await;
+        assert_eq!(r.code, 2, "{args:?} {r:?}");
+    }
+    assert_eq!((h.epoch(&a), h.epoch(&b)), (1, 1));
+
+    let (x, y) = tokio::join!(h.cli(&a, &["reset"], ""), h.cli(&a, &["reset"], ""));
+    assert_eq!(
+        [x.code, y.code].iter().filter(|c| **c == 0).count(),
+        1,
+        "{x:?} {y:?}"
+    );
+    eventually(|| async {
+        let ops = h.state.store.recent_operations(&a, 10).unwrap();
+        h.epoch(&a) == 2 && ops.iter().all(|o| o.phase == "succeeded")
+    })
+    .await;
+    // 上一代留下的请求。
+    let r = h.cli_epoch(&a, 1, &["reset"], "").await;
+    assert_ne!(r.code, 0, "{r:?}");
+    let resets = h.state.store.recent_operations(&a, 10).unwrap();
+    assert_eq!(resets.iter().filter(|o| o.kind == "reset").count(), 1);
+    assert_eq!((h.epoch(&a), h.epoch(&b)), (2, 1));
+}

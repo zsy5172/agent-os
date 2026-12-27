@@ -302,3 +302,34 @@ fn forwarded_client(cfg: &AdminConfig, headers: &HeaderMap) -> Result<Option<IpA
         .rev()
         .find(|ip| !cfg.is_trusted_proxy(*ip)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A05：请求目标只能有一个。HTTP/2 的 `:authority` 与 `Host` 不同、`Host` 重复或缺失时拒绝。
+    #[test]
+    fn one_request_target() {
+        let req = |uri: &str, hosts: &[&str]| {
+            let mut b = Request::builder().uri(uri);
+            for h in hosts {
+                b = b.header("host", *h);
+            }
+            request_host(&b.body(axum::body::Body::empty()).unwrap())
+        };
+        assert_eq!(req("/", &["Box.example:7700"]).unwrap(), "box.example:7700");
+        let h2 = "https://box.example:7700/api/me";
+        assert_eq!(req(h2, &[]).unwrap(), "box.example:7700");
+        assert_eq!(req(h2, &["BOX.example:7700"]).unwrap(), "box.example:7700");
+        for bad in [
+            req(h2, &["other.example:7700"]),
+            req(h2, &["box.example"]),
+            req("/", &["box.example", "box.example"]),
+            req("/", &["box.example", "other.example"]),
+            req("/", &[]),
+        ] {
+            let status = bad.unwrap_err().into_response().status();
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+    }
+}

@@ -20,6 +20,24 @@ use super::{CallReply, DriverError, HostApi, SupEvent};
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
+
+/// 发现无声中断的几个时间（runtime.md“队列与优先级”）。
+#[derive(Debug, Clone, Copy)]
+struct Timing {
+    /// 发 `ping` 的间隔。
+    ping: Duration,
+    /// 等待下一帧的上限。
+    idle: Duration,
+    /// 一帧写入没有进展的上限。
+    write: Duration,
+}
+
+const TIMING: Timing = Timing {
+    ping: Duration::from_secs(15),
+    idle: Duration::from_secs(45),
+    write: Duration::from_secs(30),
+};
+
 /// 控制帧队列（请求、确认、心跳、拒绝的调用）的长度，满了说明写端卡住，断开重连（自定）。
 const CTRL_QUEUE: usize = 1024;
 /// 调用结果队列的长度。结果可能带大段输出，满了调用任务就等，不再无限堆积（自定）。
@@ -56,6 +74,7 @@ pub struct Link {
     refused: Mutex<Option<String>>,
     /// 当前连接协商出的协议版本，未连接时为 0。
     protocol: AtomicU32,
+    timing: Timing,
 }
 
 impl Link {
@@ -80,6 +99,7 @@ impl Link {
             alive: AtomicBool::new(true),
             refused: Mutex::new(None),
             protocol: AtomicU32::new(0),
+            timing: TIMING,
         })
     }
 
@@ -384,7 +404,12 @@ async fn session(
     }
     tracing::info!(instance = %link.instance, epoch = link.epoch, conn = conn_no, protocol = version, "已连接 daemon");
 
-    let writer = tokio::spawn(async move {
+    let timing = link.timing;
+    let mut writer = tokio::spawn(async move {
+        let mut ping = tokio::time::interval(timing.ping);
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ping.tick().await;
+        let mut pings = 0u64;
         loop {
             // 每写一帧都先看控制队列。
             let f = match rx.try_recv() {
@@ -392,13 +417,19 @@ async fn session(
                 Err(_) => tokio::select! {
                     biased;
                     f = rx.recv() => match f { Some(f) => f, None => break },
+                    _ = ping.tick() => {
+                        pings += 1;
+                        Frame::new(Msg::Ping { n: pings })
+                    }
                     f = data_rx.recv() => match f { Some(f) => f, None => break },
                 },
             };
-            if write_frame(&mut w, &f).await.is_err() {
-                break;
-            }
-            if rx.is_empty() && data_rx.is_empty() && w.flush().await.is_err() {
+            let idle = rx.is_empty() && data_rx.is_empty();
+            let write = async {
+                write_frame(&mut w, &f).await?;
+                if idle { w.flush().await } else { Ok(()) }
+            };
+            if !matches!(tokio::time::timeout(timing.write, write).await, Ok(Ok(()))) {
                 break;
             }
         }
@@ -424,7 +455,15 @@ async fn session(
                 store_failed = !matches!(result, Ok(true));
                 break;
             }
-            frame = read_frame(&mut r) => frame,
+            // 写不出去就没有必要再读：对端已经断开或停住。
+            _ = &mut writer => break,
+            frame = tokio::time::timeout(timing.idle, read_frame(&mut r)) => match frame {
+                Ok(frame) => frame,
+                Err(_) => {
+                    tracing::warn!(instance = %link.instance, "{} 秒没有收到 daemon 的数据，断开重连", timing.idle.as_secs());
+                    break;
+                }
+            },
         } {
             Ok(Some(f)) => f,
             Ok(None) => break,
@@ -895,6 +934,77 @@ mod tests {
             Default::default(),
             fx.store.clone(),
         )
+    }
+
+    /// 一条会话的时长：对端完成握手后，`pongs` 为真时回应 `ping`，为假时读走数据但不出声，
+    /// `stuck` 为真时连读都停住。宿主先派发一段脚本，没有等到回应。
+    async fn silent_session(pongs: bool, stuck: bool) -> (Duration, bool) {
+        let fx = fixture();
+        let mut link = Arc::into_inner(test_link(&fx)).unwrap();
+        link.timing = Timing {
+            ping: Duration::from_millis(100),
+            idle: Duration::from_millis(if stuck { 60_000 } else { 600 }),
+            write: Duration::from_millis(600),
+        };
+        let link = Arc::new(link);
+        let (host_rd, mut daemon_wr) = tokio::io::duplex(4096);
+        let (host_wr, daemon_rd) = tokio::io::duplex(4096);
+        let epoch = fx.epoch;
+        let peer = tokio::spawn(async move {
+            let mut rd = BufReader::new(daemon_rd);
+            let _ = read_frame(&mut rd).await.unwrap().unwrap();
+            let version = VERSION_MAX;
+            let ok = Frame::new(Msg::HelloOk { version, epoch });
+            write_frame(&mut daemon_wr, &ok).await.unwrap();
+            if stuck {
+                std::future::pending::<()>().await;
+            }
+            while let Ok(Some(f)) = read_frame(&mut rd).await {
+                if let Msg::Ping { n } = f.msg
+                    && pongs
+                {
+                    let _ = write_frame(&mut daemon_wr, &Frame::new(Msg::Pong { n })).await;
+                }
+            }
+        });
+        let io = super::super::launcher::BridgeIo {
+            child: sleeper(),
+            stdin: Box::new(host_wr),
+            stdout: Box::new(host_rd),
+        };
+        let store = fx.store.clone();
+        store.job_started(&fx.id, "j1", "script", "echo").unwrap();
+        let api: Arc<dyn HostApi> = Arc::new(CountRows(store.clone()));
+        let sender = {
+            let link = link.clone();
+            tokio::spawn(async move { link.dispatch("j1", 0, &[b'x'; 16 << 10]).await })
+        };
+        let from = std::time::Instant::now();
+        let run = session(&link, io, 1, &store, &api);
+        let ended = tokio::time::timeout(Duration::from_secs(3), run).await;
+        let took = from.elapsed();
+        link.disconnect();
+        peer.abort();
+        // 没有等到回应的派发得到“暂不可用”，作业仍在派发中，重连后先查询。
+        if ended.is_ok() {
+            let r = sender.await.unwrap();
+            assert!(matches!(r, Err(DriverError::Unavailable(_))), "{r:?}");
+            assert_eq!(store.get_job(&fx.id, "j1").unwrap().state, "running");
+        }
+        (took, ended.is_ok_and(|handshook| handshook))
+    }
+
+    /// A30：连接还在但两边收不到对方的数据时，超时后断开重连；有心跳的安静连接一直留着。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stalled_connection_is_dropped() {
+        let ((quiet, a), (stuck, b), (alive, c)) = tokio::join!(
+            silent_session(false, false),
+            silent_session(false, true),
+            silent_session(true, false),
+        );
+        assert!(a && quiet >= Duration::from_millis(500), "{quiet:?}");
+        assert!(b && stuck >= Duration::from_millis(500), "{stuck:?}");
+        assert!(!c && alive >= Duration::from_secs(3), "{alive:?}");
     }
 
     /// 数据库变慢、待写入的事件超过队列长度时，读端暂停等待，不断开；之后全部按序

@@ -15,6 +15,9 @@ pub struct Fake {
     pub requests: Arc<Mutex<Vec<Value>>>,
     /// 回复正文前执行的命令，用于测试长时间运行的前台脚本。
     pub before: Arc<Mutex<String>>,
+    /// 按来信内容指定的脚本：（来信里的一段文字，脚本）。请求里出现这段文字时用一次，脚本里的
+    /// `{M}` 换成最后一条来信的编号。之后照常回复和等待。
+    pub scripts: Arc<Mutex<Vec<(String, String)>>>,
     /// 下一次带着推理的 Responses 请求回 400：解不开加密内容。
     pub reject_reasoning: Arc<Mutex<bool>>,
 }
@@ -57,6 +60,12 @@ fn strings(v: &Value, out: &mut String) {
 fn next_script(f: &Fake, req: &Value) -> String {
     let mut all = String::new();
     strings(req, &mut all);
+    let mut scripts = f.scripts.lock().unwrap();
+    if let Some(i) = scripts.iter().position(|(mark, _)| all.contains(mark)) {
+        let id = last_message_id(&all).unwrap_or_default();
+        return scripts.remove(i).1.replace("{M}", &id);
+    }
+    drop(scripts);
     match last_message_id(&all) {
         Some(id) if !all.contains(&format!("agent reply --to {id}")) => {
             let before = f.before.lock().unwrap().clone();
@@ -145,6 +154,14 @@ async fn responses(
         "usage": {"input_tokens": 100, "output_tokens": 20,
             "output_tokens_details": {"reasoning_tokens": 12}}
     })))
+}
+
+impl Fake {
+    /// 收到含 `mark` 的来信时执行 `script`。
+    pub fn on(&self, mark: &str, script: &str) {
+        let mut s = self.scripts.lock().unwrap();
+        s.push((mark.into(), script.into()));
+    }
 }
 
 pub async fn fake_model() -> (Fake, String) {

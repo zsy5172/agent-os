@@ -1085,3 +1085,81 @@ async fn a74_node_of_another_version() {
         "{p}"
     );
 }
+
+/// A94：实例在远端节点上时，附件经节点写进它的工作区；节点离线时来信等着，重连后写入再交付，
+/// 不丢也不重复。
+#[tokio::test(flavor = "multi_thread")]
+async fn a94_attachments_wait_for_the_node() {
+    use agent_os::im::adapter::*;
+    use common::im_mock::*;
+    let (_fake, base) = fake_model().await;
+    let h = harness(&base).await;
+    let (mock, c) = setup(&h, MockAdapter::editable()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let l = launcher(dir.path());
+    let env = node_env(dir.path(), l.clone());
+    let nid = join(&h, &c, &env).await;
+    let serve = spawn_serve(dir.path(), l.clone());
+    let id = create_on(&c, &nid).await;
+    bind(&c, &mock, "c1", ChatKind::P2p, &id, "私聊").await;
+    let letter = |msg: &'static str, file: &'static str| {
+        let mock = &mock;
+        async move {
+            let body = format!("合成内容 {file}\n").into_bytes();
+            mock.files.lock().unwrap().insert(file.into(), body);
+            let InboundEvent::Message(mut m) = text("c1", ChatKind::P2p, "u-1", msg, msg) else {
+                unreachable!()
+            };
+            m.attachments = vec![AttachmentRef {
+                kind: AttachKind::File,
+                file_name: Some(format!("{file}.txt")),
+                resource: json!({"id": file}),
+                ephemeral: None,
+                note: None,
+            }];
+            mock.inject(InboundEvent::Message(m)).await.unwrap();
+        }
+    };
+    let ws = h.state.store.get_instance(&id).unwrap().workspace_id;
+    let ws = dir.path().join("data/workspaces").join(ws);
+    let landed = |file: &str| -> Option<String> {
+        let name = format!("{file}.txt");
+        std::fs::read_dir(ws.join("inbox"))
+            .ok()?
+            .flatten()
+            .find_map(|d| std::fs::read_to_string(d.path().join(&name)).ok())
+    };
+    let shown = |msg: &'static str| {
+        let (c, id) = (&c, &id);
+        async move { c.timeline_text(id).await.matches(msg).count() }
+    };
+    letter("在线的来信", "first").await;
+    eventually_for(Duration::from_secs(30), || async {
+        shown("在线的来信").await == 1
+    })
+    .await;
+    assert_eq!(landed("first").as_deref(), Some("合成内容 first\n"));
+
+    serve.abort();
+    eventually_for(Duration::from_secs(30), || async {
+        node_view(&c, &nid).await["online"] == false
+    })
+    .await;
+    letter("离线的来信", "second").await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(shown("离线的来信").await, 0, "附件没有写入前不交付");
+
+    let serve = spawn_serve(dir.path(), l);
+    // 每 30 秒重试一次。
+    eventually_for(Duration::from_secs(60), || async {
+        shown("离线的来信").await == 1
+    })
+    .await;
+    assert_eq!(landed("second").as_deref(), Some("合成内容 second\n"));
+    assert!(
+        c.timeline_text(&id)
+            .await
+            .contains("second.txt, 文件, text/plain, ")
+    );
+    serve.abort();
+}

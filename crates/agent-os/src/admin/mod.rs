@@ -44,6 +44,9 @@ pub struct AppState {
     dummy_hash: String,
     push_presence: push::Presence,
     push_vapid: push::VapidCache,
+    /// 单元测试里的模拟推送服务。
+    #[cfg(test)]
+    push_mock: std::sync::OnceLock<reqwest::Url>,
 }
 
 impl AppState {
@@ -55,6 +58,8 @@ impl AppState {
             dummy_hash: auth::dummy_hash(),
             push_presence: Default::default(),
             push_vapid: Default::default(),
+            #[cfg(test)]
+            push_mock: Default::default(),
         })
     }
 

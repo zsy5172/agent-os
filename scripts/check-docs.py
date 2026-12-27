@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""文档检查（09）：开头的状态信息、仓库内链接和标题锚点。只用标准库，不访问网络。
+"""文档检查（09）：开头的状态信息、仓库内链接和标题锚点，以及验收用例与测试的对应表。
+只用标准库，不访问网络。
 
 用法：scripts/check-docs.py [仓库根目录]。有问题时逐条列出并以 1 退出。
 """
@@ -120,9 +121,33 @@ def check(root: Path) -> list[str]:
     return problems
 
 
+def check_acceptance(root: Path) -> list[str]:
+    """12 的每个验收用例都在对应表里，表里写到的文件都存在。"""
+    plan = root / "docs/proposals/12-implementation-plan.md"
+    table = root / "docs/implementation/acceptance.md"
+    if not plan.exists() or not table.exists():
+        return []
+    rel = table.relative_to(root).as_posix()
+    wanted = {int(n) for n in re.findall(r"^\| A(\d+) \|", plan.read_text(encoding="utf-8"), re.M)}
+    problems, listed = [], set()
+    for n, line in enumerate(table.read_text(encoding="utf-8").splitlines(), 1):
+        cells = [c.strip() for c in line.split("|")]
+        if len(cells) < 4 or not re.match(r"A\d", cells[1]):
+            continue
+        for a, b in re.findall(r"A(\d+)(?:–A(\d+))?", cells[1]):
+            listed.update(i for i in range(int(a), int(b or a) + 1) if not b or i in wanted)
+        for f in re.findall(r"`([^`]+\.(?:rs|ts|sh|py))`", cells[2]):
+            base = root if f.startswith(("web/", "scripts/")) else root / "crates/agent-os"
+            if not (base / f).exists():
+                problems.append(f"{rel}:{n}: 找不到 {f}")
+    problems += [f"{rel}: 缺少 A{i:02}" for i in sorted(wanted - listed)]
+    problems += [f"{rel}: A{i:02} 不在 12 里" for i in sorted(listed - wanted)]
+    return problems
+
+
 def main() -> int:
     root = Path(sys.argv[1] if len(sys.argv) > 1 else Path(__file__).parent.parent).resolve()
-    problems = check(root)
+    problems = check(root) + check_acceptance(root)
     for p in problems:
         print(p)
     if problems:

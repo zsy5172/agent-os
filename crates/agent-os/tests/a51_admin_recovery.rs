@@ -198,6 +198,20 @@ async fn a52_what_the_manager_sees() {
         "{}",
         err.0
     );
+    // 自动恢复随下一批事件交付，不唤醒；管理员自己启动的不写。
+    for (epoch, reason) in [(1, "init_crash"), (2, "host_reboot"), (3, "admin_start")] {
+        h.state
+            .store
+            .finish_boot(&d, epoch + 100, json!({ "reason": reason }))
+            .unwrap();
+    }
+    let n = notices(&h, &m);
+    let back: Vec<_> = n.iter().filter(|(t, _)| t.contains("recovered")).collect();
+    assert_eq!(back.len(), 2, "{back:?}");
+    assert!(back[0].0.contains(&format!("{d} recovered: init_crash")));
+    assert!(back[1].0.contains(&format!("{d} recovered: host_reboot")));
+    assert!(back.iter().all(|(_, wake)| !wake));
+
     // 事件只写给管理实例。
     assert!(notices(&h, &d).iter().all(|(t, _)| !t.contains("error")));
 

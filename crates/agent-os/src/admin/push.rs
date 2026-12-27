@@ -568,17 +568,23 @@ pub(super) fn prune(state: &AppState) {
     };
 }
 
+/// 上次退出时已经开始、结果未知的发送：在设备上写明，不盲目重发。
+fn settle_interrupted(state: &AppState) {
+    let conn = state.store.conn();
+    let _ = conn.execute(
+        "UPDATE admin_push_devices SET last_error='上次推送结果未知'
+         WHERE id IN (SELECT device_id FROM admin_push_queue WHERE state='sending')",
+        (),
+    );
+    let _ = conn.execute(
+        "UPDATE admin_push_queue SET state='unknown' WHERE state='sending'",
+        (),
+    );
+}
+
 pub(crate) fn start(state: &Arc<AppState>) {
     prune(state);
-    // A crash after starting a send has an ambiguous outcome; make it visible and do not blindly retry.
-    {
-        let conn = state.store.conn();
-        let _ = conn.execute("UPDATE admin_push_devices SET last_error='上次推送结果未知' WHERE id IN (SELECT device_id FROM admin_push_queue WHERE state='sending')", ());
-        let _ = conn.execute(
-            "UPDATE admin_push_queue SET state='unknown' WHERE state='sending'",
-            (),
-        );
-    }
+    settle_interrupted(state);
     let weak = Arc::downgrade(state);
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(2));
@@ -781,6 +787,20 @@ enum Outcome {
     NoRetry(String),
 }
 
+/// 实际连接的地址：端点本身和这次核验过的解析结果。单元测试改连本机回环上的模拟推送服务
+/// （`push/mock.rs`），发布的程序里没有这条路。
+async fn route(s: &AppState, url: &Url) -> anyhow::Result<(Url, Vec<SocketAddr>)> {
+    #[cfg(test)]
+    if let Some(mock) = s.push_mock.get() {
+        return Ok((mock.join(url.path())?, Vec::new()));
+    }
+    let _ = s;
+    let addrs = resolves(url)
+        .await
+        .map_err(|_| anyhow::anyhow!("推送端点 DNS 无效"))?;
+    Ok((url.clone(), addrs))
+}
+
 async fn transmit(s: &AppState, r: &Row) -> anyhow::Result<Outcome> {
     let cfg = s.config();
     let vapid = key(s)?;
@@ -796,9 +816,7 @@ async fn transmit(s: &AppState, r: &Row) -> anyhow::Result<Outcome> {
     )?)?;
     let url = endpoint(&subscription.endpoint, &cfg.admin.push.allow_endpoint_hosts)
         .map_err(|_| anyhow::anyhow!("推送端点无效"))?;
-    let addrs = resolves(&url)
-        .await
-        .map_err(|_| anyhow::anyhow!("推送端点 DNS 无效"))?;
+    let (target, addrs) = route(s, &url).await?;
     let name = if cfg.admin.push.detail.as_deref() != Some("none") {
         r.instance
             .as_ref()
@@ -867,7 +885,9 @@ async fn transmit(s: &AppState, r: &Row) -> anyhow::Result<Outcome> {
         .timeout(Duration::from_secs(10))
         .resolve_to_addrs(url.host_str().expect("validated"), &addrs)
         .build()?;
-    let mut resp = match http.execute(request.try_into()?).await {
+    let mut request: reqwest::Request = request.try_into()?;
+    *request.url_mut() = target;
+    let mut resp = match http.execute(request).await {
         Ok(r) => r,
         Err(e) if e.is_connect() => return Ok(Outcome::Retry(0)),
         Err(_) => return Ok(Outcome::NoRetry("推送回执未知".into())),
@@ -962,6 +982,9 @@ fn settle_send(conn: &mut Conn, r: &Row, outcome: Outcome) -> crate::db::Result<
     tx.commit()?;
     Ok(())
 }
+
+#[cfg(test)]
+mod mock;
 
 #[cfg(test)]
 mod tests {

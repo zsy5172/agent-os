@@ -16,6 +16,7 @@ use agent_os::backend::codex::fake::{FakeAccounts, FakeCodex};
 use agent_os::config::Config;
 use agent_os::service;
 use agent_os::supervisor::SimSupervisor;
+use agent_os::supervisor::launcher::ProcessLauncher;
 use reqwest::header::{HeaderMap, HeaderValue};
 use reqwest::{Method, RequestBuilder, StatusCode};
 use serde_json::{Value, json};
@@ -217,6 +218,15 @@ pub struct Harness {
     pub fakes: Option<Arc<FakeAccounts>>,
     /// `[codex]` 时的账号进程与执行环境。
     pub hub: Option<Arc<agent_os::backend::codex::Hub>>,
+    /// `process` 时的启动器。
+    pub launcher: Option<Arc<ProcessLauncher>>,
+}
+
+/// 管理服务退出后留下的东西：数据目录、配置和还在运行的实例。
+pub struct Survivors {
+    dir: Arc<tempfile::TempDir>,
+    text: String,
+    launcher: Arc<ProcessLauncher>,
 }
 
 impl Harness {
@@ -228,7 +238,7 @@ impl Harness {
         let dir = Arc::new(tempfile::tempdir().expect("tempdir"));
         let text = config_text(dir.path(), &o);
         let fakes = o.codex.then(|| FakeAccounts::new(CODEX_VERSION));
-        Self::boot(dir, text, o.process, fakes).await
+        Self::boot(dir, text, o.process, fakes, None).await
     }
 
     /// 模拟服务重启：停掉当前监听，用同一个数据目录和配置重新启动。
@@ -252,7 +262,26 @@ impl Harness {
             fakes,
             ..
         } = self;
-        Self::boot(dir, opts_text, process, fakes).await
+        Self::boot(dir, opts_text, process, fakes, None).await
+    }
+
+    /// 同一份数据和同一个进程启动器上再开一个 Main：实例的 daemon 一直在运行，相当于管理
+    /// 服务单独重启。前一个 Main 要先随它自己的 Tokio 运行时一起结束。
+    pub async fn take_over(before: Survivors) -> Self {
+        let Survivors {
+            dir,
+            text,
+            launcher,
+        } = before;
+        Self::boot(dir, text, true, None, Some(launcher)).await
+    }
+
+    pub fn survivors(&self) -> Survivors {
+        Survivors {
+            dir: self.dir.clone(),
+            text: self.opts_text.clone(),
+            launcher: self.launcher.clone().expect("process launcher"),
+        }
     }
 
     async fn boot(
@@ -260,6 +289,7 @@ impl Harness {
         text: String,
         process: bool,
         fakes: Option<Arc<FakeAccounts>>,
+        keep: Option<Arc<ProcessLauncher>>,
     ) -> Self {
         install_provider();
         let cfg = Config::parse(&text).expect("config");
@@ -268,15 +298,19 @@ impl Harness {
             "{:?}",
             cfg.admin.startup_problem
         );
-        let rt = if process {
-            let l = agent_os::supervisor::launcher::ProcessLauncher::new(
-                std::path::Path::new(env!("CARGO_BIN_EXE_agent")),
-                std::path::Path::new("/bin/bash"),
-                dir.path(),
-            );
+        let launcher = process.then(|| {
+            keep.unwrap_or_else(|| {
+                Arc::new(ProcessLauncher::new(
+                    std::path::Path::new(env!("CARGO_BIN_EXE_agent")),
+                    std::path::Path::new("/bin/bash"),
+                    dir.path(),
+                ))
+            })
+        });
+        let rt = if let Some(l) = &launcher {
             let rt = service::open_runtime_codex(
                 &cfg,
-                Some(Arc::new(l)),
+                Some(l.clone()),
                 fakes.as_ref().map(|f| f.spawner()),
             )
             .expect("runtime");
@@ -339,6 +373,7 @@ impl Harness {
             cert_pem,
             fakes,
             hub,
+            launcher,
         }
     }
 
