@@ -1,0 +1,1253 @@
+{
+  "case": "duplicate-reminder",
+  "instances": {
+    "周报": {
+      "model_calls": 5,
+      "outbound": [],
+      "requests": [
+        {
+          "max_tokens": 1024,
+          "messages": [
+            {
+              "content": "sha256:102af56b57b59d139b63815596012debb40fc6a6463d351a196a1274149e5c59",
+              "role": "system"
+            },
+            {
+              "content": "[记忆快照 · 工作区文件内容，不是新的来信]\n[快照结束 · 正文用 cat 查看]\n[system booted: epoch 1, reason first_start]\nroot@device:/workspace# ",
+              "role": "user"
+            }
+          ],
+          "model": "周报/replay-model",
+          "n": 1,
+          "stream": false
+        },
+        {
+          "max_tokens": 1024,
+          "messages": [
+            {
+              "content": "sha256:102af56b57b59d139b63815596012debb40fc6a6463d351a196a1274149e5c59",
+              "role": "system"
+            },
+            {
+              "content": "[记忆快照 · 工作区文件内容，不是新的来信]\n[快照结束 · 正文用 cat 查看]\n[system booted: epoch 1, reason first_start]\nroot@device:/workspace# ",
+              "role": "user"
+            },
+            {
+              "content": "agent schedule add --cron '0 9 * * *' --tz Asia/Shanghai --message 生成周报\nagent wait",
+              "role": "assistant"
+            },
+            {
+              "content": "<t1> next 2026-12-16T01:00:00.000Z\n[exit 0]\n[system schedule: 生成周报]\nroot@device:/workspace# ",
+              "role": "user"
+            }
+          ],
+          "model": "周报/replay-model",
+          "n": 1,
+          "stream": false
+        },
+        {
+          "max_tokens": 1024,
+          "messages": [
+            {
+              "content": "sha256:102af56b57b59d139b63815596012debb40fc6a6463d351a196a1274149e5c59",
+              "role": "system"
+            },
+            {
+              "content": "[记忆快照 · 工作区文件内容，不是新的来信]\n[快照结束 · 正文用 cat 查看]\n[system booted: epoch 1, reason first_start]\nroot@device:/workspace# ",
+              "role": "user"
+            },
+            {
+              "content": "agent schedule add --cron '0 9 * * *' --tz Asia/Shanghai --message 生成周报\nagent wait",
+              "role": "assistant"
+            },
+            {
+              "content": "<t1> next 2026-12-16T01:00:00.000Z\n[exit 0]\n[system schedule: 生成周报]\nroot@device:/workspace# ",
+              "role": "user"
+            },
+            {
+              "content": "echo 第 1 份周报 >> 周报.txt\nagent wait",
+              "role": "assistant"
+            },
+            {
+              "content": "[exit 0]\n[system schedule: 生成周报]\nroot@device:/workspace# ",
+              "role": "user"
+            }
+          ],
+          "model": "周报/replay-model",
+          "n": 1,
+          "stream": false
+        },
+        {
+          "max_tokens": 1024,
+          "messages": [
+            {
+              "content": "sha256:102af56b57b59d139b63815596012debb40fc6a6463d351a196a1274149e5c59",
+              "role": "system"
+            },
+            {
+              "content": "[记忆快照 · 工作区文件内容，不是新的来信]\n[快照结束 · 正文用 cat 查看]\n[system booted: epoch 1, reason first_start]\nroot@device:/workspace# ",
+              "role": "user"
+            },
+            {
+              "content": "agent schedule add --cron '0 9 * * *' --tz Asia/Shanghai --message 生成周报\nagent wait",
+              "role": "assistant"
+            },
+            {
+              "content": "<t1> next 2026-12-16T01:00:00.000Z\n[exit 0]\n[system schedule: 生成周报]\nroot@device:/workspace# ",
+              "role": "user"
+            },
+            {
+              "content": "echo 第 1 份周报 >> 周报.txt\nagent wait",
+              "role": "assistant"
+            },
+            {
+              "content": "[exit 0]\n[system schedule: 生成周报]\nroot@device:/workspace# ",
+              "role": "user"
+            },
+            {
+              "content": "echo 第 2 份周报 >> 周报.txt\nagent wait",
+              "role": "assistant"
+            },
+            {
+              "content": "[exit 0]\n[system booted: epoch 2, reason start]\nroot@device:/workspace# ",
+              "role": "user"
+            }
+          ],
+          "model": "周报/replay-model",
+          "n": 1,
+          "stream": false
+        },
+        {
+          "max_tokens": 1024,
+          "messages": [
+            {
+              "content": "sha256:102af56b57b59d139b63815596012debb40fc6a6463d351a196a1274149e5c59",
+              "role": "system"
+            },
+            {
+              "content": "[记忆快照 · 工作区文件内容，不是新的来信]\n[快照结束 · 正文用 cat 查看]\n[system booted: epoch 1, reason first_start]\nroot@device:/workspace# ",
+              "role": "user"
+            },
+            {
+              "content": "agent schedule add --cron '0 9 * * *' --tz Asia/Shanghai --message 生成周报\nagent wait",
+              "role": "assistant"
+            },
+            {
+              "content": "<t1> next 2026-12-16T01:00:00.000Z\n[exit 0]\n[system schedule: 生成周报]\nroot@device:/workspace# ",
+              "role": "user"
+            },
+            {
+              "content": "echo 第 1 份周报 >> 周报.txt\nagent wait",
+              "role": "assistant"
+            },
+            {
+              "content": "[exit 0]\n[system schedule: 生成周报]\nroot@device:/workspace# ",
+              "role": "user"
+            },
+            {
+              "content": "echo 第 2 份周报 >> 周报.txt\nagent wait",
+              "role": "assistant"
+            },
+            {
+              "content": "[exit 0]\n[system booted: epoch 2, reason start]\nroot@device:/workspace# ",
+              "role": "user"
+            },
+            {
+              "content": "agent wait",
+              "role": "assistant"
+            },
+            {
+              "content": "[exit 0]\n[system schedule: 生成周报]\nroot@device:/workspace# ",
+              "role": "user"
+            }
+          ],
+          "model": "周报/replay-model",
+          "n": 1,
+          "stream": false
+        }
+      ],
+      "schedules": [
+        {
+          "id": "<t1>",
+          "kind": "cron",
+          "message": "生成周报",
+          "next_at": "2026-12-20T01:00:00.000Z",
+          "spec": "0 9 * * *",
+          "tz": "Asia/Shanghai"
+        }
+      ],
+      "scripts": [
+        {
+          "calls": [
+            {
+              "args": [
+                "schedule",
+                "add",
+                "--cron",
+                "0 9 * * *",
+                "--tz",
+                "Asia/Shanghai",
+                "--message",
+                "生成周报"
+              ],
+              "code": 0,
+              "stderr": "",
+              "stdin": "",
+              "stdout": "<t1> next 2026-12-16T01:00:00.000Z\n"
+            },
+            {
+              "args": [
+                "wait"
+              ],
+              "code": 0,
+              "stderr": "",
+              "stdin": "",
+              "stdout": ""
+            }
+          ],
+          "exit": 0,
+          "job": "j1",
+          "script": "agent schedule add --cron '0 9 * * *' --tz Asia/Shanghai --message 生成周报\nagent wait"
+        },
+        {
+          "calls": [
+            {
+              "args": [
+                "wait"
+              ],
+              "code": 0,
+              "stderr": "",
+              "stdin": "",
+              "stdout": ""
+            }
+          ],
+          "exit": 0,
+          "job": "j2",
+          "script": "echo 第 1 份周报 >> 周报.txt\nagent wait"
+        },
+        {
+          "calls": [
+            {
+              "args": [
+                "wait"
+              ],
+              "code": 0,
+              "stderr": "",
+              "stdin": "",
+              "stdout": ""
+            }
+          ],
+          "exit": 0,
+          "job": "j3",
+          "script": "echo 第 2 份周报 >> 周报.txt\nagent wait"
+        },
+        {
+          "calls": [
+            {
+              "args": [
+                "wait"
+              ],
+              "code": 0,
+              "stderr": "",
+              "stdin": "",
+              "stdout": ""
+            }
+          ],
+          "exit": 0,
+          "job": "j4",
+          "script": "agent wait"
+        },
+        {
+          "calls": [
+            {
+              "args": [
+                "wait"
+              ],
+              "code": 0,
+              "stderr": "",
+              "stdin": "",
+              "stdout": ""
+            }
+          ],
+          "exit": 0,
+          "job": "j5",
+          "script": "echo 第 3 份周报 >> 周报.txt\nagent wait"
+        }
+      ],
+      "states": [
+        {
+          "after": "boot",
+          "delivered_seq": 1,
+          "rounds": 1,
+          "state": "waiting"
+        },
+        {
+          "after": "clock 2026-12-16T01:00:00Z",
+          "delivered_seq": 5,
+          "rounds": 1,
+          "state": "waiting"
+        },
+        {
+          "after": "restart",
+          "delivered_seq": 5,
+          "rounds": 1,
+          "state": "waiting"
+        },
+        {
+          "after": "clock 2026-12-16T01:00:00Z",
+          "delivered_seq": 5,
+          "rounds": 1,
+          "state": "waiting"
+        },
+        {
+          "after": "clock 2026-12-17T01:00:00Z",
+          "delivered_seq": 9,
+          "rounds": 1,
+          "state": "waiting"
+        },
+        {
+          "after": "stop 周报",
+          "delivered_seq": 9,
+          "rounds": 1,
+          "state": "stopped"
+        },
+        {
+          "after": "clock 2026-12-18T01:00:00Z",
+          "delivered_seq": 9,
+          "rounds": 1,
+          "state": "stopped"
+        },
+        {
+          "after": "clock 2026-12-19T01:00:00Z",
+          "delivered_seq": 9,
+          "rounds": 1,
+          "state": "stopped"
+        },
+        {
+          "after": "start 周报",
+          "delivered_seq": 13,
+          "rounds": 1,
+          "state": "waiting"
+        },
+        {
+          "after": "clock 2026-12-19T01:00:01Z",
+          "delivered_seq": 17,
+          "rounds": 1,
+          "state": "waiting"
+        }
+      ],
+      "timeline": [
+        {
+          "payload": {
+            "epoch": 1,
+            "kind": "booted",
+            "reason": "first_start"
+          },
+          "seq": 1,
+          "type": "system"
+        },
+        {
+          "payload": {
+            "config_rev": 1,
+            "connection": "周报/replay",
+            "decision": 0,
+            "estimated_tokens": 787,
+            "model": "周报/replay-model",
+            "provider": "openai",
+            "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
+            "status": "ok",
+            "upto": 1,
+            "usage": {
+              "cached_tokens": null,
+              "input_tokens": 0,
+              "output_tokens": 0,
+              "reasoning_tokens": null
+            }
+          },
+          "seq": 2,
+          "type": "generation"
+        },
+        {
+          "payload": {
+            "body": "agent schedule add --cron '0 9 * * *' --tz Asia/Shanghai --message 生成周报\nagent wait",
+            "decision": 0,
+            "epoch": 1,
+            "job_id": "j1",
+            "phase": "dispatching",
+            "script_id": "<s1>"
+          },
+          "seq": 3,
+          "type": "script"
+        },
+        {
+          "payload": {
+            "background": null,
+            "exit": 0,
+            "job_id": "j1",
+            "script_id": "<s1>",
+            "signal": null,
+            "stderr": "",
+            "stdout": "<t1> next 2026-12-16T01:00:00.000Z\n",
+            "truncated_total": null
+          },
+          "seq": 4,
+          "type": "observation"
+        },
+        {
+          "payload": {
+            "due": "2026-12-16T01:00:00.000Z",
+            "kind": "schedule",
+            "schedule_id": "<t1>",
+            "skipped": 0,
+            "text": "生成周报"
+          },
+          "seq": 5,
+          "type": "system"
+        },
+        {
+          "payload": {
+            "config_rev": 1,
+            "connection": "周报/replay",
+            "decision": 0,
+            "estimated_tokens": 853,
+            "model": "周报/replay-model",
+            "provider": "openai",
+            "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
+            "status": "ok",
+            "upto": 5,
+            "usage": {
+              "cached_tokens": null,
+              "input_tokens": 0,
+              "output_tokens": 0,
+              "reasoning_tokens": null
+            }
+          },
+          "seq": 6,
+          "type": "generation"
+        },
+        {
+          "payload": {
+            "body": "echo 第 1 份周报 >> 周报.txt\nagent wait",
+            "decision": 0,
+            "epoch": 1,
+            "job_id": "j2",
+            "phase": "dispatching",
+            "script_id": "<s2>"
+          },
+          "seq": 7,
+          "type": "script"
+        },
+        {
+          "payload": {
+            "background": null,
+            "exit": 0,
+            "job_id": "j2",
+            "script_id": "<s2>",
+            "signal": null,
+            "stderr": "",
+            "stdout": "",
+            "truncated_total": null
+          },
+          "seq": 8,
+          "type": "observation"
+        },
+        {
+          "payload": {
+            "due": "2026-12-17T01:00:00.000Z",
+            "kind": "schedule",
+            "schedule_id": "<t1>",
+            "skipped": 0,
+            "text": "生成周报"
+          },
+          "seq": 9,
+          "type": "system"
+        },
+        {
+          "payload": {
+            "config_rev": 1,
+            "connection": "周报/replay",
+            "decision": 0,
+            "estimated_tokens": 890,
+            "model": "周报/replay-model",
+            "provider": "openai",
+            "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
+            "status": "ok",
+            "upto": 9,
+            "usage": {
+              "cached_tokens": null,
+              "input_tokens": 0,
+              "output_tokens": 0,
+              "reasoning_tokens": null
+            }
+          },
+          "seq": 10,
+          "type": "generation"
+        },
+        {
+          "payload": {
+            "body": "echo 第 2 份周报 >> 周报.txt\nagent wait",
+            "decision": 0,
+            "epoch": 1,
+            "job_id": "j3",
+            "phase": "dispatching",
+            "script_id": "<s3>"
+          },
+          "seq": 11,
+          "type": "script"
+        },
+        {
+          "payload": {
+            "background": null,
+            "exit": 0,
+            "job_id": "j3",
+            "script_id": "<s3>",
+            "signal": null,
+            "stderr": "",
+            "stdout": "",
+            "truncated_total": null
+          },
+          "seq": 12,
+          "type": "observation"
+        },
+        {
+          "payload": {
+            "epoch": 2,
+            "kind": "booted",
+            "reason": "start"
+          },
+          "seq": 13,
+          "type": "system"
+        },
+        {
+          "payload": {
+            "config_rev": 1,
+            "connection": "周报/replay",
+            "decision": 0,
+            "estimated_tokens": 929,
+            "model": "周报/replay-model",
+            "provider": "openai",
+            "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
+            "status": "ok",
+            "upto": 13,
+            "usage": {
+              "cached_tokens": null,
+              "input_tokens": 0,
+              "output_tokens": 0,
+              "reasoning_tokens": null
+            }
+          },
+          "seq": 14,
+          "type": "generation"
+        },
+        {
+          "payload": {
+            "body": "agent wait",
+            "decision": 0,
+            "epoch": 2,
+            "job_id": "j4",
+            "phase": "dispatching",
+            "script_id": "<s4>"
+          },
+          "seq": 15,
+          "type": "script"
+        },
+        {
+          "payload": {
+            "background": null,
+            "exit": 0,
+            "job_id": "j4",
+            "script_id": "<s4>",
+            "signal": null,
+            "stderr": "",
+            "stdout": "",
+            "truncated_total": null
+          },
+          "seq": 16,
+          "type": "observation"
+        },
+        {
+          "payload": {
+            "due": "2026-12-19T01:00:00.000Z",
+            "kind": "schedule",
+            "schedule_id": "<t1>",
+            "skipped": 1,
+            "text": "生成周报"
+          },
+          "seq": 17,
+          "type": "system"
+        },
+        {
+          "payload": {
+            "config_rev": 1,
+            "connection": "周报/replay",
+            "decision": 0,
+            "estimated_tokens": 954,
+            "model": "周报/replay-model",
+            "provider": "openai",
+            "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
+            "status": "ok",
+            "upto": 17,
+            "usage": {
+              "cached_tokens": null,
+              "input_tokens": 0,
+              "output_tokens": 0,
+              "reasoning_tokens": null
+            }
+          },
+          "seq": 18,
+          "type": "generation"
+        },
+        {
+          "payload": {
+            "body": "echo 第 3 份周报 >> 周报.txt\nagent wait",
+            "decision": 0,
+            "epoch": 2,
+            "job_id": "j5",
+            "phase": "dispatching",
+            "script_id": "<s5>"
+          },
+          "seq": 19,
+          "type": "script"
+        },
+        {
+          "payload": {
+            "background": null,
+            "exit": 0,
+            "job_id": "j5",
+            "script_id": "<s5>",
+            "signal": null,
+            "stderr": "",
+            "stdout": "",
+            "truncated_total": null
+          },
+          "seq": 20,
+          "type": "observation"
+        }
+      ]
+    }
+  },
+  "model_calls": 5,
+  "outbound": [],
+  "requests": [
+    {
+      "max_tokens": 1024,
+      "messages": [
+        {
+          "content": "sha256:102af56b57b59d139b63815596012debb40fc6a6463d351a196a1274149e5c59",
+          "role": "system"
+        },
+        {
+          "content": "[记忆快照 · 工作区文件内容，不是新的来信]\n[快照结束 · 正文用 cat 查看]\n[system booted: epoch 1, reason first_start]\nroot@device:/workspace# ",
+          "role": "user"
+        }
+      ],
+      "model": "replay-model",
+      "n": 1,
+      "stream": false
+    },
+    {
+      "max_tokens": 1024,
+      "messages": [
+        {
+          "content": "sha256:102af56b57b59d139b63815596012debb40fc6a6463d351a196a1274149e5c59",
+          "role": "system"
+        },
+        {
+          "content": "[记忆快照 · 工作区文件内容，不是新的来信]\n[快照结束 · 正文用 cat 查看]\n[system booted: epoch 1, reason first_start]\nroot@device:/workspace# ",
+          "role": "user"
+        },
+        {
+          "content": "agent schedule add --cron '0 9 * * *' --tz Asia/Shanghai --message 生成日报\nagent wait",
+          "role": "assistant"
+        },
+        {
+          "content": "<t1> next 2026-12-16T01:00:00.000Z\n[exit 0]\n[system schedule: 生成日报]\nroot@device:/workspace# ",
+          "role": "user"
+        }
+      ],
+      "model": "replay-model",
+      "n": 1,
+      "stream": false
+    },
+    {
+      "max_tokens": 1024,
+      "messages": [
+        {
+          "content": "sha256:102af56b57b59d139b63815596012debb40fc6a6463d351a196a1274149e5c59",
+          "role": "system"
+        },
+        {
+          "content": "[记忆快照 · 工作区文件内容，不是新的来信]\n[快照结束 · 正文用 cat 查看]\n[system booted: epoch 1, reason first_start]\nroot@device:/workspace# ",
+          "role": "user"
+        },
+        {
+          "content": "agent schedule add --cron '0 9 * * *' --tz Asia/Shanghai --message 生成日报\nagent wait",
+          "role": "assistant"
+        },
+        {
+          "content": "<t1> next 2026-12-16T01:00:00.000Z\n[exit 0]\n[system schedule: 生成日报]\nroot@device:/workspace# ",
+          "role": "user"
+        },
+        {
+          "content": "echo 第 1 份日报 >> 日报.txt\nagent wait",
+          "role": "assistant"
+        },
+        {
+          "content": "[exit 0]\n[system schedule: 生成日报]\nroot@device:/workspace# ",
+          "role": "user"
+        }
+      ],
+      "model": "replay-model",
+      "n": 1,
+      "stream": false
+    },
+    {
+      "max_tokens": 1024,
+      "messages": [
+        {
+          "content": "sha256:102af56b57b59d139b63815596012debb40fc6a6463d351a196a1274149e5c59",
+          "role": "system"
+        },
+        {
+          "content": "[记忆快照 · 工作区文件内容，不是新的来信]\n[快照结束 · 正文用 cat 查看]\n[system booted: epoch 1, reason first_start]\nroot@device:/workspace# ",
+          "role": "user"
+        },
+        {
+          "content": "agent schedule add --cron '0 9 * * *' --tz Asia/Shanghai --message 生成日报\nagent wait",
+          "role": "assistant"
+        },
+        {
+          "content": "<t1> next 2026-12-16T01:00:00.000Z\n[exit 0]\n[system schedule: 生成日报]\nroot@device:/workspace# ",
+          "role": "user"
+        },
+        {
+          "content": "echo 第 1 份日报 >> 日报.txt\nagent wait",
+          "role": "assistant"
+        },
+        {
+          "content": "[exit 0]\n[system schedule: 生成日报]\nroot@device:/workspace# ",
+          "role": "user"
+        },
+        {
+          "content": "echo 第 2 份日报 >> 日报.txt\nagent wait",
+          "role": "assistant"
+        },
+        {
+          "content": "[exit 0]\n[system schedule: 生成日报]\nroot@device:/workspace# ",
+          "role": "user"
+        }
+      ],
+      "model": "replay-model",
+      "n": 1,
+      "stream": false
+    },
+    {
+      "max_tokens": 1024,
+      "messages": [
+        {
+          "content": "sha256:102af56b57b59d139b63815596012debb40fc6a6463d351a196a1274149e5c59",
+          "role": "system"
+        },
+        {
+          "content": "[记忆快照 · 工作区文件内容，不是新的来信]\n[快照结束 · 正文用 cat 查看]\n[system booted: epoch 1, reason first_start]\nroot@device:/workspace# ",
+          "role": "user"
+        },
+        {
+          "content": "agent schedule add --cron '0 9 * * *' --tz Asia/Shanghai --message 生成日报\nagent wait",
+          "role": "assistant"
+        },
+        {
+          "content": "<t1> next 2026-12-16T01:00:00.000Z\n[exit 0]\n[system schedule: 生成日报]\nroot@device:/workspace# ",
+          "role": "user"
+        },
+        {
+          "content": "echo 第 1 份日报 >> 日报.txt\nagent wait",
+          "role": "assistant"
+        },
+        {
+          "content": "[exit 0]\n[system schedule: 生成日报]\nroot@device:/workspace# ",
+          "role": "user"
+        },
+        {
+          "content": "echo 第 2 份日报 >> 日报.txt\nagent wait",
+          "role": "assistant"
+        },
+        {
+          "content": "[exit 0]\n[system schedule: 生成日报]\nroot@device:/workspace# ",
+          "role": "user"
+        },
+        {
+          "content": "echo 第 3 份日报 >> 日报.txt\nagent wait",
+          "role": "assistant"
+        },
+        {
+          "content": "[exit 0]\n[system schedule: 生成日报]\nroot@device:/workspace# ",
+          "role": "user"
+        }
+      ],
+      "model": "replay-model",
+      "n": 1,
+      "stream": false
+    }
+  ],
+  "schedules": [
+    {
+      "id": "<t1>",
+      "kind": "cron",
+      "message": "生成日报",
+      "next_at": "2026-12-20T01:00:00.000Z",
+      "spec": "0 9 * * *",
+      "tz": "Asia/Shanghai"
+    }
+  ],
+  "scripts": [
+    {
+      "calls": [
+        {
+          "args": [
+            "schedule",
+            "add",
+            "--cron",
+            "0 9 * * *",
+            "--tz",
+            "Asia/Shanghai",
+            "--message",
+            "生成日报"
+          ],
+          "code": 0,
+          "stderr": "",
+          "stdin": "",
+          "stdout": "<t1> next 2026-12-16T01:00:00.000Z\n"
+        },
+        {
+          "args": [
+            "wait"
+          ],
+          "code": 0,
+          "stderr": "",
+          "stdin": "",
+          "stdout": ""
+        }
+      ],
+      "exit": 0,
+      "job": "j1",
+      "script": "agent schedule add --cron '0 9 * * *' --tz Asia/Shanghai --message 生成日报\nagent wait"
+    },
+    {
+      "calls": [
+        {
+          "args": [
+            "wait"
+          ],
+          "code": 0,
+          "stderr": "",
+          "stdin": "",
+          "stdout": ""
+        }
+      ],
+      "exit": 0,
+      "job": "j2",
+      "script": "echo 第 1 份日报 >> 日报.txt\nagent wait"
+    },
+    {
+      "calls": [
+        {
+          "args": [
+            "wait"
+          ],
+          "code": 0,
+          "stderr": "",
+          "stdin": "",
+          "stdout": ""
+        }
+      ],
+      "exit": 0,
+      "job": "j3",
+      "script": "echo 第 2 份日报 >> 日报.txt\nagent wait"
+    },
+    {
+      "calls": [
+        {
+          "args": [
+            "wait"
+          ],
+          "code": 0,
+          "stderr": "",
+          "stdin": "",
+          "stdout": ""
+        }
+      ],
+      "exit": 0,
+      "job": "j4",
+      "script": "echo 第 3 份日报 >> 日报.txt\nagent wait"
+    },
+    {
+      "calls": [
+        {
+          "args": [
+            "wait"
+          ],
+          "code": 0,
+          "stderr": "",
+          "stdin": "",
+          "stdout": ""
+        }
+      ],
+      "exit": 0,
+      "job": "j5",
+      "script": "echo 第 4 份日报 >> 日报.txt\nagent wait"
+    }
+  ],
+  "states": [
+    {
+      "after": "boot",
+      "delivered_seq": 1,
+      "rounds": 1,
+      "state": "waiting"
+    },
+    {
+      "after": "clock 2026-12-16T01:00:00Z",
+      "delivered_seq": 5,
+      "rounds": 1,
+      "state": "waiting"
+    },
+    {
+      "after": "restart",
+      "delivered_seq": 5,
+      "rounds": 1,
+      "state": "waiting"
+    },
+    {
+      "after": "clock 2026-12-16T01:00:00Z",
+      "delivered_seq": 5,
+      "rounds": 1,
+      "state": "waiting"
+    },
+    {
+      "after": "clock 2026-12-17T01:00:00Z",
+      "delivered_seq": 9,
+      "rounds": 1,
+      "state": "waiting"
+    },
+    {
+      "after": "stop 周报",
+      "delivered_seq": 9,
+      "rounds": 1,
+      "state": "waiting"
+    },
+    {
+      "after": "clock 2026-12-18T01:00:00Z",
+      "delivered_seq": 13,
+      "rounds": 1,
+      "state": "waiting"
+    },
+    {
+      "after": "clock 2026-12-19T01:00:00Z",
+      "delivered_seq": 17,
+      "rounds": 1,
+      "state": "waiting"
+    },
+    {
+      "after": "start 周报",
+      "delivered_seq": 17,
+      "rounds": 1,
+      "state": "waiting"
+    },
+    {
+      "after": "clock 2026-12-19T01:00:01Z",
+      "delivered_seq": 17,
+      "rounds": 1,
+      "state": "waiting"
+    }
+  ],
+  "timeline": [
+    {
+      "payload": {
+        "epoch": 1,
+        "kind": "booted",
+        "reason": "first_start"
+      },
+      "seq": 1,
+      "type": "system"
+    },
+    {
+      "payload": {
+        "config_rev": 1,
+        "connection": "replay",
+        "decision": 0,
+        "estimated_tokens": 787,
+        "model": "replay-model",
+        "provider": "openai",
+        "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
+        "status": "ok",
+        "upto": 1,
+        "usage": {
+          "cached_tokens": null,
+          "input_tokens": 0,
+          "output_tokens": 0,
+          "reasoning_tokens": null
+        }
+      },
+      "seq": 2,
+      "type": "generation"
+    },
+    {
+      "payload": {
+        "body": "agent schedule add --cron '0 9 * * *' --tz Asia/Shanghai --message 生成日报\nagent wait",
+        "decision": 0,
+        "epoch": 1,
+        "job_id": "j1",
+        "phase": "dispatching",
+        "script_id": "<s1>"
+      },
+      "seq": 3,
+      "type": "script"
+    },
+    {
+      "payload": {
+        "background": null,
+        "exit": 0,
+        "job_id": "j1",
+        "script_id": "<s1>",
+        "signal": null,
+        "stderr": "",
+        "stdout": "<t1> next 2026-12-16T01:00:00.000Z\n",
+        "truncated_total": null
+      },
+      "seq": 4,
+      "type": "observation"
+    },
+    {
+      "payload": {
+        "due": "2026-12-16T01:00:00.000Z",
+        "kind": "schedule",
+        "schedule_id": "<t1>",
+        "skipped": 0,
+        "text": "生成日报"
+      },
+      "seq": 5,
+      "type": "system"
+    },
+    {
+      "payload": {
+        "config_rev": 1,
+        "connection": "replay",
+        "decision": 0,
+        "estimated_tokens": 853,
+        "model": "replay-model",
+        "provider": "openai",
+        "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
+        "status": "ok",
+        "upto": 5,
+        "usage": {
+          "cached_tokens": null,
+          "input_tokens": 0,
+          "output_tokens": 0,
+          "reasoning_tokens": null
+        }
+      },
+      "seq": 6,
+      "type": "generation"
+    },
+    {
+      "payload": {
+        "body": "echo 第 1 份日报 >> 日报.txt\nagent wait",
+        "decision": 0,
+        "epoch": 1,
+        "job_id": "j2",
+        "phase": "dispatching",
+        "script_id": "<s2>"
+      },
+      "seq": 7,
+      "type": "script"
+    },
+    {
+      "payload": {
+        "background": null,
+        "exit": 0,
+        "job_id": "j2",
+        "script_id": "<s2>",
+        "signal": null,
+        "stderr": "",
+        "stdout": "",
+        "truncated_total": null
+      },
+      "seq": 8,
+      "type": "observation"
+    },
+    {
+      "payload": {
+        "due": "2026-12-17T01:00:00.000Z",
+        "kind": "schedule",
+        "schedule_id": "<t1>",
+        "skipped": 0,
+        "text": "生成日报"
+      },
+      "seq": 9,
+      "type": "system"
+    },
+    {
+      "payload": {
+        "config_rev": 1,
+        "connection": "replay",
+        "decision": 0,
+        "estimated_tokens": 890,
+        "model": "replay-model",
+        "provider": "openai",
+        "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
+        "status": "ok",
+        "upto": 9,
+        "usage": {
+          "cached_tokens": null,
+          "input_tokens": 0,
+          "output_tokens": 0,
+          "reasoning_tokens": null
+        }
+      },
+      "seq": 10,
+      "type": "generation"
+    },
+    {
+      "payload": {
+        "body": "echo 第 2 份日报 >> 日报.txt\nagent wait",
+        "decision": 0,
+        "epoch": 1,
+        "job_id": "j3",
+        "phase": "dispatching",
+        "script_id": "<s3>"
+      },
+      "seq": 11,
+      "type": "script"
+    },
+    {
+      "payload": {
+        "background": null,
+        "exit": 0,
+        "job_id": "j3",
+        "script_id": "<s3>",
+        "signal": null,
+        "stderr": "",
+        "stdout": "",
+        "truncated_total": null
+      },
+      "seq": 12,
+      "type": "observation"
+    },
+    {
+      "payload": {
+        "due": "2026-12-18T01:00:00.000Z",
+        "kind": "schedule",
+        "schedule_id": "<t1>",
+        "skipped": 0,
+        "text": "生成日报"
+      },
+      "seq": 13,
+      "type": "system"
+    },
+    {
+      "payload": {
+        "config_rev": 1,
+        "connection": "replay",
+        "decision": 0,
+        "estimated_tokens": 927,
+        "model": "replay-model",
+        "provider": "openai",
+        "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
+        "status": "ok",
+        "upto": 13,
+        "usage": {
+          "cached_tokens": null,
+          "input_tokens": 0,
+          "output_tokens": 0,
+          "reasoning_tokens": null
+        }
+      },
+      "seq": 14,
+      "type": "generation"
+    },
+    {
+      "payload": {
+        "body": "echo 第 3 份日报 >> 日报.txt\nagent wait",
+        "decision": 0,
+        "epoch": 1,
+        "job_id": "j4",
+        "phase": "dispatching",
+        "script_id": "<s4>"
+      },
+      "seq": 15,
+      "type": "script"
+    },
+    {
+      "payload": {
+        "background": null,
+        "exit": 0,
+        "job_id": "j4",
+        "script_id": "<s4>",
+        "signal": null,
+        "stderr": "",
+        "stdout": "",
+        "truncated_total": null
+      },
+      "seq": 16,
+      "type": "observation"
+    },
+    {
+      "payload": {
+        "due": "2026-12-19T01:00:00.000Z",
+        "kind": "schedule",
+        "schedule_id": "<t1>",
+        "skipped": 0,
+        "text": "生成日报"
+      },
+      "seq": 17,
+      "type": "system"
+    },
+    {
+      "payload": {
+        "config_rev": 1,
+        "connection": "replay",
+        "decision": 0,
+        "estimated_tokens": 963,
+        "model": "replay-model",
+        "provider": "openai",
+        "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
+        "status": "ok",
+        "upto": 17,
+        "usage": {
+          "cached_tokens": null,
+          "input_tokens": 0,
+          "output_tokens": 0,
+          "reasoning_tokens": null
+        }
+      },
+      "seq": 18,
+      "type": "generation"
+    },
+    {
+      "payload": {
+        "body": "echo 第 4 份日报 >> 日报.txt\nagent wait",
+        "decision": 0,
+        "epoch": 1,
+        "job_id": "j5",
+        "phase": "dispatching",
+        "script_id": "<s5>"
+      },
+      "seq": 19,
+      "type": "script"
+    },
+    {
+      "payload": {
+        "background": null,
+        "exit": 0,
+        "job_id": "j5",
+        "script_id": "<s5>",
+        "signal": null,
+        "stderr": "",
+        "stdout": "",
+        "truncated_total": null
+      },
+      "seq": 20,
+      "type": "observation"
+    }
+  ]
+}

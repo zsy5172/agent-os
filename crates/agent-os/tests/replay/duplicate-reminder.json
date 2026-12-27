@@ -1,0 +1,209 @@
+{
+  "name": "duplicate-reminder",
+  "description": "08 的例子：两个实例同一时刻各有一条提醒，重复投递、服务重启后再检查都只收到一次；相邻的一天照常；停机错过两天只补最近一次（合成数据）",
+  "connection": {
+    "kind": "openai"
+  },
+  "instances": {
+    "周报": {
+      "responses": [
+        {
+          "script": "agent schedule add --cron '0 9 * * *' --tz Asia/Shanghai --message 生成周报\nagent wait"
+        },
+        {
+          "script": "echo 第 1 份周报 >> 周报.txt\nagent wait"
+        },
+        {
+          "script": "echo 第 2 份周报 >> 周报.txt\nagent wait"
+        },
+        {
+          "script": "agent wait"
+        },
+        {
+          "script": "echo 第 3 份周报 >> 周报.txt\nagent wait"
+        }
+      ],
+      "receipts": [
+        {
+          "calls": [
+            {
+              "args": [
+                "schedule",
+                "add",
+                "--cron",
+                "0 9 * * *",
+                "--tz",
+                "Asia/Shanghai",
+                "--message",
+                "生成周报"
+              ]
+            },
+            {
+              "args": [
+                "wait"
+              ]
+            }
+          ]
+        },
+        {
+          "calls": [
+            {
+              "args": [
+                "wait"
+              ]
+            }
+          ]
+        },
+        {
+          "calls": [
+            {
+              "args": [
+                "wait"
+              ]
+            }
+          ]
+        },
+        {
+          "calls": [
+            {
+              "args": [
+                "wait"
+              ]
+            }
+          ]
+        },
+        {
+          "calls": [
+            {
+              "args": [
+                "wait"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "events": [
+    {
+      "clock": {
+        "at": "2026-12-16T01:00:00Z",
+        "repeat": 2
+      }
+    },
+    {
+      "restart": {}
+    },
+    {
+      "clock": {
+        "at": "2026-12-16T01:00:00Z"
+      }
+    },
+    {
+      "clock": {
+        "at": "2026-12-17T01:00:00Z"
+      }
+    },
+    {
+      "stop": {
+        "to": "周报"
+      }
+    },
+    {
+      "clock": {
+        "at": "2026-12-18T01:00:00Z"
+      }
+    },
+    {
+      "clock": {
+        "at": "2026-12-19T01:00:00Z"
+      }
+    },
+    {
+      "start": {
+        "to": "周报"
+      }
+    },
+    {
+      "clock": {
+        "at": "2026-12-19T01:00:01Z"
+      }
+    }
+  ],
+  "responses": [
+    {
+      "script": "agent schedule add --cron '0 9 * * *' --tz Asia/Shanghai --message 生成日报\nagent wait"
+    },
+    {
+      "script": "echo 第 1 份日报 >> 日报.txt\nagent wait"
+    },
+    {
+      "script": "echo 第 2 份日报 >> 日报.txt\nagent wait"
+    },
+    {
+      "script": "echo 第 3 份日报 >> 日报.txt\nagent wait"
+    },
+    {
+      "script": "echo 第 4 份日报 >> 日报.txt\nagent wait"
+    }
+  ],
+  "receipts": [
+    {
+      "calls": [
+        {
+          "args": [
+            "schedule",
+            "add",
+            "--cron",
+            "0 9 * * *",
+            "--tz",
+            "Asia/Shanghai",
+            "--message",
+            "生成日报"
+          ]
+        },
+        {
+          "args": [
+            "wait"
+          ]
+        }
+      ]
+    },
+    {
+      "calls": [
+        {
+          "args": [
+            "wait"
+          ]
+        }
+      ]
+    },
+    {
+      "calls": [
+        {
+          "args": [
+            "wait"
+          ]
+        }
+      ]
+    },
+    {
+      "calls": [
+        {
+          "args": [
+            "wait"
+          ]
+        }
+      ]
+    },
+    {
+      "calls": [
+        {
+          "args": [
+            "wait"
+          ]
+        }
+      ]
+    }
+  ]
+}

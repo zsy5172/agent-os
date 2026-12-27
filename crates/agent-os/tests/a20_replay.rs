@@ -190,3 +190,46 @@ async fn switching_connections_keeps_requests_valid() {
         assert_eq!(trace["outbound"].as_array().unwrap().len(), 7);
     }
 }
+
+/// 08 的例子：每个实例的每个时刻只收到一次提醒，停机错过的只补最近一次。
+#[tokio::test(flavor = "multi_thread")]
+async fn reminders_reach_each_instance_once() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/replay/duplicate-reminder.json");
+    let trace = run_case(&load_case(&path).unwrap()).await.unwrap();
+    let got = |t: &Value| -> Vec<(String, u64)> {
+        t["timeline"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["payload"]["kind"] == "schedule")
+            .map(|r| {
+                let due = r["payload"]["due"].as_str().unwrap();
+                (due[..10].into(), r["payload"]["skipped"].as_u64().unwrap())
+            })
+            .collect()
+    };
+    let day = |d: u32, skipped| (format!("2026-12-{d}"), skipped);
+    assert_eq!(
+        got(&trace),
+        [day(16, 0), day(17, 0), day(18, 0), day(19, 0)]
+    );
+    let other = &trace["instances"]["周报"];
+    assert_eq!(got(other), [day(16, 0), day(17, 0), day(19, 1)]);
+}
+
+/// 压缩后的请求从摘要开始，没回复的来信附原文，被压缩的记录和推理不再出现。
+#[tokio::test(flavor = "multi_thread")]
+async fn compaction_starts_a_new_window() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/replay/compaction.json");
+    let trace = run_case(&load_case(&path).unwrap()).await.unwrap();
+    let reqs = trace["requests"].as_array().unwrap();
+    let text = |i: usize| reqs[i]["messages"].to_string();
+    assert!(text(2).contains("[压缩上下文]") && text(2).contains("synthetic-1"));
+    assert!(text(3).contains("共 110 行，还没有回复") && text(3).contains("只要总行数"));
+    assert!(!text(3).contains("sample line") && !text(3).contains("synthetic-1"));
+    // 第二次退回单独的请求：一条消息，带着上一份摘要。
+    assert!(text(5).contains("[压缩上下文]"));
+    assert_eq!(reqs[6]["messages"].as_array().unwrap().len(), 1);
+    assert!(text(6).contains("上一份压缩摘要"));
+    assert!(text(7).contains("上一次的结果是 110 行"));
+}

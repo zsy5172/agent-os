@@ -65,9 +65,13 @@ fn due(s: &ScheduleRow, now: DateTime<Utc>) -> Option<(DateTime<Utc>, u64, Optio
 
 /// 一轮检查：为运行中的实例触发到期的提醒。
 pub fn tick(store: &Store, now: DateTime<Utc>) {
-    let Ok(rows) = store.list_schedules(None) else {
-        return;
-    };
+    if let Ok(rows) = store.list_schedules(None) {
+        fire(store, rows, now);
+    }
+}
+
+/// 触发 `rows` 里到期的提醒。同一批计划投递几次，每个实例的每个时刻都只收到一次。
+pub fn fire(store: &Store, rows: Vec<ScheduleRow>, now: DateTime<Utc>) {
     for s in rows {
         let running = store
             .get_instance(&s.instance_id)

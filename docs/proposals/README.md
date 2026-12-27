@@ -36,7 +36,7 @@ Agent OS 是安装在现有 Linux 上的 Rust 应用。管理员在同一服务�
 
 ## 开发、验证与扩展
 
-- [08 · 从失败记录到自我改进 PR](08-self-improvement.md)
+- [08 · 从失败记录到自我改进 PR](08-self-improvement.md) · [流程与用例](../implementation/self-improvement.md)
 - [09 · 常规构建、安装与更新](09-build-and-release.md)
 - [12 · 执行计划与验收用例](12-implementation-plan.md)
 - [13 · 第三方 Agent 后端](13-agent-backends.md)

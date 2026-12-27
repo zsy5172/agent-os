@@ -50,6 +50,8 @@ pub struct Api {
     control: OnceLock<Weak<Control>>,
     /// `agent backend`（13）。没有 `[codex]` 时为空。
     backends: OnceLock<Weak<Subs>>,
+    /// 回放的虚拟时间（A20）。正式运行时为空，用真实时间。
+    clock: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
 }
 
 impl Api {
@@ -60,7 +62,18 @@ impl Api {
             life: OnceLock::new(),
             control: OnceLock::new(),
             backends: OnceLock::new(),
+            clock: Mutex::new(None),
         })
+    }
+
+    /// 把计算提醒用的时间固定在 `at`，只给确定性回放用。
+    pub fn set_clock(&self, at: chrono::DateTime<chrono::Utc>) {
+        *self.clock.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
+    }
+
+    fn now(&self) -> chrono::DateTime<chrono::Utc> {
+        let at = *self.clock.lock().unwrap_or_else(|e| e.into_inner());
+        at.unwrap_or_else(chrono::Utc::now)
     }
 
     pub fn set_lifecycle(&self, life: &Arc<Lifecycle>) {
@@ -224,7 +237,7 @@ impl Api {
                         schedule::parse_cron(c)
                             .and_then(|_| schedule::parse_tz(tz))
                             .and_then(|_| {
-                                schedule::next_cron(c, tz, chrono::Utc::now())
+                                schedule::next_cron(c, tz, self.now())
                                     .ok_or_else(|| "cron 表达式没有下一次时刻".to_string())
                             })
                             .map(|t| ("cron", c.to_string(), Some(tz.to_string()), t))
