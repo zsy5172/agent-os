@@ -258,19 +258,6 @@ impl Control {
         {
             return Ok((v, false));
         }
-        if actor.is_agent() {
-            let live = self.store.count_live_instances()?;
-            if live >= cfg.manager.max_instances as i64 {
-                return Err(ApiError::new(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "instance_limit",
-                    format!(
-                        "未归档的实例已达到 {} 个上限（[manager] max_instances）",
-                        cfg.manager.max_instances
-                    ),
-                ));
-            }
-        }
         let name = validate::name(&req.name)?;
         let (node_id, node_images) = self.create_node(req.node_id.as_deref())?;
         let description = validate::description(req.description.as_deref().unwrap_or(""))?;
@@ -350,6 +337,7 @@ impl Control {
             node_id,
         };
         let params = json!({"kind": "create"});
+        let start = std::cell::Cell::new(None);
         let record = |tx: &crate::db::Conn, id: &str| -> store::Result<()> {
             if let (Some(k), Some(d)) = (key, &digest) {
                 store::insert_operation(
@@ -366,20 +354,62 @@ impl Control {
                     },
                 )?;
             }
+            // 同键重放先由上面的唯一约束识别，不计为第二次新建。事务内已经包含本次实例。
+            if actor.is_agent() && store::Store::live_count(tx)? as u64 > cfg.manager.max_instances
+            {
+                return Err(StoreError::Conflict("instance_limit".into()));
+            }
+            if req.start == Some(true) {
+                let start_key =
+                    key.map_or_else(|| format!("create-{id}"), |k| format!("{k}:start"));
+                let params = json!({});
+                let digest = store::request_digest(
+                    &json!({"instance": id, "kind": "start", "params": params}),
+                );
+                let op = store::insert_operation(
+                    tx,
+                    &NewOp {
+                        actor: &scope,
+                        instance: Some(id),
+                        kind: "start",
+                        key: &start_key,
+                        digest: &digest,
+                        params: &params,
+                        phase: "pending",
+                        result: None,
+                    },
+                )?;
+                start.set(Some((op, start_key)));
+            }
             Ok(())
         };
         let inst = match self.store.create_instance_with(new, Some(&record)) {
             Ok(i) => i,
-            // 同一个键的并发请求先提交了：返回那个实例。
-            Err(StoreError::Db(e)) if e.is_unique_violation() && key.is_some() => {
-                if let (Some(k), Some(d)) = (key, &digest)
-                    && let Some(v) = self.replay_create(&scope, k, d)?
-                {
-                    return Ok((v, false));
+            Err(e) => {
+                // 同键并发请求也可能先碰到路由唯一约束。
+                if let (Some(k), Some(d)) = (key, &digest) {
+                    if let Some(v) = self.replay_create(&scope, k, d)? {
+                        return Ok((v, false));
+                    }
+                    if req.start == Some(true)
+                        && let Some((op, _)) =
+                            self.store.operation_by_key(&scope, &format!("{k}:start"))?
+                    {
+                        return Err(key_reused(&op));
+                    }
                 }
-                return Err(ApiError::internal(e));
+                if matches!(&e, StoreError::Conflict(m) if m == "instance_limit") {
+                    return Err(ApiError::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "instance_limit",
+                        format!(
+                            "未归档的实例已达到 {} 个上限（[manager] max_instances）",
+                            cfg.manager.max_instances
+                        ),
+                    ));
+                }
+                return Err(store_err(e));
             }
-            Err(e) => return Err(store_err(e)),
         };
         self.audit(
             actor,
@@ -401,38 +431,25 @@ impl Control {
         if !actor.is_agent() {
             self.store.notice_admin_op("created", &inst);
         }
-        let mut body = self.detail(&inst)?;
-        if req.start == Some(true) {
-            let start_key = match key {
-                Some(k) => format!("{k}:start"),
-                None => format!("create-{}", inst.id),
-            };
-            let (op, _) = self.start_after_create(actor, &inst, &start_key)?;
-            body["operation"] = serde_json::to_value(op).unwrap_or_default();
-        }
-        Ok((body, true))
-    }
-
-    fn start_after_create(
-        &self,
-        actor: &Actor,
-        inst: &Instance,
-        key: &str,
-    ) -> ApiResult<(Operation, bool)> {
-        let (op, created) = self
-            .life
-            .submit(&inst.id, "start", &actor.scope(), key, json!({}))
-            .map_err(op_conflict)?;
-        if created {
+        let op = if let Some((id, key)) = start.into_inner() {
+            let op = self.store.get_operation(&id)?;
+            self.life.spawn_created(op.clone());
             self.audit(
                 actor,
                 "instance.start",
                 Some(&inst.id),
                 "accepted",
-                json!({"operation": op.id, "force": false, "key": key}),
+                json!({"operation": id, "force": false, "key": key}),
             );
+            Some(op)
+        } else {
+            None
+        };
+        let mut body = self.detail(&inst)?;
+        if let Some(op) = op {
+            body["operation"] = serde_json::to_value(op).unwrap_or_default();
         }
-        Ok((op, created))
+        Ok((body, true))
     }
 
     /// 已用同一个键新建过：返回那个实例的详情（带启动操作）。
@@ -452,6 +469,8 @@ impl Control {
         if let Some((start, _)) = self
             .store
             .operation_by_key(scope, &format!("{key}:start"))?
+            && start.instance_id == id
+            && start.kind == "start"
         {
             body["operation"] = serde_json::to_value(start).unwrap_or_default();
         }

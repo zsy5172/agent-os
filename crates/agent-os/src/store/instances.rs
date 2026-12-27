@@ -48,11 +48,11 @@ impl Store {
             if let Some(f) = &after_insert {
                 f(&tx, &id)?;
             }
+            // 目录创建失败也必须回滚，避免已保存成功回执却没有可用的工作区。
+            if new.node_id == crate::supervisor::nodes::LOCAL {
+                create_private_dir(&self.workspace_path(&workspace_id))?;
+            }
             tx.commit()?;
-        }
-        // 远端实例的工作区在所属节点上创建（18）。
-        if new.node_id == crate::supervisor::nodes::LOCAL {
-            create_private_dir(&self.workspace_path(&workspace_id))?;
         }
         self.get_instance(&id)
     }

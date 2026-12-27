@@ -27,12 +27,18 @@ pub mod peers;
 pub mod ports;
 mod records;
 
+/// 同一操作者同一幂等键的异步操作串行执行。只持有弱引用，完成或取消后下次清理。
+type OperationLocks = std::sync::Mutex<
+    std::collections::HashMap<(String, String), std::sync::Weak<tokio::sync::Mutex<()>>>,
+>;
+
 /// 宿主上共用的管理状态。服务启动时与 `Lifecycle` 一起创建，交给管理端和宿主接口。
 pub struct Control {
     pub store: Arc<Store>,
     pub life: Arc<Lifecycle>,
     config: RwLock<Arc<Config>>,
     pub mem_locks: crate::memory::Locks,
+    operation_locks: OperationLocks,
     /// 配置了 `[codex]` 时的账号进程与子会话驱动（13）。
     codex: OnceLock<(
         Arc<crate::backend::codex::Hub>,
@@ -61,6 +67,7 @@ impl Control {
             life,
             config: RwLock::new(Arc::new(config)),
             mem_locks: crate::memory::Locks::default(),
+            operation_locks: Default::default(),
             codex: OnceLock::new(),
             nodes: OnceLock::new(),
             node_hub: OnceLock::new(),
@@ -297,6 +304,21 @@ impl Control {
         let scope = actor.scope();
         let digest =
             store::request_digest(&json!({"instance": instance, "kind": kind, "params": params}));
+        let gate = {
+            let mut locks = self
+                .operation_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            locks.retain(|_, lock| lock.strong_count() > 0);
+            let entry = locks.entry((scope.clone(), key.to_owned())).or_default();
+            entry.upgrade().unwrap_or_else(|| {
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                *entry = Arc::downgrade(&lock);
+                lock
+            })
+        };
+        let _guard = gate.lock().await;
+        self.authorize(actor)?;
         let op_id = match self.claim(&scope, key, instance, kind, &digest, &params)? {
             Claim::Done(v) => return Ok(v),
             Claim::Run(id) => id,

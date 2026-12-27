@@ -12,7 +12,11 @@ pub const MEMORY_VERSION_DAYS: i64 = 30;
 impl Store {
     /// 未归档的实例数。
     pub fn count_live_instances(&self) -> Result<i64> {
-        Ok(self.conn().query_row(
+        Self::live_count(&self.conn())
+    }
+
+    pub(super) fn live_count(conn: &db::Conn) -> Result<i64> {
+        Ok(conn.query_row(
             "SELECT COUNT(*) FROM instances WHERE archived = 0",
             (),
             |r| r.get(0),
@@ -67,10 +71,12 @@ impl Store {
                 })
                 .optional()?;
             let ts = now();
-            tx.execute(
-                "UPDATE instances SET can_manage=0, updated_at=?2 WHERE can_manage=1 AND id<>?1",
-                params![id, ts],
-            )?;
+            if on {
+                tx.execute(
+                    "UPDATE instances SET can_manage=0, updated_at=?2 WHERE can_manage=1 AND id<>?1",
+                    params![id, ts],
+                )?;
+            }
             tx.execute(
                 "UPDATE instances SET can_manage=?2, updated_at=?3 WHERE id=?1",
                 params![id, on, ts],

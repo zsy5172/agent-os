@@ -95,15 +95,19 @@ impl Lifecycle {
             .store
             .create_operation(actor, instance, kind, key, &params)?;
         if created {
-            let this = self.clone();
-            let op2 = op.clone();
-            tokio::spawn(async move {
-                if this.run(&op2).await {
-                    this.resume_after_exit(op2).await;
-                }
-            });
+            self.spawn_created(op.clone());
         }
         Ok((op, created))
+    }
+
+    /// 仅由新建操作并提交成功的调用方启动，重放不再执行。
+    pub(crate) fn spawn_created(self: &Arc<Self>, op: Operation) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            if this.run(&op).await {
+                this.resume_after_exit(op).await;
+            }
+        });
     }
 
     /// 停止超时后沙箱往往稍晚一点自己退出。等它退出后把原来的操作接着做完，否则实例一直

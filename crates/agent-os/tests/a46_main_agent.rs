@@ -807,3 +807,106 @@ async fn a59_history_json_create_and_restore() {
     }
     assert_eq!(after["can_manage"], true);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_creates_observe_the_last_slot_and_replay_at_capacity() {
+    use agent_os::manage::{Actor, instances::CreateReq};
+    let h = harness("[manager]\nmax_instances = 3\n").await;
+    let c = h.admin().await;
+    let (m, other) = setup(&c).await;
+    // 重复撤销普通实例的权限不能影响现任总管。
+    assert_eq!(c.set_manager(&other, false).await.status, StatusCode::OK);
+    assert_eq!(h.state.store.manager_instance().unwrap(), Some(m.clone()));
+    let actor = Actor::Agent {
+        id: m.clone(),
+        epoch: h.epoch(&m),
+    };
+    let ctl = &h.state.ctl;
+    let create = |n: usize| {
+        ctl.create(
+            &actor,
+            CreateReq {
+                name: format!("任务{n}"),
+                ..Default::default()
+            },
+            Some(&format!("k{n}")),
+        )
+    };
+    let barrier = std::sync::Barrier::new(8);
+    let results = std::thread::scope(|s| {
+        let sync = &barrier;
+        let tasks: Vec<_> = (0..8)
+            .map(|n| {
+                s.spawn(move || {
+                    sync.wait();
+                    create(n)
+                })
+            })
+            .collect();
+        tasks
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(h.state.store.count_live_instances().unwrap(), 3);
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    for (n, r) in results.into_iter().enumerate() {
+        match r {
+            Ok((v, true)) => {
+                let (same, new) = create(n).unwrap();
+                assert!(!new);
+                assert_eq!(v["id"], same["id"]);
+            }
+            Err(e) => assert_eq!(e.code, "instance_limit"),
+            _ => panic!("独立的键不应重放"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn concurrent_retries_wait_for_the_first_result() {
+    use agent_os::manage::Actor;
+    let h = Harness::start().await;
+    let ctl = &h.state.ctl;
+    let actor = Actor::Admin {
+        session: "s".into(),
+        addr: "local".into(),
+        username: "admin".into(),
+    };
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let submit = || {
+        ctl.once(&actor, Some("once"), None, "work", json!({}), || async {
+            let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            Ok(json!({"n": n}))
+        })
+    };
+    let (first, second) = tokio::join!(submit(), submit());
+    assert_eq!(first.unwrap(), json!({"n": 0}));
+    assert_eq!(second.unwrap(), json!({"n": 0}));
+    assert_eq!(calls.into_inner(), 1);
+}
+
+#[tokio::test]
+async fn occupied_start_key_rolls_back_instance_creation() {
+    let h = Harness::start().await;
+    let c = h.admin().await;
+    let (m, other) = setup(&c).await;
+    let r = h
+        .cli(&m, &["admin", "stop", &other, "--key", "taken:start"], "")
+        .await;
+    assert_eq!(r.code, 0, "{r:?}");
+    for _ in 0..2 {
+        let r = h
+            .cli(
+                &m,
+                &[
+                    "admin", "create", "--name", "计划", "--start", "--key", "taken",
+                ],
+                "",
+            )
+            .await;
+        assert_eq!(r.code, 3, "{r:?}");
+        assert_eq!(h.state.store.count_live_instances().unwrap(), 2);
+    }
+}
