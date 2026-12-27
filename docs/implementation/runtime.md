@@ -1,7 +1,7 @@
 ---
 doc_status: implemented
 doc_owner: agent-os
-status_reviewed: 2026-12-26
+status_reviewed: 2026-12-27
 ---
 
 # Runtime 实现 · systemd、Agent 服务、沙箱驱动与模型循环

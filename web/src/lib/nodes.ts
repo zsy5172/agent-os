@@ -1,5 +1,7 @@
 // 节点页的小工具（19）：地址列表的拆分和校验与服务端一致，见 docs/implementation/nodes.md。
 
+import type { NodeSummary } from '@/api/types'
+
 export const MAX_ENDPOINTS = 16
 export const MAX_ENDPOINT_LEN = 256
 
@@ -112,4 +114,14 @@ export function relayLines(r: RelayState | null | undefined): string[] {
   else if (r.intercept.length) out.push(`跨节点转发：${r.intercept.join('、')}`)
   for (const c of r.conflicts) out.push(`网段 ${c.subnet} 冲突，不转发：${c.reason}`)
   return out
+}
+
+/** 远端节点的程序版本与 Main 不同时的说明。能否一起工作由节点协议决定。 */
+export function versionNote(
+  node: Pick<NodeSummary, 'kind' | 'version' | 'protocol'>,
+  all: Pick<NodeSummary, 'kind' | 'version'>[],
+): string {
+  const main = all.find((n) => n.kind === 'local')?.version
+  if (node.kind === 'local' || !main || !node.version || node.version === main) return ''
+  return `与 Main 版本 ${main} 不同` + (node.protocol ? `，使用节点协议 ${node.protocol}` : '')
 }

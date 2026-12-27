@@ -1,7 +1,7 @@
 ---
 doc_status: proposal
 doc_owner: agent-os
-status_reviewed: 2026-12-26
+status_reviewed: 2026-12-27
 ---
 
 # 04 · 数据库、上下文与崩溃恢复

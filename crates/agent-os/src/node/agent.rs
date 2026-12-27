@@ -14,7 +14,7 @@ use super::identity::{self, Identity};
 use super::invite::Invite;
 use super::mux::{Mode, Mux, Stream};
 use super::wire::{self, Check, Msg};
-use super::{PROTOCOL, arch};
+use super::{PROTOCOLS, arch};
 use crate::config::RuntimeConfig;
 
 /// 明确被拒、不应重连时的退出码（自定）。
@@ -85,6 +85,9 @@ pub struct NodeEnv {
     pub roots: Arc<rustls::RootCertStore>,
     /// 本机启动器。为空时按配置建立（测试注入进程启动器）。
     pub launcher: Option<Arc<dyn crate::supervisor::launcher::Launcher>>,
+    /// 支持的节点协议版本和程序版本，测试用来扮演其他版本的节点。
+    pub protocols: Vec<u32>,
+    pub version: String,
 }
 
 impl NodeEnv {
@@ -93,6 +96,8 @@ impl NodeEnv {
             rt,
             roots: Arc::new(endpoint::system_roots()),
             launcher: None,
+            protocols: PROTOCOLS.to_vec(),
+            version: super::version().to_string(),
         }
     }
 
@@ -232,10 +237,6 @@ fn boot_id() -> String {
         .unwrap_or_default()
 }
 
-fn version() -> String {
-    super::version().to_string()
-}
-
 /// `agent-os node join`。
 pub async fn join(env: &NodeEnv, text: &str) -> Result<Binding> {
     let invite = Invite::decode(text.trim()).map_err(|e| anyhow::anyhow!("邀请无效：{e}"))?;
@@ -250,10 +251,10 @@ pub async fn join(env: &NodeEnv, text: &str) -> Result<Binding> {
     // 身份在第一次连接前写盘，回包丢失后重试取回同一个节点 ID。
     let id = env.identity()?;
     let req = Msg::Join {
-        protocol: vec![PROTOCOL],
+        protocol: env.protocols.clone(),
         invite_id: invite.invite_id.clone(),
         token: invite.token.clone(),
-        version: version(),
+        version: env.version.clone(),
         arch: arch().to_string(),
         hostname: hostname(),
     };
@@ -335,9 +336,9 @@ pub async fn serve(env: &NodeEnv) -> Result<()> {
         };
         let main_key = identity::decode_key(&b.main_key).context("绑定里的 Main 公钥无效")?;
         let hello = Msg::Hello {
-            protocol: vec![PROTOCOL],
+            protocol: env.protocols.clone(),
             node_id: b.node_id.clone(),
-            version: version(),
+            version: env.version.clone(),
             arch: arch().to_string(),
             boot_id: boot_id(),
             endpoints_digest: endpoint::digest(&b.endpoints),
@@ -348,7 +349,10 @@ pub async fn serve(env: &NodeEnv) -> Result<()> {
                 Ok((
                     conn,
                     Msg::Welcome {
-                        endpoints, subnet, ..
+                        endpoints,
+                        subnet,
+                        protocol,
+                        ..
                     },
                 )) => {
                     let mut nb = env.binding()?.unwrap_or(b.clone());
@@ -360,10 +364,10 @@ pub async fn serve(env: &NodeEnv) -> Result<()> {
                     if let Some(s) = subnet {
                         save_subnet(env, &s)?;
                     }
-                    tracing::info!("已连接 Main：{ep}");
+                    tracing::info!("已连接 Main：{ep}（节点协议 {protocol}）");
                     connected = true;
                     backoff = Duration::from_secs(1);
-                    match session(env, &exec, conn).await {
+                    match session(env, &exec, conn, protocol).await {
                         Ok(()) => tracing::warn!("与 Main 的连接中断，重新连接"),
                         Err(r) => {
                             // 节点被撤销或已退出：GPIO 输出先置为安全值（24）。
@@ -376,6 +380,10 @@ pub async fn serve(env: &NodeEnv) -> Result<()> {
                 Ok((conn, other)) => {
                     conn.mux.close().await;
                     tracing::warn!("{ep}：Main 答复了 {}", other.kind());
+                }
+                // 更新任何一边后就能接上：保留身份、实例和数据，继续重连（09）。
+                Err(DialError::Rejected(r)) if r.code == "protocol_unsupported" => {
+                    tracing::warn!("{ep}：{}", r.message);
                 }
                 Err(DialError::Rejected(r)) => {
                     crate::hardware::gpio::make_all_safe();
@@ -398,6 +406,7 @@ async fn session(
     env: &NodeEnv,
     exec: &Arc<super::serve::Executor>,
     conn: Conn,
+    protocol: u32,
 ) -> Result<(), Rejected> {
     let Conn {
         mux,
@@ -470,7 +479,7 @@ async fn session(
             }
             result = &mut inspection, if inspecting => {
                 inspecting = false;
-                let m = build_report(result, exec, env).await;
+                let m = build_report(result, exec, env, protocol).await;
                 if wire::write(&mut wr, &m).await.is_err() {
                     break Ok(());
                 }
@@ -745,6 +754,7 @@ async fn build_report(
     (mut checks, base_systems): (Vec<Check>, Vec<String>),
     exec: &super::serve::Executor,
     env: &NodeEnv,
+    protocol: u32,
 ) -> Msg {
     checks.push(subnet_check(env).await);
     let mesh = env.mesh();
@@ -754,7 +764,7 @@ async fn build_report(
         apply_table(env, t.revision.clone(), t.remote).await;
     }
     Msg::Report {
-        version: version(),
+        version: env.version.clone(),
         arch: arch().to_string(),
         boot_id: boot_id(),
         base_systems,
@@ -762,7 +772,32 @@ async fn build_report(
         instances: exec.report().await,
         relay: Some(env.mesh().report()),
         hardware: Some(hardware_catalog(env).await),
+        daemon_protocol: if protocol >= super::WITH_DAEMON_PROTOCOL {
+            daemon_protocol(&env.rt).await
+        } else {
+            None
+        },
     }
+}
+
+/// 工具目录里的 `agent` 支持的宿主与 daemon 协议范围。旧的工具没有这个命令，读不出时
+/// 返回 `None`。
+async fn daemon_protocol(rt: &RuntimeConfig) -> Option<(u32, u32)> {
+    let out = tokio::process::Command::new(rt.tools_dir.join("bin/agent"))
+        .arg("protocol")
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(Duration::from_secs(5), out)
+        .await
+        .ok()?
+        .ok()?;
+    let text = String::from_utf8(out.stdout).ok()?;
+    let (min, max) = text.trim().split_once(' ')?;
+    let (min, max) = (min.parse().ok()?, max.parse().ok()?);
+    (out.status.success() && min <= max).then_some((min, max))
 }
 
 /// 应用 Main 发来的受管子网表：除本节点外的都是远端子网，逐个核对冲突。
@@ -871,9 +906,9 @@ pub async fn leave(env: &NodeEnv) -> Result<bool> {
     let id = env.identity()?;
     let main_key = identity::decode_key(&b.main_key).context("绑定里的 Main 公钥无效")?;
     let hello = Msg::Hello {
-        protocol: vec![PROTOCOL],
+        protocol: env.protocols.clone(),
         node_id: b.node_id.clone(),
-        version: version(),
+        version: env.version.clone(),
         arch: arch().to_string(),
         boot_id: boot_id(),
         endpoints_digest: endpoint::digest(&b.endpoints),

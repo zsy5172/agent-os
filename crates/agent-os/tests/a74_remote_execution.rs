@@ -23,8 +23,10 @@ fn exe(p: &Path, body: &str) {
 /// 检查项全部通过的节点目录，启动器是进程启动器。
 fn node_env(dir: &Path, launcher: Arc<dyn agent_os::supervisor::launcher::Launcher>) -> NodeEnv {
     std::fs::create_dir_all(dir.join("tools/bin")).unwrap();
-    for tool in ["agent", "bash"] {
-        std::fs::copy("/bin/true", dir.join("tools/bin").join(tool)).unwrap();
+    std::fs::copy("/bin/true", dir.join("tools/bin/bash")).unwrap();
+    let agent = dir.join("tools/bin/agent");
+    if !agent.exists() {
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_agent"), agent).unwrap();
     }
     exe(&dir.join("cni/bridge"), "#!/bin/sh\n");
     exe(&dir.join("cni/static"), "#!/bin/sh\n");
@@ -987,4 +989,99 @@ async fn a118_usbip_source_on_remote_node() {
     .await;
     sa.abort();
     sb.abort();
+}
+
+/// 09：程序版本不同时按节点协议协商。只会协议 1 的旧节点照常运行实例；没有共同版本时
+/// 节点服务不退出，节点页写明双方的范围，更新后自己接上。
+#[tokio::test(flavor = "multi_thread")]
+async fn a74_node_of_another_version() {
+    let (_fake, base) = fake_model().await;
+    let h = harness(&base).await;
+    let c = h.admin().await;
+    let d = tempfile::tempdir().unwrap();
+    let l = launcher(d.path());
+    let old = |protocols: Vec<u32>| {
+        let mut env = node_env(d.path(), l.clone());
+        env.protocols = protocols;
+        env.version = "0.3.0".into();
+        env
+    };
+
+    // 没有共同版本：注册失败，邀请不消费。
+    let r = c
+        .send(
+            c.req(Method::PUT, "/api/node-endpoints")
+                .json(&json!({"endpoints": [h.addr.to_string()]})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = c.post("/api/node-invites", json!({})).await;
+    let text = r.body["invite"].as_str().unwrap().to_string();
+    let e = node::join(&old(vec![9]), &text).await.unwrap_err();
+    let e = e.downcast_ref::<node::Rejected>().expect("rejected");
+    assert_eq!(e.code, "protocol_unsupported");
+    assert!(e.message.contains("节点协议 9"), "{}", e.message);
+    assert!(e.message.contains("更新 Main"), "{}", e.message);
+    let nid = node::join(&old(vec![1]), &text)
+        .await
+        .expect("join")
+        .node_id;
+
+    // 旧版本的节点：用协议 1，能新建和启动实例。
+    let env = old(vec![1]);
+    let serve = tokio::spawn(async move { node::serve(&env).await });
+    let id = create_on(&c, &nid).await;
+    let v = node_view(&c, &nid).await;
+    assert_eq!(
+        (&v["version"], &v["protocol"]),
+        (&json!("0.3.0"), &json!(1))
+    );
+    let report = || h.state.store.get_node(&nid).unwrap().report;
+    assert_eq!(report()["daemon_protocol"], Value::Null);
+    send_and_wait(&c, &id, "c1").await;
+    serve.abort();
+    eventually(|| async { node_view(&c, &nid).await["online"] == false }).await;
+
+    // 协议不兼容的节点：服务一直重连，原因写在节点页，实例不动。
+    let env = old(vec![9]);
+    let serve = tokio::spawn(async move { node::serve(&env).await });
+    eventually(|| async {
+        let p = node_view(&c, &nid).await["problem"].to_string();
+        p.contains("节点支持节点协议 9") && p.contains("Main 支持 1、2")
+    })
+    .await;
+    assert!(!serve.is_finished());
+    assert!(h.state.store.get_instance(&id).unwrap().enabled);
+    serve.abort();
+
+    // 更新后接上，用协议 2，上报工具的范围。
+    let env = node_env(d.path(), l.clone());
+    let _serve = tokio::spawn(async move { node::serve(&env).await });
+    eventually(|| async { node_view(&c, &nid).await["available"] == true }).await;
+    assert_eq!(node_view(&c, &nid).await["protocol"], 2);
+    let range = json!([
+        agent_os::protocol::VERSION_MIN,
+        agent_os::protocol::VERSION_MAX
+    ]);
+    assert_eq!(report()["daemon_protocol"], range);
+    send_and_wait(&c, &id, "c2").await;
+
+    // 实例工具太旧：写明范围，不能再新建。
+    let mut r = report();
+    r["daemon_protocol"] = json!([1, 2]);
+    h.state
+        .store
+        .conn()
+        .execute(
+            "UPDATE nodes SET report=?2 WHERE id=?1",
+            [nid.clone(), r.to_string()],
+        )
+        .unwrap();
+    let v = node_view(&c, &nid).await;
+    assert_eq!(v["available"], false);
+    let p = v["problem"].as_str().unwrap();
+    assert!(
+        p.contains("实例工具支持协议 1–2") && p.contains("更新节点"),
+        "{p}"
+    );
 }

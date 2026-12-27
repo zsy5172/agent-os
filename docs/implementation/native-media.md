@@ -1,3 +1,9 @@
+---
+doc_status: implemented
+doc_owner: agent-os
+status_reviewed: 2026-12-27
+---
+
 # 原生媒体输入实现 · 图片、音频和 PDF
 
 按 [23 · 读取图片、音频等二进制文件](../proposals/23-media-input.md) 实现。原生实例里的 Agent 用 `agent attach` 把本机的图片、音频和 PDF 交给模型。入口收到的附件仍只给路径，不自动发给模型。Codex 使用自己的文件工具，不经过这里。标注“（自定）”的做法由本实现决定。

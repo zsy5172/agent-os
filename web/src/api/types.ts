@@ -211,6 +211,8 @@ export interface NodeSummary {
   problem: string | null
   arch: string | null
   version: string | null
+  /** 本次会话选定的节点协议版本；本机节点和离线时为空。 */
+  protocol: number | null
   base_systems: string[]
   /** 运行方式（25）。 */
   isolation: IsolationChoices

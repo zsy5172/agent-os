@@ -1,3 +1,9 @@
+---
+doc_status: implemented
+doc_owner: agent-os
+status_reviewed: 2026-12-27
+---
+
 # 自我改进流程 · 从失败记录到 PR
 
 按 [08](../proposals/08-self-improvement.md) 说明 Agent 怎样把一次失败变成回归用例和 PR，用到哪些现成的命令。涉及 Runtime、CLI、默认提示词或基础系统的改进都走这条路；只改自己工作区里的工具不需要。标注“（自定）”的做法由本实现决定。

@@ -1,3 +1,9 @@
+---
+doc_status: implemented
+doc_owner: agent-os
+status_reviewed: 2026-12-27
+---
+
 # 确定性回放（04、A20）
 
 本文记录 [04 两种回放](../proposals/04-state-and-replay.md#两种回放) 里“确定性回放”的实现：用合成数据固定输入、记忆快照、模型回答、模型看到的时刻和作业回执，让原生模型循环完整跑一遍，比较下一次上下文、脚本字节、事件顺序、等待状态和出站内容。对应验收项 A20，也是 [09](../proposals/09-build-and-release.md) 里 CI 的“无模型回放”，和 [08](../proposals/08-self-improvement.md) 里从失败记录构造回归用例的工具，用法见[自我改进流程](self-improvement.md)。“执行回放”（真实 Bash）由 `a44_model_loop`、`a121_vm` 和 `a122_container` 承担，不在本篇。

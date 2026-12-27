@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { endpointProblem, endpointsProblem, problemText, relayLines, splitEndpoints } from '@/lib/nodes'
+import { endpointProblem, endpointsProblem, problemText, relayLines, splitEndpoints, versionNote } from '@/lib/nodes'
 
 describe('节点地址', () => {
   it('合法的地址', () => {
@@ -43,5 +43,17 @@ describe('跨节点转发', () => {
     expect(relayLines({ revision: 'r', intercept: ['10.90.2.0/24'], conflicts: [], problem: '端口被占用' })).toEqual([
       '跨节点转发不可用：端口被占用',
     ])
+  })
+})
+
+describe('程序版本', () => {
+  it('只在与 Main 不同时说明', () => {
+    const main = { kind: 'local' as const, version: '0.4.0' }
+    const node = (version: string | null, protocol: number | null) => ({ kind: 'remote' as const, version, protocol })
+    expect(versionNote(node('0.4.0', 2), [main])).toBe('')
+    expect(versionNote(node(null, null), [main])).toBe('')
+    expect(versionNote({ ...main, protocol: null }, [main])).toBe('')
+    expect(versionNote(node('0.3.0', 1), [main])).toBe('与 Main 版本 0.4.0 不同，使用节点协议 1')
+    expect(versionNote(node('0.3.0', null), [main])).toBe('与 Main 版本 0.4.0 不同')
   })
 })

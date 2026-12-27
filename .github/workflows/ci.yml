@@ -22,6 +22,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Check packaging scripts
         run: for script in scripts/*.sh; do bash -n "$script"; done
+      - name: Check documents
+        run: python3 scripts/check-docs.py
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy

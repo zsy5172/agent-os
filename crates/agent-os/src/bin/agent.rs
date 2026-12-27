@@ -6,6 +6,15 @@ fn main() {
     let code = match args.first().map(String::as_str) {
         Some("daemon") => agent_os::guest::daemon::main(&args[1..]),
         Some("bridge") => agent_os::guest::bridge::main(&args[1..]),
+        // 节点核对工具时用（nodes.md 的“协议版本”）。
+        Some("protocol") => {
+            println!(
+                "{} {}",
+                agent_os::protocol::VERSION_MIN,
+                agent_os::protocol::VERSION_MAX
+            );
+            0
+        }
         Some("call") => agent_os::guest::call::main(&args[1..]),
         _ => agent_os::guest::cli::main(args),
     };

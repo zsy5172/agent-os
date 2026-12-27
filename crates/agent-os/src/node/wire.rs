@@ -70,6 +70,9 @@ pub enum Msg {
         /// 识别到的硬件（24）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hardware: Option<Value>,
+        /// 实例工具支持的宿主与 daemon 协议范围。协议 2 起。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        daemon_protocol: Option<(u32, u32)>,
     },
     Heartbeat {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -178,6 +181,55 @@ pub async fn read<R: AsyncRead + Unpin>(r: &mut R) -> Result<Msg, WireError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// v0.3.0 的程序遇到不认识的字段会断开：协议 1 的消息必须保持这个样子。
+    #[test]
+    fn protocol_1_messages_are_fixed() {
+        let report = Msg::Report {
+            version: "0.3.0".into(),
+            arch: "arm64".into(),
+            boot_id: "b".into(),
+            base_systems: vec!["debian-13".into()],
+            checks: vec![],
+            instances: vec![],
+            relay: None,
+            hardware: None,
+            daemon_protocol: None,
+        };
+        let welcome = Msg::Welcome {
+            protocol: 1,
+            session_id: "ses-1".into(),
+            node_id: "node-1".into(),
+            endpoints: vec![],
+            endpoints_digest: "d".into(),
+            subnet: None,
+        };
+        let hello = Msg::Hello {
+            protocol: vec![1],
+            node_id: "node-1".into(),
+            version: "0.3.0".into(),
+            arch: "arm64".into(),
+            boot_id: "b".into(),
+            endpoints_digest: "d".into(),
+        };
+        for (msg, text) in [
+            (
+                report,
+                r#"{"type":"report","version":"0.3.0","arch":"arm64","boot_id":"b","base_systems":["debian-13"],"checks":[],"instances":[]}"#,
+            ),
+            (
+                welcome,
+                r#"{"type":"welcome","protocol":1,"session_id":"ses-1","node_id":"node-1","endpoints":[],"endpoints_digest":"d"}"#,
+            ),
+            (
+                hello,
+                r#"{"type":"hello","protocol":[1],"node_id":"node-1","version":"0.3.0","arch":"arm64","boot_id":"b","endpoints_digest":"d"}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&msg).unwrap(), text);
+            assert_eq!(serde_json::from_str::<Msg>(text).unwrap(), msg);
+        }
+    }
 
     #[tokio::test]
     async fn round_trip_and_limits() {

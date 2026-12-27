@@ -49,6 +49,9 @@ impl Control {
             _ => {}
         }
         if !self.online(&n.id) {
+            if let Some(why) = self.node_hub.get().and_then(|h| h.refused(&n.id)) {
+                return format!("node_offline：{why}");
+            }
             return format!("node_offline：节点 {} 未连接", n.id);
         }
         // 本次会话的第一份上报到达前，库里的检查结果可能是空的或旧的。
@@ -72,11 +75,15 @@ impl Control {
         if let Some(p) = crate::supervisor::isolation::choices(&checks).problem() {
             return format!("node_offline：{p}");
         }
-        let mine = crate::node::version();
-        if n.version.as_deref() != Some(mine) {
+        // 程序版本可以不同，新启动的实例要能和 Main 握手（09）。旧工具不报告范围，留给握手。
+        let range = n.report.get("daemon_protocol").cloned();
+        let (lo, hi) = (crate::protocol::VERSION_MIN, crate::protocol::VERSION_MAX);
+        if let Some((a, b)) = range.and_then(|v| serde_json::from_value::<(u32, u32)>(v).ok())
+            && crate::protocol::negotiate(a, b).is_none()
+        {
+            let older = if b < lo { "节点" } else { " Main " };
             return format!(
-                "node_offline：节点版本 {} 与 Main 版本 {mine} 不一致",
-                n.version.as_deref().unwrap_or("未知")
+                "node_offline：节点的实例工具支持协议 {a}–{b}，Main 支持 {lo}–{hi}，请更新{older}的发行包"
             );
         }
         String::new()
@@ -235,6 +242,7 @@ impl Control {
             "problem": avail.err(),
             "arch": arch,
             "version": version,
+            "protocol": self.node_hub.get().and_then(|h| h.protocol(&n.id)),
             "base_systems": self.node_images(n),
             "relay": self.relay_view(n),
             "instances": count,

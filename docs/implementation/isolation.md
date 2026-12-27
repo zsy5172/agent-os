@@ -1,5 +1,5 @@
 ---
-doc_status: implementation
+doc_status: implemented
 doc_owner: agent-os
 status_reviewed: 2026-12-26
 ---

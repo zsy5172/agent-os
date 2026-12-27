@@ -1,7 +1,7 @@
 ---
 doc_status: proposal
 doc_owner: agent-os
-status_reviewed: 2026-12-24
+status_reviewed: 2026-12-27
 ---
 
 # 14 · 宿主管理多个 Agent，每个 Agent 只有一台电脑

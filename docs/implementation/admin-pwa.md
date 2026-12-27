@@ -1,3 +1,9 @@
+---
+doc_status: implemented
+doc_owner: agent-os
+status_reviewed: 2026-12-27
+---
+
 # 管理页 PWA 与设备通知
 
 当前实现了 [16 号提案](../proposals/16-admin-console.md#安装与推送通知) 的安装和通知基础闭环，不把设备测试或待完成行为算成通过。

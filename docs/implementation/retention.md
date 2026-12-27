@@ -1,3 +1,9 @@
+---
+doc_status: implemented
+doc_owner: agent-os
+status_reviewed: 2026-12-27
+---
+
 # 记录的保留与清理
 
 按 [04](../proposals/04-state-and-replay.md) 的“大输出按实例限量留存”“只清理已过保留期且不再被检查点或未决操作引用的记录”和 [14](../proposals/14-sandboxes.md) 的“限制留存时间”实现。数值和未在提案里写明的做法都是自定。

@@ -13,10 +13,10 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::compat::TokioAsyncReadCompatExt;
 
+use super::endpoint;
 use super::identity::{Identity, encode_key};
 use super::mux::{Mode, Mux, Stream};
 use super::wire::{self, Msg};
-use super::{PROTOCOL, endpoint};
 use crate::db::{OptionalExtension, params};
 use crate::store::Store;
 use crate::util::{now, sha256_hex};
@@ -32,7 +32,7 @@ pub const DEAD_AFTER: Duration = Duration::from_secs(45);
 pub const ENDPOINTS_KEY: &str = "node_endpoints";
 
 enum Out {
-    Msg(Msg),
+    Msg(Box<Msg>),
     Close(&'static str),
     /// 受管子网表可能变了：重算，变了就发（第 5 批）。
     Tables,
@@ -45,6 +45,8 @@ struct Session {
     /// 本次会话已收到第一份上报（之前不算可用）。
     reported: bool,
     mux: Mux,
+    /// 本次会话选定的节点协议版本。
+    protocol: u32,
 }
 
 /// 节点会话的变化，由服务接到启动器路由和实例核对（第 3 批）。
@@ -65,6 +67,8 @@ pub struct NodeHub {
     sessions: Mutex<HashMap<String, Session>>,
     /// 各节点心跳里报告的地址列表摘要。
     digests: Mutex<HashMap<String, String>>,
+    /// 因没有共同的协议版本而连不上的节点和原因，连上后清除。
+    refused: Mutex<HashMap<String, String>>,
     events: std::sync::OnceLock<Arc<dyn NodeEvents>>,
     /// 节点子网的地址池（20）。
     pool: ipnet::IpNet,
@@ -88,6 +92,7 @@ impl NodeHub {
             pending: Arc::new(Semaphore::new(MAX_PENDING)),
             sessions: Mutex::new(HashMap::new()),
             digests: Mutex::new(HashMap::new()),
+            refused: Mutex::new(HashMap::new()),
             events: std::sync::OnceLock::new(),
             pool,
             relay: std::sync::OnceLock::new(),
@@ -132,6 +137,16 @@ impl NodeHub {
         self.sessions.lock().unwrap().contains_key(node)
     }
 
+    /// 本次会话使用的节点协议版本。
+    pub fn protocol(&self, node: &str) -> Option<u32> {
+        self.sessions.lock().unwrap().get(node).map(|s| s.protocol)
+    }
+
+    /// 节点最近一次连接因协议不兼容被拒绝的原因。
+    pub fn refused(&self, node: &str) -> Option<String> {
+        self.refused.lock().unwrap().get(node).cloned()
+    }
+
     /// 节点在本次会话里已经上报过检查结果。
     pub fn has_reported(&self, node: &str) -> bool {
         self.sessions
@@ -162,10 +177,10 @@ impl NodeHub {
             return;
         };
         for s in self.sessions.lock().unwrap().values() {
-            let _ = s.tx.send(Out::Msg(Msg::Endpoints {
+            let _ = s.tx.send(Out::Msg(Box::new(Msg::Endpoints {
                 endpoints: list.clone(),
                 endpoints_digest: digest.clone(),
-            }));
+            })));
         }
     }
 
@@ -298,15 +313,19 @@ impl NodeHub {
                         return;
                     }
                     drop(permit);
-                    let session = match &welcome {
-                        Msg::Welcome { session_id, .. } => session_id.clone(),
+                    let (session, protocol) = match &welcome {
+                        Msg::Welcome {
+                            session_id,
+                            protocol,
+                            ..
+                        } => (session_id.clone(), *protocol),
                         _ => unreachable!(),
                     };
                     let boot = match &msg {
                         Msg::Hello { boot_id, .. } => boot_id.clone(),
                         _ => String::new(),
                     };
-                    self.session(node, session, boot, ctl, mux, inbound, task)
+                    self.session(node, session, protocol, boot, ctl, mux, inbound, task)
                         .await;
                 }
                 Err(reply) => {
@@ -336,8 +355,8 @@ impl NodeHub {
         else {
             unreachable!()
         };
-        if !protocol.contains(&PROTOCOL) {
-            return Msg::error("protocol_unsupported", "协议版本不兼容");
+        if let Err(why) = super::negotiate(protocol) {
+            return Msg::error("protocol_unsupported", why);
         }
         match self.join_tx(key, invite_id, token, version, arch, hostname) {
             Ok(Ok(node_id)) => {
@@ -457,12 +476,6 @@ impl NodeHub {
         else {
             unreachable!()
         };
-        if !protocol.contains(&PROTOCOL) {
-            return Err(Box::new(Msg::error(
-                "protocol_unsupported",
-                "协议版本不兼容",
-            )));
-        }
         let row: Option<(String, String)> = self
             .store
             .conn()
@@ -487,6 +500,17 @@ impl NodeHub {
             "left" => return Err(Box::new(Msg::error("node_left", "节点已退出"))),
             _ => return Err(Box::new(Msg::error("node_revoked", "节点已撤销"))),
         }
+        let protocol = match super::negotiate(protocol) {
+            Ok(v) => {
+                self.refused.lock().unwrap().remove(&id);
+                v
+            }
+            Err(why) => {
+                tracing::warn!("节点 {id} 连不上：{why}");
+                self.refused.lock().unwrap().insert(id, why.clone());
+                return Err(Box::new(Msg::error("protocol_unsupported", why)));
+            }
+        };
         let (list, digest) = self.endpoints().map_err(|e| {
             tracing::error!("读取地址列表失败：{e:#}");
             Msg::error("internal", "Main 内部错误")
@@ -508,7 +532,7 @@ impl NodeHub {
         Ok((
             id.clone(),
             Msg::Welcome {
-                protocol: PROTOCOL,
+                protocol,
                 session_id: crate::util::random_id("ses-"),
                 node_id: id,
                 endpoints: list,
@@ -523,6 +547,7 @@ impl NodeHub {
         self: Arc<Self>,
         node: String,
         session: String,
+        protocol: u32,
         boot: String,
         ctl: Stream,
         mux: Mux,
@@ -544,6 +569,7 @@ impl NodeHub {
                 launcher: launcher.clone(),
                 reported: false,
                 mux: mux.clone(),
+                protocol,
             },
         );
         if let Some(old) = old {
@@ -553,7 +579,7 @@ impl NodeHub {
             e.connected(&node, launcher);
         }
         let mut reported = false;
-        tracing::info!("节点 {node} 已连接（会话 {session}）");
+        tracing::info!("节点 {node} 已连接（会话 {session}，节点协议 {protocol}）");
         let (mut rd, mut wr) = tokio::io::split(ctl);
         // 节点还没有确认的网段：提出候选（20，第 4 批）。
         if let Some(m) = self.next_offer(&node) {
@@ -594,7 +620,7 @@ impl NodeHub {
                                 }
                                 self.seen.record(&node, now());
                             }
-                            Msg::Report { version, arch, boot_id: b, base_systems, checks, instances, relay, hardware } => {
+                            Msg::Report { version, arch, boot_id: b, base_systems, checks, instances, relay, hardware, daemon_protocol } => {
                                 if !b.is_empty() {
                                     *boot_id.lock().unwrap() = Some(b.clone());
                                 }
@@ -605,6 +631,7 @@ impl NodeHub {
                                     "instances": instances,
                                     "relay": relay,
                                     "hardware": hardware,
+                                    "daemon_protocol": daemon_protocol,
                                     "reported_at": now(),
                                 });
                                 self.reported(&node, &version, &arch, &report);

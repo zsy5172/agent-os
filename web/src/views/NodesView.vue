@@ -6,7 +6,7 @@ import type { NodeEndpoints, NodeInvite, NodeInviteText, NodeSummary } from '@/a
 import AppModal from '@/components/AppModal.vue'
 import NodeHardware from '@/components/NodeHardware.vue'
 import { dateTime } from '@/lib/format'
-import { endpointsProblem, inviteStatusText, problemText, relayLines, splitEndpoints } from '@/lib/nodes'
+import { endpointsProblem, inviteStatusText, problemText, relayLines, splitEndpoints, versionNote } from '@/lib/nodes'
 import { availableLine, unavailableLines } from '@/lib/isolation'
 
 // 节点页（19）：Main 地址、添加节点、邀请、节点。邀请文本只在对话框里显示一次，不写进本地存储或地址栏。
@@ -237,7 +237,10 @@ function failedChecks(n: NodeSummary): string {
               </div>
               <div v-for="line in relayLines(n.relay)" :key="line" class="small muted">{{ line }}</div>
             </td>
-            <td data-label="架构 / 版本" class="small">{{ n.arch ?? '—' }} / {{ n.version ?? '—' }}</td>
+            <td data-label="架构 / 版本" class="small">
+              {{ n.arch ?? '—' }} / {{ n.version ?? '—' }}
+              <div v-if="versionNote(n, nodes)" class="muted">{{ versionNote(n, nodes) }}</div>
+            </td>
             <td data-label="地址同步">{{ n.kind === 'local' ? '—' : n.endpoints_synced ? '已同步' : '未同步' }}</td>
             <td data-label="最后上报" class="small">{{ n.last_seen_at ? dateTime(n.last_seen_at) : '—' }}</td>
             <td data-label="操作" class="ops">

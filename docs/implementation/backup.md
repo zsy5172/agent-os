@@ -1,3 +1,9 @@
+---
+doc_status: implemented
+doc_owner: agent-os
+status_reviewed: 2026-12-27
+---
+
 # 备份与恢复（05、A21）
 
 实例的系统目录和工作区由实例内 root 写入，在宿主上可能属于 uid 0，带 setuid 位，或包含指向任意位置的符号链接。本文记录宿主侧如何安全地遍历、归档、恢复和删除这两类目录，对应 [05 备份和恢复链接](../proposals/05-root-and-gateway.md#备份和恢复链接) 与验收项 A21。数据库另行备份，见 [06](../proposals/06-system-images.md) 和下文“数据库”。

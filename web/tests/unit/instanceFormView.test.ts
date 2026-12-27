@@ -70,7 +70,7 @@ const node = (
   available,
   problem: available ? null : 'node_offline：未连接',
   arch: 'x86_64',
-  version: '0',
+  version: '0', protocol: null,
   base_systems,
   isolation,
   kvm_hint: false,
