@@ -240,6 +240,19 @@ impl Store {
         }
         let mut conn = self.conn();
         let tx = conn.transaction()?;
+        Self::fill_gap(&tx, instance, job_id, from, to)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 把 `from..=to` 里没有数据的块记为缺失，并推进连续游标。
+    pub(crate) fn fill_gap(
+        tx: &db::Conn,
+        instance: &str,
+        job_id: &str,
+        from: i64,
+        to: i64,
+    ) -> Result<()> {
         // 确认丢失时，daemon 报的区间可能只有一部分确实缺失。将相邻或
         // 重叠的旧区间并入，再扣掉所有已有的块，重发不产生重复记录。
         let (lo, hi) = (from.saturating_sub(1), to.saturating_add(1));
@@ -268,7 +281,7 @@ impl Store {
         for block in blocks {
             let block = block?;
             if first < block {
-                write_gap(&tx, instance, job_id, first, block - 1)?;
+                write_gap(tx, instance, job_id, first, block - 1)?;
             }
             if block == last {
                 tail = false;
@@ -277,10 +290,9 @@ impl Store {
             first = block + 1;
         }
         if tail {
-            write_gap(&tx, instance, job_id, first, last)?;
+            write_gap(tx, instance, job_id, first, last)?;
         }
-        Self::output_cursor(&tx, instance, job_id)?;
-        tx.commit()?;
+        Self::output_cursor(tx, instance, job_id)?;
         Ok(())
     }
 
@@ -342,10 +354,15 @@ mod tests {
         block(4);
         assert_eq!(cursor(), 1);
         assert!(
-            s.job_top_exit(&fx.id, "j1", Some(0), None, 4, false)
+            s.job_top_exit(&fx.id, "j1", Some(0), None, 0, false)
                 .is_err()
         );
         fx.fail_inserts("job_output_gaps");
+        // 缺失区间写不进去时，退出也不能提交。
+        assert!(
+            s.job_top_exit(&fx.id, "j1", Some(0), None, 4, false)
+                .is_err()
+        );
         assert!(s.job_gap(&fx.id, "j1", 1, 6).is_err());
         assert_eq!(cursor(), 1);
         fx.heal("job_output_gaps");
@@ -360,5 +377,26 @@ mod tests {
         assert_eq!(gaps(), [(2, 2), (5, 7)]);
         s.settle_unknown_job(&fx.id, "j1").unwrap();
         assert_eq!(cursor(), 7);
+    }
+
+    /// 宿主掉电丢了已确认的块，daemon 不会再发：缺的部分记为缺失，作业照常结束。
+    #[test]
+    fn top_exit_marks_blocks_the_daemon_no_longer_holds_as_missing() {
+        let fx = crate::testutil::fixture();
+        let s = &fx.store;
+        s.job_started(&fx.id, "j1", "script", "echo").unwrap();
+        for b in [1, 4] {
+            s.append_job_output(&fx.id, "j1", b, "stdout", b"x")
+                .unwrap();
+        }
+        for _ in 0..2 {
+            s.job_top_exit(&fx.id, "j1", Some(3), None, 6, false)
+                .unwrap();
+            let (blocks, gaps) = s.job_output(&fx.id, "j1", 0, 10).unwrap();
+            assert_eq!(blocks.iter().map(|b| b.block).collect::<Vec<_>>(), [1, 4]);
+            assert_eq!(gaps, [(2, 3), (5, 6)]);
+        }
+        let job = s.get_job(&fx.id, "j1").unwrap();
+        assert_eq!((job.state.as_str(), job.exit_code), ("done", Some(3)));
     }
 }

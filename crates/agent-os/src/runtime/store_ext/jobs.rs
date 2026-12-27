@@ -74,10 +74,15 @@ impl Store {
             let Some((state, foreground, _kind)) = row else {
                 return Ok(());
             };
-            if cursor < 0 || cursor != Self::output_cursor(&tx, id, job)? {
-                return Err(StoreError::Conflict(
-                    "作业退出游标与已提交的输出不符".into(),
-                ));
+            let saved = Self::output_cursor(&tx, id, job)?;
+            if cursor < saved {
+                return Err(StoreError::Conflict("作业退出游标小于已提交的输出".into()));
+            }
+            // daemon 按顺序重发全部未确认的输出，最后才发退出。此时还缺的块它已经释放：
+            // 宿主掉电会丢掉最后几笔已确认的提交（SQLite `synchronous=NORMAL`）。
+            // 记为缺失，否则退出永远写不进去，连接反复断开。
+            if saved < cursor {
+                Self::fill_gap(&tx, id, job, saved + 1, cursor)?;
             }
             let script: Option<String> = tx
                 .query_row(
