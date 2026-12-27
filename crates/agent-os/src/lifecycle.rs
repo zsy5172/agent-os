@@ -39,6 +39,8 @@ pub struct Lifecycle {
     pub sup: Arc<dyn Supervisor>,
     stop_timeout: Duration,
     turns: Mutex<HashMap<String, Turn>>,
+    /// Main 启动时节点尚未连回。只继续重启前就已存在的重建，不能抢走刚提交的操作。
+    deferred_resets: Mutex<HashMap<String, Operation>>,
     /// 实例启动完成后调用：马上接通它的硬件，不等下一次核对。
     booted: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
@@ -64,6 +66,7 @@ impl Lifecycle {
             sup,
             stop_timeout,
             turns: Mutex::default(),
+            deferred_resets: Mutex::default(),
             booted: OnceLock::new(),
         })
     }
@@ -354,7 +357,6 @@ impl Lifecycle {
     ) -> Result<(), OpError> {
         self.store.set_enabled(&inst.id, true)?;
         self.store.clear_error(&inst.id)?;
-        let interrupted = self.interrupted_jobs(&inst.id)?;
         // 新代次取数据库记录、节点上报和本机现场的较大值再加一，不重复使用代次（18）。
         let floor = self
             .store
@@ -404,17 +406,7 @@ impl Lifecycle {
         };
         match self.sup.start(req).await {
             Ok(info) => {
-                let payload = json!({
-                    "reason": reason,
-                    "system_kept": !reset_system,
-                    "interrupted_jobs": interrupted,
-                    "lan_address": info.lan_address,
-                });
-                self.store.finish_boot(&inst.id, epoch, payload)?;
-                if let Some(f) = self.booted.get() {
-                    f();
-                }
-                self.store.interrupt_old_scripts(&inst.id, epoch)?;
+                self.finish_boot(&inst.id, epoch, reason, reset_system, info.lan_address)?;
                 Ok(())
             }
             Err(e) => {
@@ -423,6 +415,28 @@ impl Lifecycle {
                 Err(OpError::Failed(e.to_string()))
             }
         }
+    }
+
+    fn finish_boot(
+        &self,
+        id: &str,
+        epoch: i64,
+        reason: &str,
+        reset_system: bool,
+        lan_address: Option<String>,
+    ) -> Result<(), StoreError> {
+        let payload = json!({
+            "reason": reason,
+            "system_kept": !reset_system,
+            "interrupted_jobs": self.interrupted_jobs(id)?,
+            "lan_address": lan_address,
+        });
+        self.store.interrupt_old_scripts(id, epoch)?;
+        self.store.finish_boot(id, epoch, payload)?;
+        if let Some(f) = self.booted.get() {
+            f();
+        }
+        Ok(())
     }
 
     /// 最近一次就绪的那一代里中断的作业。
@@ -449,11 +463,19 @@ impl Lifecycle {
         // 中断的重建继续完成（14），这些实例不再走普通核对。
         let resets = self.store.interrupted_resets()?;
         let mut resetting = std::collections::HashSet::new();
-        for op in &resets {
+        let mut local_resets = Vec::new();
+        for op in resets {
             if !resetting.insert(op.instance_id.clone()) {
-                // 同一实例只继续最早的一次，其余记为失败。
                 self.store
-                    .finish_operation(op, false, None, Some("服务重启，操作中断"))?;
+                    .finish_operation(&op, false, None, Some("服务重启，操作中断"))?;
+            } else if self.store.instance_node(&op.instance_id)? == crate::supervisor::nodes::LOCAL
+            {
+                local_resets.push(op);
+            } else {
+                self.deferred_resets
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(op.instance_id.clone(), op);
             }
         }
         // 各实例互不拖累：并行核对，最多同时 8 个（自定）。一个实例握手超时不再
@@ -465,10 +487,7 @@ impl Lifecycle {
             .into_iter()
             .filter(|i| !self.sup.is_alive(&i.id) && !resetting.contains(&i.id))
             .collect();
-        let resets: Vec<_> = resets
-            .into_iter()
-            .filter(|op| resetting.remove(&op.instance_id))
-            .collect();
+        let resets = local_resets;
         // Reserve slots for both kinds of work, so stalled resets cannot occupy
         // every slot and delay recovery of healthy instances. Total concurrency stays at 8.
         let (ordinary_slots, reset_slots) = recovery_slots(list.is_empty(), resets.is_empty());
@@ -495,7 +514,7 @@ impl Lifecycle {
     /// 继续服务重启时中断的重建（14 的“重建中断后如何判断进度”）：目标在运行就接回；
     /// 否则清理残留沙箱，已分配目标代次就沿用它再启动，由系统目录标识决定是否解包。
     /// 现场比目标代次还新（备份取自重建途中）时不继续，暂停等管理员。
-    async fn continue_reset(&self, op: &Operation) {
+    async fn continue_reset(self: &Arc<Self>, op: &Operation) {
         let newer = self
             .store
             .get_instance(&op.instance_id)
@@ -513,18 +532,28 @@ impl Lifecycle {
                 Some("agent_reset") => "agent_reset",
                 _ => "admin_reset",
             };
-            // 目标代次已分配（状态为 starting）：先看它是不是已经在运行。
-            let target = (inst.state == "starting" && inst.epoch > 0).then_some(inst.epoch);
+            // 就绪事件和实例状态已提交，只有操作结果还没来得及写。绝不能再次清空系统盘。
+            if op.phase == "starting"
+                && inst.is_up()
+                && self.store.booted_epoch(&inst.id)? == Some(inst.epoch)
+            {
+                self.reconcile_one(&inst)
+                    .await
+                    .map_err(|e| OpError::Failed(e.to_string()))?;
+                return Ok("reset".to_string());
+            }
+            // 只有重建已进入启动阶段，starting 才可能是本次重建的目标。
+            let target = (op.phase == "starting" && inst.state == "starting" && inst.epoch > 0)
+                .then_some(inst.epoch);
             if let (Some(_), Some(rid)) = (target, inst.runtime_id.as_deref()) {
                 match self.sup.adopt(&inst.id, inst.epoch, rid).await {
                     Ok(true) => {
-                        self.store.set_state(&inst.id, "waiting", None)?;
+                        let address = self.sup.stats(&inst.id).and_then(|s| s.lan_address);
+                        self.finish_boot(&inst.id, inst.epoch, reason, true, address)?;
                         return Ok("reset".to_string());
                     }
-                    Err(e @ (DriverError::Paused(_) | DriverError::Unavailable(_))) => {
-                        return Err(OpError::Failed(e.to_string()));
-                    }
-                    _ => {}
+                    Err(e) => return Err(OpError::Failed(e.to_string())),
+                    Ok(false) => {}
                 }
             }
             if let Some(rid) = inst.runtime_id.as_deref()
@@ -536,6 +565,10 @@ impl Lifecycle {
                     .map_err(|e| OpError::Failed(format!("残留沙箱无法清理：{e}")))?;
             }
             self.store.settle_jobs(&inst.id)?;
+            if target.is_none() {
+                self.store.bump_decision(&inst.id)?;
+                self.store.apply_pending_runtime(&inst.id)?;
+            }
             self.store.set_operation_phase(op, "starting")?;
             let inst = self.store.get_instance(&inst.id)?;
             tracing::info!(instance = %inst.id, "继续服务重启前中断的重建");
@@ -548,7 +581,7 @@ impl Lifecycle {
             Err(e) => {
                 tracing::warn!(op = %op.id, instance = %op.instance_id, "继续重建失败：{e}");
                 if let Ok(inst) = self.store.get_instance(&op.instance_id)
-                    && inst.state != "error"
+                    && !matches!(inst.state.as_str(), "error" | "paused")
                 {
                     let _ = self
                         .store
@@ -676,12 +709,24 @@ impl Lifecycle {
             if inst.archived || inst.node_id != node || self.sup.is_alive(&id) {
                 continue;
             }
+            let reset = self
+                .deferred_resets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
             if let Some(e) = self.store.reported_epoch(node, &inst.id)
-                && self.pause_newer(&inst, "节点上", e)?.is_some()
+                && let Some(why) = self.pause_newer(&inst, "节点上", e)?
             {
+                if let Some(op) = reset {
+                    self.store.finish_operation(&op, false, None, Some(&why))?;
+                }
                 continue;
             }
-            self.reconcile_one(&inst).await?;
+            if let Some(op) = reset {
+                self.continue_reset(&op).await;
+            } else {
+                self.reconcile_one(&inst).await?;
+            }
         }
         Ok(())
     }

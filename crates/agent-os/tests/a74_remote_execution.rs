@@ -1163,3 +1163,36 @@ async fn a94_attachments_wait_for_the_node() {
     );
     serve.abort();
 }
+
+/// Main 重启时节点还没连上，已持久化的远端重建等到现场上报后继续。
+#[tokio::test(flavor = "multi_thread")]
+async fn interrupted_remote_reset_waits_for_node_report() {
+    let (_fake, base) = fake_model().await;
+    let h = harness(&base).await;
+    let c = h.admin().await;
+    let nd = tempfile::tempdir().unwrap();
+    let l = launcher(nd.path());
+    let env = node_env(nd.path(), l.clone());
+    let nid = join(&h, &c, &env).await;
+    let serve = spawn_serve(nd.path(), l.clone());
+    let id = create_on(&c, &nid).await;
+    let store = &h.state.store;
+    let (op, _) = store
+        .create_operation("admin", &id, "reset", "r1", &json!({}))
+        .unwrap();
+    store.set_operation_phase(&op, "stopping").unwrap();
+    store.set_enabled(&id, false).unwrap();
+    store.set_state(&id, "resetting", None).unwrap();
+    serve.abort();
+    let (h, c) = restart_main(h, &env).await;
+    assert_eq!(
+        h.state.store.get_operation(&op.id).unwrap().phase,
+        "stopping"
+    );
+    let serve = spawn_serve(nd.path(), l.clone());
+    let done = c.wait_op(&op.id).await;
+    assert_eq!(done["phase"], "succeeded", "{done}");
+    assert_eq!(running(&l, &id).await, [2]);
+    assert_eq!(h.epoch(&id), 2);
+    serve.abort();
+}

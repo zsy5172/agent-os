@@ -39,6 +39,8 @@ async fn interrupted_reset_is_continued_after_restart() {
     let c = h.admin().await;
     let id = c.running("x").await;
     let e1 = h.epoch(&id);
+    let patch = c.patch(&id, 1, json!({"runtime": {"cpu": 4}})).await;
+    assert_eq!(patch.body["pending_runtime"], true, "{}", patch.text);
     let store = h.state.store.clone();
     let (op, created) = store
         .create_operation("admin", &id, "reset", "r1", &json!({}))
@@ -54,6 +56,7 @@ async fn interrupted_reset_is_continued_after_restart() {
     eventually(|| async { op_phase(&h, &op.id) == "succeeded" }).await;
     let inst = h.state.store.get_instance(&id).unwrap();
     assert!(inst.enabled);
+    assert_eq!(inst.runtime_applied.cpu, 4.0);
     assert!(inst.epoch > e1);
     assert_eq!(
         booted_reasons(&c, &id).await.last().map(String::as_str),
@@ -263,4 +266,60 @@ async fn a12_reset_takes_no_target_and_runs_once() {
     let resets = h.state.store.recent_operations(&a, 10).unwrap();
     assert_eq!(resets.iter().filter(|o| o.kind == "reset").count(), 1);
     assert_eq!((h.epoch(&a), h.epoch(&b)), (2, 1));
+}
+
+/// 重建的目标已经在运行。分别模拟写开机事件之前和写操作结果之前崩溃。
+#[test]
+fn interrupted_reset_adopts_target_and_records_boot_once() {
+    for committed in [false, true] {
+        let rt = || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let first = rt();
+        let (id, op, epoch, left) = first.block_on(async {
+            let h = Harness::with(opts()).await;
+            let c = h.admin().await;
+            let id = c.running("x").await;
+            let store = &h.state.store;
+            let epoch = h.epoch(&id);
+            let (op, _) = store
+                .create_operation("admin", &id, "reset", "r1", &json!({}))
+                .unwrap();
+            store.set_operation_phase(&op, "starting").unwrap();
+            if !committed {
+                let conn = store.conn();
+                conn.execute(
+                    "DELETE FROM timeline WHERE instance_id=?1 AND type='system'",
+                    [&id],
+                )
+                .unwrap();
+                conn.execute(
+                    "DELETE FROM events WHERE instance_id=?1 AND source='system.booted'",
+                    [&id],
+                )
+                .unwrap();
+                conn.execute("UPDATE instances SET state='starting' WHERE id=?1", [&id])
+                    .unwrap();
+            }
+            (id, op.id, epoch, h.survivors())
+        });
+        first.shutdown_timeout(std::time::Duration::from_secs(5));
+        rt().block_on(async {
+            let h = Harness::take_over(left).await;
+            let c = h.admin().await;
+            assert_eq!(op_phase(&h, &op), "succeeded");
+            assert_eq!(h.epoch(&id), epoch);
+            assert!(h.state.ctl.life.sup.is_connected(&id));
+            let reason = if committed {
+                "first_start"
+            } else {
+                "admin_reset"
+            };
+            assert_eq!(booted_reasons(&c, &id).await, [reason]);
+        });
+    }
 }
