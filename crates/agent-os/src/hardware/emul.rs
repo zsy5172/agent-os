@@ -22,6 +22,8 @@ const ECONNRESET: i32 = -104;
 pub const MAKER: &str = "agent-os";
 /// 单次数据的上限。
 pub const MAX_DATA: usize = 4096;
+/// 单个端点等待数据的 IN 请求上限。
+const MAX_PENDING: usize = 1024;
 
 fn be32(b: &[u8], at: usize) -> u32 {
     u32::from_be_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
@@ -160,6 +162,10 @@ pub trait Model: Send {
     fn control(&mut self, setup: &Setup, data: &[u8]) -> Result<Vec<u8>, Stall>;
     /// 批量或中断 OUT。
     fn out(&mut self, ep: u8, data: &[u8]) -> Result<(), Stall>;
+    /// 是否有这个 IN 端点（含方向位）。
+    fn accepts_in(&self, _ep: u8) -> bool {
+        false
+    }
     /// 取出一个 IN 请求的数据（端点地址含方向位）。没有数据时返回 `None`，请求继续排队。
     fn take_in(&mut self, ep: u8, max: usize) -> Option<Vec<u8>>;
     /// 连接开始：启动后台线程。
@@ -287,10 +293,17 @@ impl Emu {
                 self.send(&ret_unlink(&cmd, if found { ECONNRESET } else { 0 }))
             }
             _ => {
-                let ep = (cmd.ep() & 0x0f) as u8;
+                if cmd.ep() > 15 || be32(&cmd.head, 12) > 1 {
+                    return self.send(&ret_submit(&cmd, EPIPE, 0, &[]));
+                }
+                let ep = cmd.ep() as u8;
                 let len = be32(&cmd.head, 24) as usize;
                 if ep == 0 {
                     let s = Setup::parse(cmd.setup());
+                    if usize::from(s.length) != len || (len > 0 && s.is_in() != cmd.direction_in())
+                    {
+                        return self.send(&ret_submit(&cmd, EPIPE, 0, &[]));
+                    }
                     let r = {
                         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                         if s.kind() == 0 {
@@ -311,13 +324,18 @@ impl Emu {
                 }
                 if cmd.direction_in() {
                     let addr = 0x80 | ep;
-                    self.state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .pending
-                        .entry(addr)
-                        .or_default()
-                        .push_back(cmd);
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if !st.model.accepts_in(addr)
+                        || st
+                            .pending
+                            .get(&addr)
+                            .is_some_and(|q| q.len() >= MAX_PENDING)
+                    {
+                        drop(st);
+                        return self.send(&ret_submit(&cmd, EPIPE, 0, &[]));
+                    }
+                    st.pending.entry(addr).or_default().push_back(cmd);
+                    drop(st);
                     self.complete(addr);
                     return Ok(());
                 }
@@ -506,24 +524,24 @@ impl Model for Acm {
     }
 
     fn control(&mut self, s: &Setup, data: &[u8]) -> Result<Vec<u8>, Stall> {
-        if s.kind() != 1 {
+        if s.index != 0 {
             return Err(Stall);
         }
-        match s.request {
-            0x20 => {
+        match (s.request_type, s.request, s.length) {
+            (0x21, 0x20, 7) => {
                 let c = LineCoding::parse(data).ok_or(Stall)?;
                 self.port.set_coding(&c).map_err(|_| Stall)?;
                 self.coding = c;
                 Ok(vec![])
             }
-            0x21 => Ok(self.coding.to_bytes()),
-            0x22 => {
+            (0xa1, 0x21, 7) => Ok(self.coding.to_bytes()),
+            (0x21, 0x22, 0) => {
                 self.port
                     .set_lines(s.value & 1 != 0, s.value & 2 != 0)
                     .map_err(|_| Stall)?;
                 Ok(vec![])
             }
-            0x23 => {
+            (0x21, 0x23, 0) => {
                 self.port
                     .send_break(s.value.min(10_000))
                     .map_err(|_| Stall)?;
@@ -531,6 +549,10 @@ impl Model for Acm {
             }
             _ => Err(Stall),
         }
+    }
+
+    fn accepts_in(&self, ep: u8) -> bool {
+        matches!(ep, 0x81 | 0x82)
     }
 
     fn out(&mut self, ep: u8, data: &[u8]) -> Result<(), Stall> {
@@ -601,9 +623,10 @@ impl SysSerial {
         Ok(s)
     }
 
-    fn ioctl<T>(&self, req: libc::Ioctl, arg: *mut T) -> io::Result<()> {
-        // SAFETY: 请求号与参数类型对应。
-        if unsafe { libc::ioctl(self.fd.as_raw_fd(), req, arg) } < 0 {
+    fn set_break(&self, on: bool) -> io::Result<()> {
+        let req = if on { libc::TIOCSBRK } else { libc::TIOCCBRK };
+        // SAFETY: 两种请求都不带参数，描述符在调用期间有效。
+        if unsafe { libc::ioctl(self.fd.as_raw_fd(), req, 0) } < 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
@@ -612,45 +635,35 @@ impl SysSerial {
 
 impl SerialPort for SysSerial {
     fn set_coding(&self, c: &LineCoding) -> io::Result<()> {
-        // SAFETY: 全零是 termios2 的合法值。
-        let mut t: libc::termios2 = unsafe { std::mem::zeroed() };
-        self.ioctl(libc::TCGETS2, &mut t)?;
-        // 原始模式。
-        t.c_iflag &= !(libc::IGNBRK
-            | libc::BRKINT
-            | libc::PARMRK
-            | libc::ISTRIP
-            | libc::INLCR
-            | libc::IGNCR
-            | libc::ICRNL
-            | libc::IXON
-            | libc::IXOFF
-            | libc::INPCK);
-        t.c_oflag &= !libc::OPOST;
-        t.c_lflag &= !(libc::ECHO | libc::ECHONL | libc::ICANON | libc::ISIG | libc::IEXTEN);
-        t.c_cflag &= !(libc::CSIZE | libc::PARENB | libc::PARODD | libc::CSTOPB | libc::CBAUD);
-        t.c_cflag |= libc::CLOCAL | libc::CREAD | libc::BOTHER;
-        t.c_cflag |= match c.data_bits {
-            5 => libc::CS5,
-            6 => libc::CS6,
-            7 => libc::CS7,
-            _ => libc::CS8,
+        use rustix::termios::{
+            self, ControlModes as C, InputModes as I, OptionalActions, SpecialCodeIndex as V,
         };
-        match c.parity {
-            1 => t.c_cflag |= libc::PARENB | libc::PARODD,
-            2 => t.c_cflag |= libc::PARENB,
-            3 => t.c_cflag |= libc::PARENB | libc::PARODD | libc::CMSPAR,
-            4 => t.c_cflag |= libc::PARENB | libc::CMSPAR,
-            _ => {}
-        }
-        if c.stop >= 1 {
-            t.c_cflag |= libc::CSTOPB;
-        }
-        t.c_ispeed = c.rate;
-        t.c_ospeed = c.rate;
-        t.c_cc[libc::VMIN] = 0;
-        t.c_cc[libc::VTIME] = 0;
-        self.ioctl(libc::TCSETS2, &mut t)
+        let mut t = termios::tcgetattr(&self.fd)?;
+        t.make_raw();
+        t.input_modes.remove(I::IXOFF | I::INPCK);
+        // 每次重新设置校验方式，避免从 mark/space 切换后保留 CMSPAR。
+        t.control_modes
+            .remove(C::CSIZE | C::PARENB | C::PARODD | C::CMSPAR | C::CSTOPB);
+        t.control_modes |= C::CLOCAL | C::CREAD;
+        t.control_modes |= match c.data_bits {
+            5 => C::CS5,
+            6 => C::CS6,
+            7 => C::CS7,
+            _ => C::CS8,
+        };
+        t.control_modes |= match c.parity {
+            1 => C::PARENB | C::PARODD,
+            2 => C::PARENB,
+            3 => C::PARENB | C::PARODD | C::CMSPAR,
+            4 => C::PARENB | C::CMSPAR,
+            _ => C::empty(),
+        };
+        t.control_modes.set(C::CSTOPB, c.stop >= 1);
+        t.set_speed(c.rate)?;
+        t.special_codes[V::VMIN] = 0;
+        t.special_codes[V::VTIME] = 0;
+        termios::tcsetattr(&self.fd, OptionalActions::Now, &t)?;
+        Ok(())
     }
 
     fn set_lines(&self, dtr: bool, rts: bool) -> io::Result<()> {
@@ -663,66 +676,48 @@ impl SerialPort for SysSerial {
                 clear |= bit;
             }
         }
-        if set != 0 {
-            self.ioctl(libc::TIOCMBIS, &mut set)?;
-        }
-        if clear != 0 {
-            self.ioctl(libc::TIOCMBIC, &mut clear)?;
+        for (req, bits) in [(libc::TIOCMBIS, set), (libc::TIOCMBIC, clear)] {
+            // SAFETY: 两种请求都只读取一个 c_int，bits 在调用期间有效。
+            if bits != 0 && unsafe { libc::ioctl(self.fd.as_raw_fd(), req, &bits) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
         }
         Ok(())
     }
 
     fn send_break(&self, ms: u16) -> io::Result<()> {
-        self.ioctl(libc::TIOCSBRK, std::ptr::null_mut::<u8>())?;
+        self.set_break(true)?;
         std::thread::sleep(Duration::from_millis(u64::from(ms)));
-        self.ioctl(libc::TIOCCBRK, std::ptr::null_mut::<u8>())
+        self.set_break(false)
     }
 
     fn write(&self, mut data: &[u8]) -> io::Result<()> {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        use rustix::io::{Errno, write};
+        let deadline = Instant::now() + Duration::from_secs(5);
         while !data.is_empty() {
-            // SAFETY: data 是有效的缓冲。
-            let n = unsafe { libc::write(self.fd.as_raw_fd(), data.as_ptr().cast(), data.len()) };
-            if n < 0 {
-                let e = io::Error::last_os_error();
-                if e.kind() == io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline {
+            match write(&self.fd, data) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => data = &data[n..],
+                Err(Errno::AGAIN) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(2));
-                    continue;
                 }
-                return Err(e);
+                Err(e) => return Err(e.into()),
             }
-            data = &data[n as usize..];
         }
         Ok(())
     }
 
     fn read(&self, wait: Duration) -> io::Result<Vec<u8>> {
-        let mut pfd = libc::pollfd {
-            fd: self.fd.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: 一个有效的 pollfd。
-        let r = unsafe { libc::poll(&mut pfd, 1, wait.as_millis() as i32) };
-        if r <= 0 {
-            return if r < 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(vec![])
-            };
+        if !super::wait_readable(&self.fd, wait)? {
+            return Ok(vec![]);
         }
         let mut buf = vec![0u8; 4096];
-        // SAFETY: buf 是有效的缓冲。
-        let n = unsafe { libc::read(self.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-        if n < 0 {
-            let e = io::Error::last_os_error();
-            return if e.kind() == io::ErrorKind::WouldBlock {
-                Ok(vec![])
-            } else {
-                Err(e)
-            };
+        match rustix::io::read(&self.fd, &mut buf[..]) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => buf.truncate(n),
+            Err(rustix::io::Errno::AGAIN) => return Ok(vec![]),
+            Err(e) => return Err(e.into()),
         }
-        buf.truncate(n as usize);
         Ok(buf)
     }
 }
@@ -746,6 +741,8 @@ const STATUS_NAK: u8 = 2;
 const I2C_M_RD: u16 = 0x0001;
 /// 单条消息的上限。
 pub const I2C_MAX_MSG: usize = 512;
+/// Linux i2c-dev 的 I2C_RDWR_IOCTL_MAX_MSGS。
+const I2C_MAX_MSGS: usize = 42;
 /// `I2C_FUNC_I2C | I2C_FUNC_SMBUS_EMUL`。
 pub const I2C_FUNC: u32 = 0x0eff_0009;
 
@@ -842,6 +839,10 @@ impl Model for TinyI2c {
                     self.status = STATUS_NAK;
                     return Ok(vec![0; if s.is_in() { len } else { 0 }]);
                 }
+                if self.pending.len() >= I2C_MAX_MSGS {
+                    self.pending.clear();
+                    return Err(Stall);
+                }
                 self.pending.push(I2cMsg {
                     read,
                     buf: if read { vec![0; len] } else { data.to_vec() },
@@ -903,6 +904,9 @@ impl I2cBus for SysI2c {
         if msgs.is_empty() {
             return Ok(());
         }
+        if msgs.len() > I2C_MAX_MSGS || msgs.iter().any(|m| m.buf.len() > I2C_MAX_MSG) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         let mut raw: Vec<RawMsg> = msgs
             .iter_mut()
             .map(|m| RawMsg {
@@ -917,8 +921,12 @@ impl I2cBus for SysI2c {
             nmsgs: raw.len() as u32,
         };
         // SAFETY: 每条消息的缓冲在调用期间有效，长度与 len 一致。
-        if unsafe { libc::ioctl(self.f.as_raw_fd(), I2C_RDWR, &mut data) } < 0 {
+        let n = unsafe { libc::ioctl(self.f.as_raw_fd(), I2C_RDWR, &mut data) };
+        if n < 0 {
             return Err(io::Error::last_os_error());
+        }
+        if n as usize != msgs.len() {
+            return Err(io::Error::other("I²C 消息没有全部传输"));
         }
         Ok(())
     }
@@ -999,6 +1007,7 @@ pub struct Cp2112 {
     name: String,
     serial: String,
     hold: Arc<gpio::Hold>,
+    generation: u64,
     pulse: Arc<Mutex<Pulse>>,
 }
 
@@ -1008,6 +1017,7 @@ impl Cp2112 {
             name: name.into(),
             serial: serial.into(),
             hold,
+            generation: 0,
             pulse: Arc::default(),
         }
     }
@@ -1087,17 +1097,23 @@ impl Model for Cp2112 {
 
     fn control(&mut self, s: &Setup, data: &[u8]) -> Result<Vec<u8>, Stall> {
         let (kind, report) = ((s.value >> 8) as u8, (s.value & 0xff) as u8);
-        match (s.request_type, s.request) {
-            _ if s.index != 0 => Err(Stall),
-            // GET_REPORT、SET_REPORT：只有特性报文。
-            (0xa1, 1) if kind == 3 => self.get(report),
-            (0x21, 9) if kind == 3 && data.first() == Some(&report) => {
-                self.set(report, data).map(|()| vec![])
-            }
-            // SET_IDLE、SET_PROTOCOL。
-            (0x21, 0x0a | 0x0b) => Ok(vec![]),
-            _ => Err(Stall),
-        }
+        self.hold
+            .while_connected(self.generation, || match (s.request_type, s.request) {
+                _ if s.index != 0 => Err(Stall),
+                // GET_REPORT、SET_REPORT：只有特性报文。
+                (0xa1, 1) if kind == 3 => self.get(report),
+                (0x21, 9) if kind == 3 && data.first() == Some(&report) => {
+                    self.set(report, data).map(|()| vec![])
+                }
+                // SET_IDLE、SET_PROTOCOL。
+                (0x21, 0x0a | 0x0b) => Ok(vec![]),
+                _ => Err(Stall),
+            })
+            .ok_or(Stall)?
+    }
+
+    fn accepts_in(&self, ep: u8) -> bool {
+        ep == 0x81
     }
 
     /// I²C 的请求：这里没有总线。
@@ -1110,9 +1126,8 @@ impl Model for Cp2112 {
     }
 
     fn start(&mut self, _wake: Wake) {
-        self.hold.connect();
         let pulse = self.pulse.clone();
-        self.hold.subscribe(Some(Arc::new(move |e: gpio::Edge| {
+        self.generation = self.hold.connect(Some(Arc::new(move |e: gpio::Edge| {
             pulse
                 .lock()
                 .unwrap_or_else(|x| x.into_inner())
@@ -1121,11 +1136,7 @@ impl Model for Cp2112 {
     }
 
     fn stop(&mut self) {
-        self.hold.subscribe(None);
-        // `hw_stop` 已经置了安全值时不再计时。
-        if self.hold.connected.load(Ordering::SeqCst) {
-            self.hold.disconnect(false);
-        }
+        self.hold.disconnect(self.generation);
     }
 }
 
@@ -1177,8 +1188,7 @@ pub fn open(
 /// `hw_stop`：收回或实例停止，GPIO 输出立即置为安全值。
 pub fn stop(key: &str) {
     if let Some(h) = gpio::find(key) {
-        h.subscribe(None);
-        h.disconnect(true);
+        h.revoke();
     }
 }
 
@@ -1186,7 +1196,7 @@ pub fn stop(key: &str) {
 pub fn activity(key: &str) -> serde_json::Value {
     match gpio::find(key) {
         Some(h) => serde_json::json!({
-            "connected": h.connected.load(Ordering::SeqCst),
+            "connected": h.connected(),
             "ops": h.ops(),
         }),
         None => serde_json::json!({"connected": false, "ops": []}),

@@ -242,6 +242,16 @@ fn acm_line_settings_and_data() {
     let r = h.ctrl(set, &[0, 0, 0, 0, 9, 9, 9]);
     assert_eq!(r.status, EPIPE);
 
+    // 建立包与传输头不符，或目标端点不存在，不能作用到真实串口或一直排队。
+    h.submit(0, false, 0, get.to_bytes(), &[]);
+    assert_eq!(h.read().status, EPIPE);
+    h.submit(0, true, 7, set.to_bytes(), &[]);
+    assert_eq!(h.read().status, EPIPE);
+    h.submit(3, true, 64, [0; 8], &[]);
+    assert_eq!(h.read().status, EPIPE);
+    h.submit(17, false, 1, [0; 8], b"x");
+    assert_eq!(h.read().status, EPIPE);
+
     // 写出去。
     h.submit(1, false, 5, [0; 8], b"hello");
     let r = h.read();
@@ -351,6 +361,15 @@ fn tiny_i2c_restricts_address_and_combines_write_read() {
     assert_eq!(h.ctrl(vendor_in(3, 0, 0, 1), &[]).data, vec![STATUS_NAK]);
     h.ctrl(vendor_in(4 | 1 | 2, 1, 0x44, 600), &[]);
     assert_eq!(h.ctrl(vendor_in(3, 0, 0, 1), &[]).data, vec![STATUS_NAK]);
+
+    // 写消息过多时丢弃这一批，并且可以重新开始。
+    for i in 0..I2C_MAX_MSGS {
+        assert_eq!(h.ctrl(vendor_out(4, 0, 0x44, 1), &[i as u8]).status, 0);
+    }
+    assert_eq!(h.ctrl(vendor_in(6, 1, 0x44, 1), &[]).status, EPIPE);
+    assert_eq!(bus.log.lock().unwrap().len(), 1);
+    assert_eq!(h.ctrl(vendor_in(7, 1, 0x44, 1), &[]).status, 0);
+    assert_eq!(bus.log.lock().unwrap()[1].len(), 1);
 
     // 真实设备没有应答：没有这个设备；总线出错：控制传输失败（实例收到 EIO）。
     *bus.fail.lock().unwrap() = Some(libc::ENXIO);
@@ -482,6 +501,31 @@ fn cp2112_probe_and_output_pin() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(hold.ops().last().unwrap().op, "safe");
+    assert_eq!(*line.value.lock().unwrap(), 0);
+}
+
+#[test]
+fn cp2112_late_disconnect_and_writes_do_not_affect_a_new_connection() {
+    let line = Arc::new(FakeLine::default());
+    let h = Arc::new(Hold::new(out_params(), line.clone()));
+    let mut old = Cp2112::new("pump", "p1", h.clone());
+    let mut new = Cp2112::new("pump", "p1", h.clone());
+    let set = Setup {
+        request_type: 0x21,
+        request: 9,
+        value: 0x0304,
+        index: 0,
+        length: 3,
+    };
+    old.start(Arc::new(|_| {}));
+    new.start(Arc::new(|_| {}));
+    new.control(&set, &[4, 1, 1]).unwrap();
+    assert_eq!(old.control(&set, &[4, 0, 1]), Err(Stall));
+    old.stop();
+    assert!(h.connected());
+    assert_eq!(*line.value.lock().unwrap(), 1);
+    h.revoke();
+    assert_eq!(new.control(&set, &[4, 1, 1]), Err(Stall));
     assert_eq!(*line.value.lock().unwrap(), 0);
 }
 

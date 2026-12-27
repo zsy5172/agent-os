@@ -441,9 +441,8 @@ impl HwLinks {
         )
         .await?;
         match (export_stream, local_export) {
-            (Some(mut a), _) => {
-                let mut b = attach_stream;
-                let _ = tokio::io::copy_bidirectional(&mut a, &mut b).await;
+            (Some(a), _) => {
+                let _ = crate::hardware::link::relay(a, attach_stream).await;
             }
             (None, Some(ex)) => ex.run(attach_stream).await,
             (None, None) => {}

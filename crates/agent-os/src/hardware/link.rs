@@ -630,16 +630,30 @@ impl Endpoint {
     }
 }
 
+/// 硬件流没有半关闭语义。任一方向读到 EOF 就归还硬件，不等另一个方向也结束。
+pub(crate) async fn relay<A, B>(a: A, b: B) -> std::io::Result<()>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut ar, mut aw) = tokio::io::split(a);
+    let (mut br, mut bw) = tokio::io::split(b);
+    tokio::select! {
+        r = tokio::io::copy(&mut ar, &mut bw) => r.map(|_| ()),
+        r = tokio::io::copy(&mut br, &mut aw) => r.map(|_| ()),
+    }
+}
+
 impl Exported {
     /// 把导出接到对端，直到任一端关闭。
-    pub async fn run<S>(mut self, mut peer: S)
+    pub async fn run<S>(mut self, peer: S)
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let Some(mut kernel) = self.kernel.take() else {
+        let Some(kernel) = self.kernel.take() else {
             return;
         };
-        let _ = tokio::io::copy_bidirectional(&mut kernel, &mut peer).await;
+        let _ = relay(kernel, peer).await;
         drop(self.guard);
     }
 }
@@ -650,12 +664,11 @@ impl Attachment {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let Some(mut s) = self.stream.take() else {
+        let Some(s) = self.stream.take() else {
             return;
         };
-        let mut p = peer;
         let Some(pending) = self.pending.take() else {
-            let _ = tokio::io::copy_bidirectional(&mut s, &mut p).await;
+            let _ = relay(s, peer).await;
             return;
         };
         let name = pending.name.clone();
@@ -664,8 +677,8 @@ impl Attachment {
         let copy = async move {
             // 模拟驱动的数据不是 USB/IP 报文。
             if sim {
-                let _ = tokio::io::copy_bidirectional(&mut s, &mut p).await;
-            } else if let Err(e) = usbip::guarded(p, s, quiet).await {
+                let _ = relay(s, peer).await;
+            } else if let Err(e) = usbip::guarded(peer, s, quiet).await {
                 tracing::debug!("硬件流结束：{e}");
             }
         };
@@ -716,6 +729,24 @@ impl LocalLink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn one_eof_stops_both_directions() {
+        let (mut a, a1) = tokio::io::duplex(8);
+        let (mut b, b1) = tokio::io::duplex(8);
+        let task = tokio::spawn(relay(a1, b1));
+        a.write_all(b"abc").await.unwrap();
+        let mut buf = [0; 3];
+        b.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"abc");
+        b.shutdown().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.read(&mut buf).await.unwrap(), 0);
+    }
 
     /// 重新导出之后，旧的一次结束时不收回新的。
     #[test]

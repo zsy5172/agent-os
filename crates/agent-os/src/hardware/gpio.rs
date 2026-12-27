@@ -7,7 +7,6 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -29,7 +28,7 @@ pub const FLAG_BIAS_DISABLED: u64 = 1 << 10;
 const ATTR_OUTPUT_VALUES: u32 = 2;
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Attr {
     id: u32,
     padding: u32,
@@ -37,14 +36,14 @@ struct Attr {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct ConfigAttr {
     attr: Attr,
     mask: u64,
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct LineConfig {
     flags: u64,
     num_attrs: u32,
@@ -71,6 +70,7 @@ struct ChipInfo {
 }
 
 #[repr(C)]
+#[derive(Default)]
 struct LineInfo {
     name: [u8; MAX_NAME],
     consumer: [u8; MAX_NAME],
@@ -112,9 +112,26 @@ const _: () = assert!(size_of::<ChipInfo>() == 68);
 const _: () = assert!(size_of::<LineRequest>() == 592);
 const _: () = assert!(size_of::<LineInfo>() == 256);
 
-fn ioctl<T>(fd: i32, req: u64, arg: &mut T) -> io::Result<()> {
-    // SAFETY: arg 指向与请求号对应的结构，长度由请求号编码。
-    let r = unsafe { libc::ioctl(fd, req as _, arg as *mut T) };
+enum Request<'a> {
+    ChipInfo(&'a mut ChipInfo),
+    LineInfo(&'a mut LineInfo),
+    Line(&'a mut LineRequest),
+    Get(&'a mut LineValues),
+    Set(&'a mut LineValues),
+}
+
+fn ioctl(fd: &impl AsRawFd, req: Request<'_>) -> io::Result<()> {
+    let fd = fd.as_raw_fd();
+    // SAFETY: 每个请求号与对应的 repr(C) 整数结构绑定，调用期间有独占的可写引用。
+    let r = unsafe {
+        match req {
+            Request::ChipInfo(info) => libc::ioctl(fd, GET_CHIPINFO as _, info),
+            Request::LineInfo(info) => libc::ioctl(fd, GET_LINEINFO as _, info),
+            Request::Line(line) => libc::ioctl(fd, GET_LINE as _, line),
+            Request::Get(values) => libc::ioctl(fd, GET_VALUES as _, values),
+            Request::Set(values) => libc::ioctl(fd, SET_VALUES as _, values),
+        }
+    };
     if r < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -136,7 +153,7 @@ pub fn chip_info(chip: &str) -> io::Result<(String, u32)> {
         label: [0; MAX_NAME],
         lines: 0,
     };
-    ioctl(f.as_raw_fd(), GET_CHIPINFO, &mut info)?;
+    ioctl(&f, Request::ChipInfo(&mut info))?;
     let text = |b: &[u8]| {
         String::from_utf8_lossy(b.split(|c| *c == 0).next().unwrap_or_default())
             .chars()
@@ -155,10 +172,11 @@ pub fn chip_info(chip: &str) -> io::Result<(String, u32)> {
 /// 引脚是否被内核或其他程序占用（`USED`）。
 pub fn line_used(chip: &str, line: u32) -> io::Result<bool> {
     let f = open_chip(chip)?;
-    // SAFETY: 全零是这个结构的合法值。
-    let mut info: LineInfo = unsafe { std::mem::zeroed() };
-    info.offset = line;
-    ioctl(f.as_raw_fd(), GET_LINEINFO, &mut info)?;
+    let mut info = LineInfo {
+        offset: line,
+        ..LineInfo::default()
+    };
+    ioctl(&f, Request::LineInfo(&mut info))?;
     Ok(info.flags & FLAG_USED != 0)
 }
 
@@ -238,13 +256,21 @@ pub struct SysLine {
 impl SysLine {
     pub fn request(chip: &str, line: u32, p: &Params) -> io::Result<Self> {
         let f = open_chip(chip)?;
-        // SAFETY: 全零是这个结构的合法值。
-        let mut req: LineRequest = unsafe { std::mem::zeroed() };
+        let mut req = LineRequest {
+            offsets: [0; LINES_MAX],
+            consumer: [0; MAX_NAME],
+            config: LineConfig {
+                flags: p.flags(),
+                ..LineConfig::default()
+            },
+            num_lines: 1,
+            event_buffer_size: 0,
+            padding: [0; 5],
+            fd: 0,
+        };
         req.offsets[0] = line;
         let consumer = b"agent-os";
         req.consumer[..consumer.len()].copy_from_slice(consumer);
-        req.num_lines = 1;
-        req.config.flags = p.flags();
         if p.direction == Direction::Out {
             req.config.num_attrs = 1;
             req.config.attrs[0] = ConfigAttr {
@@ -256,7 +282,7 @@ impl SysLine {
                 mask: 1,
             };
         }
-        ioctl(f.as_raw_fd(), GET_LINE, &mut req)?;
+        ioctl(&f, Request::Line(&mut req))?;
         if req.fd < 0 {
             return Err(io::Error::other("内核没有给出引脚的文件描述符"));
         }
@@ -270,7 +296,7 @@ impl SysLine {
 impl Line for SysLine {
     fn get(&self) -> io::Result<u8> {
         let mut v = LineValues { bits: 0, mask: 1 };
-        ioctl(self.fd.as_raw_fd(), GET_VALUES, &mut v)?;
+        ioctl(&self.fd, Request::Get(&mut v))?;
         Ok((v.bits & 1) as u8)
     }
 
@@ -279,21 +305,11 @@ impl Line for SysLine {
             bits: u64::from(val & 1),
             mask: 1,
         };
-        ioctl(self.fd.as_raw_fd(), SET_VALUES, &mut v)
+        ioctl(&self.fd, Request::Set(&mut v))
     }
 
     fn next_edge(&self, wait: Duration) -> io::Result<Option<Edge>> {
-        let mut pfd = libc::pollfd {
-            fd: self.fd.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: 一个有效的 pollfd。
-        let r = unsafe { libc::poll(&mut pfd, 1, wait.as_millis() as i32) };
-        if r < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if r == 0 {
+        if !super::wait_readable(&self.fd, wait)? {
             return Ok(None);
         }
         let mut buf = [0u8; size_of::<LineEvent>()];
@@ -322,12 +338,16 @@ pub const ACTIVITY: usize = 1000;
 pub struct Hold {
     pub params: Params,
     pub line: Arc<dyn Line>,
-    /// 每次接通或断开加 1，过期的宽限计时不再生效。
-    generation: AtomicU64,
-    pub connected: AtomicBool,
+    connection: Mutex<Connection>,
     ops: Mutex<VecDeque<Op>>,
-    /// 当前连接的边沿接收者（输入引脚）。
-    subscriber: Mutex<Option<EdgeSink>>,
+}
+
+#[derive(Default)]
+struct Connection {
+    /// 接通、收回和超时动作都在这把锁内核对代次并操作引脚。
+    generation: u64,
+    connected: bool,
+    subscriber: Option<EdgeSink>,
 }
 
 /// 边沿的接收者。
@@ -345,10 +365,8 @@ impl Hold {
         Self {
             params,
             line,
-            generation: AtomicU64::new(0),
-            connected: AtomicBool::new(false),
+            connection: Mutex::default(),
             ops: Mutex::new(VecDeque::new()),
-            subscriber: Mutex::new(None),
         }
     }
 
@@ -370,12 +388,7 @@ impl Hold {
                         let Some(h) = weak.upgrade() else {
                             return;
                         };
-                        let sink = h
-                            .subscriber
-                            .lock()
-                            .unwrap_or_else(|x| x.into_inner())
-                            .clone();
-                        if let Some(f) = sink {
+                        if let Some(f) = h.sink() {
                             f(e);
                         }
                     }
@@ -386,15 +399,21 @@ impl Hold {
         });
     }
 
-    pub fn sink(&self) -> Option<EdgeSink> {
-        self.subscriber
-            .lock()
-            .unwrap_or_else(|x| x.into_inner())
-            .clone()
+    fn connection(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.connection.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn subscribe(&self, f: Option<EdgeSink>) {
-        *self.subscriber.lock().unwrap_or_else(|x| x.into_inner()) = f;
+    pub fn sink(&self) -> Option<EdgeSink> {
+        self.connection().subscriber.clone()
+    }
+
+    pub fn connected(&self) -> bool {
+        self.connection().connected
+    }
+
+    pub(super) fn while_connected<T>(&self, generation: u64, f: impl FnOnce() -> T) -> Option<T> {
+        let c = self.connection();
+        (c.connected && c.generation == generation).then(f)
     }
 
     pub fn record(&self, op: &str, value: u8) {
@@ -436,28 +455,50 @@ impl Hold {
         }
     }
 
-    /// 接通：取消尚未到期的宽限计时。
-    pub fn connect(&self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
-        self.connected.store(true, Ordering::SeqCst);
+    /// 接通：替换旧连接并取消其尚未到期的宽限计时。
+    pub fn connect(&self, subscriber: Option<EdgeSink>) -> u64 {
+        let mut c = self.connection();
+        c.generation += 1;
+        c.connected = true;
+        c.subscriber = subscriber;
+        c.generation
     }
 
-    /// 断开。`now` 为真（收回、实例停止）时立即置安全值，否则等宽限时间。
-    pub fn disconnect(self: &Arc<Self>, now: bool) {
-        let g = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        self.connected.store(false, Ordering::SeqCst);
-        if now || self.params.grace_secs == 0 {
+    /// 旧流可能在新流接通后才退出，只允许它断开自己的连接。
+    pub fn disconnect(self: &Arc<Self>, generation: u64) {
+        let mut c = self.connection();
+        if c.generation != generation || !c.connected {
+            return;
+        }
+        c.connected = false;
+        c.subscriber = None;
+        if self.params.direction == Direction::In {
+            return;
+        }
+        if self.params.grace_secs == 0 {
             self.make_safe();
             return;
         }
-        let me = self.clone();
+        let me = Arc::downgrade(self);
         let wait = Duration::from_secs(self.params.grace_secs);
         std::thread::spawn(move || {
             std::thread::sleep(wait);
-            if me.generation.load(Ordering::SeqCst) == g && !me.connected.load(Ordering::SeqCst) {
-                me.make_safe();
+            if let Some(me) = me.upgrade() {
+                let c = me.connection();
+                if c.generation == generation && !c.connected {
+                    me.make_safe();
+                }
             }
         });
+    }
+
+    /// 收回或关闭节点：立即置安全值，让尚未结束的流和宽限计时同时失效。
+    pub fn revoke(&self) {
+        let mut c = self.connection();
+        c.generation += 1;
+        c.connected = false;
+        c.subscriber = None;
+        self.make_safe();
     }
 }
 
@@ -511,7 +552,7 @@ pub fn make_all_safe() {
         .cloned()
         .collect();
     for h in all {
-        h.make_safe();
+        h.revoke();
     }
 }
 
@@ -526,6 +567,7 @@ pub fn find(key: &str) -> Option<Arc<Hold>> {
 #[cfg(test)]
 pub mod fake {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// 测试用的引脚：记下写入，边沿由测试送入。
     #[derive(Default)]
@@ -612,9 +654,9 @@ mod tests {
     fn safe_value_now_and_after_grace() {
         let line = Arc::new(FakeLine::default());
         let h = Arc::new(Hold::new(out_params(0), line.clone()));
-        h.connect();
+        let g = h.connect(None);
         h.set(1).unwrap();
-        h.disconnect(false);
+        h.disconnect(g);
         assert_eq!(*line.value.lock().unwrap(), 0);
         let ops = h.ops();
         assert_eq!(ops.last().unwrap().op, "safe");
@@ -622,14 +664,14 @@ mod tests {
         // 宽限时间内重新接通则保持原值。
         let line = Arc::new(FakeLine::default());
         let h = Arc::new(Hold::new(out_params(1), line.clone()));
-        h.connect();
+        let g = h.connect(None);
         h.set(1).unwrap();
-        h.disconnect(false);
-        h.connect();
+        h.disconnect(g);
+        h.connect(None);
         std::thread::sleep(Duration::from_millis(1300));
         assert_eq!(*line.value.lock().unwrap(), 1);
         // 收回时立即置安全值。
-        h.disconnect(true);
+        h.revoke();
         assert_eq!(*line.value.lock().unwrap(), 0);
     }
 

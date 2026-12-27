@@ -1,20 +1,21 @@
 //! 虚拟机里的命令通道（25，isolation.md 的“命令通道”）。daemon 在 `/dev/vsock` 存在时
-//! 监听两个端口，只接受宿主（CID 2）的连接：
+//! 监听三个端口，只接受宿主（CID 2）的连接：
 //!
 //! - 1024：与 `bridge.sock` 完全相同的帧流，daemon 把连接接到自己的 `bridge.sock`。
 //! - 1025：执行。第一行为 JSON `{"argv":[...]}`，之后双方按“类型 1 字节 + 长度 4 字节
 //!   （大端）+ 内容”交换。
+//! - 1026：USB/IP 硬件通道。
 //!
 //! 帧的读写和执行端在这里实现，宿主侧（`supervisor::vm`）用同一套函数。
 
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::task::{Context, Poll, ready};
 
 use serde::{Deserialize, Serialize};
+use socket2::{Domain, SockAddr, Socket, Type};
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
@@ -35,7 +36,7 @@ pub const CLOSE_STDIN: u8 = 4;
 /// 单帧内容的上限。
 pub const MAX_FRAME: usize = 1 << 20;
 /// 执行请求首行的上限。
-const MAX_REQUEST: usize = 64 * 1024;
+pub(crate) const MAX_REQUEST: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ExecRequest {
@@ -47,6 +48,9 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     kind: u8,
     data: &[u8],
 ) -> io::Result<()> {
+    if data.len() > MAX_FRAME {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "帧过长"));
+    }
     let mut head = [0u8; 5];
     head[0] = kind;
     head[1..].copy_from_slice(&(data.len() as u32).to_be_bytes());
@@ -94,6 +98,10 @@ where
         .take(MAX_REQUEST as u64)
         .read_until(b'\n', &mut line)
         .await?;
+    if !line.ends_with(b"\n") {
+        write_frame(&mut wr, STDERR, "执行请求过长或不完整\n".as_bytes()).await?;
+        return write_frame(&mut wr, EXIT, &127i32.to_be_bytes()).await;
+    }
     let req: ExecRequest = match serde_json::from_slice(&line) {
         Ok(r) => r,
         Err(e) => {
@@ -215,6 +223,12 @@ where
         .take(MAX_REQUEST as u64)
         .read_until(b'\n', &mut line)
         .await?;
+    if !line.ends_with(b"\n") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "硬件请求过长或不完整",
+        ));
+    }
     let req: GuestAttach = serde_json::from_slice(&line)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
     if !crate::manage::hardware::valid_name(&req.name) {
@@ -230,17 +244,16 @@ where
         .await
         .map_err(io::Error::other)??;
     kernel.set_nonblocking(true)?;
-    let mut k = tokio::net::UnixStream::from_std(kernel)?;
-    let mut s = rd;
+    let k = tokio::net::UnixStream::from_std(kernel)?;
     // 设备要靠这条流上的数据才能枚举，所以一边搬运一边等设备文件出现。
-    let copy = tokio::io::copy_bidirectional(&mut s, &mut k);
+    let copy = crate::hardware::link::relay(rd, k);
     tokio::pin!(copy);
     let h = host.clone();
     let (dev, name) = (req.device.clone(), req.name.clone());
     let nodes = tokio::select! {
         r = &mut copy => {
             host.detach(port);
-            return r.map(|_| ());
+            return r;
         }
         r = tokio::task::spawn_blocking(move || {
             h.settle(&dev, port, &|n| crate::hardware::nic::rename(n, &name))
@@ -289,11 +302,11 @@ where
 
 /// 非阻塞的 vsock 流。
 pub struct VsockStream {
-    fd: AsyncFd<OwnedFd>,
+    fd: AsyncFd<Socket>,
 }
 
 impl VsockStream {
-    fn new(fd: OwnedFd) -> io::Result<Self> {
+    fn new(fd: Socket) -> io::Result<Self> {
         Ok(Self { fd: register(fd)? })
     }
 }
@@ -307,14 +320,7 @@ impl AsyncRead for VsockStream {
         loop {
             let mut g = ready!(self.fd.poll_read_ready(cx))?;
             let un = buf.initialize_unfilled();
-            match g.try_io(|fd| {
-                let n = unsafe { libc::read(fd.as_raw_fd(), un.as_mut_ptr().cast(), un.len()) };
-                if n < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(n as usize)
-                }
-            }) {
+            match g.try_io(|fd| rustix::io::read(fd.get_ref(), un).map_err(Into::into)) {
                 Ok(Ok(n)) => {
                     buf.advance(n);
                     return Poll::Ready(Ok(()));
@@ -334,21 +340,7 @@ impl AsyncWrite for VsockStream {
     ) -> Poll<io::Result<usize>> {
         loop {
             let mut g = ready!(self.fd.poll_write_ready(cx))?;
-            match g.try_io(|fd| {
-                let n = unsafe {
-                    libc::send(
-                        fd.as_raw_fd(),
-                        data.as_ptr().cast(),
-                        data.len(),
-                        libc::MSG_NOSIGNAL,
-                    )
-                };
-                if n < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(n as usize)
-                }
-            }) {
+            match g.try_io(|fd| fd.get_ref().send_with_flags(data, libc::MSG_NOSIGNAL)) {
                 Ok(r) => return Poll::Ready(r),
                 Err(_would_block) => continue,
             }
@@ -360,83 +352,41 @@ impl AsyncWrite for VsockStream {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let r = unsafe { libc::shutdown(self.fd.get_ref().as_raw_fd(), libc::SHUT_WR) };
-        Poll::Ready(if r < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        })
+        Poll::Ready(self.fd.get_ref().shutdown(std::net::Shutdown::Write))
     }
 }
 
 /// 在任意 CID 的指定端口监听。端口被占用时返回错误，daemon 据此退出。
 pub struct VsockListener {
-    fd: AsyncFd<OwnedFd>,
+    fd: AsyncFd<Socket>,
 }
 
-/// SAFETY 说明：`OwnedFd` 拥有描述符，在 `AsyncFd` 存续期间不会被关闭或替换。
-fn register(fd: OwnedFd) -> io::Result<AsyncFd<OwnedFd>> {
+fn register(fd: Socket) -> io::Result<AsyncFd<Socket>> {
+    // SAFETY: Socket 独占有效的非阻塞描述符，注册期间既不替换也不关闭。
     unsafe { AsyncFd::register(fd) }.map_err(|e| e.into_parts().1)
-}
-
-fn check(r: libc::c_int) -> io::Result<libc::c_int> {
-    if r < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(r)
-    }
 }
 
 impl VsockListener {
     pub fn bind(port: u32) -> io::Result<Self> {
-        let raw = check(unsafe {
-            libc::socket(
-                libc::AF_VSOCK,
-                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-                0,
-            )
-        })?;
-        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-        let mut addr: libc::sockaddr_vm = unsafe { std::mem::zeroed() };
-        addr.svm_family = libc::AF_VSOCK as libc::sa_family_t;
-        addr.svm_cid = libc::VMADDR_CID_ANY;
-        addr.svm_port = port;
-        check(unsafe {
-            libc::bind(
-                fd.as_raw_fd(),
-                (&addr as *const libc::sockaddr_vm).cast(),
-                std::mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t,
-            )
-        })?;
-        check(unsafe { libc::listen(fd.as_raw_fd(), 16) })?;
+        let fd = Socket::new(Domain::VSOCK, Type::STREAM.nonblocking(), None)?;
+        fd.bind(&SockAddr::vsock(libc::VMADDR_CID_ANY, port))?;
+        fd.listen(16)?;
         Ok(Self { fd: register(fd)? })
     }
 
     /// 接受一个连接，返回连接和对端 CID。
     pub async fn accept(&self) -> io::Result<(VsockStream, u32)> {
-        loop {
-            let mut g = self.fd.readable().await?;
-            match g.try_io(|fd| accept_raw(fd.as_raw_fd())) {
-                Ok(Ok((fd, cid))) => return Ok((VsockStream::new(fd)?, cid)),
-                Ok(Err(e)) => return Err(e),
-                Err(_would_block) => continue,
-            }
-        }
+        let (fd, addr) = self
+            .fd
+            .async_io(tokio::io::Interest::READABLE, |fd| {
+                fd.accept4(libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC)
+            })
+            .await?;
+        let (cid, _) = addr
+            .as_vsock_address()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "对端地址不是 vsock"))?;
+        Ok((VsockStream::new(fd)?, cid))
     }
-}
-
-fn accept_raw(listener: RawFd) -> io::Result<(OwnedFd, u32)> {
-    let mut addr: libc::sockaddr_vm = unsafe { std::mem::zeroed() };
-    let mut len = std::mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t;
-    let raw = check(unsafe {
-        libc::accept4(
-            listener,
-            (&mut addr as *mut libc::sockaddr_vm).cast(),
-            &mut len,
-            libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-        )
-    })?;
-    Ok((unsafe { OwnedFd::from_raw_fd(raw) }, addr.svm_cid))
 }
 
 /// 是否接受这个对端：只接受宿主。
@@ -503,6 +453,11 @@ mod tests {
             .await
             .unwrap();
         assert!(read_frame(&mut b).await.is_err());
+        assert!(
+            write_frame(&mut tokio::io::sink(), STDIN, &vec![0; MAX_FRAME + 1])
+                .await
+                .is_err()
+        );
     }
 
     async fn run_exec(argv: &[&str], stdin: &[u8]) -> (Vec<u8>, Vec<u8>, Option<i32>) {

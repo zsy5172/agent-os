@@ -1365,10 +1365,25 @@ mod tests {
     }
 }
 
+/// 等待串口或 GPIO 的输入，避免把大超时截成负数（无限等待）。
+fn wait_readable(fd: &impl std::os::fd::AsFd, wait: std::time::Duration) -> std::io::Result<bool> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let timeout = Timespec::try_from(wait).map_err(std::io::Error::other)?;
+    let mut fds = [PollFd::new(fd, PollFlags::IN)];
+    if poll(&mut fds, Some(&timeout))? == 0 {
+        return Ok(false);
+    }
+    if !fds[0].revents().contains(PollFlags::IN) {
+        return Err(std::io::Error::other("设备已断开"));
+    }
+    Ok(true)
+}
+
 /// 内核的插拔通知（`NETLINK_KOBJECT_UEVENT`），只关心 `usb`、`tty`、`gpio`、`i2c`。
 pub mod monitor {
+    use rustix::net::{self, AddressFamily, RecvFlags, SocketFlags, SocketType, netlink};
     use std::io;
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::fd::OwnedFd;
 
     use tokio::io::unix::AsyncFd;
 
@@ -1388,49 +1403,21 @@ pub mod monitor {
 
     impl Monitor {
         pub fn open() -> io::Result<Self> {
-            let raw = unsafe {
-                libc::socket(
-                    libc::AF_NETLINK,
-                    libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-                    libc::NETLINK_KOBJECT_UEVENT,
-                )
-            };
-            if raw < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-            let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
-            addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
-            addr.nl_groups = 1;
-            let r = unsafe {
-                libc::bind(
-                    fd.as_raw_fd(),
-                    (&addr as *const libc::sockaddr_nl).cast(),
-                    std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
-                )
-            };
-            if r < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY：`OwnedFd` 在 `AsyncFd` 存续期间不会被关闭或替换。
+            let fd = net::socket_with(
+                AddressFamily::NETLINK,
+                SocketType::DGRAM,
+                SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+                Some(netlink::KOBJECT_UEVENT),
+            )?;
+            net::bind(&fd, &netlink::SocketAddrNetlink::new(0, 1))?;
+            // SAFETY: OwnedFd 独占有效的非阻塞描述符，注册期间既不替换也不关闭。
             let fd = unsafe { AsyncFd::register(fd) }.map_err(|e| e.into_parts().1)?;
             Ok(Self { fd })
         }
 
         fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
-            let n = unsafe {
-                libc::recv(
-                    self.fd.get_ref().as_raw_fd(),
-                    buf.as_mut_ptr().cast(),
-                    buf.len(),
-                    0,
-                )
-            };
-            if n < 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(n as usize)
-            }
+            let (n, _) = net::recv(self.fd.get_ref(), buf, RecvFlags::empty())?;
+            Ok(n)
         }
 
         /// 等到一条关心的通知。套接字出错时返回假，调用方不再监听。
