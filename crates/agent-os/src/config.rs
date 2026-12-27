@@ -10,6 +10,8 @@ use argon2::password_hash::phc::PasswordHash;
 use ipnet::IpNet;
 use serde::Deserialize;
 
+use crate::proxy::HttpProxy;
+
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/agent-os/agent-os.toml";
 pub const DEFAULT_PORT: u16 = 7700;
 /// 网页可以用的端口：默认是 1024 以上的全部。
@@ -36,9 +38,17 @@ pub struct Config {
 pub struct LiveConfig {
     pub api_key_env: Option<String>,
     pub api_key_file: Option<PathBuf>,
+    /// 语音模型的型号。
+    #[serde(default = "default_live_model")]
+    pub model: String,
+    pub http_proxy: Option<HttpProxy>,
     pub voice: Option<String>,
     pub instructions: Option<String>,
     pub url: Option<String>,
+}
+
+fn default_live_model() -> String {
+    "gpt-live-1.2".into()
 }
 
 /// `[codex]`：Codex 后端（13），见 docs/implementation/agent-backends.md 的“配置”。
@@ -61,6 +71,9 @@ pub struct CodexConfig {
     /// 额外传给 app-server 的环境变量名（代理、证书）。
     #[serde(default)]
     pub pass_env: Vec<String>,
+    /// app-server 连接模型用的代理。不写时只看 `pass_env`。
+    #[serde(default)]
+    pub http_proxy: Option<HttpProxy>,
     /// 宿主上 `codex-code-mode-host` 的路径。不写时从 `app_server[0]` 推出，空字符串表示不检查。
     #[serde(default)]
     pub code_mode_host: Option<String>,
@@ -75,6 +88,7 @@ impl Default for CodexConfig {
             accounts_dir: default_codex_accounts_dir(),
             uid_base: default_codex_uid_base(),
             pass_env: Vec::new(),
+            http_proxy: None,
             code_mode_host: None,
         }
     }
@@ -96,6 +110,9 @@ impl CodexConfig {
         }
         if self.uid_base < 1000 {
             bail!("[codex] uid_base 不能小于 1000");
+        }
+        if let Some(p) = &self.http_proxy {
+            p.check("[codex]")?;
         }
         if let Some(p) = &self.code_mode_host
             && !p.is_empty()
@@ -602,6 +619,9 @@ pub struct ModelConnection {
     pub api_key_env: Option<String>,
     #[serde(default, skip_serializing)]
     pub api_key_file: Option<PathBuf>,
+    /// 连接这个模型用的代理：不写时按环境变量，空字符串表示直连。
+    #[serde(default, skip_serializing)]
+    pub http_proxy: Option<HttpProxy>,
     #[serde(default = "default_context_tokens")]
     pub context_tokens: u64,
     #[serde(default = "default_max_output")]
@@ -1043,6 +1063,14 @@ impl Config {
         {
             bail!("[live] 只能指定 api_key_env 和 api_key_file 其中之一");
         }
+        if let Some(live) = &raw.live {
+            if live.model.trim().is_empty() {
+                bail!("[live] model 不能为空");
+            }
+            if let Some(p) = &live.http_proxy {
+                p.check("[live]")?;
+            }
+        }
         if raw.runtime.ready_timeout_secs == 0 {
             bail!("[runtime] ready_timeout_secs 必须大于零");
         }
@@ -1053,6 +1081,9 @@ impl Config {
         for c in &raw.model_connections {
             if !names.insert(c.name.clone()) {
                 bail!("模型连接重名: {}", c.name);
+            }
+            if let Some(p) = &c.http_proxy {
+                p.check(&format!("模型连接 {}", c.name))?;
             }
             if c.max_request_attachment_bytes
                 .is_some_and(|n| n == 0 || n > crate::media::REQUEST_MAX)
@@ -1135,6 +1166,40 @@ mod tests {
             .codex
             .unwrap();
         assert_eq!(c.code_mode_host.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn live_model_and_proxies() {
+        let c = Config::parse("[live]\n").unwrap().live.unwrap();
+        assert_eq!(c.model, "gpt-live-1.2");
+        assert!(c.http_proxy.is_none());
+        let c = Config::parse(
+            "[live]\nmodel = \"m\"\nhttp_proxy = \"http://p.test:1\"\n
+             [codex]\nhttp_proxy = \"\"\n
+             [[model_connections]]\nname = \"a\"\nhttp_proxy = \"http://u:p@p.test:2\"\n",
+        )
+        .unwrap();
+        assert_eq!(c.live.as_ref().unwrap().model, "m");
+        assert_eq!(
+            c.live.unwrap().http_proxy.unwrap().url(),
+            Some("http://p.test:1")
+        );
+        assert_eq!(c.codex.unwrap().http_proxy.unwrap().url(), None);
+        // 接口里的模型连接不带代理。
+        let shown = serde_json::to_string(&c.model_connections).unwrap();
+        assert!(!shown.contains("p.test"), "{shown}");
+        for (bad, at) in [
+            ("[live]\nmodel = \"\"\n", "[live]"),
+            ("[live]\nhttp_proxy = \"p:hunter2\"\n", "[live]"),
+            ("[codex]\nhttp_proxy = \"p:hunter2\"\n", "[codex]"),
+            (
+                "[[model_connections]]\nname = \"a\"\nhttp_proxy = \"p:hunter2\"\n",
+                "模型连接 a",
+            ),
+        ] {
+            let e = format!("{:#}", Config::parse(bad).unwrap_err());
+            assert!(e.contains(at) && !e.contains("hunter2"), "{e}");
+        }
     }
 
     #[test]

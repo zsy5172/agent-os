@@ -472,6 +472,22 @@ impl HostApi for Api {
                 Some(ctl) => admin_cli::port(&ctl, instance, epoch, rest).await,
                 None => CallReply::err(75, "agent: 宿主暂时不可用\n"),
             },
+            ["call", "dial", port, token, idle] => {
+                let (Ok(port), Ok(idle)) = (port.parse(), idle.parse()) else {
+                    return CallReply::err(2, "agent: 用法见 agent call --help\n");
+                };
+                if !crate::admin::live::IDLE.contains(&idle) {
+                    return CallReply::err(2, "agent: --idle 是 5 到 300 秒\n");
+                }
+                let Some(ctl) = self.control() else {
+                    return CallReply::err(75, "agent: 宿主暂时不可用\n");
+                };
+                let idle = Duration::from_secs(idle);
+                match crate::admin::live::dial(&ctl, instance, epoch, port, token, idle).await {
+                    Ok(()) => CallReply::ok(""),
+                    Err(e) => admin_cli::error_reply(&e),
+                }
+            }
             ["wait"] => match job {
                 Some(_) if let Ok(Some(text)) = self.store.remind_unanswered(instance) => {
                     CallReply::err(1, format!("agent: {text}\n"))

@@ -17,6 +17,7 @@ pub mod memory;
 pub mod node;
 pub mod prompt;
 pub mod protocol;
+pub mod proxy;
 pub mod relay;
 pub mod render;
 pub mod replay;
@@ -29,6 +30,7 @@ pub mod supervisor;
 pub(crate) mod testutil;
 pub mod tls;
 pub mod util;
+pub mod voice;
 pub mod workspace_usage;
 
 pub mod media;

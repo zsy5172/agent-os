@@ -293,9 +293,21 @@ pub fn render(row: &TimelineRow) -> String {
     out
 }
 
-/// 即时消息来信正文前的引用摘要和附件行（22 的“来信”“附件”）。
+/// 实例用 `agent call` 接通时，来信的发送人。
+pub const MICROPHONE: &str = "麦克风";
+
+/// 来信正文前的说明：通话里交代的事（21），即时消息的引用摘要和附件（22 的“来信”“附件”）。
 fn im_lines(p: &Value) -> Vec<String> {
     let mut out = Vec::new();
+    if p.get("live_call_id").is_some() {
+        let who = match p.get("from").and_then(Value::as_str) {
+            Some(MICROPHONE) => "说话的是麦克风旁边的人，没有核对身份。",
+            _ => "",
+        };
+        out.push(format!(
+            "[语音通话：转写可能听错字。回复会念给用户听，用一两句口语说结论。{who}]"
+        ));
+    }
     if let Some(q) = p.get("quote").and_then(Value::as_str) {
         let short: String = q.chars().filter(|c| !c.is_control()).take(80).collect();
         out.push(format!("[引用：{short}]"));
@@ -343,6 +355,17 @@ mod tests {
             at: "2026-12-15T09:12:03.000Z".into(),
             payload,
         }
+    }
+
+    #[test]
+    fn spoken_requests_ask_for_short_replies() {
+        let of = |from: &str| {
+            let p = json!({"message_id":"m1","source":"console","from":from,"body":"查磁盘","live_call_id":"x"});
+            render(&row("message.in", p))
+        };
+        assert!(of("admin").contains("\n[id=m1]\n[语音通话：") && !of("admin").contains("身份"));
+        assert!(of(MICROPHONE).contains("没有核对身份。]\n查磁盘\n"));
+        assert!(of("admin").contains("一两句口语") && !of("admin").contains("live_call_id"));
     }
 
     #[test]

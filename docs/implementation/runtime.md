@@ -149,6 +149,7 @@ CLI 连接 `/run/agent-os/cli.sock`，发送一帧请求，读取一帧结果，
 | `agent wait` | 宿主。登记本脚本的等待意向，CLI 立即退出。主后端是 Codex 时只说明结束回合就是等待，以 0 退出 |
 | `agent notify` | 宿主。从 stdin 读正文（1 字节到 4 KiB，自定），写一条唤醒的系统事件，渲染为 `[notify]` 加正文，正文按程序输出转义。没交给模型的已有 20 条时拒绝（自定），避免写错的循环一直花用量。宿主不可用时 CLI 每 3 秒重试，最多 10 分钟（自定）：后台程序往往只执行一次 |
 | `agent port open/list/close` | 宿主。为本机的网页申请网址，见[网页端口](pages.md) |
+| `agent call` | 实例内程序与宿主。用本机的麦克风和音箱语音通话，见[从设备上通话](live.md#从设备上通话) |
 | `agent inbox` | 宿主。显示本实例最近 20 条来信（自定），不推进消费位置 |
 | `agent history --after N` | 宿主。逐条显示序号大于 N 的会话记录，每条前加一行 `[seq N]`，一次最多 200 条（自定） |
 | `agent schedule add/list/remove` | 宿主，见[提醒](#提醒) |
@@ -360,6 +361,17 @@ max_output_tokens = 8192
 - `responses`：`POST {base_url}/responses`，系统提示词放 `instructions`，对话放 `input`（user 为 `input_text`，assistant 为 `output_text`），带 `store: false`，见下文“Responses 与消息阶段”。
 - 只请求一个候选，不使用流式。取消生成即放弃这次 HTTP 请求。
 - 密钥只在发起请求时读取，不进入日志、会话记录、接口响应或实例环境（[05](../proposals/05-root-and-gateway.md)）。
+
+#### 代理
+
+`[[model_connections]]`、`[live]`（[语音通话](live.md)）和 `[codex]`（[Codex 后端](agent-backends.md#配置)）各自可以写 `http_proxy`，只影响 Main 为这一项发起的连接：
+
+- 不写时按服务的环境变量 `HTTPS_PROXY`、`HTTP_PROXY`、`ALL_PROXY` 和 `NO_PROXY`。
+- 写成空字符串表示直连，忽略环境变量。
+- 只接受 `http://主机:端口`，可以带用户名和密码。HTTPS 和 WSS 经代理的 `CONNECT` 建立，代理看不到内容和密钥。
+- 本机回环地址始终直连。代理地址不出现在接口响应、日志和报错里。
+
+实例自己访问网络不经过这个代理。
 
 生成记录（`generation`）保存提供方、模型、配置修订、记忆快照摘要、输入记录范围、估计的输入长度 `estimated_tokens`、用量和结果。用量的 `input_tokens` 是整个输入，`cached_tokens` 是其中命中提供方缓存的部分，接口没有返回时为空。Anthropic 的 `input_tokens` 不含命中和写入缓存的部分，记录时加回。
 

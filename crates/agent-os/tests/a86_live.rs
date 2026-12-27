@@ -178,6 +178,38 @@ async fn a87_only_user_transcript_and_deduplicated_delegation() {
 }
 
 #[tokio::test]
+async fn a87_answer_to_a_question_keeps_the_original_request() {
+    let (h, c, l, id) = setup().await;
+    let (_b, mut up) = dial(&h, &c, &id, &l, "clarify").await;
+    let live = |s: &str, ms: u64| {
+        text(json!({"type":"session.output_transcript.delta","delta":s,"end_ms":ms}))
+    };
+    for (m, pause) in [
+        (transcript("帮我检查昨天构建失败的原因，", 2000), 0),
+        (transcript("先不要修改代码。", 3500), 2300),
+        (live("哪个项目？", 6000), 2300),
+        (transcript("Agent OS。", 11_000), 0),
+        (delegation_at("clarified", 11_400), 0),
+        (live("好的，我让它去查。", 12_000), 0),
+    ] {
+        up.send(m).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(pause)).await;
+    }
+    eventually(|| async { !messages(&h).is_empty() }).await;
+    let items = messages(&h);
+    assert_eq!(items.len(), 1);
+    let turns: Vec<&str> = items[0].1.lines().skip(1).collect();
+    assert_eq!(
+        turns,
+        [
+            "用户：帮我检查昨天构建失败的原因，先不要修改代码。",
+            "助手：哪个项目？",
+            "用户：Agent OS。"
+        ]
+    );
+}
+
+#[tokio::test]
 async fn a87_documented_transcript_is_fresh_late_in_session() {
     let (h, c, l, id) = setup().await;
     let (mut b, mut up) = dial(&h, &c, &id, &l, "late-transcript").await;

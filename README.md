@@ -45,7 +45,7 @@ This time the board also has a speaker and a lamp, and the agent runs in a virtu
 - You say *"From now on, when I say good night, turn the lamp off."* It writes that into its memory. Later you just say *"Good night"*, and the lamp goes out.
 - When nobody speaks, it waits, and no model calls are made.
 
-Agent OS has no voice assistant feature and no code for lamps. The agent built all of this on its own computer, over 7 messages. The lamp was the board's own LED, and synthesized speech stood in for a person; see the [test record](docs/implementation/hardware.md#端到端用另一台机器的麦克风音箱和灯) (in Chinese).
+This doesn't use Agent OS's own voice calls, and there is no code for lamps. The agent built all of this on its own computer, over 7 messages. The lamp was the board's own LED, and synthesized speech stood in for a person; see the [test record](docs/implementation/hardware.md#端到端用另一台机器的麦克风音箱和灯) (in Chinese).
 
 ## Why Agent OS?
 
@@ -78,7 +78,7 @@ Agent OS has no voice assistant feature and no code for lamps. The agent built a
 
 **Ways in, and models**
 
-- **Chat apps and voice calls.** Bind a Feishu or WeCom bot, or call an agent from the console.
+- **Chat apps and voice calls.** Bind a Feishu or WeCom bot, call an agent from the console, or say a wake word to a microphone on any of your machines and talk to it ([details](docs/implementation/live.md#从设备上通话), in Chinese).
 - **Open the web pages agents make.** An agent asks for an address with one command, and any browser signed in to the console can open it, whichever machine the agent runs on ([details](docs/implementation/pages.md), in Chinese).
 - **Bring your own model.** OpenAI- or Anthropic-style endpoints, with keys from environment variables or files.
 - **Easy on tokens.** No model calls while nothing is happening. Conversations only ever grow at the end, and compaction reuses the same prefix, so the provider's prompt cache keeps hitting ([measured](docs/implementation/runtime.md#提示词缓存与压缩2026-12-26): 80% to 97% of input tokens).

@@ -19,6 +19,8 @@ pub const HELP: &str = "agent：本机与 Agent OS 宿主之间的接口
                                 端口号，不能用时会说明原因，再用 --as 换一个 1025 以上的
   agent port list               申请过的网址
   agent port close PORT         收回
+  agent call                    用本机的麦克风和音箱让用户直接跟你说话，也有唤醒词程序，
+                                见 agent call --help
   agent wait                    本次脚本结束后等待新事件
   agent notify                  从 stdin 读正文，叫醒你自己：给后台程序用，等到了事情就执行它
   agent inbox                   最近的来信

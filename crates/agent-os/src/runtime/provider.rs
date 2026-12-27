@@ -3,12 +3,15 @@
 //! 流式。按模型开启时只注册一个 `bash` 工具（01）。密钥只在发起请求时读取，不进入
 //! 日志、会话记录或接口响应（05）。
 
+use std::collections::HashMap;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use base64::Engine as _;
 use serde_json::{Value, json};
 
 use crate::config::{ModelConnection, ProviderKind};
+use crate::proxy::HttpProxy;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -325,46 +328,36 @@ pub(crate) fn read_key(conn: &ModelConnection) -> Result<String, ProviderError> 
 }
 
 fn is_loopback(url: &str) -> bool {
-    reqwest::Url::parse(url).is_ok_and(|u| match u.host_str() {
-        Some("localhost") => true,
-        Some(h) => h
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback()),
-        None => false,
-    })
+    reqwest::Url::parse(url).is_ok_and(|u| u.host_str().is_some_and(crate::proxy::is_loopback))
 }
 
+/// 每种代理设置一个 HTTP 客户端，用到时建立。键 `Some(空)` 是直连，`None` 按环境变量。
 pub struct Client {
-    proxied: reqwest::Client,
-    direct: reqwest::Client,
+    clients: Mutex<HashMap<Option<HttpProxy>, reqwest::Client>>,
 }
 
 impl Client {
     pub fn new() -> anyhow::Result<Self> {
-        let build = |direct: bool| {
-            let mut b = reqwest::Client::builder()
-                .timeout(REQUEST_TIMEOUT)
-                .connect_timeout(Duration::from_secs(30))
-                .user_agent(concat!("agent-os/", env!("CARGO_PKG_VERSION")));
-            if direct {
-                b = b.no_proxy();
-            }
-            b.build()
+        let c = Self {
+            clients: Mutex::default(),
         };
-        Ok(Self {
-            proxied: build(false)?,
-            direct: build(true)?,
-        })
+        // 证书等环境问题在启动时就报告。
+        c.http(None)?;
+        Ok(c)
     }
 
-    fn http(&self, url: &str) -> &reqwest::Client {
-        if is_loopback(url) {
-            &self.direct
-        } else {
-            &self.proxied
+    fn http(&self, proxy: Option<&HttpProxy>) -> anyhow::Result<reqwest::Client> {
+        let mut all = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = all.get(&proxy.cloned()) {
+            return Ok(c.clone());
         }
+        let b = reqwest::Client::builder()
+            .timeout(REQUEST_TIMEOUT)
+            .connect_timeout(Duration::from_secs(30))
+            .user_agent(concat!("agent-os/", env!("CARGO_PKG_VERSION")));
+        let c = crate::proxy::http(b, proxy)?.build()?;
+        all.insert(proxy.cloned(), c.clone());
+        Ok(c)
     }
 
     pub async fn complete(
@@ -386,8 +379,15 @@ impl Client {
             ProviderKind::Anthropic => format!("{base}/messages"),
             ProviderKind::Responses => format!("{base}/responses"),
         };
+        let direct = HttpProxy::direct();
+        let proxy = if is_loopback(&url) {
+            Some(&direct)
+        } else {
+            conn.http_proxy.as_ref()
+        };
         let mut rb = self
-            .http(&url)
+            .http(proxy)
+            .map_err(|_| ProviderError::Fatal(format!("模型连接 {} 的代理无效", conn.name)))?
             .post(&url)
             .json(&wire_body(conn.kind, model, req));
         rb = match conn.kind {
@@ -966,6 +966,74 @@ fn parse_responses(v: &Value, tool: bool) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 充当代理：收一条请求，返回请求行和 `Proxy-Authorization`，回一个最短的模型响应。
+    async fn one_proxied_request(l: tokio::net::TcpListener) -> (String, bool) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut c, _) = l.accept().await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(c.read_u8().await.unwrap());
+        }
+        let body = r#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}"#;
+        c.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let head = String::from_utf8(head).unwrap();
+        (
+            head.lines().next().unwrap().to_owned(),
+            // u:p
+            head.to_ascii_lowercase()
+                .contains("proxy-authorization: basic dtpw\r\n"),
+        )
+    }
+
+    #[tokio::test]
+    async fn model_requests_use_the_configured_proxy() {
+        let _ = rustls::crypto::CryptoProvider::install_default((*crate::tls::provider()).clone());
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("k");
+        std::fs::write(&key, "test-key").unwrap();
+        let cfg = format!(
+            "[[model_connections]]\nname = \"c\"\nmodels = [\"m\"]\n\
+             base_url = \"http://model.example.test/v1\"\napi_key_file = {key:?}\n\
+             http_proxy = \"http://u:p@{}\"\n",
+            l.local_addr().unwrap()
+        );
+        let conn = crate::config::Config::parse(&cfg)
+            .unwrap()
+            .model_connections
+            .remove(0);
+        let seen = tokio::spawn(one_proxied_request(l));
+        let req = ChatRequest {
+            system: "s".into(),
+            messages: vec![],
+            max_tokens: 10,
+            bash_tool: false,
+        };
+        assert!(
+            Client::new()
+                .unwrap()
+                .complete(&conn, "m", &req)
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            seen.await.unwrap(),
+            (
+                "POST http://model.example.test/v1/chat/completions HTTP/1.1".into(),
+                true
+            )
+        );
+    }
+
     #[test]
     fn native_media_wire_formats_keep_order_and_tool_result() {
         let mut output = Message::user("prefix\n[image a1]\nsuffix");
@@ -1058,6 +1126,7 @@ mod tests {
             base_url: None,
             api_key_env: None,
             api_key_file: None,
+            http_proxy: None,
             context_tokens: 1000,
             max_output_tokens: 10,
             bash_tool_models: vec![],

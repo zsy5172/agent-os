@@ -71,6 +71,7 @@ root@device:/workspace# agent wait
 | `agent schedule add --cron EXPR --tz ZONE --message TEXT` | 创建周期唤醒。停机期间错过的时刻，开机后只补发最近一次，事件注明原定时刻和跳过次数 |
 | `agent schedule list`、`agent schedule remove ID` | 查看和删除计划 |
 | `agent port open PORT [--as PORT2] [--name N]`、`agent port list`、`agent port close PORT` | 申请、列出、收回网址，让用户的浏览器打开本机的网页，见[网页端口](../implementation/pages.md) |
+| `agent call [--idle SECS] [--full-duplex] [--captions]`、`agent call --wake-script` | 用本机的麦克风和音箱让用户直接说话，输出唤醒词程序，见[从设备上通话](../implementation/live.md#从设备上通话) |
 | `agent reset` | 请求重置本机，无参数。先保存请求，当前脚本应在此结束。重建后由启动事件报告结果 |
 | `agent admin …` | 只在管理实例中可用，管理其他实例，见 [17](17-main-agent.md) |
 

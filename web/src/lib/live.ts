@@ -2,6 +2,8 @@ import { getCsrfToken } from '@/api/client'
 
 const RATE = 24000
 const MAX_LAG = 0.6
+/** 助手的话最多排队这么久。上游可能发得比播放快，不能当成积压丢掉。 */
+const MAX_QUEUE = 120
 export class Phone {
   private audio = new AudioContext({ sampleRate: RATE })
   private mic?: MediaStream
@@ -81,11 +83,18 @@ export class Phone {
 
   private play(data: ArrayBuffer) {
     if (!data.byteLength || data.byteLength % 2) return
-    if (this.until - this.audio.currentTime + data.byteLength / (RATE * 2) > MAX_LAG) this.flush()
     const view = new DataView(data)
     const buffer = this.audio.createBuffer(1, data.byteLength / 2, RATE)
     const out = buffer.getChannelData(0)
-    for (let i = 0; i < out.length; i++) out[i] = view.getInt16(i * 2, true) / 32768
+    let silent = true
+    for (let i = 0; i < out.length; i++) {
+      out[i] = view.getInt16(i * 2, true) / 32768
+      if (Math.abs(out[i]!) > 0.005) silent = false
+    }
+    // 网络停顿后靠跳过静音赶上进度，说话的部分一句不丢。
+    const queued = this.until - this.audio.currentTime
+    if (silent && queued > MAX_LAG) return
+    if (queued > MAX_QUEUE) this.flush()
     const source = this.audio.createBufferSource()
     source.buffer = buffer
     source.connect(this.audio.destination)

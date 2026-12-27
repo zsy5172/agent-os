@@ -309,11 +309,14 @@ exec_server = "/opt/agent-os/bin/codex-exec-server"   # 实例内路径，来自
 version = "0.178.0"
 accounts_dir = "/var/lib/agent-os-codex"
 uid_base = 64000
-pass_env = []                              # 例如 ["HTTPS_PROXY", "SSL_CERT_FILE"]
+pass_env = []                              # 例如 ["SSL_CERT_FILE"]
+# http_proxy = "http://127.0.0.1:7890"
 # code_mode_host = "/opt/codex-0.178.0/codex-code-mode-host"
 ```
 
 没有 `[codex]` 节时 Codex 后端不可用，主后端只能选 `native`。宿主与工具目录里的 `codex` 由管理员放置同一版本，见[限制](#限制)。
+
+`http_proxy` 是 app-server 访问 OpenAI 用的代理，写法见 [Runtime 的“代理”](runtime.md#代理)。写了就由它决定 app-server 的 `HTTPS_PROXY`，本机地址不走代理，`pass_env` 里的代理变量不再传递。不写时仍可用 `pass_env` 传代理变量。
 
 `code_mode_host` 是宿主上 `codex-code-mode-host` 的路径（自定）。0.178.0 的 app-server 要靠它执行命令，缺了它账号照样登录、回合照样开始，模型却不能执行命令。
 

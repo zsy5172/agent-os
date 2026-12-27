@@ -1,7 +1,7 @@
 ---
 doc_status: proposal
 doc_owner: agent-os
-status_reviewed: 2026-12-20
+status_reviewed: 2026-12-27
 ---
 
 # 21 · GPT-Live 语音对话与任务委派
@@ -90,17 +90,19 @@ Main 只接受当前状态允许的消息。拒绝重复启动、提前发音频
 
 - **格式**。两段连接都用 24 kHz、单声道、有符号 16 位小端 PCM，无文件头。浏览器负责采集、重采样和播放。上行可按 20 毫秒分块，每块 480 个样本、960 字节。每条二进制消息须包含完整样本，拒绝奇数字节和超限消息。
 - **转发**。Main 将上行字节编码为 Base64，写入 `session.input_audio.append` 的 `audio`。收到 `session.output_audio.delta` 时解码 `delta`，按顺序发回浏览器。收发独立，等待实例回复时照常交谈。
-- **延迟**。按音频时长限制两端的收发队列，浏览器同时检查 `bufferedAmount`。播放积压时丢弃过时音频。上行持续阻塞时结束通话并提示重拨，避免把残缺的话当作完整指令。代理应允许长连接和心跳。
+- **延迟**。按音频时长限制两端的收发队列，浏览器同时检查 `bufferedAmount`。播放积压时跳过静音赶上进度，不丢说话的部分。上行持续阻塞时结束通话并提示重拨，避免把残缺的话当作完整指令。代理应允许长连接和心跳。
 - **插话和静音**。Live 持续听取用户讲话。浏览器检测到用户插话时清掉本地尚未播放的旧音频，继续采集。上游音频没有播放时间戳和结束事件，以本地播放队列跟踪进度。静音时浏览器停止上传，Main 发送 `session.input_audio.mute`，解除时发送 `session.input_audio.unmute`。静音期间仍可听取回答。
 
 ## 何时投递一封来信
 
 1. Main 在内存里按角色和时间整理 `session.input_transcript.delta` 和 `session.output_transcript.delta`。闲聊和转写片段都不触发实例推理。
-2. 收到 `session.delegation.created` 并确认 `delegation.target` 为 `client`。事件只给出委派标识和时间位置等信息，没有任务正文。用 `offset_ms` 对齐转写，结合最近的问题和用户更正，等相关用户话语完整后再投递。无法确定意图时请 Live 追问。不能把 Live 的猜测、承诺或后台回复当作用户指令。
+2. 收到 `session.delegation.created` 并确认 `delegation.target` 为 `client`。事件只给出委派标识和时间位置等信息，没有任务正文。用 `offset_ms` 对齐转写，等相关用户话语完整后再投递。上一封来信之后说过的话都带上，停顿不清空：用户可能先交代了事情，再回答 Live 的追问。Live 的话只作标明来历的上下文。无法确定意图时请 Live 追问。不能把 Live 的猜测、承诺或后台回复当作用户指令。
 3. Main 以登录用户身份走现有 `console` 投递路径。正文保留用户原话，必要时单独标明所回应的问题或原消息 ID。按 `(session.id, delegation.id)` 生成稳定的 `client_msg_id`，复用来信去重，记录对应的实例和来信 ID。同一委派重复到达只认同一封信。
 4. 用户在投递前改口，采用更正后的要求。投递后说“只查原因，先别修改”，把更正作为关联原来信的补充消息交给同一实例。按 [02](02-terminal-events.md) 或 [13](13-agent-backends.md) 处理，不重发原任务。
 
 例如总管问“需要我直接修复吗？”，用户说“先别改，只告诉我原因”。这次来信的指令只有用户这句话。总管的提问用于说明用户在回答什么。
+
+又如用户说“帮我检查昨天构建失败的原因，先不要修改代码”，Live 问“哪个项目？”，用户答“Agent OS”，然后才委派。来信要含第一句的任务和限制，不能只剩“Agent OS”。
 
 ## 哪些结果可以说出来
 
@@ -114,6 +116,15 @@ Main 只取接听实例中 `reply_to` 指向本通话来信的出站消息，按
 
 回传带上原 `delegation_id`，每次追加不超过 500 token。长内容保留在会话页，语音只提示用户查看全文。回复按数据处理，不能写入 `session.instructions.append`。Live 接收了更新也不能据此把回复标为用户已听。
 
+## 从设备上通话
+
+接在节点上的麦克风和音箱也可以是电话。实例授权了声卡后，平时在本机听唤醒词，听到才接通，用法和实现见[实现记录](../implementation/live.md#从设备上通话)。规则与网页通话相同，另有几点：
+
+- 接听的是拨打的实例自己，不能指定别的实例。音频和事件由 Main 转发，密钥不进实例和 Node。
+- 等唤醒词时不连接 GPT-Live。它没有唤醒词功能，待机也按时间收费，而且要把一直录到的声音传出去。
+- 说话的人没有登录，来信注明是麦克风，没有核对身份。
+- 没有挂断按钮，由 Main 按告别、安静和时长上限挂断。
+
 ## 挂断、断线和隐私
 
 - **取消任务**。插话、静音或挂断都不取消已投递的任务。用户明确要求取消时才把请求交给实例，收到确认后再报告取消结果。
@@ -123,7 +134,7 @@ Main 只取接听实例中 `reply_to` 指向本通话来信的出站消息，按
 
 ## 验收
 
-见 [12](12-implementation-plan.md) 的 A86–A90。先用模拟 Live 服务和固定回复实例验证消息流，再用浏览器经反向代理实测插话、并行任务、弱网和断线。
+见 [12](12-implementation-plan.md) 的 A86–A90 和 A126。先用模拟 Live 服务和固定回复实例验证消息流，再用浏览器经反向代理实测插话、并行任务、弱网和断线。
 
 接口参考 OpenAI 的 [WebSocket 连接](https://developers.openai.com/api/docs/guides/voice-websockets?api=live)和[客户端委派](https://developers.openai.com/api/docs/guides/live-delegation?delegation-mode=client)。
 

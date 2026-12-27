@@ -6,6 +6,7 @@ fn main() {
     let code = match args.first().map(String::as_str) {
         Some("daemon") => agent_os::guest::daemon::main(&args[1..]),
         Some("bridge") => agent_os::guest::bridge::main(&args[1..]),
+        Some("call") => agent_os::guest::call::main(&args[1..]),
         _ => agent_os::guest::cli::main(args),
     };
     std::process::exit(code);

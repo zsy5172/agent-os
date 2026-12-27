@@ -243,6 +243,15 @@ impl Spawner for ProcessSpawner {
                     cmd.env(name, v);
                 }
             }
+            if let Some(p) = &cfg.http_proxy {
+                for v in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"] {
+                    cmd.env_remove(v).env_remove(v.to_ascii_lowercase());
+                }
+                if let Some(url) = p.url() {
+                    cmd.env("HTTPS_PROXY", url)
+                        .env("NO_PROXY", "localhost,127.0.0.1,::1");
+                }
+            }
             if isolate {
                 // 标准库在以 root 设置 uid 时先清空附加组（setgroups），再 setgid、setuid。
                 cmd.uid(uid).gid(uid);
@@ -474,6 +483,7 @@ mod tests {
             base_url: base.map(str::to_string),
             api_key_env: Some("AGENT_OS_TEST_NEVER_SET".into()),
             api_key_file: None,
+            http_proxy: None,
             context_tokens: 1,
             max_output_tokens: 1,
             bash_tool_models: vec![],
@@ -602,6 +612,7 @@ mod tests {
             app_server: vec!["/usr/bin/env".into()],
             accounts_dir: dir.path().join("acc"),
             pass_env: vec!["AGENT_OS_TEST_NEVER_SET".into()],
+            http_proxy: Some(serde_json::from_value(json!("http://p.test:1")).unwrap()),
             ..Default::default()
         };
         let acct = CodexAccount {
@@ -628,7 +639,19 @@ mod tests {
             .map(|(k, _)| k)
             .collect();
         keys.sort();
-        assert_eq!(keys, ["CODEX_HOME", "HOME", "LANG", "PATH", "TMPDIR"]);
+        assert_eq!(
+            keys,
+            [
+                "CODEX_HOME",
+                "HOME",
+                "HTTPS_PROXY",
+                "LANG",
+                "NO_PROXY",
+                "PATH",
+                "TMPDIR"
+            ]
+        );
+        assert!(out.contains("HTTPS_PROXY=http://p.test:1\n"));
         assert!(out.contains(&format!(
             "CODEX_HOME={}",
             dir.path().join("acc/a1/codex").display()

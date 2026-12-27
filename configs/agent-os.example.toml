@@ -61,6 +61,7 @@ models = ["example-model"]
 # api_key_file = "/etc/agent-os/keys/example"
 # context_tokens = 128000
 # max_output_tokens = 8192
+# http_proxy = "http://127.0.0.1:7890"  # 不写时按 HTTPS_PROXY 等环境变量，"" 表示直连
 # 个别模型无法稳定输出纯 Bash 时，改用唯一一个 bash 工具传送脚本（默认关闭，01）。
 # bash_tool_models = ["example-model"]
 
@@ -94,7 +95,9 @@ session_max_hours = 168
 # [live]
 # api_key_env = "OPENAI_API_KEY"
 # api_key_file = "/etc/agent-os/keys/live"  # 与 api_key_env 二选一
+# model = "gpt-live-1.2"
 # voice = "marin"
+# http_proxy = "http://127.0.0.1:7890"      # 与 [[model_connections]] 的写法相同
 # instructions = "用简短自然的中文交谈。需要查询或操作时委派给后台助手。听不清就追问。只有收到执行结果后才能说事情已经办好。"
 
 # 管理页的设备通知（服务默认开启；设备仍需用户授权，安装管理页不依赖 Web Push）。

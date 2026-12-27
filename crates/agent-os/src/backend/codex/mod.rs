@@ -769,6 +769,7 @@ mod tests {
             base_url: Some("https://proxy.example/v1".into()),
             api_key_env: None,
             api_key_file: Some(t.fx.dir.path().join("missing")),
+            http_proxy: None,
             context_tokens: 1,
             max_output_tokens: 1,
             bash_tool_models: vec![],

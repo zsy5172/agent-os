@@ -17,6 +17,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use super::auth::Authed;
 use super::instances::summary;
 use super::{ApiError, ApiResult, AppState, Body};
+use crate::manage::{Actor, Control};
 use crate::render;
 use crate::store::{Notice, Store, TimelineRow};
 
@@ -251,53 +252,50 @@ pub(super) fn deliver(state: &AppState, a: &Authed, id: &str, req: MessageReq) -
             "client_msg_id 须为 1 到 128 个字母、数字或 -_.:",
         ));
     }
-    deliver_console(state, a, id, &req.client_msg_id, &req.body, None)
+    check_body(&req.body)?;
+    let v = state
+        .ctl
+        .post_console(id, &a.username, &req.client_msg_id, &req.body)?;
+    audit_message(&state.ctl, &a.actor(), id, &req.body, &v);
+    Ok(v)
 }
 
+/// 投递通话里交代的事。`sender` 是信头里的发送人。
 pub(super) fn deliver_voice(
-    state: &AppState,
-    a: &Authed,
+    ctl: &Control,
+    actor: &Actor,
+    sender: &str,
     id: &str,
     internal_id: &str,
     body: &str,
     call_id: &str,
 ) -> ApiResult<Value> {
-    deliver_console(state, a, id, internal_id, body, Some(call_id))
+    check_body(body)?;
+    let v = ctl.post_live_console(id, sender, internal_id, body, call_id)?;
+    audit_message(ctl, actor, id, body, &v);
+    Ok(v)
 }
 
-fn deliver_console(
-    state: &AppState,
-    a: &Authed,
-    id: &str,
-    message_key: &str,
-    body: &str,
-    call: Option<&str>,
-) -> ApiResult<Value> {
+fn check_body(body: &str) -> ApiResult<()> {
     if body.trim().is_empty() || body.len() > MAX_MESSAGE {
         return Err(ApiError::bad_request(
             "invalid_field",
             "消息不能为空，且不超过 64 KB",
         ));
     }
-    let v = match call {
-        Some(call_id) => {
-            state
-                .ctl
-                .post_live_console(id, &a.username, message_key, body, call_id)?
-        }
-        None => state.ctl.post_console(id, &a.username, message_key, body)?,
-    };
-    let dup = v["duplicate"].as_bool() == Some(true);
-    if !dup {
-        state.ctl.audit(
-            &a.actor(),
+    Ok(())
+}
+
+fn audit_message(ctl: &Control, actor: &Actor, id: &str, body: &str, v: &Value) {
+    if v["duplicate"].as_bool() != Some(true) {
+        ctl.audit(
+            actor,
             "message.send",
             Some(id),
             "success",
             json!({"message_id": v["message_id"], "bytes": body.len()}),
         );
     }
-    Ok(v)
 }
 
 pub async fn jobs(

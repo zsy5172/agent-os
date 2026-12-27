@@ -354,6 +354,7 @@ pub async fn fake_model(dir: &std::path::Path) -> (FakeModel, ModelConnection) {
         base_url: Some(format!("http://{addr}/v1")),
         api_key_env: None,
         api_key_file: Some(key),
+        http_proxy: None,
         context_tokens: 128_000,
         max_output_tokens: 1024,
         bash_tool_models: vec![],

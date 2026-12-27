@@ -2,6 +2,7 @@
 //! 见 `docs/implementation/runtime.md` 的“实例内：agent”。
 
 pub mod bridge;
+pub mod call;
 pub mod cli;
 pub mod daemon;
 mod jobs;
