@@ -51,6 +51,7 @@ username = "admin"
 password_hash = "\$argon2id\$v=19\$m=19456,t=2,p=1\$ZXhhbXBsZXNhbHQwMDAw\$REPLACE+ME+WITH+YOUR+OWN+HASH+0000000000"
 CONF
 cp "$r/etc/agent-os/agent-os.toml" "$work/config.copy"
+chmod 0700 "$r/etc/agent-os"
 
 serve() {
     "$r/usr/local/bin/agent-os" --config "$r/etc/agent-os/agent-os.toml" serve >>"$work/serve.log" 2>&1 &
@@ -82,9 +83,16 @@ chmod +x "$work/exec"
 cmp -s "$work/exec" "$r/opt/agent-os/bin/codex-exec-server" || fail "升级丢失独立执行端"
 [ -x "$r/opt/agent-os/bin/codex-exec-server" ] || fail "执行端不可执行"
 cmp -s "$work/config.copy" "$r/etc/agent-os/agent-os.toml" || fail "更新改动了已有配置"
+[ "$(stat -c %a "$r/etc/agent-os")" = 700 ] || fail "更新改动了已有配置目录权限"
 [ -x "$r/opt/agent-os.prev/bin/agent" ] || fail "没有保留上一份工具目录"
 [ -e "$r/opt/agent-os.new" ] && fail "残留 agent-os.new"
 [ "$before" = "$(sha256sum < "$r/var/lib/agent-os/agent-os.db")" ] || fail "安装改动了数据库"
+
+# 配置文件指向示例时，刷新示例也不能修改配置。
+mv "$r/etc/agent-os/agent-os.toml" "$r/etc/agent-os/agent-os.example.toml"
+ln -s agent-os.example.toml "$r/etc/agent-os/agent-os.toml"
+"$pkg/install.sh" --root "$r" >/dev/null
+cmp -s "$work/config.copy" "$r/etc/agent-os/agent-os.toml" || fail "升级覆盖了链接的配置"
 
 # 早于工具版本目录的沙箱仍直接挂载 /opt/agent-os 时拒绝更新，不动任何文件。
 legacy="$r/var/lib/agent-os/instances/inst-legacy/bundles/inst-legacy-e1"
@@ -95,6 +103,10 @@ if "$pkg/install.sh" --root "$r" >/dev/null 2>&1; then
     fail "仍有直接挂载工具目录的沙箱时应拒绝更新"
 fi
 [ "$tools_before" = "$(ls -i -d "$r/opt/agent-os.prev")" ] || fail "拒绝更新时改动了上一份工具目录"
+printf '{"mounts":[{"source":"/opt/agent-os"}]}' > "$legacy/config.json"
+if "$pkg/install.sh" --root "$r" >/dev/null 2>&1; then
+    fail "紧凑格式的 config.json 也应识别直接挂载"
+fi
 rm -rf "$r/var/lib/agent-os/instances/inst-legacy"
 
 # 基础系统归档：模拟升级（改 VERSION），内容相同时沿用旧名字，不另存；内容不同时按
@@ -115,7 +127,31 @@ cmp -s "$work/rootfs-a.tar.zst" "$images/custom.tar.zst" || fail "没有按 --ro
 "$work/pkg-next/install.sh" --root "$r" --rootfs "$work/rootfs-b.tar.zst" >/dev/null
 cmp -s "$work/rootfs-b.tar.zst" "$images/debian-13-$version-next.tar.zst" \
     || fail "内容不同的基础系统没有按新默认名安装"
+printf 'existing' > "$images/bound.tar"
+if "$pkg/install.sh" --root "$r" --rootfs "$work/rootfs-b.tar.zst" --rootfs-name bound >/dev/null 2>&1; then
+    fail "新归档不能取代已绑定的同名 .tar"
+fi
+[ ! -e "$images/bound.tar.zst" ] || fail "新归档改变了基础系统的解析结果"
 rm -rf "$work/pkg-next"
+
+# 虚拟机归档预检必须在换掉宿主服务之前完成。
+vm="$work/vm"
+mkdir -p "$vm/modules/test"
+for f in cloud-hypervisor virtiofsd initrd.img versions; do echo test > "$vm/$f"; done
+chmod 0755 "$vm/cloud-hypervisor" "$vm/virtiofsd"
+tar --zstd -C "$vm" -cf "$work/vm.tar.zst" .
+old_bin="$(stat -c %i "$r/usr/local/bin/agent-os")"
+if "$pkg/install.sh" --root "$r" --vm "$work/vm.tar.zst" >/dev/null 2>&1; then
+    fail "虚拟机归档缺少本机内核时应拒绝更新"
+fi
+[ "$old_bin" = "$(stat -c %i "$r/usr/local/bin/agent-os")" ] || fail "预检失败却替换了宿主服务"
+case "$(uname -m)" in x86_64) kernel=vmlinux ;; aarch64) kernel=Image ;; esac
+echo test > "$vm/$kernel"
+tar --zstd -C "$vm" -cf "$work/vm.tar.zst" .
+"$pkg/install.sh" --root "$r" --vm "$work/vm.tar.zst" >/dev/null
+"$pkg/install.sh" --root "$r" --vm "$work/vm.tar.zst" >/dev/null
+[ -s "$r/usr/lib/agent-os/vm/$kernel" ] || fail "未安装内核"
+[ ! -e "$r/usr/lib/agent-os/vm.prev" ] || fail "重复安装了相同的虚拟机归档"
 
 serve
 stop

@@ -18,6 +18,8 @@ set -eu
 ch_version=v55.0
 
 out=${1:?用法：build-vm.sh <输出目录>}
+# 后续步骤会到临时目录工作，先固定相对输出路径。
+case "$out" in /*) ;; *) out="$PWD/$out" ;; esac
 arch=$(dpkg --print-architecture)
 case "$arch" in
     amd64)
@@ -42,7 +44,7 @@ cd "$work"
 
 # 内核元包指向带版本号的内核包。
 meta="linux-image-$arch"
-pkg=$(apt-cache depends "$meta" | awk '/Depends: linux-image-[0-9]/ {print $2; exit}')
+pkg=$(LC_ALL=C apt-cache depends "$meta" | awk '/Depends: linux-image-[0-9]/ {print $2; exit}')
 [ -n "$pkg" ] || { echo "找不到 $meta 依赖的内核包" >&2; exit 1; }
 apt-get download "$pkg" virtiofsd >/dev/null
 mkdir root
@@ -109,8 +111,9 @@ done
 : > initrd/load
 for m in $mods; do
     # 内建的模块没有 insmod 行，跳过即可。
-    modprobe -d root -S "$ver" --show-depends "$m" | awk '$1 == "insmod" {print $2}'
-done | awk '!seen[$0]++' | while read -r ko; do
+    modprobe -d root -S "$ver" --show-depends "$m" >> dependencies
+done
+awk '$1 == "insmod" && !seen[$2]++ {print $2}' dependencies | while read -r ko; do
     name=$(basename "$ko")
     case "$name" in
         *.ko.xz) xz -dc "$ko" > "initrd/lib/modules/${name%.xz}"; name=${name%.xz} ;;

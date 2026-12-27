@@ -65,6 +65,7 @@ agent-os-<版本>-<架构>/
 | `--codex-exec-server FILE` | 升级沿用现有独立执行端 | 从可执行文件安装到 `/opt/agent-os/bin/codex-exec-server`，与宿主 app-server 同版本 |
 | `--rootfs FILE` | 无 | 同时安装一份基础系统归档 |
 | `--rootfs-name NAME` | `debian-13-<版本>` | 归档安装为 `<images_dir>/<NAME>.tar.zst`。没写这个选项、而 `images_dir` 里已有内容相同的归档时沿用它，不另存 |
+| `--images-dir DIR` | `/var/lib/agent-os/images` | 基础系统归档目录。与 `--data-dir` 一样，填写目标根目录内的绝对路径 |
 | `--vm FILE` | 无 | 同时安装虚拟机文件归档到 `/usr/lib/agent-os/vm`，只有用虚拟机的机器需要 |
 | `--data-dir DIR` | `/var/lib/agent-os` | 服务的数据目录，用来检查仍直接挂载旧工具目录的沙箱 |
 
@@ -73,10 +74,10 @@ agent-os-<版本>-<架构>/
 1. **宿主服务**。新文件先写到 `/usr/local/bin/agent-os.new`，再改名替换。正在运行的服务继续使用旧文件，重启后才用新版本。
 2. **工具目录**。写到 `/opt/agent-os.new`，然后把现有的 `/opt/agent-os` 改名为 `/opt/agent-os.prev`（只保留上一份，供回退），再把新目录改名为 `/opt/agent-os`。实例挂载的是服务启动沙箱时复制的版本目录（[Runtime](runtime.md#工具版本)），不受替换影响，停启或重建后才用新工具（09）。
    早于版本目录的沙箱直接挂载 `/opt/agent-os`，改名后它们用的是 `/opt/agent-os.prev`。所以脚本在改动任何文件之前检查数据目录里的 bundle：有 `config.json` 仍以 `/opt/agent-os` 为来源、且 `/opt/agent-os.prev` 已存在时拒绝安装，提示先停启这些实例。
-3. **配置**。`/etc/agent-os/agent-os.toml` 不存在时从示例复制，属主 root，权限 0640；已存在时不改动。示例另存为 `/etc/agent-os/agent-os.example.toml` 供对照，每次覆盖。
+3. **配置**。`/etc/agent-os/agent-os.toml` 不存在时从示例复制，属主 root，权限 0640；已有配置文件和配置目录的权限保持不变。配置是失效的符号链接时中止安装。示例另存为 `/etc/agent-os/agent-os.example.toml` 供对照。除非实际配置指向这个文件，每次安装都会刷新示例。
 4. **systemd unit**。写到 `/usr/lib/systemd/system/agent-os.service` 和 `agent-os-node.service`（节点用，见 [节点](nodes.md#node-端命令)）。目标根目录是 `/` 且有 `systemctl` 时执行 `systemctl daemon-reload`。脚本不启用、不启动、不重启服务。
-5. **基础系统**（给了 `--rootfs` 时）。没写 `--rootfs-name` 时，先在 `images_dir` 里找内容相同的 `*.tar.zst`（先比大小再逐字节比较）：找到就沿用那个名字，不另存，并提示配置里继续用它（默认名带版本号，内容相同的归档每次升级本来会另存一份，自定）。否则目标文件已存在且内容不同就拒绝，不覆盖已绑定实例可能还在用的归档（09）；内容相同时跳过；安装后提示把名字加入 `base_systems`。写了 `--rootfs-name` 时只按这个名字处理。
-6. **虚拟机文件**（给了 `--vm` 时）。改动任何文件之前先核对归档内容。解到 `vm.new`，与已安装的内容相同时跳过，否则把现有目录改名为 `vm.prev` 再换上。运行中的虚拟机仍挂着旧的模块目录，所以上一份保留到下次更新；连续更新两次之前，先停启仍在运行的虚拟机。归档里的 `versions` 记录 Cloud Hypervisor、`virtiofsd` 和内核包的版本。
+5. **基础系统**（给了 `--rootfs` 时）。没写 `--rootfs-name` 时，先在 `images_dir` 里找内容相同的 `*.tar.zst`（先比大小再逐字节比较）：找到就沿用那个名字，不另存，并提示配置里继续用它（默认名带版本号，内容相同的归档每次升级本来会另存一份，自定）。否则目标文件已存在且内容不同就拒绝，不覆盖已绑定实例可能还在用的归档（09）；内容相同时跳过；安装后提示把名字加入 `base_systems`。写了 `--rootfs-name` 时只按这个名字处理。已存在同名的未压缩 `.tar` 且没有 `.tar.zst` 时，拒绝新增同名压缩包，以免改变已有实例重置系统时使用的归档。
+6. **虚拟机文件**（给了 `--vm` 时）。替换服务之前先解到同级临时目录，检查本机架构的内核、程序、初始内存盘、版本文件和模块目录。与已安装的内容相同时跳过，否则把现有目录改名为 `vm.prev` 再换上。运行中的虚拟机仍挂着旧的模块目录，所以上一份保留到下次更新；连续更新两次之前，先停启仍在运行的虚拟机。归档里的 `versions` 记录 Cloud Hypervisor、`virtiofsd` 和内核包的版本。
 7. 打印版本、安装的路径和下一步要执行的命令。
 
 旧配置若指定 `exec_server = "/opt/agent-os/bin/codex"`，请先安装独立执行端，删除该配置项以使用新默认值，重启服务并停启相关实例。仍使用旧 CLI 时需要自行维护工具目录里的 CLI 和依赖。
@@ -91,7 +92,7 @@ agent-os-<版本>-<架构>/
 sudo bash install-node.sh v1.2.3
 ```
 
-脚本按 `uname -m` 选择 x86_64 或 aarch64，从项目的 GitHub Release 下载 `SHA256SUMS`、发行包和 Debian 13 基础系统。有可用的 KVM 时（ARM64 还要求 GICv3）另取虚拟机文件归档；没有 KVM 的机器要装 runc。校验各个归档后调用包内安装脚本，镜像名为 `debian-13`。安装成功后用 `node join` 提示输入邀请并启动节点服务。也可把邀请从标准输入传入。邀请不会决定下载地址或安装参数。
+脚本按 `uname -m` 选择 x86_64 或 aarch64，从项目的 GitHub Release 下载 `SHA256SUMS`、发行包和 Debian 13 基础系统。有可用的 KVM 时（ARM64 还要求中断列表或设备树显示支持 GICv3）另取虚拟机文件归档；没有 KVM 的机器要装 runc。校验各个归档后调用包内安装脚本，镜像名为 `debian-13`。安装成功后用 `node join` 提示输入邀请并启动节点服务。也可把邀请从标准输入传入。邀请不会决定下载地址或安装参数。
 
 离线安装时，第二个参数可指定包含上述文件的本地发行目录。校验清单和产物来自同一发布源，仍需信任该来源。脚本用于首次安装，已有同名但内容不同的镜像会中止安装。升级沿用下文的手工流程。打包时把发行版本传给编译器，节点协商与 `agent-os --version` 使用同一版本。
 
@@ -107,7 +108,7 @@ RestartSec=5
 
 - `KillMode=process`：停止或重启服务时只结束 `agent-os` 本身。实例的沙箱和其中的作业继续运行，服务启动后按 [03](../proposals/03-rust-runtime.md) 接回（[Runtime](runtime.md) 的“重连与恢复”）。沙箱的 cgroup 在 `/agent-os/<沙箱 ID>`，不在服务的 cgroup 里。
 - 服务以 root 运行，因为 runc、虚拟机、CNI 和实例目录都需要 root（[06](../proposals/06-system-images.md)）。
-- `ExecReload` 发 `SIGHUP`：改了模型连接或 `[admin]` 后 `systemctl reload agent-os` 即可，其余要重启（[配置](admin-backend.md)）。
+- `ExecReload` 发 `SIGHUP`：改了模型连接或管理员凭据后执行 `systemctl reload agent-os` 即可，监听地址、TLS 设置、运行时和数据库配置的变更需要重启（[配置](admin-backend.md)）。
 - `After=network-online.target`，`WantedBy=multi-user.target`。
 
 ## 更新
@@ -115,8 +116,8 @@ RestartSec=5
 管理员的步骤（与 09 一致）：
 
 1. 备份数据目录；用 PostgreSQL 时同时备份数据库。
-2. 解开新包，执行 `./install.sh`。
-3. `systemctl restart agent-os`。
+2. 解开新包，执行 `./install.sh`。自定义了数据目录时，用 `--data-dir` 指定该目录，以检查旧沙箱的工具挂载。
+3. Main 执行 `systemctl restart agent-os`，执行节点使用 `systemctl restart agent-os-node`。
 
 服务启动时：
 

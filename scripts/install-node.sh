@@ -11,7 +11,22 @@ image="rootfs-debian-13-$arch.tar.zst"
 files=("$pkg.tar.gz" "$image")
 args=(--rootfs "$image" --rootfs-name debian-13)
 # 能用虚拟机的机器一并安装虚拟机文件；ARM64 还要求中断控制器是 GICv3（isolation.md）。
-if [ -c /dev/kvm ] && { [ "$arch" = x86_64 ] || grep -qE 'GICv[34]' /proc/interrupts; }; then
+# 与 supervisor::isolation 一致，设备树中只考虑已启用的控制器。
+has_gic_v3() {
+    local node="$1" child
+    if [ -f "$node/status" ] && ! grep -zqxE 'ok|okay' "$node/status"; then
+        return 1
+    fi
+    if [ -f "$node/interrupt-controller" ] && grep -zqxE 'arm,gic-v[34]' "$node/compatible" 2>/dev/null; then
+        return 0
+    fi
+    for child in "$node"/*; do
+        [ -d "$child" ] && [ ! -L "$child" ] && has_gic_v3 "$child" && return 0
+    done
+    return 1
+}
+if [ -c /dev/kvm ] && { [ "$arch" = x86_64 ] || grep -qE 'GICv[34]' /proc/interrupts ||
+    has_gic_v3 /sys/firmware/devicetree/base; }; then
     files+=("vm-$arch.tar.zst")
     args+=(--vm "vm-$arch.tar.zst")
 fi
