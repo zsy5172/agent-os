@@ -66,6 +66,13 @@ models = ["example-model"]
 # 个别型号要改时列在这里，必须同时列在 models 里。
 # bash_tool_models = ["example-model"]     # 用 bash 工具
 # bash_text_models = ["example-model"]     # 写在正文里
+# 型号能接受的附件（23）：image、audio、pdf，不写的型号不接受。kind = "anthropic" 不能带音频。
+# 实例用 agent attach 附带的文件会交给这个连接的模型服务。
+# media = { "example-model" = ["image", "pdf"] }
+# max_request_attachments = 50             # 每次请求最多附带几个，只能调低
+# max_request_attachment_bytes = "20MiB"   # 带附件的请求整个 JSON 的大小，只能调低
+# [model_connections.media_limits.audio]   # image、audio、pdf 各有一节，数值见 native-media.md
+# max_seconds = 120
 
 [database]
 # 不写本节时使用数据目录中的 SQLite（<data_dir>/agent-os.db）。

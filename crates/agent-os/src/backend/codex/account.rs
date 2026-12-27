@@ -489,6 +489,8 @@ mod tests {
             bash_tool_models: vec![],
             bash_text_models: vec![],
             media: Default::default(),
+            media_limits: Default::default(),
+            max_request_attachments: None,
             max_request_attachment_bytes: None,
         }
     }

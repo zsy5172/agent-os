@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { ImAttachment } from '@/api/types'
-import { attachmentLine, attachmentUrl, canDownload, isThumb } from '@/lib/imAttachments'
+import { attachmentLine, attachmentUrl, canDownload, fileName, isThumb, mediaKind } from '@/lib/imAttachments'
 
 const att = (p: Partial<ImAttachment>): ImAttachment => ({
   idx: 1,
@@ -33,5 +33,13 @@ describe('即时消息来信的附件', () => {
     expect(attachmentLine(att({ name: null, size: null }), String)).toBe('附件 1 · 图片')
     expect(attachmentLine(att({ state: 'failed', note: '下载地址已过期' }), String)).toBe('下载地址已过期（图片）')
     expect(attachmentUrl('i/1', 'ab')).toBe('/api/instances/i%2F1/attachments/ab')
+  })
+
+  it('agent attach 的附件：图片缩略图、音频播放、PDF 只下载', () => {
+    expect(mediaKind({ mime: 'image/jpeg' })).toBe('image')
+    expect(mediaKind({ mime: 'audio/mpeg' })).toBe('audio')
+    expect(mediaKind({ mime: 'application/pdf' })).toBe('file')
+    expect(fileName('/workspace/inbox/m42/合同.pdf')).toBe('合同.pdf')
+    expect(fileName('a.pdf')).toBe('a.pdf')
   })
 })

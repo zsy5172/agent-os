@@ -164,15 +164,31 @@ pub fn render(row: &TimelineRow) -> String {
             push_body(&mut out, str_of(p, "body"));
         }
         "attachment" => {
+            let mime = str_of(p, "mime");
+            let kind = crate::media::Kind::of_mime(mime).unwrap_or(crate::media::Kind::Image);
             out.push_str(&format!(
-                "[image a{}: {}, {}, {}, {}x{}]\n",
+                "[{} a{}: {}, {}, {}",
+                kind.name(),
                 row.seq,
                 escape_line(str_of(p, "path")),
-                escape_line(str_of(p, "mime")),
+                escape_line(mime),
                 crate::im::attach::fmt_size(p["bytes"].as_i64().unwrap_or_default()),
-                p["width"].as_u64().unwrap_or_default(),
-                p["height"].as_u64().unwrap_or_default(),
             ));
+            let n = |v: &Value| v.as_u64().unwrap_or_default();
+            match kind {
+                crate::media::Kind::Image => {
+                    out.push_str(&format!(", {}x{}", n(&p["width"]), n(&p["height"])));
+                    if let Some([w, h]) = p["original"].as_array().map(Vec::as_slice) {
+                        out.push_str(&format!("（原图 {}x{}）", n(w), n(h)));
+                    }
+                }
+                crate::media::Kind::Audio => {
+                    let s = p["seconds"].as_f64().unwrap_or_default().round().max(1.0) as u64;
+                    out.push_str(&format!(", {}:{:02}", s / 60, s % 60));
+                }
+                crate::media::Kind::Pdf => {}
+            }
+            out.push_str("]\n");
         }
         "script" => {
             out.push_str(PROMPT);

@@ -68,8 +68,9 @@ pub struct CaseConnection {
     /// 不写时按接口的默认值（26）。
     #[serde(default)]
     pub bash_tool: Option<bool>,
+    /// 型号接受的附件类型（23）。
     #[serde(default)]
-    pub image: bool,
+    pub media: Vec<crate::media::Kind>,
 }
 
 impl CaseConnection {
@@ -94,11 +95,9 @@ impl CaseConnection {
             max_output_tokens: 1024,
             bash_tool_models: listed(true),
             bash_text_models: listed(false),
-            media: if self.image {
-                [(model, vec!["image".into()])].into_iter().collect()
-            } else {
-                Default::default()
-            },
+            media: [(model, self.media.clone())].into_iter().collect(),
+            media_limits: Default::default(),
+            max_request_attachments: None,
             max_request_attachment_bytes: None,
         }
     }
@@ -146,7 +145,7 @@ pub struct Receipt {
     #[serde(default)]
     pub calls: Vec<Call>,
     #[serde(default)]
-    pub images: Vec<ReceiptImage>,
+    pub attachments: Vec<ReceiptAttachment>,
     #[serde(default)]
     pub stdout: String,
     #[serde(default)]
@@ -157,9 +156,9 @@ pub struct Receipt {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ReceiptImage {
+pub struct ReceiptAttachment {
     pub path: String,
-    /// Synthetic normalized PNG/JPEG bytes in the fixture, never the live vault.
+    /// 规整后的合成内容，不从真实附件库取。
     pub base64: String,
 }
 
@@ -441,22 +440,14 @@ impl ReplaySup {
             stderr.push_str(&r.stderr);
             last = r.code;
         }
-        for image in &receipt.images {
-            if image.base64.len() > crate::media::IMAGE_MAX.div_ceil(3) * 4 {
-                return Err(DriverError::Failed("回放图片超过上限".into()));
-            }
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(&image.base64)
-                .map_err(|e| DriverError::Failed(format!("回放图片 Base64 无效：{e}")))?;
-            let (mime, w, h) = crate::media::validate(&bytes)
-                .map_err(|e| DriverError::Failed(format!("回放图片无效：{e}")))?;
+        for a in &receipt.attachments {
+            let bad = |e: String| DriverError::Failed(format!("回放附件 {}：{e}", a.path));
+            let (bytes, payload) = attachment(a).map_err(|e| bad(e.to_string()))?;
             let digest = crate::util::sha256_hex(&bytes);
-            let payload = json!({"digest":digest,"path":image.path,"mime":mime,
-                "bytes":bytes.len(),"width":w,"height":h});
             let row = self
                 .store
                 .record_media(instance, epoch, &digest, Some(&bytes), payload)
-                .map_err(|e| DriverError::Failed(format!("回放附件记录失败：{e}")))?;
+                .map_err(|e| bad(e.to_string()))?;
             stdout.extend_from_slice(crate::render::render(&row).as_bytes());
         }
         stdout.extend_from_slice(substitute(&receipt.stdout, &ids).as_bytes());
@@ -485,6 +476,20 @@ impl ReplaySup {
             .map_err(fail)?;
         Ok(())
     }
+}
+
+/// 回执里的附件：和宿主收到上传时一样检查，得到内容和会话记录。
+fn attachment(a: &ReceiptAttachment) -> anyhow::Result<(Vec<u8>, Value)> {
+    if a.base64.len() > crate::media::MEDIA_MAX.div_ceil(3) * 4 {
+        bail!("超过上限");
+    }
+    let bytes = base64::engine::general_purpose::STANDARD.decode(&a.base64)?;
+    let meta = crate::media::Meta::of(&bytes)?;
+    let accept = crate::media::Limits::default().accept(meta.kind);
+    let mut payload = crate::media::validate(&meta, &bytes, &accept)?;
+    payload["digest"] = json!(crate::util::sha256_hex(&bytes));
+    payload["path"] = json!(a.path);
+    Ok((bytes, payload))
 }
 
 // ---- 回放 ----
@@ -787,7 +792,7 @@ fn outbound_rows(store: &Store, id: &str) -> anyhow::Result<Vec<Value>> {
 fn normalize(trace: &mut Value, instance: &str, workspace: &str) -> anyhow::Result<()> {
     strip(trace);
     for req in trace["requests"].as_array_mut().into_iter().flatten() {
-        redact_image_bytes(req)?;
+        redact_media(req)?;
     }
     let mut scripts = Vec::new();
     for item in trace["timeline"].as_array().into_iter().flatten() {
@@ -812,13 +817,18 @@ fn normalize(trace: &mut Value, instance: &str, workspace: &str) -> anyhow::Resu
 
 // Compare the actual provider payload's order, role, media type, and digest, without
 // exposing the attachment bytes in a replay result or its first-difference report.
-fn redact_image_bytes(v: &mut Value) -> anyhow::Result<()> {
+fn redact_media(v: &mut Value) -> anyhow::Result<()> {
     if let Some(o) = v.as_object_mut() {
         let kind = o.get("type").and_then(Value::as_str);
         let field = match kind {
             Some("image_url") => o.get_mut("image_url").and_then(|x| x.get_mut("url")),
             Some("input_image") => o.get_mut("image_url"),
-            Some("image") => o.get_mut("source").and_then(|x| x.get_mut("data")),
+            Some("image" | "document") => o.get_mut("source").and_then(|x| x.get_mut("data")),
+            // Chat Completions 的音频在下一层，Responses 的是 `data:` 地址。
+            Some("input_audio") if o.contains_key("audio_url") => o.get_mut("audio_url"),
+            Some("input_audio") => o.get_mut("input_audio").and_then(|x| x.get_mut("data")),
+            Some("file") => o.get_mut("file").and_then(|x| x.get_mut("file_data")),
+            Some("input_file") => o.get_mut("file_data"),
             _ => None,
         };
         if let Some(Value::String(s)) = field {
@@ -832,11 +842,11 @@ fn redact_image_bytes(v: &mut Value) -> anyhow::Result<()> {
             };
         }
         for x in o.values_mut() {
-            redact_image_bytes(x)?;
+            redact_media(x)?;
         }
     } else if let Some(a) = v.as_array_mut() {
         for x in a {
-            redact_image_bytes(x)?;
+            redact_media(x)?;
         }
     }
     Ok(())

@@ -4,7 +4,7 @@
   "connection": {
     "kind": "responses",
     "bash_tool": false,
-    "image": true
+    "media": ["image"]
   },
   "events": [
     {
@@ -35,7 +35,7 @@
       ]
     },
     {
-      "images": [
+      "attachments": [
         {
           "path": "sample.png",
           "base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQUDAAAACkAGE0Zn1yAAAAAElFTkSuQmCC"

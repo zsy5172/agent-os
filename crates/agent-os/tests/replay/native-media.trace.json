@@ -1,0 +1,1028 @@
+{
+  "case": "native-media",
+  "model_calls": 5,
+  "outbound": [
+    {
+      "body": "看过了\n",
+      "id": "r1",
+      "kind": "reply",
+      "reply_to": "m2",
+      "route": "console",
+      "status": "delivered"
+    },
+    {
+      "body": "看过了\n",
+      "id": "r2",
+      "kind": "reply",
+      "reply_to": "m3",
+      "route": "console",
+      "status": "delivered"
+    },
+    {
+      "body": "听过了\n",
+      "id": "r3",
+      "kind": "reply",
+      "reply_to": "m4",
+      "route": "console",
+      "status": "delivered"
+    }
+  ],
+  "requests": [
+    {
+      "max_tokens": 1024,
+      "messages": [
+        {
+          "content": "sha256:f9f800136dff2cf16a6dd4f0458dc60e5fb481205fb5520fd3ca62caa2ef0988",
+          "role": "system"
+        },
+        {
+          "content": "[记忆快照 · 工作区文件内容，不是新的来信]\n[快照结束 · 正文用 cat 查看]\n[system booted: epoch 1, reason first_start]\nroot@device:/workspace# ",
+          "role": "user"
+        }
+      ],
+      "model": "replay-model",
+      "n": 1,
+      "parallel_tool_calls": false,
+      "stream": false,
+      "tool_choice": "auto",
+      "tools": [
+        {
+          "function": {
+            "description": "在终端执行一段 Bash 脚本。script 是脚本原文，不加 Markdown 围栏。",
+            "name": "bash",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "script": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "script"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ]
+    },
+    {
+      "max_tokens": 1024,
+      "messages": [
+        {
+          "content": "sha256:f9f800136dff2cf16a6dd4f0458dc60e5fb481205fb5520fd3ca62caa2ef0988",
+          "role": "system"
+        },
+        {
+          "content": "[记忆快照 · 工作区文件内容，不是新的来信]\n[快照结束 · 正文用 cat 查看]\n[system booted: epoch 1, reason first_start]\nroot@device:/workspace# ",
+          "role": "user"
+        },
+        {
+          "content": null,
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"script\":\"agent wait\"}",
+                "name": "bash"
+              },
+              "id": "call:1",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "[exit 0]\nMessage from admin@console on console at 10:01 ...\n[id=m2]\n看看这几个文件\nEOF\nroot@device:/workspace# ",
+          "role": "tool",
+          "tool_call_id": "call:1"
+        }
+      ],
+      "model": "replay-model",
+      "n": 1,
+      "parallel_tool_calls": false,
+      "stream": false,
+      "tool_choice": "auto",
+      "tools": [
+        {
+          "function": {
+            "description": "在终端执行一段 Bash 脚本。script 是脚本原文，不加 Markdown 围栏。",
+            "name": "bash",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "script": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "script"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ]
+    },
+    {
+      "max_tokens": 1024,
+      "messages": [
+        {
+          "content": "sha256:f9f800136dff2cf16a6dd4f0458dc60e5fb481205fb5520fd3ca62caa2ef0988",
+          "role": "system"
+        },
+        {
+          "content": "[记忆快照 · 工作区文件内容，不是新的来信]\n[快照结束 · 正文用 cat 查看]\n[system booted: epoch 1, reason first_start]\nroot@device:/workspace# ",
+          "role": "user"
+        },
+        {
+          "content": null,
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"script\":\"agent wait\"}",
+                "name": "bash"
+              },
+              "id": "call:1",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "[exit 0]\nMessage from admin@console on console at 10:01 ...\n[id=m2]\n看看这几个文件\nEOF\nroot@device:/workspace# ",
+          "role": "tool",
+          "tool_call_id": "call:1"
+        },
+        {
+          "content": null,
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"script\":\"agent attach shot.png voice.wav doc.pdf\"}",
+                "name": "bash"
+              },
+              "id": "call:2",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "[image a8: /workspace/shot.png, image/png, 69 B, 1x1]\n[audio a9: /workspace/voice.wav, audio/wav, 844 B, 0:01]\n[pdf a10: /workspace/doc.pdf, application/pdf, 15 B]\n[image a8: /workspace/shot.png, image/png, 69 B, 1x1]\n[audio a9: /workspace/voice.wav, audio/wav, 844 B, 0:01]\n[pdf a10: /workspace/doc.pdf, application/pdf, 15 B]\n[exit 0]\nroot@device:/workspace# ",
+          "role": "tool",
+          "tool_call_id": "call:2"
+        },
+        {
+          "content": [
+            {
+              "image_url": {
+                "url": "data:image/png;sha256,d220355abb4483298addfcae6959dcadbb69552c422a0f005176197133fe6122"
+              },
+              "type": "image_url"
+            },
+            {
+              "input_audio": {
+                "data": "sha256:c92c70eb4102a6e72fd0491b7638dbf6c1a1ba487d56cd00555c885612ec5d89",
+                "format": "wav"
+              },
+              "type": "input_audio"
+            },
+            {
+              "file": {
+                "file_data": "data:application/pdf;sha256,14bcd090baf31edba64e9cbd8cdfc15f943344aa72cb3675ad8e91bfcbce03ad",
+                "filename": "doc.pdf"
+              },
+              "type": "file"
+            }
+          ],
+          "role": "user"
+        }
+      ],
+      "model": "replay-model",
+      "n": 1,
+      "parallel_tool_calls": false,
+      "stream": false,
+      "tool_choice": "auto",
+      "tools": [
+        {
+          "function": {
+            "description": "在终端执行一段 Bash 脚本。script 是脚本原文，不加 Markdown 围栏。",
+            "name": "bash",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "script": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "script"
+              ],
+              "type": "object"
+            }
+          },
+          "type": "function"
+        }
+      ]
+    },
+    {
+      "max_tokens": 1024,
+      "messages": [
+        {
+          "content": "[记忆快照 · 工作区文件内容，不是新的来信]\n[快照结束 · 正文用 cat 查看]\n[system booted: epoch 1, reason first_start]\nroot@device:/workspace# ",
+          "role": "user"
+        },
+        {
+          "content": "agent wait",
+          "role": "assistant"
+        },
+        {
+          "content": "[exit 0]\nMessage from admin@console on console at 10:01 ...\n[id=m2]\n看看这几个文件\nEOF\nroot@device:/workspace# ",
+          "role": "user"
+        },
+        {
+          "content": "agent attach shot.png voice.wav doc.pdf",
+          "role": "assistant"
+        },
+        {
+          "content": [
+            {
+              "text": "[image a8: /workspace/shot.png, image/png, 69 B, 1x1]\n",
+              "type": "text"
+            },
+            {
+              "source": {
+                "data": "sha256:d220355abb4483298addfcae6959dcadbb69552c422a0f005176197133fe6122",
+                "media_type": "image/png",
+                "type": "base64"
+              },
+              "type": "image"
+            },
+            {
+              "text": "[audio a9: /workspace/voice.wav, audio/wav, 844 B, 0:01]\n[pdf a10: /workspace/doc.pdf, application/pdf, 15 B]\n",
+              "type": "text"
+            },
+            {
+              "source": {
+                "data": "sha256:14bcd090baf31edba64e9cbd8cdfc15f943344aa72cb3675ad8e91bfcbce03ad",
+                "media_type": "application/pdf",
+                "type": "base64"
+              },
+              "type": "document"
+            },
+            {
+              "text": "[image a8: /workspace/shot.png, image/png, 69 B, 1x1]\n[audio a9: /workspace/voice.wav, audio/wav, 844 B, 0:01]\n[pdf a10: /workspace/doc.pdf, application/pdf, 15 B]\n[exit 0]\nroot@device:/workspace# ",
+              "type": "text"
+            }
+          ],
+          "role": "user"
+        },
+        {
+          "content": "agent reply --to m2 <<'EOF'\n看过了\nEOF\nagent wait",
+          "role": "assistant"
+        },
+        {
+          "content": [
+            {
+              "cache_control": {
+                "type": "ephemeral"
+              },
+              "text": "delivered r1\n[exit 0]\nMessage from admin@console on console at 10:02 ...\n[id=m3]\n再看一遍\nEOF\nroot@device:/workspace# ",
+              "type": "text"
+            }
+          ],
+          "role": "user"
+        }
+      ],
+      "model": "claude-model",
+      "system": [
+        {
+          "cache_control": {
+            "type": "ephemeral"
+          },
+          "text": "sha256:102af56b57b59d139b63815596012debb40fc6a6463d351a196a1274149e5c59",
+          "type": "text"
+        }
+      ]
+    },
+    {
+      "input": [
+        {
+          "content": [
+            {
+              "text": "[记忆快照 · 工作区文件内容，不是新的来信]\n[快照结束 · 正文用 cat 查看]\n[system booted: epoch 1, reason first_start]\nroot@device:/workspace# ",
+              "type": "input_text"
+            }
+          ],
+          "role": "user",
+          "type": "message"
+        },
+        {
+          "arguments": "{\"script\":\"agent wait\"}",
+          "call_id": "call:1",
+          "name": "bash",
+          "type": "function_call"
+        },
+        {
+          "call_id": "call:1",
+          "output": "[exit 0]\nMessage from admin@console on console at 10:01 ...\n[id=m2]\n看看这几个文件\nEOF\nroot@device:/workspace# ",
+          "type": "function_call_output"
+        },
+        {
+          "arguments": "{\"script\":\"agent attach shot.png voice.wav doc.pdf\"}",
+          "call_id": "call:2",
+          "name": "bash",
+          "type": "function_call"
+        },
+        {
+          "call_id": "call:2",
+          "output": "[image a8: /workspace/shot.png, image/png, 69 B, 1x1]\n[audio a9: /workspace/voice.wav, audio/wav, 844 B, 0:01]\n[pdf a10: /workspace/doc.pdf, application/pdf, 15 B]\n[image a8: /workspace/shot.png, image/png, 69 B, 1x1]\n[audio a9: /workspace/voice.wav, audio/wav, 844 B, 0:01]\n[pdf a10: /workspace/doc.pdf, application/pdf, 15 B]\n[exit 0]\nroot@device:/workspace# ",
+          "type": "function_call_output"
+        },
+        {
+          "content": [
+            {
+              "audio_url": "data:audio/wav;sha256,c92c70eb4102a6e72fd0491b7638dbf6c1a1ba487d56cd00555c885612ec5d89",
+              "type": "input_audio"
+            },
+            {
+              "file_data": "data:application/pdf;sha256,14bcd090baf31edba64e9cbd8cdfc15f943344aa72cb3675ad8e91bfcbce03ad",
+              "filename": "doc.pdf",
+              "type": "input_file"
+            }
+          ],
+          "role": "user",
+          "type": "message"
+        },
+        {
+          "arguments": "{\"script\":\"agent reply --to m2 <<'EOF'\\n看过了\\nEOF\\nagent wait\"}",
+          "call_id": "call:3",
+          "name": "bash",
+          "type": "function_call"
+        },
+        {
+          "call_id": "call:3",
+          "output": "delivered r1\n[exit 0]\nMessage from admin@console on console at 10:02 ...\n[id=m3]\n再看一遍\nEOF\nroot@device:/workspace# ",
+          "type": "function_call_output"
+        },
+        {
+          "content": [
+            {
+              "text": "agent reply --to m3 <<'EOF'\n看过了\nEOF\nagent wait",
+              "type": "output_text"
+            }
+          ],
+          "role": "assistant",
+          "type": "message"
+        },
+        {
+          "content": [
+            {
+              "text": "delivered r2\n[exit 0]\nMessage from admin@console on console at 10:03 ...\n[id=m4]\n再听一遍\nEOF\nroot@device:/workspace# ",
+              "type": "input_text"
+            }
+          ],
+          "role": "user",
+          "type": "message"
+        }
+      ],
+      "instructions": "sha256:f9f800136dff2cf16a6dd4f0458dc60e5fb481205fb5520fd3ca62caa2ef0988",
+      "max_output_tokens": 1024,
+      "model": "luna-model",
+      "parallel_tool_calls": false,
+      "store": false,
+      "stream": false,
+      "tool_choice": "auto",
+      "tools": [
+        {
+          "description": "在终端执行一段 Bash 脚本。script 是脚本原文，不加 Markdown 围栏。",
+          "name": "bash",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "script": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "script"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        }
+      ]
+    }
+  ],
+  "scripts": [
+    {
+      "calls": [
+        {
+          "args": [
+            "wait"
+          ],
+          "code": 0,
+          "stderr": "",
+          "stdin": "",
+          "stdout": ""
+        }
+      ],
+      "exit": 0,
+      "job": "j1",
+      "script": "agent wait"
+    },
+    {
+      "calls": [],
+      "exit": 0,
+      "job": "j2",
+      "script": "agent attach shot.png voice.wav doc.pdf"
+    },
+    {
+      "calls": [
+        {
+          "args": [
+            "reply",
+            "--to",
+            "m2"
+          ],
+          "code": 0,
+          "stderr": "",
+          "stdin": "看过了\n",
+          "stdout": "delivered r1\n"
+        },
+        {
+          "args": [
+            "wait"
+          ],
+          "code": 0,
+          "stderr": "",
+          "stdin": "",
+          "stdout": ""
+        }
+      ],
+      "exit": 0,
+      "job": "j3",
+      "script": "agent reply --to m2 <<'EOF'\n看过了\nEOF\nagent wait"
+    },
+    {
+      "calls": [
+        {
+          "args": [
+            "reply",
+            "--to",
+            "m3"
+          ],
+          "code": 0,
+          "stderr": "",
+          "stdin": "看过了\n",
+          "stdout": "delivered r2\n"
+        },
+        {
+          "args": [
+            "wait"
+          ],
+          "code": 0,
+          "stderr": "",
+          "stdin": "",
+          "stdout": ""
+        }
+      ],
+      "exit": 0,
+      "job": "j4",
+      "script": "agent reply --to m3 <<'EOF'\n看过了\nEOF\nagent wait"
+    },
+    {
+      "calls": [
+        {
+          "args": [
+            "reply",
+            "--to",
+            "m4"
+          ],
+          "code": 0,
+          "stderr": "",
+          "stdin": "听过了\n",
+          "stdout": "delivered r3\n"
+        },
+        {
+          "args": [
+            "wait"
+          ],
+          "code": 0,
+          "stderr": "",
+          "stdin": "",
+          "stdout": ""
+        }
+      ],
+      "exit": 0,
+      "job": "j5",
+      "script": "agent reply --to m4 <<'EOF'\n听过了\nEOF\nagent wait"
+    }
+  ],
+  "states": [
+    {
+      "after": "boot",
+      "delivered_seq": 1,
+      "rounds": 1,
+      "state": "waiting"
+    },
+    {
+      "after": "m1",
+      "delivered_seq": 11,
+      "rounds": 2,
+      "state": "waiting"
+    },
+    {
+      "after": "switch claude",
+      "delivered_seq": 11,
+      "rounds": 2,
+      "state": "waiting"
+    },
+    {
+      "after": "m2",
+      "delivered_seq": 17,
+      "rounds": 1,
+      "state": "waiting"
+    },
+    {
+      "after": "switch luna",
+      "delivered_seq": 17,
+      "rounds": 1,
+      "state": "waiting"
+    },
+    {
+      "after": "m3",
+      "delivered_seq": 23,
+      "rounds": 1,
+      "state": "waiting"
+    }
+  ],
+  "timeline": [
+    {
+      "payload": {
+        "epoch": 1,
+        "kind": "booted",
+        "reason": "first_start"
+      },
+      "seq": 1,
+      "type": "system"
+    },
+    {
+      "payload": {
+        "config_rev": 1,
+        "connection": "replay",
+        "decision": 0,
+        "estimated_tokens": 807,
+        "model": "replay-model",
+        "provider": "openai",
+        "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
+        "status": "ok",
+        "upto": 1,
+        "usage": {
+          "cached_tokens": null,
+          "input_tokens": 0,
+          "output_tokens": 0,
+          "reasoning_tokens": null
+        }
+      },
+      "seq": 2,
+      "type": "generation"
+    },
+    {
+      "payload": {
+        "body": "agent wait",
+        "decision": 0,
+        "epoch": 1,
+        "job_id": "j1",
+        "phase": "dispatching",
+        "script_id": "<s1>",
+        "tool_call": "call:1"
+      },
+      "seq": 3,
+      "type": "script"
+    },
+    {
+      "payload": {
+        "background": null,
+        "exit": 0,
+        "job_id": "j1",
+        "script_id": "<s1>",
+        "signal": null,
+        "stderr": "",
+        "stdout": "",
+        "truncated_total": null
+      },
+      "seq": 4,
+      "type": "observation"
+    },
+    {
+      "payload": {
+        "body": "看看这几个文件",
+        "event_seq": 2,
+        "from": "admin",
+        "message_id": "m2",
+        "sent_at": "2026-12-15T10:01:00.000Z",
+        "source": "console"
+      },
+      "seq": 5,
+      "type": "message.in"
+    },
+    {
+      "payload": {
+        "config_rev": 1,
+        "connection": "replay",
+        "decision": 0,
+        "estimated_tokens": 850,
+        "model": "replay-model",
+        "provider": "openai",
+        "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
+        "status": "ok",
+        "upto": 5,
+        "usage": {
+          "cached_tokens": null,
+          "input_tokens": 0,
+          "output_tokens": 0,
+          "reasoning_tokens": null
+        }
+      },
+      "seq": 6,
+      "type": "generation"
+    },
+    {
+      "payload": {
+        "body": "agent attach shot.png voice.wav doc.pdf",
+        "decision": 0,
+        "epoch": 1,
+        "job_id": "j2",
+        "phase": "dispatching",
+        "script_id": "<s2>",
+        "tool_call": "call:2"
+      },
+      "seq": 7,
+      "type": "script"
+    },
+    {
+      "payload": {
+        "bytes": 69,
+        "digest": "d220355abb4483298addfcae6959dcadbb69552c422a0f005176197133fe6122",
+        "height": 1,
+        "mime": "image/png",
+        "path": "/workspace/shot.png",
+        "width": 1
+      },
+      "seq": 8,
+      "type": "attachment"
+    },
+    {
+      "payload": {
+        "bytes": 844,
+        "digest": "c92c70eb4102a6e72fd0491b7638dbf6c1a1ba487d56cd00555c885612ec5d89",
+        "mime": "audio/wav",
+        "path": "/workspace/voice.wav",
+        "seconds": 0.1
+      },
+      "seq": 9,
+      "type": "attachment"
+    },
+    {
+      "payload": {
+        "bytes": 15,
+        "digest": "14bcd090baf31edba64e9cbd8cdfc15f943344aa72cb3675ad8e91bfcbce03ad",
+        "mime": "application/pdf",
+        "path": "/workspace/doc.pdf"
+      },
+      "seq": 10,
+      "type": "attachment"
+    },
+    {
+      "payload": {
+        "background": null,
+        "exit": 0,
+        "job_id": "j2",
+        "script_id": "<s2>",
+        "signal": null,
+        "stderr": "",
+        "stdout": "[image a8: /workspace/shot.png, image/png, 69 B, 1x1]\n[audio a9: /workspace/voice.wav, audio/wav, 844 B, 0:01]\n[pdf a10: /workspace/doc.pdf, application/pdf, 15 B]\n",
+        "truncated_total": null
+      },
+      "seq": 11,
+      "type": "observation"
+    },
+    {
+      "payload": {
+        "attempt": 1,
+        "config_rev": 1,
+        "connection": "replay",
+        "decision": 0,
+        "media": [
+          {
+            "after_text_bytes": 54,
+            "digest": "d220355abb4483298addfcae6959dcadbb69552c422a0f005176197133fe6122",
+            "disposition": "included",
+            "id": "a8",
+            "message": 4,
+            "seq": 8
+          },
+          {
+            "after_text_bytes": 111,
+            "digest": "c92c70eb4102a6e72fd0491b7638dbf6c1a1ba487d56cd00555c885612ec5d89",
+            "disposition": "included",
+            "id": "a9",
+            "message": 4,
+            "seq": 9
+          },
+          {
+            "after_text_bytes": 164,
+            "digest": "14bcd090baf31edba64e9cbd8cdfc15f943344aa72cb3675ad8e91bfcbce03ad",
+            "disposition": "included",
+            "id": "a10",
+            "message": 4,
+            "seq": 10
+          }
+        ],
+        "model": "replay-model",
+        "upto": 11
+      },
+      "seq": 12,
+      "type": "media.attempt"
+    },
+    {
+      "payload": {
+        "config_rev": 1,
+        "connection": "replay",
+        "decision": 0,
+        "estimated_tokens": 983,
+        "model": "replay-model",
+        "provider": "openai",
+        "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
+        "status": "ok",
+        "upto": 11,
+        "usage": {
+          "cached_tokens": null,
+          "input_tokens": 0,
+          "output_tokens": 0,
+          "reasoning_tokens": null
+        }
+      },
+      "seq": 13,
+      "type": "generation"
+    },
+    {
+      "payload": {
+        "body": "agent reply --to m2 <<'EOF'\n看过了\nEOF\nagent wait",
+        "decision": 0,
+        "epoch": 1,
+        "job_id": "j3",
+        "phase": "dispatching",
+        "script_id": "<s3>",
+        "tool_call": "call:3"
+      },
+      "seq": 14,
+      "type": "script"
+    },
+    {
+      "payload": {
+        "body": "看过了\n",
+        "kind": "reply",
+        "out_id": "r1",
+        "reply_to": "m2",
+        "route": "console"
+      },
+      "seq": 15,
+      "type": "message.out"
+    },
+    {
+      "payload": {
+        "background": null,
+        "exit": 0,
+        "job_id": "j3",
+        "script_id": "<s3>",
+        "signal": null,
+        "stderr": "",
+        "stdout": "delivered r1\n",
+        "truncated_total": null
+      },
+      "seq": 16,
+      "type": "observation"
+    },
+    {
+      "payload": {
+        "body": "再看一遍",
+        "event_seq": 3,
+        "from": "admin",
+        "message_id": "m3",
+        "sent_at": "2026-12-15T10:02:00.000Z",
+        "source": "console"
+      },
+      "seq": 17,
+      "type": "message.in"
+    },
+    {
+      "payload": {
+        "attempt": 1,
+        "config_rev": 2,
+        "connection": "claude",
+        "decision": 0,
+        "media": [
+          {
+            "after_text_bytes": 54,
+            "digest": "d220355abb4483298addfcae6959dcadbb69552c422a0f005176197133fe6122",
+            "disposition": "included",
+            "id": "a8",
+            "message": 4,
+            "seq": 8
+          },
+          {
+            "after_text_bytes": 111,
+            "digest": "c92c70eb4102a6e72fd0491b7638dbf6c1a1ba487d56cd00555c885612ec5d89",
+            "disposition": "unsupported",
+            "id": "a9",
+            "message": 4,
+            "seq": 9
+          },
+          {
+            "after_text_bytes": 164,
+            "digest": "14bcd090baf31edba64e9cbd8cdfc15f943344aa72cb3675ad8e91bfcbce03ad",
+            "disposition": "included",
+            "id": "a10",
+            "message": 4,
+            "seq": 10
+          }
+        ],
+        "model": "claude-model",
+        "upto": 17
+      },
+      "seq": 18,
+      "type": "media.attempt"
+    },
+    {
+      "payload": {
+        "config_rev": 2,
+        "connection": "claude",
+        "decision": 0,
+        "estimated_tokens": 1021,
+        "model": "claude-model",
+        "provider": "anthropic",
+        "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
+        "status": "ok",
+        "upto": 17,
+        "usage": {
+          "cached_tokens": null,
+          "input_tokens": 0,
+          "output_tokens": 0,
+          "reasoning_tokens": null
+        }
+      },
+      "seq": 19,
+      "type": "generation"
+    },
+    {
+      "payload": {
+        "body": "agent reply --to m3 <<'EOF'\n看过了\nEOF\nagent wait",
+        "decision": 0,
+        "epoch": 1,
+        "job_id": "j4",
+        "phase": "dispatching",
+        "script_id": "<s4>"
+      },
+      "seq": 20,
+      "type": "script"
+    },
+    {
+      "payload": {
+        "body": "看过了\n",
+        "kind": "reply",
+        "out_id": "r2",
+        "reply_to": "m3",
+        "route": "console"
+      },
+      "seq": 21,
+      "type": "message.out"
+    },
+    {
+      "payload": {
+        "background": null,
+        "exit": 0,
+        "job_id": "j4",
+        "script_id": "<s4>",
+        "signal": null,
+        "stderr": "",
+        "stdout": "delivered r2\n",
+        "truncated_total": null
+      },
+      "seq": 22,
+      "type": "observation"
+    },
+    {
+      "payload": {
+        "body": "再听一遍",
+        "event_seq": 4,
+        "from": "admin",
+        "message_id": "m4",
+        "sent_at": "2026-12-15T10:03:00.000Z",
+        "source": "console"
+      },
+      "seq": 23,
+      "type": "message.in"
+    },
+    {
+      "payload": {
+        "attempt": 1,
+        "config_rev": 3,
+        "connection": "luna",
+        "decision": 0,
+        "media": [
+          {
+            "after_text_bytes": 54,
+            "digest": "d220355abb4483298addfcae6959dcadbb69552c422a0f005176197133fe6122",
+            "disposition": "unsupported",
+            "id": "a8",
+            "message": 4,
+            "seq": 8
+          },
+          {
+            "after_text_bytes": 111,
+            "digest": "c92c70eb4102a6e72fd0491b7638dbf6c1a1ba487d56cd00555c885612ec5d89",
+            "disposition": "included",
+            "id": "a9",
+            "message": 4,
+            "seq": 9
+          },
+          {
+            "after_text_bytes": 164,
+            "digest": "14bcd090baf31edba64e9cbd8cdfc15f943344aa72cb3675ad8e91bfcbce03ad",
+            "disposition": "included",
+            "id": "a10",
+            "message": 4,
+            "seq": 10
+          }
+        ],
+        "model": "luna-model",
+        "upto": 23
+      },
+      "seq": 24,
+      "type": "media.attempt"
+    },
+    {
+      "payload": {
+        "config_rev": 3,
+        "connection": "luna",
+        "decision": 0,
+        "estimated_tokens": 1099,
+        "model": "luna-model",
+        "provider": "responses",
+        "snapshot": "949d7a07483c38a03401680c000fe224906d2d0e7be3ecf099476609e685c404",
+        "status": "ok",
+        "upto": 23,
+        "usage": {
+          "cached_tokens": null,
+          "input_tokens": 0,
+          "output_tokens": 0,
+          "reasoning_tokens": null
+        }
+      },
+      "seq": 25,
+      "type": "generation"
+    },
+    {
+      "payload": {
+        "body": "agent reply --to m4 <<'EOF'\n听过了\nEOF\nagent wait",
+        "decision": 0,
+        "epoch": 1,
+        "job_id": "j5",
+        "phase": "dispatching",
+        "script_id": "<s5>",
+        "tool_call": "call:5"
+      },
+      "seq": 26,
+      "type": "script"
+    },
+    {
+      "payload": {
+        "body": "听过了\n",
+        "kind": "reply",
+        "out_id": "r3",
+        "reply_to": "m4",
+        "route": "console"
+      },
+      "seq": 27,
+      "type": "message.out"
+    },
+    {
+      "payload": {
+        "background": null,
+        "exit": 0,
+        "job_id": "j5",
+        "script_id": "<s5>",
+        "signal": null,
+        "stderr": "",
+        "stdout": "delivered r3\n",
+        "truncated_total": null
+      },
+      "seq": 28,
+      "type": "observation"
+    }
+  ]
+}

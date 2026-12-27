@@ -12,7 +12,7 @@ use crate::prompt::system_prompt;
 use crate::render::{PROMPT, render};
 use crate::store::{Instance, Store, StoreError, TimelineRow};
 
-use super::provider::{ChatRequest, ImageSlot, Message, Role};
+use super::provider::{ChatRequest, MediaSlot, Message, Role};
 use super::store_ext::{LoopState, Route};
 
 /// 估计 token 数：字节数除以 3（自定）。
@@ -113,24 +113,8 @@ pub fn transcript(head: &str, rows: &[TimelineRow]) -> Vec<Message> {
             user.call = call;
         } else {
             user.text.push_str(&render(r));
-            if r.kind == "attachment"
-                && let (Some(digest), Some(mime), Some(bytes)) = (
-                    r.payload["digest"].as_str(),
-                    r.payload["mime"].as_str(),
-                    r.payload["bytes"]
-                        .as_u64()
-                        .filter(|n| *n <= crate::media::IMAGE_MAX as u64),
-                )
-            {
-                user.images.push(ImageSlot {
-                    seq: r.seq,
-                    after: user.text.len(),
-                    digest: digest.into(),
-                    mime: mime.into(),
-                    bytes: bytes as usize,
-                    encoded: None,
-                    disposition: "unprojected",
-                });
+            if r.kind == "attachment" {
+                user.media.extend(MediaSlot::from_row(r, user.text.len()));
             }
         }
     }

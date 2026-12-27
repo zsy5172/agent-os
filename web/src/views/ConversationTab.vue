@@ -9,7 +9,7 @@ import ExecBlock from '@/components/ExecBlock.vue'
 import MarkdownBody from '@/components/MarkdownBody.vue'
 import MessageComposer from '@/components/MessageComposer.vue'
 import { bytes, clock, duration } from '@/lib/format'
-import { attachmentLine, attachmentUrl, canDownload, isThumb } from '@/lib/imAttachments'
+import { attachmentLine, attachmentUrl, canDownload, fileName, isThumb, mediaKind } from '@/lib/imAttachments'
 import { useInstanceContext } from '@/lib/instanceContext'
 import { deliveryHint, stateInfo } from '@/lib/states'
 import {
@@ -258,10 +258,24 @@ function genText(g: Extract<TimelineItem, { type: 'generation' }>): string {
 
           <figure v-else-if="b.kind === 'attachment'" class="attachment">
             <img
-              :src="`/api/instances/${encodeURIComponent(ctx.id.value)}/attachments/${encodeURIComponent(b.item.digest)}`"
+              v-if="mediaKind(b.item) === 'image'"
+              :src="attachmentUrl(ctx.id.value, b.item.digest)"
               :alt="`附件 a${b.item.seq}`"
               loading="lazy"
             />
+            <audio
+              v-else-if="mediaKind(b.item) === 'audio'"
+              :src="attachmentUrl(ctx.id.value, b.item.digest)"
+              :aria-label="`附件 a${b.item.seq}`"
+              controls
+              preload="none"
+            />
+            <a
+              v-else
+              class="file"
+              :href="attachmentUrl(ctx.id.value, b.item.digest)"
+              :download="fileName(b.item.path)"
+            >下载 {{ fileName(b.item.path) }}（{{ bytes(b.item.bytes) }}）</a>
             <figcaption class="meta">{{ b.item.terminal?.trim() }}</figcaption>
           </figure>
 
@@ -327,6 +341,8 @@ function genText(g: Extract<TimelineItem, { type: 'generation' }>): string {
 .im-att { font-size: 12px; padding: 2px 6px; border: 1px solid var(--border); border-radius: 6px; }
 .im-att.failed { color: var(--text-soft); border-style: dashed; }
 .attachment img { display: block; max-width: min(100%, 23rem); max-height: 16rem; object-fit: contain; }
+.attachment audio { display: block; width: min(100%, 23rem); }
+.attachment .file { display: inline-block; min-height: 44px; line-height: 44px; overflow-wrap: anywhere; }
 
 .conv {
   position: relative;

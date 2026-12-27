@@ -137,8 +137,9 @@ pub async fn set_names(
     )?))
 }
 
-/// `GET /api/instances/{id}/attachments/{digest}`：读取附件原件。按文件头判断为四种图片的
-/// 以固定 MIME 内联返回，其他类型以下载返回（22）。
+/// `GET /api/instances/{id}/attachments/{digest}`：读取附件原件。来信的附件按文件头判断为
+/// 四种图片的以固定 MIME 内联返回，其他类型以下载返回（22）；`agent attach` 的附件，图片和
+/// 音频内联，PDF 下载（23）。
 pub async fn attachment(
     State(s): State<Arc<AppState>>,
     a: Authed,
@@ -148,16 +149,20 @@ pub async fn attachment(
     use axum::response::IntoResponse;
     // Access is scoped to an attachment referenced by this exact instance.
     if let Some(mime) = s.store.native_media_mime(&id, &digest)? {
-        if !matches!(mime.as_str(), "image/png" | "image/jpeg") {
-            return Err(super::ApiError::not_found());
-        }
+        let disposition = match crate::media::Kind::of_mime(&mime) {
+            Some(crate::media::Kind::Pdf) => {
+                format!("attachment; filename=\"{}.pdf\"", &digest[..12])
+            }
+            Some(_) => "inline".to_string(),
+            None => return Err(super::ApiError::not_found()),
+        };
         let bytes = s.store.native_media(&digest)?.ok_or_else(|| {
             super::ApiError::new(axum::http::StatusCode::GONE, "purged", "原件不可用")
         })?;
         return Ok((
             [
                 (header::CONTENT_TYPE, mime),
-                (header::CONTENT_DISPOSITION, "inline".to_string()),
+                (header::CONTENT_DISPOSITION, disposition),
                 (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
                 (header::CONTENT_SECURITY_POLICY, "sandbox".to_string()),
                 (
@@ -211,6 +216,7 @@ pub async fn attachment(
             (header::CONTENT_TYPE, ctype),
             (header::CONTENT_DISPOSITION, disposition),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            (header::CONTENT_SECURITY_POLICY, "sandbox".to_string()),
             (header::CACHE_CONTROL, "private, no-store".to_string()),
         ],
         bytes,

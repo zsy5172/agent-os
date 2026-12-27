@@ -775,6 +775,8 @@ mod tests {
             bash_tool_models: vec![],
             bash_text_models: vec![],
             media: Default::default(),
+            media_limits: Default::default(),
+            max_request_attachments: None,
             max_request_attachment_bytes: None,
         };
         let e = t.hub.login_api_key("a1", &m).await.unwrap_err();

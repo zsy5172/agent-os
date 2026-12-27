@@ -634,19 +634,42 @@ pub struct ModelConnection {
     /// 接口默认都是。
     #[serde(default)]
     pub bash_text_models: Vec<String>,
-    /// Explicitly enabled native input media, keyed by model ID.
+    /// 每个型号接受的附件类型（23）。没有列出的不接受。
     #[serde(default)]
-    pub media: std::collections::BTreeMap<String, Vec<String>>,
-    /// Optional lower bound for the total serialized provider request with attachments.
+    pub media: std::collections::BTreeMap<String, Vec<crate::media::Kind>>,
+    /// 各类型的上限和估算 token 的数值。
+    #[serde(default)]
+    pub media_limits: crate::media::Limits,
+    /// 每次请求最多附带几个附件，只能调低。
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_request_attachments: Option<usize>,
+    /// 带附件的请求整个 JSON 的字节数上限，只能调低。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::media::optional_size"
+    )]
     pub max_request_attachment_bytes: Option<usize>,
 }
 
 impl ModelConnection {
-    pub fn images(&self, model: &str) -> bool {
-        self.media
-            .get(model)
-            .is_some_and(|kinds| kinds.iter().any(|kind| kind == "image"))
+    /// 型号是否接受这种附件。
+    pub fn accepts_media(&self, model: &str, kind: crate::media::Kind) -> bool {
+        self.media.get(model).is_some_and(|k| k.contains(&kind))
+    }
+
+    /// 型号接受的附件类型和上限。
+    pub fn accepted_media(&self, model: &str) -> crate::media::Accepts {
+        let kinds = self.media.get(model).into_iter().flatten();
+        kinds
+            .map(|k| (k.name().to_string(), self.media_limits.accept(*k)))
+            .collect()
+    }
+
+    /// 带附件的请求最多多少字节。
+    pub fn attachment_budget(&self) -> usize {
+        self.max_request_attachment_bytes
+            .unwrap_or(crate::media::REQUEST_MAX)
     }
 
     /// 该模型是否用单一 `bash` 工具传送脚本。
@@ -676,6 +699,11 @@ impl ProviderKind {
             ProviderKind::Anthropic => "anthropic",
             ProviderKind::Responses => "responses",
         }
+    }
+
+    /// 接口的请求格式能不能携带这种附件（23）。
+    pub fn carries(self, kind: crate::media::Kind) -> bool {
+        self != ProviderKind::Anthropic || kind != crate::media::Kind::Audio
     }
 }
 
@@ -1098,15 +1126,31 @@ impl Config {
                 .is_some_and(|n| n == 0 || n > crate::media::REQUEST_MAX)
             {
                 bail!(
-                    "模型连接 {} 的附件请求上限须为 1 到 20 MiB（字节数）",
+                    "模型连接 {} 的 max_request_attachment_bytes 须为 1 到 20MiB",
                     c.name
                 );
             }
+            if c.max_request_attachments
+                .is_some_and(|n| n == 0 || n > crate::media::REQUEST_COUNT)
+            {
+                bail!(
+                    "模型连接 {} 的 max_request_attachments 须为 1 到 50",
+                    c.name
+                );
+            }
+            if let Err(e) = c.media_limits.validate() {
+                bail!("模型连接 {}：{e}", c.name);
+            }
             for (model, kinds) in &c.media {
-                if !c.models.contains(model) || kinds.iter().any(|kind| kind != "image") {
+                if !c.models.contains(model) {
+                    bail!("模型连接 {} 的 media 里的 {model} 不在 models 里", c.name);
+                }
+                if let Some(k) = kinds.iter().find(|k| !c.kind.carries(**k)) {
                     bail!(
-                        "模型连接 {} 的 {model} 具有未知模型或不支持的 media 类型",
-                        c.name
+                        "模型连接 {} 的 {model} 声明了 {}，{} 接口不能携带",
+                        c.name,
+                        k.name(),
+                        c.kind.name()
                     );
                 }
             }
@@ -1343,6 +1387,63 @@ mod tests {
         }
         // 只用于 PostgreSQL。
         assert!(Config::parse("[database]\nstatement_timeout_secs = 5\n").is_err());
+    }
+
+    #[test]
+    fn media_kinds_and_limits() {
+        let conn = |kind: &str, rest: &str| {
+            Config::parse(&format!(
+                "[[model_connections]]\nname = \"r\"\nkind = \"{kind}\"\nmodels = [\"a\", \"b\"]\n{rest}"
+            ))
+            .map(|c| c.model_connections[0].clone())
+        };
+        let c = conn(
+            "openai",
+            "media = { a = [\"image\", \"audio\"], b = [\"pdf\"] }\nmax_request_attachments = 5\n\
+             max_request_attachment_bytes = \"8MiB\"\n[model_connections.media_limits.audio]\n\
+             max_seconds = 30\ntokens_per_second = 40\n[model_connections.media_limits.pdf]\nmax_bytes = \"512KiB\"\n",
+        )
+        .unwrap();
+        assert_eq!(c.attachment_budget(), 8 << 20);
+        assert_eq!(c.max_request_attachments, Some(5));
+        let a = c.accepted_media("a");
+        assert_eq!(a.keys().collect::<Vec<_>>(), ["audio", "image"]);
+        assert_eq!(a["audio"].max_seconds, Some(30));
+        assert_eq!(c.accepted_media("b")["pdf"].max_bytes, 512 << 10);
+        assert!(c.accepted_media("c").is_empty());
+        assert_eq!(c.media_limits.tokens(crate::media::Kind::Audio, 0, 2), 80);
+
+        assert!(conn("responses", "media = { a = [\"audio\", \"pdf\"] }\n").is_ok());
+        assert!(conn("anthropic", "media = { a = [\"image\", \"pdf\"] }\n").is_ok());
+        for (kind, bad, want) in [
+            (
+                "anthropic",
+                "media = { a = [\"audio\"] }\n",
+                "anthropic 接口不能携带",
+            ),
+            ("openai", "media = { a = [\"video\"] }\n", "video"),
+            ("openai", "media = { c = [\"image\"] }\n", "不在 models 里"),
+            ("openai", "max_request_attachments = 51\n", "1 到 50"),
+            (
+                "openai",
+                "max_request_attachment_bytes = \"21MiB\"\n",
+                "20MiB",
+            ),
+            ("openai", "max_request_attachment_bytes = \"8MB\"\n", "8MB"),
+            (
+                "openai",
+                "[model_connections.media_limits.audio]\nmax_seconds = 121\n",
+                "audio.max_seconds",
+            ),
+            (
+                "openai",
+                "[model_connections.media_limits.image]\ntokens = 0\n",
+                "必须大于 0",
+            ),
+        ] {
+            let e = format!("{:#}", conn(kind, bad).unwrap_err());
+            assert!(e.contains(want), "{bad}：{e}");
+        }
     }
 
     #[test]

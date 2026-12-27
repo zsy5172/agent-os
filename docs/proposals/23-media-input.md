@@ -1,7 +1,7 @@
 ---
 doc_status: proposal
 doc_owner: agent-os
-status_reviewed: 2026-12-26
+status_reviewed: 2026-12-27
 ---
 
 # 23 · 读取图片、音频等二进制文件
@@ -90,7 +90,7 @@ max_seconds = 120
 | 类型 | `openai` | `anthropic` | `responses` | 状态 |
 | --- | --- | --- | --- | --- |
 | `image` | `image_url` 段，`data:` URL | `image` 块，base64 | `input_image`，`data:` URL | 首版完整规定 |
-| `audio` | `input_audio` 段，base64，格式 `wav` 或 `mp3` | 不支持 | 首版不支持，待核实接口 | 按提供方文档，未实测 |
+| `audio` | `input_audio` 段，base64，格式 `wav` 或 `mp3` | 不支持 | `input_audio` 段，`audio_url` 为 `data:` URL | 按提供方文档，未实测。[Responses 的音频](https://developers.openai.com/api/docs/guides/audio-understanding)已于 2026-12 核实，只有个别型号支持 |
 | `pdf` | `file` 段，`file_data` 为 base64 | `document` 块，base64 | `input_file`，`file_data` 为 base64 | 按提供方文档，未实测 |
 | `video` | 不支持 | 不支持 | 不支持 | 三种接口首版都没有，留给以后的接口 |
 
@@ -125,7 +125,7 @@ max_seconds = 120
 
 #### 音频
 
-- 只接受接口能直接携带的格式，首版是 WAV 和 MP3，不在实例里转码。其他格式报“当前模型只接受 wav、mp3”，Agent 可以自己用程序转换。
+- 只接受两种接口都能直接携带的格式，首版是 WAV 和 MP3，不在实例里转码。其他格式报“当前模型只接受 wav、mp3”，Agent 可以自己用程序转换。
 - 时长在实例里从文件头或帧头读出，默认不超过 120 秒，读不出时长按失败处理。
 - 说明行带时长。未用真实模型验证。
 

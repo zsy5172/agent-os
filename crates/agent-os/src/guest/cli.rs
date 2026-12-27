@@ -24,8 +24,8 @@ pub const HELP: &str = "agent：本机与 Agent OS 宿主之间的接口
   agent wait                    本次脚本结束后等待新事件
   agent notify                  从 stdin 读正文，叫醒你自己：给后台程序用，等到了事情就执行它
   agent inbox                   最近的来信
-  agent attach PATH...          给原生模型附带本机图片（最多 20 个）
-  agent attach --id a<N>        再次附带已保存的图片
+  agent attach PATH...          把本机的图片、音频或 PDF 交给模型（最多 20 个，看模型支持哪些）
+  agent attach --id a<N>        再次附带已保存的附件
   agent history --after N       序号大于 N 的会话记录
   agent job list                本次开机的作业：转到后台的脚本，结束时会叫醒你
   agent job read ID [--after N] 作业输出，N 为输出块序号
@@ -174,7 +174,7 @@ async fn attach_call(
     job: Option<String>,
     args: Vec<String>,
     bytes: Vec<u8>,
-) -> std::io::Result<i32> {
+) -> std::io::Result<(i32, Vec<u8>)> {
     let mut s = UnixStream::connect(path).await?;
     write_frame(&mut s, &Frame::with(Msg::Cli { args, job }, bytes)).await?;
     let Some(Frame {
@@ -184,17 +184,21 @@ async fn attach_call(
     else {
         return Err(std::io::Error::other("daemon 没有回应"));
     };
-    std::io::stdout().write_all(&payload)?;
     std::io::stderr().write_all(stderr.as_bytes())?;
-    Ok(code)
+    Ok((code, payload))
 }
 
 async fn attach(args: &[String]) -> std::io::Result<i32> {
     let socket = super::run_dir().join("cli.sock");
     let job = std::env::var("AGENT_JOB").ok();
-    let call = |mut args: Vec<String>, bytes| {
+    let ask = |mut args: Vec<String>, bytes| {
         args.insert(0, "attach".into());
         attach_call(&socket, job.clone(), args, bytes)
+    };
+    let call = async |args, bytes| {
+        let (code, out) = ask(args, bytes).await?;
+        std::io::stdout().write_all(&out)?;
+        std::io::Result::Ok(code)
     };
     if let [flag, id] = args
         && flag == "--id"
@@ -205,16 +209,21 @@ async fn attach(args: &[String]) -> std::io::Result<i32> {
         eprintln!("用法：agent attach PATH... | agent attach --id a<N>");
         return Ok(2);
     }
-    let code = call(vec!["check".into()], Vec::new()).await?;
+    let (code, limits) = ask(vec!["limits".into()], Vec::new()).await?;
     if code != 0 {
         return Ok(code);
     }
+    let accepts: crate::media::Accepts =
+        serde_json::from_slice(&limits).map_err(std::io::Error::other)?;
     let mut failed = false;
     for arg in args {
-        let (bytes, _) = match crate::media::normalize(std::path::Path::new(arg)) {
+        let path = std::path::Path::new(arg);
+        let ready = crate::media::prepare(path, &accepts)
+            .and_then(|p| Ok((p.bytes, serde_json::to_string(&p.meta)?)));
+        let (bytes, meta) = match ready {
             Ok(v) => v,
             Err(e) => {
-                eprintln!("agent attach {}: {e}", crate::render::escape(arg));
+                eprintln!("agent attach {}: {e:#}", crate::render::escape(arg));
                 failed = true;
                 continue;
             }
@@ -224,8 +233,9 @@ async fn attach(args: &[String]) -> std::io::Result<i32> {
             vec![
                 "begin".into(),
                 token.clone(),
-                arg.clone(),
+                std::path::absolute(path)?.to_string_lossy().into_owned(),
                 bytes.len().to_string(),
+                meta,
             ],
             Vec::new(),
         )

@@ -11,6 +11,7 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 
 use crate::config::{ModelConnection, ProviderKind};
+use crate::media::Kind as MediaKind;
 use crate::proxy::HttpProxy;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,19 +21,53 @@ pub enum Role {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-pub struct ImageSlot {
+pub struct MediaSlot {
     pub seq: i64,
     pub after: usize,
     pub digest: String,
+    pub kind: MediaKind,
     pub mime: String,
+    /// 路径最后一段，PDF 的 `filename` 用它。
+    pub name: String,
     pub bytes: usize,
+    /// 音频的秒数，不足一秒按一秒。
+    pub seconds: u64,
     pub encoded: Option<std::sync::Arc<str>>,
     pub disposition: &'static str,
+    /// 提供方拒绝的原因。
+    pub reason: Option<String>,
 }
 
-impl std::fmt::Debug for ImageSlot {
+impl MediaSlot {
+    /// 从 `attachment` 记录读出；内容在 [`ChatRequest::project_media`] 里才取。
+    pub fn from_row(row: &crate::store::TimelineRow, after: usize) -> Option<Self> {
+        let p = &row.payload;
+        let mime = p["mime"].as_str()?;
+        Some(Self {
+            seq: row.seq,
+            after,
+            digest: p["digest"].as_str()?.into(),
+            kind: MediaKind::of_mime(mime)?,
+            mime: mime.into(),
+            name: p["path"]
+                .as_str()
+                .and_then(|p| p.rsplit('/').next())
+                .unwrap_or("")
+                .into(),
+            bytes: p["bytes"]
+                .as_u64()
+                .filter(|n| *n <= crate::media::MEDIA_MAX as u64)? as usize,
+            seconds: p["seconds"].as_f64().unwrap_or(0.0).ceil() as u64,
+            encoded: None,
+            disposition: "unprojected",
+            reason: None,
+        })
+    }
+}
+
+impl std::fmt::Debug for MediaSlot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ImageSlot")
+        f.debug_struct("MediaSlot")
             .field("seq", &self.seq)
             .field("digest", &self.digest)
             .field("disposition", &self.disposition)
@@ -51,7 +86,7 @@ pub struct Message {
     pub call: Option<String>,
     pub phase: Option<String>,
     pub native: Option<Value>,
-    pub images: Vec<ImageSlot>,
+    pub media: Vec<MediaSlot>,
 }
 
 impl Message {
@@ -62,7 +97,7 @@ impl Message {
             call: None,
             phase: None,
             native: None,
-            images: Vec::new(),
+            media: Vec::new(),
         }
     }
 
@@ -73,7 +108,7 @@ impl Message {
             call: None,
             phase: None,
             native: None,
-            images: Vec::new(),
+            media: Vec::new(),
         }
     }
 }
@@ -95,12 +130,12 @@ impl ChatRequest {
         }
     }
 
-    pub fn image_dispositions(&self) -> Vec<Value> {
+    pub fn media_dispositions(&self) -> Vec<Value> {
         self.messages
             .iter()
             .enumerate()
             .flat_map(|(message, m)| {
-                m.images.iter().map(move |slot| {
+                m.media.iter().map(move |slot| {
                     json!({"id":format!("a{}",slot.seq), "seq":slot.seq, "digest":slot.digest,
                 "message":message, "after_text_bytes":slot.after, "disposition":slot.disposition})
                 })
@@ -108,55 +143,67 @@ impl ChatRequest {
             .collect()
     }
 
-    pub fn reject_images(&mut self, rejected: &std::collections::HashSet<i64>) {
-        for slot in self.messages.iter_mut().flat_map(|m| &mut m.images) {
-            if rejected.contains(&slot.seq) {
+    pub fn reject_media(&mut self, rejected: &Rejected) {
+        for slot in self.messages.iter_mut().flat_map(|m| &mut m.media) {
+            if let Some(reason) = rejected.get(&slot.seq) {
                 slot.encoded = None;
                 slot.disposition = "rejected";
+                slot.reason = Some(reason.clone());
             }
         }
     }
 
-    /// Provider-specific wire budget includes text, JSON overhead and base64, not raw bytes.
-    pub fn project_images(
-        &mut self,
-        store: &crate::store::Store,
-        conn: &ModelConnection,
-        model: &str,
-        excluded: &std::collections::HashSet<i64>,
-    ) -> usize {
-        self.project_images_with_limit(
-            store,
-            conn,
-            model,
-            excluded,
-            conn.max_request_attachment_bytes
-                .unwrap_or(crate::media::REQUEST_MAX),
-        )
+    /// 本次请求附带了内容的附件。
+    pub fn included_media(&self) -> impl Iterator<Item = &MediaSlot> {
+        let all = self.messages.iter().flat_map(|m| &m.media);
+        all.filter(|i| i.encoded.is_some())
     }
 
-    fn project_images_with_limit(
+    /// 附带的附件大约占多少 token。
+    pub fn media_tokens(&self, conn: &ModelConnection) -> u64 {
+        self.included_media()
+            .map(|i| conn.media_limits.tokens(i.kind, i.bytes, i.seconds))
+            .sum()
+    }
+
+    /// Provider-specific wire budget includes text, JSON overhead and base64, not raw bytes.
+    pub fn project_media(
         &mut self,
         store: &crate::store::Store,
         conn: &ModelConnection,
         model: &str,
-        excluded: &std::collections::HashSet<i64>,
+        excluded: &Rejected,
+    ) -> usize {
+        self.project_media_with_limit(store, conn, model, excluded, conn.attachment_budget())
+    }
+
+    fn project_media_with_limit(
+        &mut self,
+        store: &crate::store::Store,
+        conn: &ModelConnection,
+        model: &str,
+        excluded: &Rejected,
         limit: usize,
     ) -> usize {
-        let enabled = conn.images(model);
-        for slot in self.messages.iter_mut().flat_map(|m| &mut m.images) {
+        let mut wanted = false;
+        for slot in self.messages.iter_mut().flat_map(|m| &mut m.media) {
             slot.encoded = None;
-            slot.disposition = if !enabled {
+            slot.reason = excluded.get(&slot.seq).cloned();
+            slot.disposition = if !conn.accepts_media(model, slot.kind) {
                 "unsupported"
-            } else if excluded.contains(&slot.seq) {
+            } else if slot.reason.is_some() {
                 "rejected"
             } else {
+                wanted = true;
                 "budget"
             };
         }
-        if !enabled {
+        if !wanted {
             return 0;
         }
+        let count = conn
+            .max_request_attachments
+            .unwrap_or(crate::media::REQUEST_COUNT);
         let mut remaining =
             limit.saturating_sub(wire_body(conn.kind, model, self).to_string().len());
         let mut kept = 0;
@@ -164,13 +211,10 @@ impl ChatRequest {
             .messages
             .iter_mut()
             .rev()
-            .flat_map(|m| m.images.iter_mut().rev())
+            .flat_map(|m| m.media.iter_mut().rev())
         {
             let minimum = slot.bytes.div_ceil(3) * 4;
-            if slot.disposition != "budget"
-                || kept == crate::media::IMAGE_COUNT
-                || remaining < minimum
-            {
+            if slot.disposition != "budget" || kept == count || remaining < minimum {
                 continue;
             }
             let Some(bytes) = store
@@ -199,7 +243,7 @@ impl ChatRequest {
             let Some(slot) = self
                 .messages
                 .iter_mut()
-                .flat_map(|m| &mut m.images)
+                .flat_map(|m| &mut m.media)
                 .find(|slot| slot.disposition == "included")
             else {
                 break;
@@ -305,8 +349,9 @@ pub enum ProviderError {
     /// 其他错误：写失败记录，不重发。
     #[error("{0}")]
     Fatal(String),
-    #[error("提供方拒绝图片附件")]
-    ImageRejected,
+    /// 提供方因为附件拒绝请求（23），带上原因。
+    #[error("提供方拒绝附件：{0}")]
+    MediaRejected(String),
     /// 原样重放的推理被拒：换过密钥，中转换了上游账户，或者对话的前文变过。
     #[error("提供方不接受带回的推理")]
     NativeRejected,
@@ -431,40 +476,10 @@ impl Client {
             retry_after: None,
         })?;
         if !status.is_success() {
-            let used_image = req
-                .messages
-                .iter()
-                .flat_map(|m| &m.images)
-                .any(|i| i.encoded.is_some());
-            if matches!(status.as_u16(), 400 | 413 | 422)
-                && used_image
-                && serde_json::from_str::<Value>(&text).is_ok_and(|v| {
-                    let error = &v["error"];
-                    matches!(
-                        error["code"].as_str(),
-                        Some(
-                            "invalid_image"
-                                | "invalid_image_format"
-                                | "invalid_image_url"
-                                | "image_parse_error"
-                                | "image_too_large"
-                                | "image_too_small"
-                                | "image_codec_error"
-                                | "unsupported_image_media_type"
-                                | "invalid_base64_image"
-                        )
-                    ) || (error["type"] == "invalid_request_error"
-                        && error["message"].as_str().is_some_and(|m| {
-                            let m = m.to_ascii_lowercase();
-                            m.contains("image")
-                                && (m.contains("dimensions")
-                                    || m.contains("media type")
-                                    || m.contains("format")
-                                    || m.contains("could not process"))
-                        }))
-                })
-            {
-                return Err(ProviderError::ImageRejected);
+            let kinds: Vec<MediaKind> = req.included_media().map(|i| i.kind).collect();
+            let used_media = !kinds.is_empty();
+            if let Some(reason) = media_rejection(status.as_u16(), &text, &kinds) {
+                return Err(ProviderError::MediaRejected(reason));
             }
             if matches!(status.as_u16(), 400 | 422)
                 && req.messages.iter().any(|m| m.native.is_some())
@@ -485,7 +500,7 @@ impl Client {
             }
             // A provider can quote part of the request in its error reply; do not record
             // transformed file bytes or any portion of an image data URL in host logs.
-            let detail: String = if used_image {
+            let detail: String = if used_media {
                 "媒体请求失败".into()
             } else {
                 text.chars().take(500).collect()
@@ -497,10 +512,7 @@ impl Client {
                 });
             }
             let lower = text.chars().take(500).collect::<String>().to_lowercase();
-            if lower.contains("context") && (lower.contains("length") || lower.contains("long"))
-                || lower.contains("too many tokens")
-                || lower.contains("prompt is too long")
-            {
+            if context_too_long(&lower) {
                 return Err(ProviderError::ContextTooLong(format!("HTTP {status}")));
             }
             return Err(ProviderError::Fatal(format!("HTTP {status}: {detail}")));
@@ -517,6 +529,112 @@ impl Client {
         }
         Ok(out)
     }
+}
+
+/// 被拒的附件（会话记录序号）和原因。
+pub type Rejected = HashMap<i64, String>;
+
+/// 提供方是不是因为附件拒绝了请求；是的话返回原因。`kinds` 是本次附带的类型。
+fn media_rejection(status: u16, body: &str, kinds: &[MediaKind]) -> Option<String> {
+    if kinds.is_empty() || !matches!(status, 400 | 413 | 415 | 422) {
+        return None;
+    }
+    let v: Value = serde_json::from_str(body).unwrap_or_default();
+    let error = &v["error"];
+    let message = error["message"].as_str().unwrap_or("");
+    let reason = || {
+        let why = [message, error["code"].as_str().unwrap_or("")]
+            .into_iter()
+            .find(|s| !s.trim().is_empty());
+        why.map_or(format!("HTTP {status}"), without_base64)
+    };
+    if status == 413 {
+        return Some(reason());
+    }
+    let known = matches!(
+        error["code"].as_str(),
+        Some(
+            "invalid_image"
+                | "invalid_image_format"
+                | "invalid_image_url"
+                | "image_parse_error"
+                | "image_too_large"
+                | "image_too_small"
+                | "image_codec_error"
+                | "unsupported_image_media_type"
+                | "invalid_base64_image"
+                | "audio_too_large"
+        )
+    );
+    if known {
+        return Some(reason());
+    }
+    let m = message.to_ascii_lowercase();
+    // 上下文超长由压缩处理。
+    if error["type"] != "invalid_request_error" || context_too_long(&m) {
+        return None;
+    }
+    // 按整词比较：错误里常带文档链接，`documentation` 不是 `document`。
+    let words: std::collections::HashSet<&str> =
+        m.split(|c: char| !c.is_ascii_alphanumeric()).collect();
+    let about = kinds.iter().any(|k| {
+        let names: &[&str] = match k {
+            MediaKind::Image => &["image", "images"],
+            MediaKind::Audio => &["audio"],
+            MediaKind::Pdf => &["pdf", "pdfs", "document", "documents", "file", "files"],
+        };
+        names.iter().any(|n| words.contains(n))
+    });
+    let why = [
+        "dimension",
+        "media type",
+        "format",
+        "process",
+        "decod",
+        "duration",
+        "too long",
+        "too large",
+        "too small",
+        "size",
+        "page",
+        "password",
+        "encrypt",
+        "corrupt",
+        "invalid",
+        "not valid",
+        "unsupported",
+        "not support",
+    ];
+    (about && why.iter().any(|w| m.contains(w))).then(reason)
+}
+
+/// 错误说明的小写文字是不是在说上下文超长。
+fn context_too_long(m: &str) -> bool {
+    m.contains("context") && (m.contains("length") || m.contains("long"))
+        || m.contains("too many tokens")
+        || m.contains("prompt is too long")
+}
+
+/// 错误里可能引用文件内容：去掉换行和长串 Base64，最多 200 个字符。
+fn without_base64(s: &str) -> String {
+    let base64 = |c: char| c.is_ascii_alphanumeric() || "+/=_-".contains(c);
+    let mut out = String::new();
+    let mut run = String::new();
+    for c in s.chars().chain(std::iter::once(' ')) {
+        if base64(c) {
+            run.push(c);
+            continue;
+        }
+        if run.len() >= 40 {
+            out.push('…');
+        } else {
+            out.push_str(&run);
+        }
+        run.clear();
+        out.push(if c.is_control() { ' ' } else { c });
+    }
+    let out: String = out.trim().chars().take(200).collect();
+    out.replace([']', '['], " ")
 }
 
 /// reqwest 的错误信息可能带完整地址；地址不含密钥，但仍只保留错误类型。
@@ -575,11 +693,48 @@ fn text_block(kind: ProviderKind, text: &str) -> Value {
     json!({"type":tag, "text":text})
 }
 
+/// 一个附件在请求里的段（23）。
+fn media_block(kind: ProviderKind, i: &MediaSlot, encoded: &str) -> Value {
+    let url = || format!("data:{};base64,{encoded}", i.mime);
+    let source = || json!({"type":"base64", "media_type":i.mime, "data":encoded});
+    let name = || {
+        if i.name.to_ascii_lowercase().ends_with(".pdf") {
+            i.name.clone()
+        } else {
+            format!("{}.pdf", i.name)
+        }
+    };
+    match (kind, i.kind) {
+        (ProviderKind::Openai, MediaKind::Image) => {
+            json!({"type":"image_url", "image_url":{"url":url()}})
+        }
+        (ProviderKind::Openai, MediaKind::Audio) => {
+            let format = if i.mime == "audio/wav" { "wav" } else { "mp3" };
+            json!({"type":"input_audio", "input_audio":{"data":encoded, "format":format}})
+        }
+        (ProviderKind::Openai, MediaKind::Pdf) => {
+            json!({"type":"file", "file":{"filename":name(), "file_data":url()}})
+        }
+        (ProviderKind::Anthropic, MediaKind::Pdf) => json!({"type":"document", "source":source()}),
+        // 配置校验保证 `anthropic` 的型号不会声明音频。
+        (ProviderKind::Anthropic, _) => json!({"type":"image", "source":source()}),
+        (ProviderKind::Responses, MediaKind::Image) => {
+            json!({"type":"input_image", "image_url":url(), "detail":"auto"})
+        }
+        (ProviderKind::Responses, MediaKind::Audio) => {
+            json!({"type":"input_audio", "audio_url":url()})
+        }
+        (ProviderKind::Responses, MediaKind::Pdf) => {
+            json!({"type":"input_file", "filename":name(), "file_data":url()})
+        }
+    }
+}
+
 /// Preserve terminal-derived text verbatim; these provider-only blocks are a projection.
-fn image_blocks(m: &Message, kind: ProviderKind, with_text: bool) -> Vec<Value> {
+fn media_blocks(m: &Message, kind: ProviderKind, with_text: bool) -> Vec<Value> {
     let mut content = Vec::new();
     let mut cursor = 0;
-    for i in &m.images {
+    for i in &m.media {
         if i.disposition == "unsupported" || i.disposition == "unprojected" {
             continue;
         }
@@ -588,16 +743,13 @@ fn image_blocks(m: &Message, kind: ProviderKind, with_text: bool) -> Vec<Value> 
             cursor = i.after;
         }
         if let Some(encoded) = &i.encoded {
-            content.push(match kind {
-                ProviderKind::Openai => json!({"type":"image_url", "image_url":{"url":format!("data:{};base64,{}",i.mime,encoded)}}),
-                ProviderKind::Anthropic => json!({"type":"image", "source":{"type":"base64", "media_type":i.mime, "data":encoded.as_ref()}}),
-                ProviderKind::Responses => json!({"type":"input_image", "image_url":format!("data:{};base64,{}",i.mime,encoded), "detail":"auto"}),
-            });
+            content.push(media_block(kind, i, encoded));
         } else {
-            let reason = match i.disposition {
-                "rejected" => "提供方拒绝",
-                "unavailable" => "附件内容不可用",
-                _ => "超出请求预算",
+            let reason = match (i.disposition, &i.reason) {
+                ("rejected", Some(why)) if !why.is_empty() => format!("提供方拒绝：{why}"),
+                ("rejected", _) => "提供方拒绝".into(),
+                ("unavailable", _) => "附件内容不可用".into(),
+                _ => "超出请求预算".into(),
             };
             content.push(text_block(
                 kind,
@@ -614,8 +766,8 @@ fn image_blocks(m: &Message, kind: ProviderKind, with_text: bool) -> Vec<Value> 
     content
 }
 
-fn images_present(m: &Message) -> bool {
-    m.images
+fn media_present(m: &Message) -> bool {
+    m.media
         .iter()
         .any(|slot| !matches!(slot.disposition, "unsupported" | "unprojected"))
 }
@@ -628,7 +780,7 @@ fn openai_body(model: &str, req: &ChatRequest) -> Value {
             continue;
         }
         let call = call_of(req, m);
-        let separates_images = m.role == Role::User && call.is_some() && images_present(m);
+        let separates_media = m.role == Role::User && call.is_some() && media_present(m);
         messages.push(match (m.role, call) {
             (Role::Assistant, Some(id)) => json!({
                 "role": "assistant",
@@ -642,15 +794,15 @@ fn openai_body(model: &str, req: &ChatRequest) -> Value {
             (Role::User, Some(id)) => {
                 json!({"role": "tool", "tool_call_id": id, "content": m.text})
             }
-            (Role::User, None) if images_present(m) => {
-                json!({"role":"user", "content":image_blocks(m, ProviderKind::Openai,true)})
+            (Role::User, None) if media_present(m) => {
+                json!({"role":"user", "content":media_blocks(m, ProviderKind::Openai,true)})
             }
             (Role::User, None) => json!({"role": "user", "content": m.text}),
             (Role::Assistant, None) => json!({"role": "assistant", "content": m.text}),
         });
-        if separates_images {
+        if separates_media {
             messages.push(
-                json!({"role":"user", "content":image_blocks(m, ProviderKind::Openai,false)}),
+                json!({"role":"user", "content":media_blocks(m, ProviderKind::Openai,false)}),
             );
         }
     }
@@ -701,11 +853,11 @@ fn anthropic_body(model: &str, req: &ChatRequest) -> Value {
             }),
             (Role::User, Some(id)) => {
                 let mut blocks = vec![json!({"type":"tool_result", "tool_use_id":id, "content":m.text})];
-                blocks.extend(image_blocks(m, ProviderKind::Anthropic, false));
+                blocks.extend(media_blocks(m, ProviderKind::Anthropic, false));
                 json!({"role":"user", "content":blocks})
             },
-            (Role::User, None) if images_present(m) =>
-                json!({"role":"user", "content":image_blocks(m, ProviderKind::Anthropic,true)}),
+            (Role::User, None) if media_present(m) =>
+                json!({"role":"user", "content":media_blocks(m, ProviderKind::Anthropic,true)}),
             (Role::User, None) => json!({"role": "user", "content": m.text}),
             (Role::Assistant, None) => json!({"role": "assistant", "content": m.text}),
         })
@@ -740,7 +892,7 @@ fn responses_body(model: &str, req: &ChatRequest) -> Value {
             continue;
         }
         let call = call_of(req, m);
-        let separates_images = m.role == Role::User && call.is_some() && images_present(m);
+        let separates_media = m.role == Role::User && call.is_some() && media_present(m);
         input.push(match (m.role, call) {
             (Role::Assistant, Some(id)) => json!({
                 "type": "function_call",
@@ -753,8 +905,8 @@ fn responses_body(model: &str, req: &ChatRequest) -> Value {
                 "call_id": id,
                 "output": m.text,
             }),
-            (Role::User, None) if images_present(m) => json!({
-                "type":"message", "role":"user", "content":image_blocks(m, ProviderKind::Responses,true),
+            (Role::User, None) if media_present(m) => json!({
+                "type":"message", "role":"user", "content":media_blocks(m, ProviderKind::Responses,true),
             }),
             (Role::User, None) => json!({
                 "type": "message",
@@ -773,8 +925,8 @@ fn responses_body(model: &str, req: &ChatRequest) -> Value {
                 v
             }
         });
-        if separates_images {
-            input.push(json!({"type":"message", "role":"user", "content":image_blocks(m, ProviderKind::Responses,false)}));
+        if separates_media {
+            input.push(json!({"type":"message", "role":"user", "content":media_blocks(m, ProviderKind::Responses,false)}));
         }
     }
     let mut body = json!({
@@ -1143,59 +1295,246 @@ mod tests {
         );
     }
 
-    #[test]
-    fn native_media_wire_formats_keep_order_and_tool_result() {
-        let mut output = Message::user("prefix\n[image a1]\nsuffix");
-        output.images.push(ImageSlot {
-            seq: 1,
-            after: "prefix\n[image a1]\n".len(),
-            digest: "abc".into(),
-            mime: "image/png".into(),
-            bytes: 3,
+    fn slot(seq: i64, after: usize, mime: &str, path: &str) -> MediaSlot {
+        let row = crate::store::TimelineRow {
+            seq,
+            instance_id: "i".into(),
+            kind: "attachment".into(),
+            at: String::new(),
+            payload: json!({"digest": "abc", "path": path, "mime": mime, "bytes": 3, "seconds": 1.2}),
+        };
+        MediaSlot {
             encoded: Some("eHl6".into()),
             disposition: "included",
-        });
-        let canonical = output.text.clone();
+            ..MediaSlot::from_row(&row, after).unwrap()
+        }
+    }
+
+    /// 三种接口的媒体段，插在说明行之后；工具模式放在工具结果后面的 user 内容里。
+    #[test]
+    fn native_media_wire_formats_keep_order_and_tool_result() {
+        use ProviderKind::{Anthropic, Openai, Responses};
+        let png = json!({"url": "data:image/png;base64,eHl6"});
+        let source = |m: &str| json!({"type": "base64", "media_type": m, "data": "eHl6"});
+        let pdf = "data:application/pdf;base64,eHl6";
+        for (kind, mime, path, want) in [
+            (
+                Openai,
+                "image/png",
+                "/a/b.png",
+                json!({"type": "image_url", "image_url": png}),
+            ),
+            (
+                Openai,
+                "audio/wav",
+                "/a/b.wav",
+                json!({"type": "input_audio", "input_audio": {"data": "eHl6", "format": "wav"}}),
+            ),
+            (
+                Openai,
+                "audio/mpeg",
+                "/a/b",
+                json!({"type": "input_audio", "input_audio": {"data": "eHl6", "format": "mp3"}}),
+            ),
+            (
+                Openai,
+                "application/pdf",
+                "/a/合同.PDF",
+                json!({"type": "file", "file": {"filename": "合同.PDF", "file_data": pdf}}),
+            ),
+            (
+                Anthropic,
+                "image/jpeg",
+                "/a/b",
+                json!({"type": "image", "source": source("image/jpeg")}),
+            ),
+            (
+                Anthropic,
+                "application/pdf",
+                "/a/b",
+                json!({"type": "document", "source": source("application/pdf")}),
+            ),
+            (
+                Responses,
+                "image/png",
+                "/a/b",
+                json!({"type": "input_image", "image_url": "data:image/png;base64,eHl6", "detail": "auto"}),
+            ),
+            (
+                Responses,
+                "audio/mpeg",
+                "/a/b",
+                json!({"type": "input_audio", "audio_url": "data:audio/mpeg;base64,eHl6"}),
+            ),
+            (
+                Responses,
+                "application/pdf",
+                "/a/b",
+                json!({"type": "input_file", "filename": "b.pdf", "file_data": pdf}),
+            ),
+        ] {
+            let mut output = Message::user("prefix\n[附件 a1]\nsuffix");
+            output
+                .media
+                .push(slot(1, "prefix\n[附件 a1]\n".len(), mime, path));
+            let mut req = ChatRequest {
+                system: "system".into(),
+                messages: vec![output.clone()],
+                max_tokens: 10,
+                bash_tool: false,
+            };
+            let last = |v: &Value| {
+                let list = if kind == Responses {
+                    "input"
+                } else {
+                    "messages"
+                };
+                v[list].as_array().unwrap().last().unwrap()["content"].clone()
+            };
+            let content = last(&wire_body(kind, "sample", &req));
+            assert_eq!(content[0]["text"], "prefix\n[附件 a1]\n");
+            assert_eq!(content[1], want, "{kind:?} {mime}");
+            assert_eq!(content[2]["text"], "suffix");
+
+            req.bash_tool = true;
+            req.messages[0].call = Some("call_1".into());
+            let v = wire_body(kind, "sample", &req);
+            let content = last(&v);
+            let at = usize::from(kind == Anthropic);
+            assert_eq!(content.as_array().unwrap().len(), at + 1);
+            let mut block = content[at].clone();
+            block.as_object_mut().unwrap().remove("cache_control");
+            assert_eq!(block, want, "{kind:?} {mime}");
+            assert_eq!(v.to_string().matches("eHl6").count(), 1);
+
+            req.reject_media(&[(1, "页数太多".to_string())].into_iter().collect());
+            let v = wire_body(kind, "sample", &req).to_string();
+            assert!(!v.contains("eHl6"));
+            assert!(
+                v.contains("[a1 未附带（提供方拒绝：页数太多），重新附带: agent attach --id a1]")
+            );
+            assert_eq!(req.messages[0].text, output.text);
+            assert_eq!(req.media_dispositions()[0]["disposition"], "rejected");
+        }
+    }
+
+    #[test]
+    fn which_errors_reject_media() {
+        use MediaKind::{Audio, Image, Pdf};
+        let of = |status, body: Value, kinds: &[MediaKind]| {
+            media_rejection(status, &body.to_string(), kinds)
+        };
+        let msg = |m: &str| json!({"error": {"type": "invalid_request_error", "message": m}});
+        for (m, kind) in [
+            (
+                "messages.0.content.1.image.source.base64: image dimensions exceed max",
+                Image,
+            ),
+            ("A maximum of 100 PDF pages may be provided.", Pdf),
+            (
+                "messages.0.content.1.document.source.base64.data: The document is password protected",
+                Pdf,
+            ),
+            ("Invalid file data: expected a base64-encoded PDF", Pdf),
+            ("The audio duration is too long", Audio),
+        ] {
+            assert_eq!(of(400, msg(m), &[kind]).as_deref(), Some(m));
+        }
+        assert_eq!(
+            of(
+                400,
+                json!({"error": {"code": "invalid_image_format"}}),
+                &[Image]
+            )
+            .as_deref(),
+            Some("invalid_image_format")
+        );
+        assert_eq!(of(413, json!("太大"), &[Pdf]).as_deref(), Some("HTTP 413"));
+
+        // 没有附带附件、没有附带提到的类型、上下文超长、别的参数错误和限流都不算。
+        let pages = msg("A maximum of 100 PDF pages may be provided.");
+        assert_eq!(of(400, pages.clone(), &[]), None);
+        assert_eq!(of(400, pages.clone(), &[Image]), None);
+        assert_eq!(of(429, pages, &[Pdf]), None);
+        for m in [
+            "This model's maximum context length is 8192 tokens, including the file",
+            "prompt is too long: 250000 tokens > 200000 maximum (file)",
+            "Invalid value for temperature. See the documentation for details.",
+        ] {
+            assert_eq!(of(400, msg(m), &[Image, Audio, Pdf]), None, "{m}");
+        }
+
+        // 原因里不留文件内容。
+        let m = format!(
+            "invalid image\n[data:image/png;base64,{}] rest",
+            "A1b2".repeat(40)
+        );
+        let why = of(400, msg(&m), &[Image]).unwrap();
+        assert!(
+            !why.contains("A1b2") && !why.contains(['\n', '[', ']']),
+            "{why}"
+        );
+        assert!(why.ends_with("rest"));
+        assert_eq!(without_base64(&"页 ".repeat(300)).chars().count(), 200);
+    }
+
+    /// 只附带型号接受的类型，按个数和大小从最新的取，按类型估算 token。
+    #[test]
+    fn media_budget_by_kind() {
+        let fx = crate::testutil::fixture();
         let mut req = ChatRequest {
-            system: "system".into(),
-            messages: vec![output],
+            system: String::new(),
+            messages: vec![Message::user("x")],
             max_tokens: 10,
             bash_tool: false,
         };
-        for kind in [
-            ProviderKind::Openai,
-            ProviderKind::Anthropic,
-            ProviderKind::Responses,
-        ] {
-            let p = wire_body(kind, "sample", &req).to_string();
-            assert!(p.find("[image a1]").unwrap() < p.find("eHl6").unwrap());
-            assert!(p.find("eHl6").unwrap() < p.find("suffix").unwrap());
-            let expected = match kind {
-                ProviderKind::Openai => "image_url",
-                ProviderKind::Anthropic => "base64",
-                ProviderKind::Responses => "input_image",
-            };
-            assert!(p.contains(expected), "{p}");
+        for (i, (mime, bytes)) in [
+            ("application/pdf", b"%PDF-1.4 a".to_vec()),
+            ("audio/mpeg", b"b".to_vec()),
+            ("application/pdf", vec![b'c'; 900]),
+            ("image/png", b"d".to_vec()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let digest = crate::util::sha256_hex(&bytes);
+            let n = bytes.len();
+            let payload =
+                json!({"digest": digest, "path": "f", "mime": mime, "bytes": n, "seconds": 2.5});
+            let row = fx
+                .store
+                .record_media(&fx.id, fx.epoch, &digest, Some(&bytes), payload)
+                .unwrap();
+            req.messages[0].media.push(MediaSlot {
+                seq: i as i64,
+                ..MediaSlot::from_row(&row, 1).unwrap()
+            });
         }
-        req.bash_tool = true;
-        req.messages[0].call = Some("call_1".into());
-        for kind in [
-            ProviderKind::Openai,
-            ProviderKind::Anthropic,
-            ProviderKind::Responses,
-        ] {
-            let p = wire_body(kind, "sample", &req).to_string();
-            assert!(p.find("call_1").unwrap() < p.find("eHl6").unwrap());
-            assert_eq!(p.matches("eHl6").count(), 1);
-        }
-        req.reject_images(&[1].into_iter().collect());
-        assert!(
-            !wire_body(ProviderKind::Openai, "sample", &req)
-                .to_string()
-                .contains("eHl6")
-        );
-        assert_eq!(req.messages[0].text, canonical);
-        assert_eq!(req.image_dispositions()[0]["disposition"], "rejected");
+        let conn = |rest: &str| {
+            let text = format!(
+                "[[model_connections]]\nname = \"c\"\nmodels = [\"m\", \"n\"]\n\
+                 media = {{ m = [\"audio\", \"pdf\"], n = [\"image\"] }}\n{rest}"
+            );
+            crate::config::Config::parse(&text)
+                .unwrap()
+                .model_connections[0]
+                .clone()
+        };
+        let mut sent = |rest: &str, model: &str| {
+            let c = conn(rest);
+            let excluded = Rejected::new();
+            let n = req.project_media(&fx.store, &c, model, &excluded);
+            let ids: Vec<i64> = req.included_media().map(|i| i.seq).collect();
+            assert_eq!(n, ids.len());
+            (ids, req.media_tokens(&c))
+        };
+        assert_eq!(sent("", "m"), (vec![0, 1, 2], 1 + 75 + 9));
+        assert_eq!(sent("", "n"), (vec![3], 1600));
+        assert_eq!(sent("max_request_attachments = 2\n", "m").0, [1, 2]);
+        // 900 字节的那份放不下，较早的小文件仍然附带。
+        assert_eq!(sent("max_request_attachment_bytes = 1000\n", "m").0, [0, 1]);
+        let custom = "[model_connections.media_limits.audio]\ntokens_per_second = 1\n";
+        assert_eq!(sent(custom, "m").1, 1 + 3 + 9);
     }
 
     #[test]
@@ -1241,9 +1580,11 @@ mod tests {
             bash_tool_models: vec![],
             bash_text_models: vec![],
             media: Default::default(),
+            media_limits: Default::default(),
+            max_request_attachments: None,
             max_request_attachment_bytes: None,
         };
-        c.media.insert("synthetic".into(), vec!["image".into()]);
+        c.media.insert("synthetic".into(), vec![MediaKind::Image]);
         let mut req = ChatRequest {
             system: "system".into(),
             messages: super::super::context::transcript("", &[row]),
@@ -1251,21 +1592,21 @@ mod tests {
             bash_tool: false,
         };
         assert_eq!(
-            req.project_images(&fx.store, &c, "synthetic", &Default::default()),
+            req.project_media(&fx.store, &c, "synthetic", &Default::default()),
             1
         );
         let exact_before = wire_body(c.kind, "synthetic", &req);
         assert_eq!(
-            req.project_images(&fx.store, &c, "synthetic", &Default::default()),
+            req.project_media(&fx.store, &c, "synthetic", &Default::default()),
             1
         );
         assert_eq!(wire_body(c.kind, "synthetic", &req), exact_before);
         std::fs::remove_file(crate::im::attach::stored_path(fx.store.data_dir(), &digest)).unwrap();
         assert_eq!(
-            req.project_images(&fx.store, &c, "synthetic", &Default::default()),
+            req.project_media(&fx.store, &c, "synthetic", &Default::default()),
             0
         );
-        assert_eq!(req.image_dispositions()[0]["disposition"], "unavailable");
+        assert_eq!(req.media_dispositions()[0]["disposition"], "unavailable");
         assert!(req.messages[0].text.contains("fixture.png"));
     }
 

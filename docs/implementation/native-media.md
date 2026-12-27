@@ -1,11 +1,145 @@
-# 原生图片输入（23 号，图片首批）
+# 原生媒体输入实现 · 图片、音频和 PDF
 
-- 在原生实例中运行 `agent attach PATH...` （最多 20 个文件）或 `agent attach --id a<N>`。入口附件仍只给路径，不自动发送到模型。音频、PDF、视频均不在此批；Codex 使用自己的文件工具。
-- 连接的 `media = { "MODEL" = ["image"] }` 显式开启。未开启的模型不会接收图片，CLI 也不会开始读文件。可用 `max_request_attachment_bytes`（整数、单位为字节）把 20 MiB 默认发送预算调低。本预算比较完整的实际 JSON（含 Base64、文字、结构），不是原文件总长；已有的纯文字请求不受此新参数截断。上限还包括每次最多 50 张。
-- CLI 在实例中打开普通文件，检查 32 MiB 输入限制，识别 PNG、JPEG、GIF、WebP，限制原图尺寸与像素，再归一到最大边 2048、最多 5 MiB 的 PNG/JPEG。数据使用现有 bridge 的 512 KiB 分块传回 Main；分块命令不升级帧协议。Main 检查 PNG/JPEG 尺寸头、字节和会话代次，不解码像素。
-- Main 将文件按摘要写进现有 `attachments/` 内容库，文件与目录落盘后才提交会话记录；失败可留下安全的未引用文件，不会留下已提交但缺失的文件引用。原生记录保护相同摘要免受 IM 留存清理。备份数据库时同步备份该内容目录；原有实例工作区归档不是完整的 Main 备份。丢失内容时不自动重新读取实例原路径，模型只收到明确说明。
-- **A40 和 A98 分开：**源自终端的文字仍按原顺序、逐字节展示。OpenAI Chat、Anthropic Messages 和 OpenAI Responses 的实际请求另外插入媒体段及本次特有的预算/拒绝说明。Bash 工具模式只把文字放进工具结果，图片与说明放在其后的 user 内容中。摘要仍只用终端文字。
-- `media.attempt` 单独记请求位置、实例配置修订、附件摘要和每次的投影（附带、预算省略、不支持、来源缺失、被拒绝），不把 Base64 写进审计记录。提供方明确拒绝新附件时，它们不在同一生成的重试里重发；也不把先前预算省略的图片自动提上来。新 `--id` 显式引用产生新的记录。
-- 对话视图从登录后同源接口读取仅属于该实例的图片，终端视图仍只显示说明行。二进制保留需要保护 Main 数据目录，接入真实模型前应先确认所配置服务确实接受图片。
+按 [23 · 读取图片、音频等二进制文件](../proposals/23-media-input.md) 实现。原生实例里的 Agent 用 `agent attach` 把本机的图片、音频和 PDF 交给模型。入口收到的附件仍只给路径，不自动发给模型。Codex 使用自己的文件工具，不经过这里。标注“（自定）”的做法由本实现决定。
 
-离线回放用例可声明 `connection.image`，并在对应作业回执放入 `images: [{"path":"sample.png","base64":"…"}]`。回放用合成规整字节重建附件记录；报告对同一位置的图片数据比较摘要，不打印图片 Base64。真实历史只有在附件库中的内容仍可读取且摘要相符时才具备媒体输入保真，UI 中出现路径或说明行并不等于请求里有图片。
+代码在 `crates/agent-os/src/media.rs`（类型判断、检查和规整，实例和宿主共用）、`guest/cli.rs`（`agent attach`）、`runtime/host_api.rs`（接收和入库）、`runtime/provider.rs`（请求里的媒体段）、`store/timeline.rs`（附件库）和 `admin/im.rs`（管理页读取附件）。
+
+## 命令
+
+```text
+agent attach PATH...          最多 20 个文件
+agent attach --id a<N>        再次附带已保存的附件，不读文件
+```
+
+每个成功的文件写一条 `attachment` 会话记录，输出它的说明行。记录和说明行里的路径是绝对路径：相对路径按命令所在目录补全，不解析符号链接（自定）。
+
+```text
+[image a7: /workspace/shots/login.png, image/png, 1.4 MB, 2048x1152（原图 3840x2160）]
+[audio a8: /workspace/inbox/m42/2.mp3, audio/mpeg, 640 KB, 0:42]
+[pdf a9: /workspace/inbox/m42/3.pdf, application/pdf, 1.2 MB]
+```
+
+一个文件失败时写一行原因，其他文件照常保存，退出码 1。主后端不是原生时退出码 3，宿主不可达时 75 或 76。
+
+## 连接配置
+
+```toml
+[[model_connections]]
+name = "default"
+kind = "openai"
+models = ["text-model", "vision-model", "omni-model"]
+media = { "vision-model" = ["image", "pdf"], "omni-model" = ["image", "audio"] }
+max_request_attachments = 50
+max_request_attachment_bytes = "20MiB"
+
+[model_connections.media_limits.image]
+max_bytes = "5MiB"
+tokens = 1600
+[model_connections.media_limits.audio]
+max_seconds = 120
+max_bytes = "20MiB"
+tokens_per_second = 25
+[model_connections.media_limits.pdf]
+max_bytes = "20MiB"
+bytes_per_token = 100
+```
+
+- `media` 没有列出的型号不接受附件，`agent attach` 直接报错。声明了接口不能携带的类型时，配置校验报错：
+
+  | 类型 | `openai` | `anthropic` | `responses` |
+  | --- | --- | --- | --- |
+  | `image` | 可以 | 可以 | 可以 |
+  | `audio` | 可以 | 不可以 | 可以 |
+  | `pdf` | 可以 | 可以 | 可以 |
+
+- 上例的数值就是默认值。个数、字节数和秒数只能调低，不能是 0；估算 token 的三项可以调高或调低，不能是 0。没有写出的项用默认值。媒体上限对一个连接里的所有型号有效（自定）。
+- 字节数写整数，或带 `KiB`、`MiB` 的字符串（自定）。
+- `max_request_attachment_bytes` 比较的是完整的实际请求 JSON，含 Base64、文字和结构，不是原文件总长（自定：提供方限制的是请求大小）。没有附件的请求不受它限制。
+- 连接已有的配置照常有效，只写过 `["image"]` 的不用改。
+- 附带的文件会交给这个连接的模型服务。示例配置里写明了这一点；连接只在配置文件里设置，管理页没有对应的设置页，所以提示写在示例配置里（自定）。
+
+## 从文件到附件库
+
+1. CLI 先向宿主取当前型号接受的类型和上限（`attach limits`）。一种都不接受时报“当前模型不接受附件”，不读文件。
+2. CLI 以 `O_NONBLOCK` 打开文件，只接受普通文件，不超过 32 MiB，按文件头判断类型，不看扩展名：
+
+   | 类型 | 文件头 | 检查 |
+   | --- | --- | --- |
+   | 图片 | PNG、JPEG、GIF、WebP | 边长不超过 16384、总像素不超过 4000 万；解码后最长边缩到 2048，GIF 取第一帧，编码为 PNG，超过 2 MiB 改 JPEG（质量 85，透明处铺白底） |
+   | 音频 | `RIFF…WAVE`；MP3 的 ID3 标签或连续两个有效的帧头 | 读出时长，不超过上限。不转码 |
+   | PDF | `%PDF-` | 不渲染，不数页 |
+   | 视频 | MP4、QuickTime、WebM、Matroska、AVI 的文件头 | 报“当前模型不接受 video” |
+   | 其他音频 | Ogg、FLAC、M4A、AAC 的文件头 | 报“当前模型只接受 wav、mp3” |
+
+   其他文件报“不支持的文件类型”，并提示文本用 `cat` 读。
+3. 时长（自定的读法）：
+   - WAV 取 `fmt ` 块的每秒字节数和 `data` 块的长度。`data` 的长度写成 0 或全 1（边录边写的文件）时，用文件剩下的长度。
+   - MP3 跳过开头的 ID3v2 标签，从第一个有效帧起逐帧累加采样数，可变码率也准确。帧之间最多容忍 64 KiB 的杂项数据，一个有效帧都没有时按读不出时长失败。
+4. 规整后的内容经 bridge 分块传回，每块 512 KiB。`attach begin` 带上类型和要素（图片的原图宽高、音频的秒数）。同一实例同时只能有一个上传，全部实例的在途上传合计不超过 64 MiB（自定），超出时请稍后再试。
+5. 宿主不解码。它核对文件头和 `begin` 声明的类型一致、字节数不超过该类型的上限、当前型号接受这个类型。图片再核对 PNG、JPEG 头里的宽高；音频核对声明的秒数大于 0 且不超过上限。实例伪造秒数只影响它自己的长度估算。
+6. 编码后已经超过每次请求上限的文件直接拒绝并说明原因（自定）：它永远不会被发送。
+7. 内容按 SHA-256 写进 `attachments/`，文件与目录落盘后才提交会话记录。失败可能留下没有引用的文件，不会留下缺少文件的记录。
+
+旧版 CLI 仍用 `attach check` 和不带类型的 `begin`，按图片处理，所以升级 Main 后还没重启的实例照常能附带图片。
+
+原生记录引用的内容不受即时消息附件的留存清理影响。备份数据库时要同时备份 `attachments/`，工作区归档不包含它。内容丢失时不会重新读取实例里的原文件，模型收到“附件内容不可用”。
+
+## 进入请求
+
+说明行是终端文字的一部分，逐字节与管理端“终端”视图相同（A40）。含附件的 user 消息改为分段，在说明行之后插入：
+
+| 类型 | `openai` | `anthropic` | `responses` |
+| --- | --- | --- | --- |
+| 图片 | `image_url`，`data:` URL | `image`，base64 | `input_image`，`data:` URL |
+| 音频 | `input_audio`，`data` 为 base64，`format` 为 `wav` 或 `mp3` | 无 | `input_audio`，`audio_url` 为 `data:` URL |
+| PDF | `file`，`file_data` 为 `data:` URL | `document`，base64 | `input_file`，`file_data` 为 `data:` URL |
+
+- PDF 的 `filename` 取路径最后一段，不以 `.pdf` 结尾时补上（自定）。
+- 工具模式下工具结果只放文字，附件放在其后的 user 内容里。
+- 从最新的附件往前取，直到个数或请求大小用完。没有附带的，在说明行后加一行 `[a3 未附带（超出请求预算），重新附带: agent attach --id a3]`，只出现在请求里。
+- 当前型号不接受的类型只留说明行，不加这一行。换回接受它的型号后恢复附带。
+- 估算窗口占用时，本次会附带的附件按连接的设置计入：图片每张 1600 token，音频每秒 25 token（不足一秒按一秒），PDF 每 100 字节 1 token。
+- 摘要请求沿用主请求时附件原样在内；单独的摘要请求只有文字。
+- `media.attempt` 记录每次请求的位置、配置修订、附件摘要和处理结果（附带、超出预算、不接受、内容缺失、被拒），不含文件内容。
+
+## 提供方拒绝附件
+
+带附件的请求返回 400、413、415 或 422，并且错误是下面之一时，算作因附件被拒：
+
+- 413，请求太大；
+- 错误码是已知的图片错误码；
+- `invalid_request_error` 的说明里提到本次附带的类型（`image`、`audio`、`pdf`、`document`、`file`）以及格式、尺寸、时长、页数、解码、大小一类的词。提到上下文长度的按[上下文超长](runtime.md#请求失败)处理。
+
+处理办法：
+
+1. 去掉上次成功请求之后新附带的附件，重试一次。同一个连接和型号之前成功带过的附件不在此列；换过型号、没有成功记录时，窗口里的附件都算新的。
+2. 仍因附件被拒时，去掉全部附件再试一次（自定）。之后的请求里没有附件，不会再因此失败。
+3. 被拒的附件在这个窗口里不再发给这个连接和型号。请求里的说明行后加一行 `[a9 未附带（提供方拒绝：原因），重新附带: agent attach --id a9]`。预算省略的附件不在重试里补上来。
+
+原因取提供方错误的说明，最多 200 个字符，去掉换行和 40 个字符以上的连续 Base64 片段，免得把文件内容写进记录（自定）。
+
+## 管理页
+
+会话的对话视图显示图片缩略图、音频播放控件和 PDF 的下载链接，下面是说明行；终端视图只有说明行。内容从 `GET /api/instances/{id}/attachments/{digest}` 读取，只能读到属于这个实例的附件。响应带固定的 MIME、`X-Content-Type-Options: nosniff`、`Content-Security-Policy: sandbox` 和 `Cache-Control: private, no-store`。图片和音频内联返回；PDF 用 `Content-Disposition: attachment`，浏览器不会在管理页的来源里打开它。
+
+## 回放
+
+用例的连接写 `media: ["image", "audio", "pdf"]`，作业回执写 `attachments: [{"path": "a.png", "base64": "…"}]`，内容用合成数据。回放按宿主同样的规则检查并建立附件记录；轨迹里的媒体内容换成 SHA-256 摘要后比较，不含 Base64。
+
+## 验证
+
+| 用例 | 覆盖 |
+| --- | --- |
+| `media.rs` 单元测试 | 各文件头的判断；WAV 普通和未写长度的文件、MP3 固定与可变码率、带 ID3 标签和夹带杂项数据的时长；截断、超长、伪造的头被拒绝；视频、其他音频和文本的说明 |
+| `provider.rs` 单元测试 | 三种接口的三类媒体段、工具模式的位置、个数与大小预算、按类型估算 token、哪些错误算附件被拒、原因去掉 Base64 |
+| `config.rs` 单元测试 | 接口不能携带的类型、上限只能调低、带单位的字节数 |
+| `a97_media` | 真实 CLI、bridge、入库和请求。图片的预算与拒绝；音频和 PDF 经 `openai` 附带、PDF 因页数被拒后去掉重试并给出原因；型号不接受的类型不读完就报错；上传限制、管理页响应头和实例隔离 |
+| `a20_replay` | 三类附件的请求与期望轨迹按摘要比较 |
+
+2026-12-27 在 SQLite 与 PostgreSQL 16 上全部测试通过，`cargo fmt`、`clippy -D warnings` 干净，前端单元测试、类型检查和构建通过。对话视图里的播放控件和下载链接没有在真实浏览器里看过。
+
+接口的字段按 2026-12 的官方文档核对：[OpenAI 文件输入](https://developers.openai.com/api/docs/guides/file-inputs)、[Responses 的音频](https://developers.openai.com/api/docs/guides/audio-understanding)、[Chat Completions 的音频](https://developers.openai.com/api/docs/guides/audio-chat-completions)、[Claude 的 PDF](https://platform.claude.com/docs/en/build-with-claude/pdf-support)。没有用真实模型验证音频和 PDF。
+
+---
+
+[Runtime 实现](runtime.md) · [提案索引](../proposals/README.md)

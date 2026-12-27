@@ -1,0 +1,154 @@
+{
+  "name": "native-media",
+  "description": "图片、音频和 PDF 在三种接口的请求里按摘要比较，换到不接受音频的连接只留说明行，换回来恢复附带（合成数据）",
+  "connection": {
+    "kind": "openai",
+    "bash_tool": true,
+    "media": [
+      "image",
+      "audio",
+      "pdf"
+    ]
+  },
+  "connections": {
+    "claude": {
+      "kind": "anthropic",
+      "media": [
+        "image",
+        "pdf"
+      ]
+    },
+    "luna": {
+      "kind": "responses",
+      "media": [
+        "audio",
+        "pdf"
+      ]
+    }
+  },
+  "events": [
+    {
+      "message": {
+        "body": "看看这几个文件",
+        "at": "2026-12-15T10:01:00.000Z"
+      }
+    },
+    {
+      "switch": {
+        "connection": "claude"
+      }
+    },
+    {
+      "message": {
+        "body": "再看一遍",
+        "at": "2026-12-15T10:02:00.000Z"
+      }
+    },
+    {
+      "switch": {
+        "connection": "luna"
+      }
+    },
+    {
+      "message": {
+        "body": "再听一遍",
+        "at": "2026-12-15T10:03:00.000Z"
+      }
+    }
+  ],
+  "responses": [
+    {
+      "script": "agent wait"
+    },
+    {
+      "script": "agent attach shot.png voice.wav doc.pdf"
+    },
+    {
+      "script": "agent reply --to {m1} <<'EOF'\n看过了\nEOF\nagent wait"
+    },
+    {
+      "script": "agent reply --to {m2} <<'EOF'\n看过了\nEOF\nagent wait"
+    },
+    {
+      "script": "agent reply --to {m3} <<'EOF'\n听过了\nEOF\nagent wait"
+    }
+  ],
+  "receipts": [
+    {
+      "calls": [
+        {
+          "args": [
+            "wait"
+          ]
+        }
+      ]
+    },
+    {
+      "attachments": [
+        {
+          "path": "/workspace/shot.png",
+          "base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQUDAAAACkAGE0Zn1yAAAAAElFTkSuQmCC"
+        },
+        {
+          "path": "/workspace/voice.wav",
+          "base64": "UklGRgAAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YSADAACAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgA=="
+        },
+        {
+          "path": "/workspace/doc.pdf",
+          "base64": "JVBERi0xLjQKJSVFT0YK"
+        }
+      ]
+    },
+    {
+      "calls": [
+        {
+          "args": [
+            "reply",
+            "--to",
+            "{m1}"
+          ],
+          "stdin": "看过了\n"
+        },
+        {
+          "args": [
+            "wait"
+          ]
+        }
+      ]
+    },
+    {
+      "calls": [
+        {
+          "args": [
+            "reply",
+            "--to",
+            "{m2}"
+          ],
+          "stdin": "看过了\n"
+        },
+        {
+          "args": [
+            "wait"
+          ]
+        }
+      ]
+    },
+    {
+      "calls": [
+        {
+          "args": [
+            "reply",
+            "--to",
+            "{m3}"
+          ],
+          "stdin": "听过了\n"
+        },
+        {
+          "args": [
+            "wait"
+          ]
+        }
+      ]
+    }
+  ]
+}

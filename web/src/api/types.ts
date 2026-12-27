@@ -384,10 +384,13 @@ export interface AttachmentItem extends ItemBase {
   type: 'attachment'
   digest: string
   path: string
-  mime: 'image/png' | 'image/jpeg'
+  mime: 'image/png' | 'image/jpeg' | 'audio/wav' | 'audio/mpeg' | 'application/pdf'
   bytes: number
-  width: number
-  height: number
+  /** 图片。 */
+  width?: number
+  height?: number
+  /** 音频。 */
+  seconds?: number
 }
 
 /** Codex 主后端的一个回合。最终回答已发出时，发出的那条在前面的 `message.out` 里。 */

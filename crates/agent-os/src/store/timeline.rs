@@ -126,9 +126,9 @@ impl Store {
             Err(e) => return Err(e.into()),
         };
         let mut data = Vec::new();
-        file.take((crate::media::IMAGE_MAX + 1) as u64)
+        file.take((crate::media::MEDIA_MAX + 1) as u64)
             .read_to_end(&mut data)?;
-        if data.len() > crate::media::IMAGE_MAX || crate::util::sha256_hex(&data) != digest {
+        if data.len() > crate::media::MEDIA_MAX || crate::util::sha256_hex(&data) != digest {
             return Err(StoreError::Invalid("media integrity".into()));
         }
         Ok(Some(data))
@@ -174,13 +174,14 @@ impl Store {
         self.record_plain(instance, "media.attempt", payload)
     }
 
+    /// 本窗口里被这个连接和型号拒绝过的附件和原因。
     pub fn rejected_media(
         &self,
         instance: &str,
         start: i64,
         connection: &str,
         model: &str,
-    ) -> Result<std::collections::HashSet<i64>> {
+    ) -> Result<std::collections::HashMap<i64, String>> {
         let conn = self.conn();
         let rows = conn.prepare(
             "SELECT payload FROM timeline WHERE instance_id=?1 AND seq>?2 AND type='media.attempt'
@@ -191,9 +192,45 @@ impl Store {
         Ok(rows
             .into_iter()
             .filter_map(|r| serde_json::from_str::<Value>(&r).ok())
-            .flat_map(|v| v["rejected"].as_array().cloned().unwrap_or_default())
-            .filter_map(|v| v.as_i64())
+            .flat_map(|v| {
+                let why = v["reason"].as_str().unwrap_or("").to_string();
+                let ids = v["rejected"].as_array().cloned().unwrap_or_default();
+                ids.into_iter()
+                    .filter_map(move |id| Some((id.as_i64()?, why.clone())))
+            })
             .collect())
+    }
+
+    /// 本窗口里这个连接和型号成功带过的附件：它们所在的请求得到了回答。
+    pub fn delivered_media(
+        &self,
+        instance: &str,
+        start: i64,
+        connection: &str,
+        model: &str,
+    ) -> Result<std::collections::HashSet<i64>> {
+        let mut done = std::collections::HashSet::new();
+        let mut sent: Vec<i64> = Vec::new();
+        for r in self.window_rows(instance, start, i64::MAX)? {
+            let p = &r.payload;
+            if p["connection"] != connection || p["model"] != model {
+                continue;
+            }
+            match r.kind.as_str() {
+                "media.attempt" if p["media"].is_array() => {
+                    let all = p["media"].as_array().into_iter().flatten();
+                    sent = all
+                        .filter(|m| m["disposition"] == "included")
+                        .filter_map(|m| m["seq"].as_i64())
+                        .collect();
+                }
+                "generation" if matches!(p["status"].as_str(), Some("ok" | "not_executed")) => {
+                    done.extend(sent.drain(..));
+                }
+                _ => {}
+            }
+        }
+        Ok(done)
     }
 
     pub fn record_generation(&self, instance: &str, payload: Value) -> Result<i64> {

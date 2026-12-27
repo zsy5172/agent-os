@@ -359,10 +359,12 @@ impl AgentLoop {
             .store
             .rejected_media(&self.id, st.window_start, &conn.name, &inst.model)
             .unwrap_or_default();
-        let images = built
+        built
             .request
-            .project_images(&self.store, &conn, &inst.model, &rejected);
-        let estimated = built.tokens.saturating_add((images as u64) * 1600);
+            .project_media(&self.store, &conn, &inst.model, &rejected);
+        let estimated = built
+            .tokens
+            .saturating_add(built.request.media_tokens(&conn));
         if estimated * 10 >= ctx * 8 {
             match self.compact(&inst, &st, &conn, &built, true).await {
                 Compact::Done => {}
@@ -373,7 +375,7 @@ impl AgentLoop {
             built = context::build(&self.store, &inst, &st, &conn).ok()?;
             built
                 .request
-                .project_images(&self.store, &conn, &inst.model, &rejected);
+                .project_media(&self.store, &conn, &inst.model, &rejected);
         } else if estimated * 10 >= ctx * 7 && st.compact_warn == 0 {
             let _ = self.store.set_compact_warn(&self.id, 1);
         }
@@ -382,7 +384,7 @@ impl AgentLoop {
         let mut attempt = 0;
         loop {
             attempt += 1;
-            let media = built.request.image_dispositions();
+            let media = built.request.media_dispositions();
             if !media.is_empty() && self.store.record_media_attempt(&self.id, json!({
                 "decision":decision, "attempt":attempt, "connection":conn.name,
                 "model":inst.model, "config_rev":inst.config_rev, "upto":built.upto, "media":media,
@@ -421,45 +423,38 @@ impl AgentLoop {
                     built = context::build(&self.store, &inst, &st, &conn).ok()?;
                     built
                         .request
-                        .project_images(&self.store, &conn, &inst.model, &rejected);
+                        .project_media(&self.store, &conn, &inst.model, &rejected);
                     continue;
                 }
-                Gen::Done(Err(ProviderError::ImageRejected)) if !media_retry => {
-                    let mut ids: Vec<_> = built
-                        .request
-                        .messages
-                        .iter()
-                        .flat_map(|m| &m.images)
-                        .filter(|i| i.encoded.is_some() && i.seq > st.delivered_seq)
-                        .map(|i| i.seq)
-                        .collect();
+                Gen::Done(Err(ProviderError::MediaRejected(reason))) => {
+                    // 先去掉没有成功带过的；仍被拒就全部去掉，之后不会再因附件失败。
+                    let (start, model) = (st.window_start, inst.model.as_str());
+                    let known = if media_retry {
+                        Ok(Default::default())
+                    } else {
+                        self.store
+                            .delivered_media(&self.id, start, &conn.name, model)
+                    };
+                    let Ok(known) = known else {
+                        return Some(Retry::BACKOFF);
+                    };
+                    let all: Vec<i64> = built.request.included_media().map(|i| i.seq).collect();
+                    let new = all.iter().copied().filter(|i| !known.contains(i));
+                    let mut ids: Vec<i64> = new.collect();
                     if ids.is_empty() {
-                        self.fail_generation(
-                            &inst,
-                            &st,
-                            "error",
-                            "提供方拒绝图片附件",
-                            Some(&built),
-                        );
-                        return None;
+                        ids = all;
                     }
-                    ids.sort_unstable();
-                    if self
-                        .store
-                        .record_media_attempt(
-                            &self.id,
-                            json!({
-                                "decision":decision, "attempt":attempt, "connection":conn.name,
-                                "model":inst.model, "rejected":ids,
-                            }),
-                        )
-                        .is_err()
-                    {
+                    tracing::info!(instance = %self.id, "提供方拒绝附件 {ids:?}：{reason}");
+                    let row = json!({
+                        "decision": decision, "attempt": attempt, "connection": conn.name,
+                        "model": model, "rejected": ids, "reason": reason,
+                    });
+                    if self.store.record_media_attempt(&self.id, row).is_err() {
                         return Some(Retry::BACKOFF);
                     }
-                    rejected.extend(ids);
+                    rejected.extend(ids.into_iter().map(|i| (i, reason.clone())));
                     media_retry = true;
-                    built.request.reject_images(&rejected);
+                    built.request.reject_media(&rejected);
                     continue;
                 }
                 Gen::Done(Err(e @ ProviderError::NativeRejected)) => {

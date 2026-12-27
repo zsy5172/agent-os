@@ -10,6 +10,7 @@ use serde_json::json;
 
 use crate::lifecycle::Lifecycle;
 use crate::manage::Control;
+use crate::media::{Accept, Kind, Meta};
 use crate::render::render;
 use crate::store::{Store, StoreError};
 use crate::supervisor::{CallReply, HostApi};
@@ -28,11 +29,16 @@ const READ_BLOCKS: i64 = 1024;
 const NOTIFY_MAX: usize = 4 * 1024;
 const NOTIFY_PENDING: i64 = 20;
 
+/// 全部实例在途的附件上传合计最多多少字节（自定）。
+const UPLOADS_MAX: usize = 64 * 1024 * 1024;
+
 struct Upload {
     epoch: i64,
     token: String,
     path: String,
     total: usize,
+    meta: Meta,
+    accept: Accept,
     data: Vec<u8>,
     touched: Instant,
 }
@@ -284,23 +290,39 @@ impl Api {
             return CallReply::err(1, "agent: 找不到本实例\n");
         };
         if inst.backend != "native" {
-            return CallReply::err(3, "agent: 当前后端使用自己的读图方式\n");
+            return CallReply::err(3, "agent: 当前后端用自己的工具读取文件\n");
         }
         if inst.archived || inst.epoch != epoch {
             return CallReply::err(76, "agent: 实例代次已改变\n");
         }
-        let ok = self.control().is_some_and(|ctl| {
-            ctl.config()
-                .model_connections
-                .iter()
-                .any(|c| c.name == inst.model_connection && c.images(&inst.model))
+        let conn = self.control().and_then(|ctl| {
+            let cfg = ctl.config();
+            let mut all = cfg.model_connections.iter();
+            all.find(|c| c.name == inst.model_connection).cloned()
         });
-        if !ok {
-            return CallReply::err(1, "agent: 当前模型不接受 image\n");
-        }
+        let accepts = conn
+            .as_ref()
+            .map(|c| c.accepted_media(&inst.model))
+            .unwrap_or_default();
+        let budget = conn.map_or(0, |c| c.attachment_budget());
         let reject = |msg: &str| CallReply::err(1, format!("agent: {msg}\n"));
-        if args == ["check"] && bytes.is_empty() {
-            return CallReply::ok("");
+        if accepts.is_empty() {
+            return reject("当前模型不接受附件");
+        }
+        let accept = |kind: Kind| {
+            let a = accepts.get(kind.name()).cloned();
+            a.ok_or_else(|| reject(&format!("当前模型不接受 {}", kind.name())))
+        };
+        match args {
+            ["limits"] => return CallReply::ok(json!(accepts).to_string()),
+            // 旧版 CLI 只会附带图片。
+            ["check"] => {
+                return match accept(Kind::Image) {
+                    Ok(_) => CallReply::ok(""),
+                    Err(e) => e,
+                };
+            }
+            _ => {}
         }
         if let ["id", input] = args {
             let Some(seq) = input
@@ -320,10 +342,14 @@ impl Api {
             else {
                 return reject("本实例没有该附件");
             };
-            let digest = row.payload["digest"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned();
+            let of = |k: &str| row.payload[k].as_str().unwrap_or_default().to_owned();
+            let digest = of("digest");
+            let Some(kind) = Kind::of_mime(&of("mime")) else {
+                return reject("附件记录无效");
+            };
+            if let Err(e) = accept(kind) {
+                return e;
+            }
             return match self
                 .store
                 .record_media(instance, epoch, &digest, None, row.payload)
@@ -335,14 +361,38 @@ impl Api {
         let mut uploads = self.uploads.lock().unwrap_or_else(|e| e.into_inner());
         uploads.retain(|_, u| u.touched.elapsed() < Duration::from_secs(30));
         match args {
-            ["begin", token, path, total] => {
+            ["begin", token, path, total, rest @ ..] => {
+                let meta = match rest {
+                    // 旧版 CLI 只会附带图片。
+                    [] => Some(Meta {
+                        kind: Kind::Image,
+                        seconds: None,
+                        original: None,
+                    }),
+                    [m] => serde_json::from_str::<Meta>(m).ok(),
+                    _ => None,
+                };
+                let Some(meta) = meta else {
+                    return reject("上传参数无效");
+                };
+                let accept = match accept(meta.kind) {
+                    Ok(a) => a,
+                    Err(e) => return e,
+                };
                 let Some(total) = total
                     .parse::<usize>()
                     .ok()
-                    .filter(|n| (1..=crate::media::IMAGE_MAX).contains(n))
+                    .filter(|n| (1..=accept.max_bytes).contains(n))
                 else {
-                    return reject("图片大小不在允许范围");
+                    return reject("附件大小不在允许范围");
                 };
+                // 单独一个附件就超过请求上限的，永远不会被发送。
+                if total.div_ceil(3) * 4 >= budget {
+                    return reject(&format!(
+                        "编码后超过每次请求 {} 的上限",
+                        crate::im::attach::fmt_size(budget as i64)
+                    ));
+                }
                 if !bytes.is_empty()
                     || token.len() > 64
                     || path.len() > 4096
@@ -350,7 +400,10 @@ impl Api {
                 {
                     return reject("上传参数无效");
                 }
-                if uploads.get(instance).is_some_and(|u| u.epoch == epoch) || uploads.len() >= 8 {
+                let others: usize = uploads.values().map(|u| u.total).sum();
+                if uploads.get(instance).is_some_and(|u| u.epoch == epoch)
+                    || others + total > UPLOADS_MAX
+                {
                     return reject("正在上传其他附件，请稍后再试");
                 }
                 uploads.insert(
@@ -360,6 +413,8 @@ impl Api {
                         token: (*token).into(),
                         path: (*path).into(),
                         total,
+                        meta,
+                        accept,
                         data: Vec::new(),
                         touched: Instant::now(),
                     },
@@ -397,12 +452,13 @@ impl Api {
                 if u.data.len() != u.total {
                     return reject("上传内容不完整");
                 }
-                let (mime, w, h) = match crate::media::validate(&u.data) {
+                let mut payload = match crate::media::validate(&u.meta, &u.data, &u.accept) {
                     Ok(v) => v,
                     Err(e) => return reject(&e.to_string()),
                 };
                 let digest = crate::util::sha256_hex(&u.data);
-                let payload = json!({"digest":digest, "path":u.path, "mime":mime, "bytes":u.data.len(), "width":w, "height":h});
+                payload["digest"] = json!(digest);
+                payload["path"] = json!(u.path);
                 match self
                     .store
                     .record_media(instance, epoch, &digest, Some(&u.data), payload)
