@@ -64,6 +64,10 @@ async fn a69_node_display_name_survives_restart() {
     let h = h.restart().await;
     let c = h.admin().await;
     assert_eq!(c.get(url).await.body["name"], "工作站");
+    let detail = c.get("/api/nodes/local?machine=true").await.body;
+    assert!(detail["machine"]["cpus"].as_u64().unwrap() > 0);
+    assert_eq!(detail["latency_ms"], 0);
+    assert!(detail["allocated"]["memory_mb"].is_number());
     assert_eq!(c.get("/api/nodes").await.body["items"][0]["id"], "local");
 }
 

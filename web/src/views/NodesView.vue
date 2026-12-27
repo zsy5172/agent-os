@@ -5,7 +5,7 @@ import { errorText } from '@/api/client'
 import type { NodeDetail, NodeEndpoints, NodeInvite, NodeInviteText, NodeSummary } from '@/api/types'
 import AppModal from '@/components/AppModal.vue'
 import NodeHardware from '@/components/NodeHardware.vue'
-import { dateTime } from '@/lib/format'
+import { bytes, dateTime } from '@/lib/format'
 import { endpointsProblem, inviteStatusText, problemText, relayLines, splitEndpoints, versionNote } from '@/lib/nodes'
 import { availableLine, unavailableLines } from '@/lib/isolation'
 
@@ -158,7 +158,7 @@ async function showInstances(node: NodeSummary, revoke = false) {
   error.value = null
   busy.value = node.id
   try {
-    const detail = await api.node(node.id)
+    const detail = await api.node(node.id, !revoke)
     revoking.value = revoke && detail.kind === 'remote' && detail.status === 'active'
     selected.value = detail
   } catch (e) {
@@ -181,6 +181,10 @@ async function revokeNode() {
   } finally {
     busy.value = null
   }
+}
+
+function capacity(mb: number | null): string {
+  return mb == null ? '—' : bytes(mb * 1024 * 1024)
 }
 
 const STATUS: Record<string, string> = { active: '正常', revoked: '已撤销', left: '已退出' }
@@ -344,6 +348,18 @@ function failedChecks(n: NodeSummary): string {
         <p v-if="revoking" class="warn">
           撤销后节点会立即断开，远端进程可能仍在运行。要重新加入须用新的邀请。
         </p>
+        <template v-else>
+          <div v-if="selected.machine">
+            <div>处理器 {{ selected.machine.cpus ?? '—' }} 核 · 1 分钟负载 {{ selected.machine.load ?? '—' }}</div>
+            <div>可用内存 {{ capacity(selected.machine.memory_free_mb) }} / {{ capacity(selected.machine.memory_mb) }}</div>
+            <div>可用磁盘 {{ capacity(selected.machine.disk_free_mb) }} / {{ capacity(selected.machine.disk_mb) }}</div>
+            <div v-if="selected.kind === 'remote' && selected.latency_ms != null">往返延迟 {{ selected.latency_ms }} ms</div>
+          </div>
+          <p v-else class="muted">暂时无法获取机器资源。</p>
+          <p v-if="selected.allocated" class="small muted">
+            运行中实例的配额合计 {{ selected.allocated.cpu }} 核、{{ capacity(selected.allocated.memory_mb) }} 内存
+          </p>
+        </template>
         <p v-if="!selected.instance_list.length" class="muted">该节点下没有实例。</p>
         <ul v-else>
           <li v-for="instance in selected.instance_list" :key="instance.id">

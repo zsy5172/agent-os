@@ -141,7 +141,7 @@ export const api = {
   removeUsbipSource: (id: string) => request<{ ok: boolean }>(`/api/usbip/${enc(id)}`, { method: 'DELETE' }),
   ejectHardware: (hw: string) => request<HardwareEnabled>(`/api/hardware/${enc(hw)}/eject`, { method: 'POST', body: {} }),
   hardwareActivity: (hw: string) => request<HardwareActivity>(`/api/hardware/${enc(hw)}/activity`),
-  node: (id: string) => request<NodeDetail>(`/api/nodes/${enc(id)}`),
+  node: (id: string, machine: boolean) => request<NodeDetail>(`/api/nodes/${enc(id)}`, { query: { machine } }),
   renameNode: (id: string, name: string) =>
     request<NodeSummary>(`/api/nodes/${enc(id)}`, { method: 'PATCH', body: { name } }),
   revokeNode: (id: string) => request<NodeSummary>(`/api/nodes/${enc(id)}/revoke`, { method: 'POST' }),

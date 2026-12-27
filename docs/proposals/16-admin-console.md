@@ -1,7 +1,7 @@
 ---
 doc_status: proposal
 doc_owner: agent-os
-status_reviewed: 2026-12-24
+status_reviewed: 2026-12-27
 ---
 
 # 16 · 管理端：登录、实例、会话、记忆与通知
@@ -76,7 +76,7 @@ session_max_hours = 168
 
 ## 节点管理
 
-[18](18-execution-nodes.md) 的节点页列出节点 ID、名称、在线状态、版本、架构、资源、运行能力、最后心跳和所属实例。点击节点筛选现有实例列表。管理员可填写直连地址和可选的 WSS 地址，调整优先顺序，查看各节点是否已同步当前列表，见 [19](19-node-connection.md)。
+[18](18-execution-nodes.md) 的节点页列出节点 ID、名称、在线状态、版本、架构、资源、运行能力、最后心跳和所属实例。点击节点名称可查看机器资源与该节点的实例列表，管理员可修改显示名。管理员可填写直连地址和可选的 WSS 地址，调整优先顺序，查看各节点是否已同步当前列表，见 [19](19-node-connection.md)。
 
 管理员点击“添加节点”可直接得到一次性邀请。管理 Agent 执行 `agent admin node invite` 后，节点页显示待领取的邀请、发起实例和剩余时间。管理员点击“领取”后，在页面上复制链接和加入命令。无需再次审批。两条路径都只显示一次明文，见 [19](19-node-connection.md)。列表、审计和事件流只显示非敏感元数据。撤销邀请或节点限登录管理员，撤销节点前列出受影响实例并说明远端进程可能仍在运行。
 
@@ -211,7 +211,8 @@ L3 主后端按 [13](13-agent-backends.md) 运行时，会话视图显示来信�
 | `DELETE /api/instances/{id}/ports/{target}` | 收回实例申请的[网页端口](../implementation/pages.md)，详情的 `ports` 列出它们 |
 | `GET /api/instances/{id}/workspace/usage` | 工作区占用空间和文件数，见[管理端后端实现](../implementation/admin-backend.md#工作区用量) |
 | `GET /api/instances/{id}/memory` | 文件清单、快照信息、自动记忆开关 |
-| `GET`、`PUT`、`DELETE /api/instances/{id}/memory/{file}` | `file` 为 `agents`、`index` 或 `entries/<name>`。写入用 `If-Match: <sha256>` |
+| `GET`、`PUT /api/instances/{id}/memory/{file}` | `file` 为 `agents`、`index` 或 `entries/<name>`。改写用 `If-Match: <sha256>`，新建用 `If-None-Match: *` |
+| `DELETE /api/instances/{id}/memory/entries/{name}` | 仅删除条目，使用 `If-Match: <sha256>`，同时更新索引 |
 | `POST /api/instances/{id}/memory/tidy` | 发送整理请求 |
 | `GET /api/accounts`、`POST /api/accounts` | Codex 账号列表、新建 |
 | `POST /api/accounts/{id}/login`、`DELETE /api/accounts/{id}/login` | 发起登录（仅向发起者返回设备码，或使用已校验的 OpenAI 官方连接引用）、退出登录 |

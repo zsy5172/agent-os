@@ -78,7 +78,9 @@ test('修改节点显示名，刷新后仍保留', async ({ page }) => {
   await page.reload()
   await expect(row).toContainText('验收工作站')
   await row.getByRole('button', { name: /验收工作站/ }).click()
-  await expect(page.getByRole('dialog', { name: '所属实例' })).toContainText('验收工作站')
+  const details = page.getByRole('dialog', { name: '所属实例' })
+  await expect(details).toContainText('验收工作站')
+  await expect(details).toContainText('可用内存')
 })
 
 test('新建并启动实例，发消息后看到回复', async ({ page, baseURL }) => {

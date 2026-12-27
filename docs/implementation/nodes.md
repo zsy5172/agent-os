@@ -101,7 +101,7 @@ local = true
 | 入口 | 内容 |
 | --- | --- |
 | `GET /api/nodes` | 节点列表：ID、名称、类型、状态、是否可用及原因、架构、版本、可用镜像、所属实例数、最后上报时间 |
-| `GET /api/nodes/{id}` | 同上加所属实例的 ID 和名称 |
+| `GET /api/nodes/{id}` | 同上加所属实例的 ID 和名称。点击节点名时用 `?machine=true` 另取机器资源、往返延迟和已分配配额，字段与下行相同 |
 | `PATCH /api/nodes/{id}` | 管理员提交 `{"name":"工作站"}` 修改显示名，去除首尾空白后为 1 到 64 个字符，不含控制字符。返回节点详情，记录 `node_rename` 审计。节点重新上报不覆盖名称，实例归属继续用 ID |
 | `agent admin nodes` | 名称、架构、处理器、负载、内存、磁盘、延迟和运行中的实例占用的配额，供管理 Agent 选机器。`--json` 是数组，每项在接口字段之外加 `machine`、`latency_ms` 和 `allocated` |
 | `agent admin node info NODE_ID` | 同详情 |

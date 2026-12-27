@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use serde_json::Value;
 
 use super::auth::Authed;
@@ -13,12 +13,25 @@ pub async fn list(State(state): State<Arc<AppState>>, a: Authed) -> ApiResult<Js
     Ok(Json(state.ctl.nodes(&a.actor())?))
 }
 
+#[derive(serde::Deserialize)]
+pub struct NodeQuery {
+    #[serde(default)]
+    machine: bool,
+}
+
 pub async fn get(
     State(state): State<Arc<AppState>>,
     a: Authed,
     Path(id): Path<String>,
+    Query(q): Query<NodeQuery>,
 ) -> ApiResult<Json<Value>> {
-    Ok(Json(state.ctl.node(&a.actor(), &id)?))
+    let node = state.ctl.node(&a.actor(), &id)?;
+    if !q.machine {
+        return Ok(Json(node));
+    }
+    // 仅在查看资源时发起实时查询。节点列表轮询、撤销确认无需等待远端。
+    let mut nodes = state.ctl.with_machines(vec![node]).await?;
+    Ok(Json(nodes.pop().ok_or_else(super::ApiError::not_found)?))
 }
 
 #[derive(serde::Deserialize)]

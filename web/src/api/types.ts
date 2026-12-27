@@ -226,6 +226,16 @@ export interface NodeSummary {
 }
 
 export interface NodeDetail extends NodeSummary {
+  machine?: {
+    cpus: number | null
+    load: number | null
+    memory_mb: number | null
+    memory_free_mb: number | null
+    disk_mb: number | null
+    disk_free_mb: number | null
+  } | null
+  latency_ms?: number | null
+  allocated?: { cpu: number; memory_mb: number }
   instance_list: { id: string; name: string; archived: boolean }[]
 }
 
