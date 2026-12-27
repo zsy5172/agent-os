@@ -108,7 +108,9 @@ impl Env {
     }
     async fn compact(&self) -> Compact {
         let (inst, st, built) = (self.inst(), self.st(), self.built());
-        self.lp.compact(&inst, &st, &self.conn, &built, true).await
+        self.lp
+            .compact(&inst, &st, &self.conn, &built, CompactMode::Continued)
+            .await
     }
     fn request_text(&self) -> String {
         self.built()
@@ -595,6 +597,12 @@ async fn rejected_media_goes_one_kind_at_a_time() {
     assert_eq!(last.payload["status"], "error");
     assert!(last.payload["error"].to_string().contains("temperature"));
     assert!(image < audio && audio < pdf);
+
+    // 图片先前成功带过，只有新录音没带过。这次明确拒绝图片，录音仍须保留。
+    e.fx.message("d", "再试一次。");
+    refuse(|[image, _, _]| image.then_some((400, "Image input is not supported.")));
+    assert_eq!(step().await, [[true, true, true], [false, true, true]]);
+    assert_eq!(rejected(), [image, audio, more]);
 }
 
 fn text(s: &str) -> Outcome {
@@ -724,4 +732,95 @@ async fn stopped_instance_cancels_compaction_in_flight() {
         .expect("stopped instance must not wait for provider response");
     assert_eq!(e.st().window_start, before);
     assert_eq!(e.model.summary_requests().len(), 1);
+}
+
+/// 响应与来信同时就绪，select 先取到响应时仍须在提交点取消，原来信留给下一次请求。
+#[tokio::test]
+async fn inbound_wins_race_with_a_ready_response() {
+    let e = env().await;
+    let first = e.fx.message("a", "列目录");
+    let st = e.st();
+    let built = e.built();
+    e.fx.message("b", "停下");
+    e.lp.finish(&e.inst(), &e.conn, st.decision, &built, text("ls"))
+        .await;
+    assert!(e.sup.dispatched.lock().unwrap().is_empty());
+    assert_eq!(e.st().decision, st.decision + 1);
+    assert!(e.st().delivered_seq < first.timeline_seq);
+    let rows =
+        e.fx.store
+            .window_rows(&e.fx.id, built.upto, i64::MAX)
+            .unwrap();
+    let last = rows.last().unwrap();
+    assert_eq!(last.kind, "generation");
+    assert_eq!(last.payload["status"], "cancelled");
+
+    // 新一轮已经开始，旧请求的截断、拒绝或空回答也不能推进交付位置。
+    let mut truncated = text("");
+    truncated.kind = Kind::Truncated;
+    e.lp.finish(&e.inst(), &e.conn, st.decision, &built, truncated)
+        .await;
+    assert_eq!(e.st().decision, st.decision + 1);
+    assert!(e.st().delivered_seq < first.timeline_seq);
+    assert_eq!(e.fx.store.latest_timeline_seq(&e.fx.id).unwrap(), last.seq);
+}
+
+#[tokio::test]
+async fn snapshot_failure_cannot_send_an_unrecorded_request() {
+    let e = env().await;
+    e.fx.message("a", "测试记忆");
+    e.fx.fail_inserts("memory_snapshots");
+    let mut rx = e.fx.store.subscribe();
+    assert!(e.lp.think(&mut rx).await.is_some());
+    assert!(e.model.requests.lock().unwrap().is_empty());
+    assert_eq!(e.st().window_snapshot, None);
+    e.fx.heal("memory_snapshots");
+    assert!(e.lp.think(&mut rx).await.is_none());
+    assert!(e.st().window_snapshot.is_some());
+}
+
+#[tokio::test]
+async fn failed_compaction_write_does_not_advance_or_dispatch() {
+    let e = env().await;
+    e.fx.message("a", "测试压缩");
+    e.model
+        .summaries
+        .lock()
+        .unwrap()
+        .push(Some("摘要：压缩测试".into()));
+    e.fx.fail_inserts("timeline");
+    assert!(matches!(e.compact().await, Compact::Retry(_)));
+    assert_eq!(e.st().window_start, 0);
+    assert!(e.st().window_summary.is_none());
+    assert!(e.sup.dispatched.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn second_overflow_keeps_original_letters_and_job_cursors_without_another_request() {
+    let e = env().await;
+    e.fx.message("a", "保留原始要求");
+    e.fx.store
+        .job_started(&e.fx.id, "j1", "script", "echo")
+        .unwrap();
+    e.fx.store
+        .append_job_output(&e.fx.id, "j1", 1, "stdout", b"x")
+        .unwrap();
+    *e.model.refuse.lock().unwrap() = Some(Box::new(|_| Some((400, "prompt is too long"))));
+    e.model
+        .summaries
+        .lock()
+        .unwrap()
+        .push(Some("摘要过长".repeat(4000)));
+    let mut rx = e.fx.store.subscribe();
+    assert!(e.lp.think(&mut rx).await.is_none());
+    assert_eq!(e.model.requests.lock().unwrap().len(), 3);
+    let requests = e.model.summary_requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].contains("j1(cursor=1)"));
+    let summary = e.st().window_summary.unwrap();
+    assert!(summary.contains("保留原始要求"));
+    assert!(summary.contains("j1(cursor=1)"));
+    assert!(!summary.contains("摘要过长"));
+    assert_eq!(e.st().state, "waiting");
+    assert!(e.sup.dispatched.lock().unwrap().is_empty());
 }

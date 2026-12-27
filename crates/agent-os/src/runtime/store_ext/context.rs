@@ -5,6 +5,54 @@ use super::*;
 const FORGET_NATIVE: &str =
     "UPDATE scripts SET native=NULL WHERE instance_id=?1 AND native IS NOT NULL";
 
+/// 检查打断与提交生成必须用同一条连接。模型的响应和广播通知可能同时就绪。
+fn message_after(tx: &Conn, id: &str, after: i64) -> Result<bool> {
+    Ok(tx
+        .query_row(
+            "SELECT 1 FROM timeline WHERE instance_id=?1 AND type='message.in' AND seq>?2
+           AND COALESCE(json_extract(payload,'$.source'),'') <> 'agent' LIMIT 1",
+            params![id, after],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+/// 新来信先提交时，撤销本轮决策并记下这次取消。已停机或决策已变化时，
+/// 原结果由调用方的代次与决策检查拦下，不能再改新循环的决策代号。
+pub(super) fn cancel_if_interrupted(
+    tx: &Conn,
+    id: &str,
+    epoch: i64,
+    decision: i64,
+    upto: i64,
+    generation: &Value,
+) -> Result<Option<i64>> {
+    if generation["status"] != "cancelled" && !message_after(tx, id, upto)? {
+        return Ok(None);
+    }
+    let n = tx.execute(
+        "UPDATE instances SET decision=decision+1 WHERE id=?1 AND epoch=?2 AND decision=?3
+         AND backend='native' AND enabled=1 AND state IN ('waiting','thinking','executing')",
+        params![id, epoch, decision],
+    )?;
+    if n == 0 {
+        return Ok(None);
+    }
+    let payload = json!({
+        "status": "cancelled", "reason": "new_message",
+        "connection": generation["connection"], "model": generation["model"],
+        "config_rev": generation["config_rev"], "decision": decision, "upto": upto,
+    });
+    Ok(Some(insert_timeline(
+        tx,
+        id,
+        "generation",
+        &now(),
+        &payload,
+    )?))
+}
+
 impl Store {
     pub fn loop_state(&self, id: &str) -> Result<LoopState> {
         self.conn()
@@ -35,11 +83,15 @@ impl Store {
 
     /// 是否有序号大于 `after` 的唤醒记录。
     pub fn has_wake_after(&self, id: &str, after: i64) -> Result<bool> {
+        self.has_wake_through(id, after, i64::MAX)
+    }
+
+    pub fn has_wake_through(&self, id: &str, after: i64, upto: i64) -> Result<bool> {
         Ok(self
             .conn()
             .query_row(
-                "SELECT 1 FROM timeline WHERE instance_id=?1 AND wake=1 AND seq>?2 LIMIT 1",
-                params![id, after],
+                "SELECT 1 FROM timeline WHERE instance_id=?1 AND wake=1 AND seq>?2 AND seq<=?3 LIMIT 1",
+                params![id, after, upto],
                 |_| Ok(()),
             )
             .optional()?
@@ -49,16 +101,7 @@ impl Store {
     /// 是否有序号大于 `after` 的用户来信（`console` 和网关入口）。其他实例经
     /// `agent` 入口发来的消息不打断生成和前台脚本（17）。
     pub fn has_message_after(&self, id: &str, after: i64) -> Result<bool> {
-        Ok(self
-            .conn()
-            .query_row(
-                "SELECT 1 FROM timeline WHERE instance_id=?1 AND type='message.in' AND seq>?2
-                   AND COALESCE(json_extract(payload,'$.source'),'') <> 'agent' LIMIT 1",
-                params![id, after],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some())
+        message_after(&self.conn(), id, after)
     }
 
     /// 窗口起点之后、序号不大于 `upto` 的会话记录。
@@ -88,6 +131,22 @@ impl Store {
         Ok(rows)
     }
 
+    /// 摘要只带本代仍在运行的作业及已持久化的连续输出位置。
+    pub(crate) fn open_job_cursors(&self, id: &str, epoch: i64) -> Result<Vec<String>> {
+        Ok(self
+            .conn()
+            .prepare(
+                "SELECT job_id, COALESCE(cursor,0) FROM jobs
+                 WHERE instance_id=?1 AND epoch=?2 AND state='running' ORDER BY job_id",
+            )?
+            .query_map(params![id, epoch], |r| {
+                let job: String = r.get(0)?;
+                let cursor: i64 = r.get(1)?;
+                Ok(format!("{job}(cursor={cursor})"))
+            })?
+            .collect::<db::Result<_>>()?)
+    }
+
     /// 这条路由能重放的附件，按脚本 ID。
     pub fn native_outputs(&self, id: &str, route: &Route) -> Result<HashMap<String, Native>> {
         let conn = self.conn();
@@ -113,25 +172,40 @@ impl Store {
     pub fn finish_generation(
         &self,
         id: &str,
+        epoch: i64,
+        decision: i64,
         generation: &Value,
         upto: i64,
         had_wake: bool,
-    ) -> Result<i64> {
+    ) -> Result<bool> {
         let ts = now();
-        let seq = {
+        let (seq, accepted) = {
             let mut conn = self.conn();
             let tx = conn.transaction()?;
-            let seq = insert_timeline(&tx, id, "generation", &ts, generation)?;
-            tx.execute(
-                "UPDATE instances SET delivered_seq=CASE WHEN delivered_seq > ?2 THEN delivered_seq ELSE ?2 END,
-                   rounds=CASE WHEN ?3 THEN 0 ELSE rounds END WHERE id=?1",
-                params![id, upto, had_wake],
-            )?;
+            let cancelled = cancel_if_interrupted(&tx, id, epoch, decision, upto, generation)?;
+            let result = if let Some(seq) = cancelled {
+                (seq, false)
+            } else {
+                let n = tx.execute(
+                    "UPDATE instances SET delivered_seq=CASE WHEN delivered_seq > ?2 THEN delivered_seq ELSE ?2 END,
+                       rounds=CASE WHEN ?3 THEN 0 ELSE rounds END
+                     WHERE id=?1 AND epoch=?4 AND decision=?5 AND backend='native' AND enabled=1
+                       AND state IN ('waiting','thinking','executing')",
+                    params![id, upto, had_wake, epoch, decision],
+                )?;
+                if n == 0 {
+                    return Ok(false);
+                }
+                (
+                    insert_timeline(&tx, id, "generation", &ts, generation)?,
+                    true,
+                )
+            };
             tx.commit()?;
-            seq
+            result
         };
         self.item(id, seq);
-        Ok(seq)
+        Ok(accepted)
     }
 
     pub fn set_compact_warn(&self, id: &str, v: i64) -> Result<()> {
@@ -175,7 +249,8 @@ impl Store {
             let n = tx.execute(
                 "UPDATE instances SET window_start=?4, window_snapshot=NULL, window_summary=?5,
                    compact_warn=0
-                 WHERE id=?1 AND epoch=?2 AND window_start=?3 AND enabled=1 AND backend='native'",
+                 WHERE id=?1 AND epoch=?2 AND window_start=?3 AND enabled=1 AND backend='native'
+                   AND state IN ('waiting','thinking','executing')",
                 params![id, epoch, window_start, start, summary],
             )?;
             if n != 1 {

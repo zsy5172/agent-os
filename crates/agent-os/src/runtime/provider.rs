@@ -163,7 +163,7 @@ impl ChatRequest {
     pub fn media_tokens(&self, conn: &ModelConnection) -> u64 {
         self.included_media()
             .map(|i| conn.media_limits.tokens(i.kind, i.bytes, i.seconds))
-            .sum()
+            .fold(0, u64::saturating_add)
     }
 
     /// Provider-specific wire budget includes text, JSON overhead and base64, not raw bytes.
@@ -374,9 +374,14 @@ impl MediaRejection {
             let hit = set.iter().filter(|(_, k)| kinds.contains(k));
             hit.map(|(seq, _)| *seq).collect()
         };
-        let one_by_one = [MediaKind::Audio, MediaKind::Pdf, MediaKind::Image];
-        std::iter::once(of(&self.kinds))
-            .chain(one_by_one.iter().map(|k| of(&[*k])))
+        // 点名的类型可能只在上一轮已经成功带过的附件里。此时让调用者
+        // 再从全集挑，不能把本轮新增的另一种附件误记为被拒。
+        if !self.kinds.is_empty() {
+            return of(&self.kinds);
+        }
+        [MediaKind::Audio, MediaKind::Pdf, MediaKind::Image]
+            .into_iter()
+            .map(|k| of(&[k]))
             .find(|ids| !ids.is_empty())
             .unwrap_or_default()
     }
@@ -494,13 +499,17 @@ impl Client {
             .headers()
             .get("retry-after")
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map(Duration::from_secs);
+            .and_then(|v| retry_after(v, std::time::SystemTime::now()));
         let text = resp.text().await.map_err(|e| ProviderError::Retryable {
             message: format!("读取响应失败：{}", without_url(e)),
             retry_after: None,
         })?;
         if !status.is_success() {
+            // 兼容服务有时会在错误说明里回显密钥。先替换，再截取或记录原因。
+            let text = text.replace(&key, "[redacted]");
+            if status.as_u16() == 429 && quota_exhausted(&text) {
+                return Err(ProviderError::Fatal("HTTP 429：模型额度已用尽".into()));
+            }
             let kinds: Vec<MediaKind> = req.included_media().map(|i| i.kind).collect();
             let used_media = !kinds.is_empty();
             if let Some(why) = media_rejection(status.as_u16(), &text, &kinds) {
@@ -561,6 +570,32 @@ impl Client {
         }
         Ok(out)
     }
+}
+
+/// 429 中明确的额度耗尽不能按短时限流反复重试。
+fn quota_exhausted(text: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(text) else {
+        return false;
+    };
+    ["code", "type"].iter().any(|k| {
+        matches!(
+            v["error"][*k].as_str(),
+            Some("insufficient_quota" | "quota_exceeded" | "billing_hard_limit_reached")
+        )
+    })
+}
+
+fn retry_after(value: &str, now: std::time::SystemTime) -> Option<Duration> {
+    let value = value.trim();
+    if let Ok(secs) = value.parse() {
+        return Some(Duration::from_secs(secs));
+    }
+    let at = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    Some(
+        std::time::SystemTime::from(at)
+            .duration_since(now)
+            .unwrap_or_default(),
+    )
 }
 
 /// 被拒的附件（会话记录序号）和原因。
@@ -1029,6 +1064,7 @@ fn tool_outcome(calls: &[Call], text: String, usage: Usage) -> Outcome {
     let text = (!text.trim().is_empty()).then_some(text);
     let kind = match calls {
         [] => Kind::Empty,
+        [c] if c.id.trim().is_empty() => Kind::Conflict("调用缺少 ID".into()),
         [c] if c.name != TOOL => Kind::Conflict(format!("工具名不是 bash：{}", c.name)),
         [c] => match &c.args {
             Ok(Value::Object(o))
@@ -1072,12 +1108,19 @@ fn parse_openai(v: &Value, tool: bool) -> Outcome {
         output_tokens: v["usage"]["completion_tokens"].as_u64(),
         reasoning_tokens: v["usage"]["completion_tokens_details"]["reasoning_tokens"].as_u64(),
     };
+    if !v["choices"]
+        .as_array()
+        .is_some_and(|choices| choices.len() == 1)
+    {
+        return Outcome::new(Kind::Conflict("必须恰好有一个候选".into()), usage);
+    }
     let choice = &v["choices"][0];
     let text = choice["message"]["content"].as_str().unwrap_or("");
     match choice["finish_reason"].as_str() {
         Some("length") => return Outcome::new(Kind::Truncated, usage),
         Some("content_filter") => return Outcome::new(Kind::Refused, usage),
-        _ => {}
+        Some("stop" | "tool_calls") => {}
+        _ => return Outcome::new(Kind::Conflict("回答未正常结束".into()), usage),
     }
     if choice["message"]["refusal"]
         .as_str()
@@ -1107,17 +1150,21 @@ fn parse_anthropic(v: &Value, tool: bool) -> Outcome {
     let read = u["cache_read_input_tokens"].as_u64();
     let written = u["cache_creation_input_tokens"].as_u64();
     let usage = Usage {
-        input_tokens: u["input_tokens"]
-            .as_u64()
-            .map(|n| n + read.unwrap_or(0) + written.unwrap_or(0)),
+        input_tokens: u["input_tokens"].as_u64().map(|n| {
+            n.saturating_add(read.unwrap_or(0))
+                .saturating_add(written.unwrap_or(0))
+        }),
         cached_tokens: read,
         output_tokens: v["usage"]["output_tokens"].as_u64(),
         reasoning_tokens: None,
     };
     match v["stop_reason"].as_str() {
-        Some("max_tokens") => return Outcome::new(Kind::Truncated, usage),
+        Some("max_tokens" | "model_context_window_exceeded") => {
+            return Outcome::new(Kind::Truncated, usage);
+        }
         Some("refusal") => return Outcome::new(Kind::Refused, usage),
-        _ => {}
+        Some("end_turn" | "stop_sequence" | "tool_use") => {}
+        _ => return Outcome::new(Kind::Conflict("回答未正常结束".into()), usage),
     }
     let mut text = String::new();
     let mut calls = Vec::new();
@@ -1157,10 +1204,16 @@ fn parse_responses(v: &Value, tool: bool) -> Outcome {
             ),
         };
     }
+    if v["status"] != "completed" {
+        return Outcome::new(Kind::Conflict("回答未正常结束".into()), usage);
+    }
     // (阶段, 正文)；含 refusal 片段的消息项直接记为拒绝。
     let mut messages: Vec<(Option<&str>, String)> = Vec::new();
     let mut calls = Vec::new();
     for item in v["output"].as_array().into_iter().flatten() {
+        if !item["status"].is_null() && item["status"] != "completed" {
+            return Outcome::new(Kind::Conflict("输出项未完成".into()), usage);
+        }
         match item["type"].as_str() {
             Some("message") => {
                 let mut text = String::new();
@@ -1757,6 +1810,50 @@ mod tests {
     }
 
     #[test]
+    fn quota_and_retry_headers_are_not_all_short_term_rate_limits() {
+        assert!(quota_exhausted(
+            r#"{"error":{"code":"insufficient_quota"}}"#
+        ));
+        assert!(!quota_exhausted(r#"{"error":{"type":"rate_limit_error"}}"#));
+        let now = std::time::UNIX_EPOCH;
+        assert_eq!(retry_after("300", now), Some(Duration::from_secs(300)));
+        assert_eq!(
+            retry_after("Thu, 01 Jan 1970 00:05:00 GMT", now),
+            Some(Duration::from_secs(300))
+        );
+        assert_eq!(retry_after("no", now), None);
+    }
+
+    #[test]
+    fn incomplete_or_ambiguous_output_cannot_dispatch_a_script() {
+        let choice = json!({"message":{"content":"echo partial"},"finish_reason":"stop"});
+        assert!(conflict(&parse_openai(
+            &json!({"choices":[choice,choice]}),
+            false
+        )));
+        let partial = json!({"message":{"content":"echo partial"},"finish_reason":null});
+        assert!(conflict(&parse_openai(
+            &json!({"choices":[partial]}),
+            false
+        )));
+        let anthropic =
+            json!({"stop_reason":"pause_turn","content":[{"type":"text","text":"echo partial"}]});
+        assert!(conflict(&parse_anthropic(&anthropic, false)));
+        for status in ["failed", "cancelled", "in_progress"] {
+            let mut v = resp(vec![msg(None, json!([text_part("echo partial")]))]);
+            v["status"] = json!(status);
+            assert!(conflict(&parse_responses(&v, false)));
+            v["status"] = json!("completed");
+            v["output"][0]["status"] = json!(status);
+            assert!(conflict(&parse_responses(&v, false)));
+        }
+        let tool = resp(vec![
+            json!({"type":"function_call","name":"bash","arguments":r#"{"script":"ls"}"#}),
+        ]);
+        assert!(conflict(&parse_responses(&tool, true)));
+    }
+
+    #[test]
     fn parses_both_shapes() {
         let o = parse_openai(
             &json!({
@@ -2032,7 +2129,7 @@ mod tests {
         )));
         // 未开启工具时只看正文。
         let plain = parse_openai(
-            &json!({"choices": [{"message": {"content": "ls", "tool_calls": [call("a", "bash", args)]}}]}),
+            &json!({"choices": [{"finish_reason":"stop", "message": {"content": "ls", "tool_calls": [call("a", "bash", args)]}}]}),
             false,
         );
         assert_eq!(body(&plain), Some("ls"));

@@ -16,7 +16,7 @@ use crate::util::parse_time;
 use super::Settings;
 use super::context::{self, Built};
 use super::provider::{ChatRequest, Client, Kind, Outcome, ProviderError, Usage};
-use super::store_ext::{Dispatch, Foreground, Native, ROUND_LIMIT, Route};
+use super::store_ext::{Dispatch, Foreground, LoopState, Native, ROUND_LIMIT, Route};
 
 /// 连续这么多个脚本只打印文字、又没有新事件时，视为等待。
 const TALK_LIMIT: usize = 3;
@@ -59,6 +59,15 @@ pub struct AgentLoop {
     pub settings: Arc<Settings>,
     /// 当前窗口里原样重放被拒的次数。
     pub native_rejected: AtomicU32,
+}
+
+enum CompactMode<'a> {
+    /// 正常压缩，先沿用主请求以利用缓存。
+    Continued,
+    /// 主请求已经超长，只发单独的摘要请求。
+    Separate,
+    /// 重试仍然超长，直接从原始窗口提取必保项。
+    Truncate(&'a LoopState),
 }
 
 /// 一次压缩的结果。
@@ -328,6 +337,9 @@ impl AgentLoop {
         let Ok(mut st) = self.store.loop_state(&self.id) else {
             return None;
         };
+        if inst.backend != "native" || inst.epoch != self.epoch || st.epoch != self.epoch {
+            return None;
+        }
         if !self
             .store
             .set_loop_state(&self.id, self.epoch, "thinking")
@@ -337,14 +349,13 @@ impl AgentLoop {
             return None;
         }
         let Some(conn) = self.connection(&inst) else {
-            self.fail_generation(
+            return self.fail_generation(
                 &inst,
                 &st,
                 "config",
                 &format!("模型连接 {} 不存在", inst.model_connection),
                 None,
             );
-            return None;
         };
         let decision = st.decision;
         let ctx = conn.context_tokens.max(1000);
@@ -365,21 +376,30 @@ impl AgentLoop {
         let estimated = built
             .tokens
             .saturating_add(built.request.media_tokens(&conn));
-        if estimated * 10 >= ctx * 8 {
-            match self.compact(&inst, &st, &conn, &built, true).await {
+        if u128::from(estimated) * 10 >= u128::from(ctx) * 8 {
+            match self
+                .compact(&inst, &st, &conn, &built, CompactMode::Continued)
+                .await
+            {
                 Compact::Done => {}
                 Compact::Stopped => return None,
                 Compact::Retry(r) => return Some(r),
             }
-            st = self.store.loop_state(&self.id).ok()?;
-            built = context::build(&self.store, &inst, &st, &conn).ok()?;
+            let Ok(next) = self.store.loop_state(&self.id) else {
+                return Some(Retry::BACKOFF);
+            };
+            st = next;
+            let Ok(next) = context::build(&self.store, &inst, &st, &conn) else {
+                return Some(Retry::BACKOFF);
+            };
+            built = next;
             built
                 .request
                 .project_media(&self.store, &conn, &inst.model, &rejected);
-        } else if estimated * 10 >= ctx * 7 && st.compact_warn == 0 {
+        } else if u128::from(estimated) * 10 >= u128::from(ctx) * 7 && st.compact_warn == 0 {
             let _ = self.store.set_compact_warn(&self.id, 1);
         }
-        let mut compacted_once = false;
+        let mut before_compression = None;
         // 不能确定是不是附件的问题：去掉后成功了才记为被拒。
         let mut suspects = Vec::new();
         let mut attempt = 0;
@@ -396,32 +416,46 @@ impl AgentLoop {
             match res {
                 Gen::Stopped => return None,
                 Gen::Cancelled => {
-                    let _ = self.store.bump_decision(&self.id);
-                    let _ = self.store.record_generation(
+                    let generation = json!({
+                        "status": "cancelled", "connection": conn.name,
+                        "model": inst.model, "config_rev": inst.config_rev,
+                    });
+                    if let Err(e) = self.store.finish_generation(
                         &self.id,
-                        json!({
-                            "status": "cancelled",
-                            "reason": "new_message",
-                            "connection": conn.name,
-                            "model": inst.model,
-                            "config_rev": inst.config_rev,
-                            "decision": decision,
-                            "upto": built.upto,
-                        }),
-                    );
+                        self.epoch,
+                        decision,
+                        &generation,
+                        built.upto,
+                        built.had_wake,
+                    ) {
+                        tracing::warn!(instance = %self.id, "取消生成失败：{e}");
+                        return Some(Retry::BACKOFF);
+                    }
                     return None;
                 }
-                Gen::Done(Err(ProviderError::ContextTooLong(m))) if !compacted_once => {
-                    tracing::info!(instance = %self.id, "{m}，压缩后重试");
-                    compacted_once = true;
-                    // 主请求已经超长，沿用它只会再超长一次。
-                    match self.compact(&inst, &st, &conn, &built, false).await {
+                Gen::Done(Err(ProviderError::ContextTooLong(m))) => {
+                    let mode = match &before_compression {
+                        None => CompactMode::Separate,
+                        Some(previous) => CompactMode::Truncate(previous),
+                    };
+                    match self.compact(&inst, &st, &conn, &built, mode).await {
                         Compact::Done => {}
                         Compact::Stopped => return None,
                         Compact::Retry(r) => return Some(r),
                     }
-                    st = self.store.loop_state(&self.id).ok()?;
-                    built = context::build(&self.store, &inst, &st, &conn).ok()?;
+                    if before_compression.is_some() {
+                        // 只重试一次。保留必保项并等待新的事件，不请求第三次。
+                        return self.fail_generation(&inst, &st, "error", &m, Some(&built));
+                    }
+                    before_compression = Some(st);
+                    let Ok(next) = self.store.loop_state(&self.id) else {
+                        return Some(Retry::BACKOFF);
+                    };
+                    st = next;
+                    let Ok(next) = context::build(&self.store, &inst, &st, &conn) else {
+                        return Some(Retry::BACKOFF);
+                    };
+                    built = next;
                     built
                         .request
                         .project_media(&self.store, &conn, &inst.model, &rejected);
@@ -450,8 +484,7 @@ impl AgentLoop {
                     }
                     let reason = why.reason;
                     if ids.is_empty() {
-                        self.fail_generation(&inst, &st, "error", &reason, Some(&built));
-                        return None;
+                        return self.fail_generation(&inst, &st, "error", &reason, Some(&built));
                     }
                     tracing::info!(instance = %self.id, "提供方拒绝附件 {ids:?}：{reason}");
                     let row = json!({
@@ -485,8 +518,7 @@ impl AgentLoop {
                     return Some(Retry { after: retry_after });
                 }
                 Gen::Done(Err(e)) => {
-                    self.fail_generation(&inst, &st, "error", &e.to_string(), Some(&built));
-                    return None;
+                    return self.fail_generation(&inst, &st, "error", &e.to_string(), Some(&built));
                 }
                 Gen::Done(Ok(outcome)) => {
                     for row in suspects {
@@ -531,7 +563,7 @@ impl AgentLoop {
         status: &str,
         error: &str,
         built: Option<&Built>,
-    ) {
+    ) -> Option<Retry> {
         let upto = built.map(|b| b.upto).unwrap_or_else(|| {
             self.store
                 .latest_timeline_seq(&self.id)
@@ -547,13 +579,24 @@ impl AgentLoop {
             "decision": st.decision,
             "upto": upto,
         });
-        if let Err(e) = self
-            .store
-            .finish_generation(&self.id, &generation, upto, had_wake)
-        {
-            tracing::warn!(instance = %self.id, "生成记录写入失败：{e}");
+        match self.store.finish_generation(
+            &self.id,
+            self.epoch,
+            st.decision,
+            &generation,
+            upto,
+            had_wake,
+        ) {
+            Ok(true) => {
+                let _ = self.store.set_loop_state(&self.id, self.epoch, "waiting");
+            }
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(instance = %self.id, "生成记录写入失败：{e}");
+                return Some(Retry::BACKOFF);
+            }
         }
-        let _ = self.store.set_loop_state(&self.id, self.epoch, "waiting");
+        None
     }
 
     /// 生成完成。可执行的脚本经 `prepare_dispatch` 与生成记录、交付位置在同一事务
@@ -623,12 +666,20 @@ impl AgentLoop {
                     Kind::Empty => "没有脚本，不执行".to_string(),
                     Kind::Conflict(why) => format!("协议冲突，不执行：{why}"),
                 });
-                if let Err(e) =
-                    self.store
-                        .finish_generation(&self.id, &generation, built.upto, built.had_wake)
-                {
-                    tracing::warn!(instance = %self.id, "生成记录写入失败：{e}");
-                    return Some(Retry::BACKOFF);
+                match self.store.finish_generation(
+                    &self.id,
+                    self.epoch,
+                    decision,
+                    &generation,
+                    built.upto,
+                    built.had_wake,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => return None,
+                    Err(e) => {
+                        tracing::warn!(instance = %self.id, "生成记录写入失败：{e}");
+                        return Some(Retry::BACKOFF);
+                    }
                 }
                 if let Some(text) = note {
                     let notice = json!({"kind": "notice", "text": text});
@@ -752,7 +803,7 @@ impl AgentLoop {
     }
 
     /// 压缩（04、15）：让模型写摘要，写一条系统记录作为新窗口的起点。`built` 是刚构造
-    /// 好的主请求，`continued` 时先沿用它要摘要（能命中提示词缓存），没有得到摘要再发
+    /// 好的主请求，`Continued` 时先沿用它要摘要（能命中提示词缓存），没有得到摘要再发
     /// 单独的摘要请求，仍不行就用确定性截断。压缩范围就是 `built` 包含的记录，之后新到
     /// 的（来信、作业结束等）不在摘要里，留在新窗口中交给模型。
     async fn compact(
@@ -761,43 +812,45 @@ impl AgentLoop {
         st: &super::store_ext::LoopState,
         conn: &ModelConnection,
         built: &Built,
-        continued: bool,
+        mode: CompactMode<'_>,
     ) -> Compact {
         if !self.compactable() {
             return Compact::Stopped;
         }
+        let source = match mode {
+            CompactMode::Truncate(original) => original,
+            _ => st,
+        };
         let Ok(rows) = self
             .store
-            .window_rows(&self.id, st.window_start, built.upto)
+            .window_rows(&self.id, source.window_start, built.upto)
         else {
-            return Compact::Done;
+            return Compact::Retry(Retry::BACKOFF);
         };
         let (Some(first), Some(last)) = (rows.first(), rows.last()) else {
             return Compact::Done;
         };
         let (a, b) = (first.seq, last.seq);
-        let open: Vec<String> = self
-            .store
-            .list_jobs(&self.id)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|j| j.state == "running")
-            .map(|j| j.job_id)
-            .collect();
-        let previous = st.window_summary.as_deref();
+        let Ok(open) = self.store.open_job_cursors(&self.id, self.epoch) else {
+            return Compact::Retry(Retry::BACKOFF);
+        };
+        let previous = source.window_summary.as_deref();
         let mut requests = Vec::new();
-        if continued {
+        if matches!(mode, CompactMode::Continued) {
             let req = context::continued_summary_request(&built.request, &rows, &open);
             requests.push(("continued", req));
         }
         // 提供方已经说过超长：按最坏情况每个 token 一个字节，留出回答的位置。
-        let budget = (!continued).then(|| {
-            let ctx = conn.context_tokens.max(1000);
-            (ctx.saturating_sub(conn.max_output_tokens)).max(ctx / 4) as usize * 9 / 10
-        });
-        let max = conn.max_output_tokens;
-        let req = context::summary_request(inst, previous, &rows, &open, max, budget);
-        requests.push(("separate", req));
+        if !matches!(mode, CompactMode::Truncate(_)) {
+            let budget = matches!(mode, CompactMode::Separate).then(|| {
+                let ctx = conn.context_tokens.max(1000);
+                let bytes = (ctx.saturating_sub(conn.max_output_tokens)).max(ctx / 4);
+                usize::try_from(u128::from(bytes) * 9 / 10).unwrap_or(usize::MAX)
+            });
+            let max = conn.max_output_tokens;
+            let req = context::summary_request(inst, previous, &rows, &open, max, budget);
+            requests.push(("separate", req));
+        }
         let mut attempts = Vec::new();
         let mut summary = None;
         for (method, req) in requests {
@@ -840,7 +893,12 @@ impl AgentLoop {
         }
         let truncated = summary.is_none();
         let summary = match summary {
-            Some(s) => s + &context::open_letters(&rows),
+            Some(mut s) => {
+                if !open.is_empty() {
+                    s.push_str(&format!("\n未结束的作业：{}\n", open.join(" ")));
+                }
+                s + &context::open_letters(&rows)
+            }
             None => context::fallback_summary(previous, &rows, &open),
         };
         let text = format!("seq {a}–{b} 已压缩，原文: agent history --after {}", a - 1);
@@ -857,8 +915,11 @@ impl AgentLoop {
             &summary,
         ) {
             Ok(true) => self.native_rejected.store(0, Ordering::Relaxed),
-            Ok(false) => tracing::info!(instance = %self.id, "实例已变化，丢弃这次压缩"),
-            Err(e) => tracing::warn!(instance = %self.id, "写入压缩结果失败：{e}"),
+            Ok(false) => return Compact::Stopped,
+            Err(e) => {
+                tracing::warn!(instance = %self.id, "写入压缩结果失败：{e}");
+                return Compact::Retry(Retry::BACKOFF);
+            }
         }
         if self.compactable() {
             Compact::Done

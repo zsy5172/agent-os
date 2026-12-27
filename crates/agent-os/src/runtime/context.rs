@@ -47,9 +47,8 @@ fn snapshot(
         .and_then(|ws| ws.snapshot(inst.auto_memory))
     {
         Ok(snap) => {
-            if let Ok(sid) = store.put_memory_snapshot(&inst.id, &snap.digest, &snap.text) {
-                let _ = store.set_window_snapshot(&inst.id, sid);
-            }
+            let sid = store.put_memory_snapshot(&inst.id, &snap.digest, &snap.text)?;
+            store.set_window_snapshot(&inst.id, sid)?;
             Ok((snap.text, Some(snap.digest)))
         }
         Err(MemoryError::Unavailable(m)) => Err(StoreError::Invalid(format!("记忆读不到：{m}"))),
@@ -131,7 +130,7 @@ pub fn build(
 ) -> crate::store::Result<Built> {
     let upto = store.latest_timeline_seq(&inst.id)?;
     let rows = as_seen(store.window_rows(&inst.id, st.window_start, upto)?);
-    let had_wake = store.has_wake_after(&inst.id, st.delivered_seq)?;
+    let had_wake = store.has_wake_through(&inst.id, st.delivered_seq, upto)?;
     let (snap, digest) = snapshot(store, inst, st)?;
     let mut head = String::new();
     if !snap.is_empty() {
@@ -152,16 +151,18 @@ pub fn build(
     let mut natives = store.native_outputs(&inst.id, &Route::new(conn, &inst.model))?;
     let scripts = rows.iter().filter(|r| r.kind == "script");
     let answers = messages.iter_mut().filter(|m| m.role == Role::Assistant);
-    let mut tokens = 0;
+    let mut tokens = 0u64;
     for (r, m) in scripts.zip(answers) {
         let id = r.payload["script_id"].as_str().unwrap_or("");
         if let Some(n) = natives.remove(id) {
-            tokens += n.tokens;
+            tokens = tokens.saturating_add(n.tokens);
             m.native = Some(n.output);
         }
     }
     let neutral = messages.iter().filter(|m| m.native.is_none());
-    tokens += estimate(system.len() + neutral.map(|m| m.text.len()).sum::<usize>());
+    tokens = tokens.saturating_add(estimate(
+        system.len() + neutral.map(|m| m.text.len()).sum::<usize>(),
+    ));
     Ok(Built {
         request: ChatRequest {
             system,
