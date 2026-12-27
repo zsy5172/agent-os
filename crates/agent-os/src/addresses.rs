@@ -5,12 +5,9 @@ use std::net::IpAddr;
 
 use ipnet::IpNet;
 
-use crate::db::{OptionalExtension, params};
+use crate::db::{Conn, OptionalExtension, params};
 use crate::store::{Instance, Result, Store, StoreError};
 use crate::util::now;
-
-/// 并发分配撞上唯一约束时的重试次数（自定）。
-const RETRIES: usize = 16;
 
 /// 子网里可分给实例的地址：去掉网络地址、网关（第一个可用地址）和广播地址。
 pub fn usable(subnet: &IpNet) -> impl Iterator<Item = IpAddr> + '_ {
@@ -99,8 +96,11 @@ impl Store {
 
     /// 所有已确认的子网（节点 ID，子网）。
     pub fn node_subnets(&self) -> Result<Vec<(String, IpNet)>> {
-        let rows: Vec<(String, String)> = self
-            .conn()
+        Self::read_subnets(&self.conn())
+    }
+
+    fn read_subnets(conn: &Conn) -> Result<Vec<(String, IpNet)>> {
+        let rows: Vec<(String, String)> = conn
             .prepare("SELECT id, subnet FROM nodes WHERE subnet IS NOT NULL ORDER BY id")?
             .query_map((), |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<crate::db::Result<_>>()?;
@@ -113,7 +113,9 @@ impl Store {
     /// 记下节点的子网。`replace` 为假时只在节点还没有子网时写入。
     /// 与其他节点的子网重叠或相同时返回冲突。
     pub fn set_node_subnet(&self, node: &str, subnet: &IpNet, replace: bool) -> Result<bool> {
-        for (id, s) in self.node_subnets()? {
+        // 同一把连接锁覆盖重叠检查和写入。唯一约束只能发现完全相同的网段。
+        let conn = self.conn();
+        for (id, s) in Self::read_subnets(&conn)? {
             if id != node && overlaps(&s, subnet) {
                 return Err(StoreError::Conflict(format!(
                     "网段 {subnet} 与节点 {id} 的 {s} 重叠"
@@ -125,10 +127,7 @@ impl Store {
         } else {
             "UPDATE nodes SET subnet=?2, updated_at=?3 WHERE id=?1 AND subnet IS NULL"
         };
-        match self
-            .conn()
-            .execute(sql, params![node, subnet.to_string(), now()])
-        {
+        match conn.execute(sql, params![node, subnet.to_string(), now()]) {
             Ok(n) => Ok(n == 1),
             Err(e) if e.is_unique_violation() => Err(StoreError::Conflict(format!(
                 "网段 {subnet} 已分配给其他节点"
@@ -180,52 +179,52 @@ impl Store {
 
     /// 实例的固定地址：已有就返回，没有就在 `subnet` 里分配（20）。
     pub fn ensure_address(&self, inst: &Instance, subnet: &IpNet) -> Result<String> {
-        for _ in 0..RETRIES {
-            if let Some(a) = self.get_instance(&inst.id)?.address {
-                return Ok(a);
-            }
-            let taken: HashSet<String> = self
-                .conn()
-                .prepare("SELECT address FROM instances WHERE address IS NOT NULL")?
-                .query_map((), |r| r.get(0))?
-                .collect::<crate::db::Result<_>>()?;
-            let released: Vec<String> = self
-                .conn()
-                .prepare("SELECT address FROM used_addresses ORDER BY released_at, address")?
-                .query_map((), |r| r.get(0))?
-                .collect::<crate::db::Result<_>>()?;
-            let addr = match pick(subnet, &taken, &released) {
-                Some(a) => a,
-                None => match self.reclaim(subnet)? {
-                    Some(a) => a,
-                    None => {
-                        return Err(StoreError::Conflict(format!(
-                            "address_exhausted：网段 {subnet} 的地址已用尽，没有可回收的归档实例"
-                        )));
-                    }
-                },
-            };
-            let res = {
-                let conn = self.conn();
-                conn.execute(
-                    "UPDATE instances SET address=?2 WHERE id=?1 AND address IS NULL",
-                    params![inst.id, addr],
-                )
-                .and_then(|_| conn.execute("DELETE FROM used_addresses WHERE address=?1", [&addr]))
-            };
-            match res {
-                Ok(_) => continue,
-                Err(e) if e.is_unique_violation() => continue,
-                Err(e) => return Err(e.into()),
-            }
+        // 回收和分配要么一起提交，要么一起回滚。并发为同一实例取地址时也只回收一个。
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT address FROM instances WHERE id=?1",
+                [&inst.id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(StoreError::NotFound)?;
+        if let Some(address) = existing {
+            tx.commit()?;
+            return Ok(address);
         }
-        Err(StoreError::Conflict("分配地址时冲突太多，请重试".into()))
+        let taken: HashSet<String> = tx
+            .prepare("SELECT address FROM instances WHERE address IS NOT NULL")?
+            .query_map((), |r| r.get(0))?
+            .collect::<crate::db::Result<_>>()?;
+        let released: Vec<String> = tx
+            .prepare("SELECT address FROM used_addresses ORDER BY released_at, address")?
+            .query_map((), |r| r.get(0))?
+            .collect::<crate::db::Result<_>>()?;
+        let addr = match pick(subnet, &taken, &released) {
+            Some(a) => a,
+            None => Self::reclaim(&tx, subnet)?.ok_or_else(|| {
+                StoreError::Conflict(format!(
+                    "address_exhausted：网段 {subnet} 的地址已用尽，没有可回收的归档实例"
+                ))
+            })?,
+        };
+        let updated = tx.execute(
+            "UPDATE instances SET address=?2 WHERE id=?1 AND address IS NULL",
+            params![inst.id, addr],
+        )?;
+        if updated != 1 {
+            return Err(StoreError::Conflict("实例的地址已变更".into()));
+        }
+        tx.execute("DELETE FROM used_addresses WHERE address=?1", [&addr])?;
+        tx.commit()?;
+        Ok(addr)
     }
 
-    /// 回收归档最早的实例的地址（网段用尽时）。
-    fn reclaim(&self, subnet: &IpNet) -> Result<Option<String>> {
-        let rows: Vec<(String, String)> = self
-            .conn()
+    /// 回收归档最早的实例的地址（网段用尽时），由调用方在同一事务中直接转给新实例。
+    fn reclaim(tx: &Conn, subnet: &IpNet) -> Result<Option<String>> {
+        let rows: Vec<(String, String)> = tx
             .prepare(
                 "SELECT id, address FROM instances
                  WHERE archived=1 AND address IS NOT NULL
@@ -237,16 +236,11 @@ impl Store {
             if !a.parse::<IpAddr>().is_ok_and(|ip| subnet.contains(&ip)) {
                 continue;
             }
-            let n = self.conn().execute(
+            let n = tx.execute(
                 "UPDATE instances SET address=NULL WHERE id=?1 AND address=?2 AND archived=1",
                 params![id, a],
             )?;
             if n == 1 {
-                let _ = self.conn().execute(
-                    "INSERT INTO used_addresses (address, released_at) VALUES (?1, ?2)",
-                    params![a, now()],
-                );
-                tracing::info!(instance = %id, address = %a, "网段用尽，回收了归档实例的地址");
                 return Ok(Some(a));
             }
         }
@@ -392,6 +386,37 @@ mod tests {
         assert!(!got.contains(&"10.90.5.1".to_string()), "网关不分配");
         assert!(!got.contains(&"10.90.5.0".to_string()));
         assert!(!got.contains(&"10.90.5.255".to_string()));
+    }
+
+    #[test]
+    fn concurrent_reclaim_for_one_instance_releases_only_one_address() {
+        let fx = crate::testutil::fixture();
+        let st = &fx.store;
+        let net: IpNet = "10.91.0.0/29".parse().unwrap();
+        for day in 1..=5 {
+            let i = new_inst(st, "local");
+            st.ensure_address(&i, &net).unwrap();
+            archive(st, &i.id, &format!("2026-01-0{day}T00:00:00Z"));
+        }
+        let i = new_inst(st, "local");
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    assert_eq!(st.ensure_address(&i, &net).unwrap(), "10.91.0.2");
+                });
+            }
+        });
+        let n: i64 = st
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM instances WHERE archived=1 AND address IS NOT NULL",
+                (),
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 4);
     }
 
     #[test]
