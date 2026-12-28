@@ -210,6 +210,21 @@ impl Store {
         Ok(accepted)
     }
 
+    /// 最近一次生成是不是因为请求被拒或配置有误而失败。
+    pub fn last_generation_failed(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT json_extract(payload,'$.status') FROM timeline
+                 WHERE instance_id=?1 AND type='generation' ORDER BY seq DESC LIMIT 1",
+                params![id],
+                |r| r.get::<Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+            .is_some_and(|s| matches!(s.as_str(), "error" | "config")))
+    }
+
     pub fn set_compact_warn(&self, id: &str, v: i64) -> Result<()> {
         self.conn().execute(
             "UPDATE instances SET compact_warn=?2 WHERE id=?1",

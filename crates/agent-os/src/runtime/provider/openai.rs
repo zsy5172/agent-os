@@ -42,19 +42,6 @@ pub(super) fn register_bash(body: &mut Value, kind: ProviderKind) {
 #[error("模型服务返回 HTTP 错误")]
 struct HttpError(reqwest::Response);
 
-// 只对明确要求将 reasoning_effort 设为 none 的模型适配，避免把其他 400 误当成能力差异。
-fn needs_no_reasoning(error: &HttpResponse) -> bool {
-    error.status == reqwest::StatusCode::BAD_REQUEST
-        && serde_json::from_str::<Value>(&error.text).is_ok_and(|v| {
-            let err = &v["error"];
-            err["param"] == "reasoning_effort"
-                && err["message"].as_str().is_some_and(|s| {
-                    let s = s.to_ascii_lowercase();
-                    s.contains("tool") && s.contains("none")
-                })
-        })
-}
-
 impl super::Client {
     pub(super) async fn openai(
         &self,
@@ -62,7 +49,7 @@ impl super::Client {
         base: &str,
         key: &str,
         conn: &super::ModelConnection,
-        mut body: Value,
+        body: Value,
         req: &ChatRequest,
     ) -> Result<Value, ProviderError> {
         // OpenAIConfig 的默认值取自进程环境。连接之间不能共用组织、项目或凭据。
@@ -89,69 +76,35 @@ impl super::Client {
             message: format!("请求失败：{}", without_url(e)),
             retry_after: None,
         };
-        let chat_tools = conn.kind == ProviderKind::Openai && req.bash_tool;
-        let route = (
-            conn.name.clone(),
-            body["model"].as_str().unwrap_or_default().to_owned(),
-        );
-        let known = chat_tools
-            && self
-                .chat_without_reasoning
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(&route);
-        let mut no_reasoning = known;
-        loop {
-            if no_reasoning {
-                body["reasoning_effort"] = json!(chat::ReasoningEffort::None);
+        let result = async {
+            match conn.kind {
+                ProviderKind::Openai => client.chat().create_byot(&body).await,
+                ProviderKind::Responses => client.responses().create_byot(&body).await,
+                ProviderKind::Anthropic => unreachable!(),
             }
-            let result = async {
-                match conn.kind {
-                    ProviderKind::Openai => client.chat().create_byot(&body).await,
-                    ProviderKind::Responses => client.responses().create_byot(&body).await,
-                    ProviderKind::Anthropic => unreachable!(),
+        }
+        // SDK 反序列化失败时会记录整段响应，可能含请求里的附件和密钥。
+        .with_subscriber(tracing::Dispatch::none())
+        .await;
+        match result {
+            Ok(value) => Ok(value),
+            Err(OpenAIError::Reqwest(e)) => Err(transport(e)),
+            // 不按错误内容改参数重发：拒绝的原因原样交给用户，由用户改配置。
+            Err(OpenAIError::Boxed(error)) => {
+                let HttpError(response) = *error
+                    .downcast::<HttpError>()
+                    .map_err(|_| ProviderError::Fatal("OpenAI 请求失败".into()))?;
+                HttpResponse {
+                    status: response.status(),
+                    headers: response.headers().clone(),
+                    text: response.text().await.map_err(transport)?,
                 }
+                .into_json(req, key)
             }
-            // SDK 反序列化失败时会记录整段响应，可能含请求里的附件和密钥。
-            .with_subscriber(tracing::Dispatch::none())
-            .await;
-            let response = match result {
-                Ok(value) => {
-                    if no_reasoning && !known {
-                        tracing::warn!(
-                            connection = route.0,
-                            model = route.1,
-                            "这个型号在 Chat Completions 上用工具必须关掉推理，已经关掉；要保留推理，把连接的 kind 改成 responses"
-                        );
-                        self.chat_without_reasoning
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(route);
-                    }
-                    return Ok(value);
-                }
-                Err(OpenAIError::Reqwest(e)) => return Err(transport(e)),
-                Err(OpenAIError::Boxed(error)) => {
-                    let HttpError(response) = *error
-                        .downcast::<HttpError>()
-                        .map_err(|_| ProviderError::Fatal("OpenAI 请求失败".into()))?;
-                    HttpResponse {
-                        status: response.status(),
-                        headers: response.headers().clone(),
-                        text: response.text().await.map_err(transport)?,
-                    }
-                }
-                Err(OpenAIError::JSONDeserialize(..)) => {
-                    return Err(ProviderError::Fatal("响应不是 JSON".into()));
-                }
-                Err(_) => return Err(ProviderError::Fatal("OpenAI 请求或响应无效".into())),
-            };
-            if chat_tools && !no_reasoning && needs_no_reasoning(&response) {
-                // 只重发一次被参数校验拒绝的请求。仍保留工具，不把正文当脚本。
-                no_reasoning = true;
-                continue;
+            Err(OpenAIError::JSONDeserialize(..)) => {
+                Err(ProviderError::Fatal("响应不是 JSON".into()))
             }
-            return response.into_json(req, key);
+            Err(_) => Err(ProviderError::Fatal("OpenAI 请求或响应无效".into())),
         }
     }
 }
@@ -243,32 +196,28 @@ mod tests {
         server.abort();
     }
 
+    /// 型号不接受推理与工具并用时不擅自关掉推理，提供方的说明原样报出，只请求一次。
     #[tokio::test]
-    async fn chat_adapts_only_on_explicit_tool_reasoning_errors_and_remembers_per_model() {
+    async fn a_refused_parameter_is_reported_in_the_providers_words() {
+        const WHY: &str = "Function tools with reasoning_effort are not supported for this model \
+             in /v1/chat/completions. To use function tools, use /v1/responses or set \
+             reasoning_effort to 'none'.";
         let _ = rustls::crypto::CryptoProvider::install_default((*crate::tls::provider()).clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/v1", listener.local_addr().unwrap());
         let calls = Arc::new(AtomicUsize::new(0));
         let received = calls.clone();
-        let app = Router::new().route("/v1/chat/completions", post(
-            move |Json(body): Json<Value>| {
-                let i = received.fetch_add(1, Ordering::Relaxed);
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                received.fetch_add(1, Ordering::Relaxed);
                 async move {
-                    let none = body["reasoning_effort"] == "none";
-                    assert_eq!(none, matches!(i, 1 | 2 | 5));
-                    assert_eq!(body["tools"][0]["function"]["name"], "bash");
-                    if matches!(i, 0 | 4 | 5) {
-                        (StatusCode::BAD_REQUEST, Json(json!({"error":{
-                            "param":"reasoning_effort","message":"For function tools set reasoning_effort to none."
-                        }})))
-                    } else {
-                        (StatusCode::OK, Json(json!({"choices":[{
-                            "message":{"role":"assistant","content":"ok"}, "finish_reason":"stop"
-                        }]})))
-                    }
+                    assert!(body.get("reasoning_effort").is_none());
+                    let e = json!({"error": {"param": "reasoning_effort", "message": WHY}});
+                    (StatusCode::BAD_REQUEST, Json(e))
                 }
-            },
-        ));
+            }),
+        );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("key");
@@ -282,15 +231,14 @@ mod tests {
             max_tokens: 20,
             bash_tool: true,
         };
-        for model in ["first", "first", "second"] {
-            let out = client.complete(&conn, model, &req).await.unwrap();
-            assert!(matches!(out.kind, super::super::Kind::Reply { .. }));
-        }
-        assert!(matches!(
-            client.complete(&conn, "third", &req).await,
-            Err(ProviderError::Fatal(_))
-        ));
-        assert_eq!(calls.load(Ordering::Relaxed), 6);
+        let Err(ProviderError::Fatal(message)) = client.complete(&conn, "mock", &req).await else {
+            panic!("expected a permanent error")
+        };
+        assert!(
+            message.contains("400") && message.contains(WHY),
+            "{message}"
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
         server.abort();
     }
 }

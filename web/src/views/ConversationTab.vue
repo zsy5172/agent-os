@@ -292,7 +292,7 @@ function genText(g: Extract<TimelineItem, { type: 'generation' }>): string {
               <summary class="gen">{{ genText(b.item) }} · {{ clock(b.item.at) }}</summary>
               <MarkdownBody :source="b.item.final_answer" />
             </details>
-            <p v-else class="gen muted">{{ genText(b.item) }} · {{ clock(b.item.at) }}</p>
+            <p v-else class="gen" :class="b.item.error ? 'failed' : 'muted'">{{ genText(b.item) }} · {{ clock(b.item.at) }}</p>
           </template>
 
           <div v-else-if="b.kind === 'system'" class="sys">
@@ -474,6 +474,10 @@ function genText(g: Extract<TimelineItem, { type: 'generation' }>): string {
 .gen {
   margin: 0;
   font-size: 12px;
+}
+.failed {
+  color: var(--danger);
+  overflow-wrap: anywhere;
 }
 .unsent {
   color: var(--text-soft);

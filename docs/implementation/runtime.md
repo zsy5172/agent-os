@@ -361,7 +361,7 @@ CLI 连接 `/run/agent-os/cli.sock`，发送一帧请求，读取一帧结果，
 | --- | --- |
 | 连接失败、超时、5xx、临时限流（429） | 提供方给了 `Retry-After` 就按秒数或 HTTP 日期等待，否则按指数退避（5 秒、10 秒、20 秒……），等待时长都限制在 5 秒到 10 分钟之间；一次请求成功后退避复位。重试期间到达的来信并入下一次请求 |
 | 上下文超长（4xx 且提供方指明长度问题） | 压缩后重试一次。若仍超长，按压缩前的原始记录确定性截断，写失败记录后等待新事件 |
-| 其他 4xx、响应无法映射 | 写一条失败的生成记录，不重发，等待新事件或配置变化 |
+| 其他 4xx、响应无法映射 | 写一条失败的生成记录，不重发，等待新事件或配置变化。改了实例配置、所选连接的设置，或 Main 重启后，自动再试一次，不用重新发消息 |
 | 额度用尽、拒绝服务 | 写失败记录，进入等待。429 响应明确标记 `insufficient_quota`、`quota_exceeded` 或 `billing_hard_limit_reached` 也按此处理 |
 
 ### 模型接口
@@ -387,7 +387,7 @@ max_output_tokens = 8192
 
 Chat Completions 和 Responses 共用 [async-openai](https://github.com/64bit/async-openai) 社区 SDK，工具声明用 SDK 的类型。请求和响应通过 BYOT 保留兼容服务扩展、媒体块以及加密推理项。Messages 通过 [Anthropic 官方 Rust SDK](https://platform.claude.com/docs/en/cli-sdks-libraries/sdks/rust) 的自定义请求接口发送，保留 `x-api-key` 和原协议版本。两者复用按代理配置缓存的 HTTP 客户端，禁止重定向，关闭 SDK 自带重试和原始报文日志。运行时统一处理 HTTP 状态、`Retry-After`、额度耗尽、附件降级和原样重放失败。
 
-个别 Chat Completions 网关要求关闭推理才能调用工具。只有工具请求收到 HTTP 400，且 `error.param` 为 `reasoning_effort`、错误说明同时提到工具和 `none` 时，客户端才加上 `reasoning_effort: "none"` 重发一次。成功后按连接名和型号在内存中记住这个设置。媒体预算会预留该字段的空间。这个调整不影响文本模式和 Responses。第一次关闭时写一条警告日志：型号从此不推理，要保留推理，把连接的 `kind` 改成 `responses`。
+客户端不按错误内容改参数重发。有的 GPT 型号在 Chat Completions 上不能同时用推理和工具，提供方返回 HTTP 400，对话页显示“生成失败”和提供方的原话。处理办法是把连接的 `kind` 改成 `responses`，或让实例改用这样的连接，改好后自动接着处理没回复的来信。2026-12-28 前会自动加上 `reasoning_effort: "none"` 重发，型号从此不推理，只在日志里看得出来，所以去掉了。
 
 #### 代理
 
@@ -726,7 +726,7 @@ cni_bin_dir = "/usr/lib/cni"
 ## 工具调用和直接回复验证（2026-12-27）
 
 - `chat-direct-reply` 回放中，`ls` 通过工具执行，`cat notes.txt` 作为正文原样送达。第二封来信的请求中有上一条 assistant 回复，命令没有派发。
-- 经 New API 只调用 gpt-6-luna。在断网容器中分别用 `openai` 和 `responses` 的默认设置测试。两次都通过一次工具调用把 37 × 41 的结果写入 `/workspace/proof.txt`，文件内容为 `1517`，用户各收到一次含结果的直接回复。Chat Completions 需要按网关提示关闭推理，见[模型接口](#模型接口)。
+- 经 New API 只调用 gpt-6-luna。在断网容器中分别用 `openai` 和 `responses` 的默认设置测试。两次都通过一次工具调用把 37 × 41 的结果写入 `/workspace/proof.txt`，文件内容为 `1517`，用户各收到一次含结果的直接回复。当时 Chat Completions 按网关提示自动关闭了推理，现在改为直接报错，见[模型接口](#模型接口)。
 - 两个原生 Chat Completions 实例之间用 `agent send` 委派计算。接收方写入 17 × 29 的结果 `493`，发送方只收到一条自动回复，未自动回信。
 - 本机模拟服务验证两家 SDK 的请求路径、凭据头、工具格式、错误脱敏和 `Retry-After`。实际 Claude 服务仍待验证。
 

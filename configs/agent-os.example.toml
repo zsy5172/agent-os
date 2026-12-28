@@ -54,8 +54,8 @@ stop_timeout_secs = 30
 [[model_connections]]
 name = "example"
 models = ["example-model"]
-# kind = "openai"                          # 或 "anthropic"、"responses"。GPT 系列用 responses：在
-#                                          # openai 接口上用工具时必须关掉推理
+# kind = "openai"                          # 或 "anthropic"、"responses"。GPT 系列用 responses：有的型号
+#                                          # 在 openai 接口上不能同时用推理和工具，会直接报错
 # base_url = "https://api.example.test/v1"
 # 密钥不写进配置：用环境变量名或 0600 的文件路径。
 # api_key_env = "AGENT_OS_EXAMPLE_KEY"

@@ -3,7 +3,7 @@
 //! 流式。按模型开启时只注册一个 `bash` 工具（01）。密钥只在发起请求时读取，不进入
 //! 日志、会话记录或接口响应（05）。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -213,12 +213,6 @@ impl ChatRequest {
         let count = conn
             .max_request_attachments
             .unwrap_or(crate::media::REQUEST_COUNT);
-        // 某些 Chat 接口拒绝默认推理与工具并用，给拒绝后重试的额外字段留出空间。
-        let limit = if self.bash_tool && conn.kind == ProviderKind::Openai {
-            limit.saturating_sub(r#","reasoning_effort":"none""#.len())
-        } else {
-            limit
-        };
         let mut remaining =
             limit.saturating_sub(wire_body(conn.kind, model, self).to_string().len());
         let mut kept = 0;
@@ -444,15 +438,12 @@ fn is_loopback(url: &str) -> bool {
 /// 每种代理设置一个 HTTP 客户端，用到时建立。键 `Some(空)` 是直连，`None` 按环境变量。
 pub struct Client {
     clients: Mutex<HashMap<Option<HttpProxy>, reqwest::Client>>,
-    /// 明确要求关掉推理才能用工具的 Chat 连接与型号。
-    chat_without_reasoning: Mutex<HashSet<(String, String)>>,
 }
 
 impl Client {
     pub fn new() -> anyhow::Result<Self> {
         let c = Self {
             clients: Mutex::default(),
-            chat_without_reasoning: Mutex::default(),
         };
         // 证书等环境问题在启动时就报告。
         c.http(None)?;

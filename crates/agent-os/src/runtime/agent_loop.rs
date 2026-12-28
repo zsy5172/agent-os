@@ -225,6 +225,8 @@ impl AgentLoop {
         let mut rx = self.store.subscribe();
         let mut limit_noted = false;
         let mut backoff = RETRY_MIN;
+        // 上一次请求用的配置。上次失败、之后配置改过或服务重启过，就再试一次（04）。
+        let mut tried = None;
         tracing::info!(instance = %self.id, epoch = self.epoch, "模型循环开始");
         loop {
             let Ok(st) = self.store.loop_state(&self.id) else {
@@ -250,7 +252,12 @@ impl AgentLoop {
                 Ok(Some((wait, exit, background))) => background || !(wait && exit == Some(0)),
                 _ => false,
             };
-            if !has_wake && (!cont || st.rounds >= ROUND_LIMIT) {
+            let now = self.config_mark();
+            let again = !has_wake
+                && now.is_some()
+                && now != tried
+                && self.store.last_generation_failed(&self.id).unwrap_or(false);
+            if !has_wake && !again && (!cont || st.rounds >= ROUND_LIMIT) {
                 if cont && st.rounds >= ROUND_LIMIT && !limit_noted {
                     limit_noted = true;
                     let _ = self.store.record_system(
@@ -269,6 +276,7 @@ impl AgentLoop {
                 continue;
             }
             limit_noted = false;
+            tried = now;
             match self.think(&mut rx).await {
                 Some(r) => {
                     tokio::time::sleep(retry_delay(r.after, backoff)).await;
@@ -327,6 +335,13 @@ impl AgentLoop {
             .iter()
             .find(|c| c.name == inst.model_connection)
             .cloned()
+    }
+
+    /// 实例的配置修订和所选连接的设置，用来判断配置有没有改过。连接不存在时为空。
+    fn config_mark(&self) -> Option<(i64, String)> {
+        let inst = self.store.get_instance(&self.id).ok()?;
+        let conn = self.connection(&inst)?;
+        Some((inst.config_rev, format!("{conn:?}")))
     }
 
     /// 一次生成。返回 `Some` 表示需要退避后重试。

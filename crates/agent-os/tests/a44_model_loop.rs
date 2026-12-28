@@ -249,6 +249,67 @@ async fn agent_reset_rebuilds_with_reason() {
 
 /// 01：`responses` 适配器与单一 `bash` 工具。发两条来信，第二次请求必须按原样重放
 /// 第一条脚本（消息阶段或工具调用），生成记录保存 commentary 和调用旁的文本。
+/// 请求被永久拒绝：原话写进会话记录，不重发；改了连接后自动接着处理那封来信。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_request_continues_after_the_connection_changes() {
+    let (fake, base) = fake_model().await;
+    let key = fake_key();
+    let conn = |name: &str, base: &str| {
+        format!(
+            "[[model_connections]]\nname = \"{name}\"\nmodels = [\"fake-model\"]\n\
+             base_url = \"{base}\"\napi_key_file = \"{}\"\n",
+            key.display()
+        )
+    };
+    let h = Harness::with(Opts {
+        process: true,
+        sim_echo: false,
+        // 地址里没有这个接口，每次都回 404。
+        extra: conn("fake", &format!("{base}/missing")) + &conn("good", &base),
+        ..Default::default()
+    })
+    .await;
+    let c = h.admin().await;
+    let id = start(&c).await;
+    let r = c
+        .post(
+            &format!("/api/instances/{id}/messages"),
+            json!({"client_msg_id": "c-1", "body": "请记下示例任务"}),
+        )
+        .await;
+    let mid = r.body["message_id"].as_str().unwrap().to_string();
+    let failed = || {
+        h.count(
+            "SELECT COUNT(*) FROM timeline WHERE instance_id=?1 AND type='generation'
+               AND json_extract(payload,'$.status')='error'
+               AND seq>(SELECT MAX(seq) FROM timeline WHERE instance_id=?1 AND type='message.in')",
+            &id,
+        )
+    };
+    eventually_for(Duration::from_secs(30), || async { failed() == 1 }).await;
+    let text = c
+        .get(&format!("/api/instances/{id}/timeline"))
+        .await
+        .body
+        .to_string();
+    assert!(text.contains("HTTP 404"), "{text}");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(failed(), 1, "同一请求不重发");
+    assert!(fake.requests.lock().unwrap().is_empty());
+
+    let rev = c.get(&format!("/api/instances/{id}")).await.body["config_rev"]
+        .as_i64()
+        .unwrap();
+    let r = c.patch(&id, rev, json!({"model_connection": "good"})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    eventually_for(Duration::from_secs(40), || async {
+        c.timeline_text(&id)
+            .await
+            .contains(&format!("agent reply --to {mid}"))
+    })
+    .await;
+}
+
 async fn two_messages(
     kind: &str,
     model: &str,
