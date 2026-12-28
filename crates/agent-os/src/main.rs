@@ -223,10 +223,18 @@ fn node(config: &std::path::Path, cmd: NodeCmd) -> anyhow::Result<()> {
                 use tokio::signal::unix::{SignalKind, signal};
                 let mut term = signal(SignalKind::terminate())?;
                 let mut int = signal(SignalKind::interrupt())?;
+                // 收到信号后先写完 U 盘，这时硬件流还接着（24）。
+                let quit = async {
+                    tokio::select! {
+                        _ = term.recv() => {}
+                        _ = int.recv() => {}
+                    }
+                    let flush = tokio::task::spawn_blocking(agent_os::hardware::storage::flush_all);
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(20), flush).await;
+                };
                 tokio::select! {
                     r = node::serve(&env) => return r,
-                    _ = term.recv() => {}
-                    _ = int.recv() => {}
+                    _ = quit => {}
                 }
                 // 正常退出：GPIO 输出先置为安全值（24）。
                 agent_os::hardware::gpio::make_all_safe();

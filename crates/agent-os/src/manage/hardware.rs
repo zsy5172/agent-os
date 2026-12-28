@@ -345,6 +345,7 @@ impl Control {
                         epoch: inst.epoch,
                         runtime_id: rid.clone(),
                         name: h.name.clone(),
+                        release: false,
                     })
                     .await
                     .map(|_| ())

@@ -610,6 +610,76 @@ impl Endpoint {
         Ok(())
     }
 
+    /// 断开之前收尾：写完没落盘的内容，再卸载 U 盘。数据要经过硬件流，断开以后再卸载，
+    /// 最近的写入就丢了。仍在用盘的程序不拦着，它们之后的读写会失败。不是 U 盘时什么也不做。
+    pub async fn release(
+        &self,
+        instance: &str,
+        runtime_id: &str,
+        name: &str,
+    ) -> Result<(), String> {
+        let Some(m) = super::storage::find(runtime_id, name).filter(|m| m.instance == instance)
+        else {
+            if !self.sim && self.isolation_of(instance, runtime_id) == Isolation::Kvm {
+                return self.sync_guest(instance, runtime_id).await;
+            }
+            return Ok(());
+        };
+        if self.sim {
+            super::host::fake()
+                .events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(format!("umount {runtime_id} {name}"));
+            super::storage::forget(runtime_id, name);
+            return Ok(());
+        }
+        let flush = |dir: PathBuf| async move {
+            tokio::task::spawn_blocking(move || super::storage::flush(&dir))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())
+        };
+        // 容器已经清理过时目录不在了，那时已经写完。
+        let dir = m.host.filter(|d| d.exists());
+        let mut r = Ok(());
+        if let Some(d) = &dir {
+            r = flush(d.clone()).await;
+        }
+        let _ = self
+            .launcher()?
+            .remove_media(instance, runtime_id, name, true)
+            .await;
+        if let Some(d) = dir {
+            // 第一遍期间又写入的。
+            r = r.and(flush(d.clone()).await);
+            let _ = tokio::task::spawn_blocking(move || super::storage::unmount(&d, true)).await;
+        }
+        super::storage::forget(runtime_id, name);
+        r
+    }
+
+    /// 虚拟机里的 U 盘由实例自己挂载，断开前请它把没落盘的内容写完。系统盘是 `vd*`，
+    /// 有 `sd*` 才有 U 盘。
+    async fn sync_guest(&self, instance: &str, runtime_id: &str) -> Result<(), String> {
+        let argv = [
+            "/bin/sh",
+            "-c",
+            "for d in /sys/block/sd*; do [ -e \"$d\" ] && exec sync; done; exit 0",
+        ]
+        .map(String::from);
+        let mut io = self
+            .launcher()?
+            .exec(instance, runtime_id, &argv)
+            .await
+            .map_err(|e| e.to_string())?;
+        drop(io.stdin);
+        match io.child.wait().await.map_err(|e| e.to_string())? {
+            Some(0) => Ok(()),
+            c => Err(format!("sync 退出码 {c:?}")),
+        }
+    }
+
     /// 同一节点：在本机导出再挂入，不经过 Main。
     pub async fn local(
         &self,

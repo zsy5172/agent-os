@@ -109,12 +109,15 @@ pub enum Req {
     HwStop {
         key: String,
     },
-    /// 弹出挂进容器的 U 盘（24 第 4 批）。
+    /// 弹出挂进容器的 U 盘（24 第 4 批）。`release` 为真时是断开硬件之前的收尾：写完没落盘
+    /// 的内容再卸载，仍被占用也不拒绝，实例可以已经停止。
     HwEject {
         instance: String,
         epoch: i64,
         runtime_id: String,
         name: String,
+        #[serde(default)]
+        release: bool,
     },
     /// 硬件的连接状态和 GPIO 最近的写操作（24 第 3 批）。
     HwActivity {

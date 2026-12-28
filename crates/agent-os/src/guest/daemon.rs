@@ -99,13 +99,16 @@ pub fn main(args: &[String]) -> i32 {
             return 1;
         }
     };
-    match rt.block_on(run(args)) {
+    let code = match rt.block_on(run(args)) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("agent daemon: {e}");
             1
         }
-    }
+    };
+    // 写 U 盘的线程可能还没结束，不等它。
+    rt.shutdown_background();
+    code
 }
 
 struct HostConn {
@@ -196,6 +199,7 @@ pub async fn run(args: DaemonArgs) -> std::io::Result<()> {
             }
         }
     });
+    let in_vm = vsock.is_some();
     if let Some((vb, ve, vh)) = vsock {
         // 硬件通道（24）。
         tokio::spawn(async move {
@@ -259,8 +263,22 @@ pub async fn run(args: DaemonArgs) -> std::io::Result<()> {
         _ = int.recv() => {}
     }
     daemon.jobs.stop_all().await;
+    // 虚拟机里 USB 设备的数据由本进程搬运，退出以后就断开了，之后系统再卸载 U 盘已经写不进去。
+    // 容器的 `/sys/block` 是宿主的，U 盘也由宿主写完。
+    if in_vm && crate::hardware::storage::present(Path::new("/sys")) {
+        let sync = tokio::task::spawn_blocking(rustix::fs::sync);
+        if tokio::time::timeout(SYNC_ON_EXIT, sync).await.is_err() {
+            eprintln!(
+                "agent daemon: U 盘没有在 {} 秒内写完",
+                SYNC_ON_EXIT.as_secs()
+            );
+        }
+    }
     Ok(())
 }
+
+/// 退出前等 U 盘写完的时间，比 `agent.service` 的 `TimeoutStopSec` 短。
+const SYNC_ON_EXIT: Duration = Duration::from_secs(75);
 
 /// 执行通道的环境变量：与作业相同的固定变量（25）。
 fn vars_for_exec(a: &DaemonArgs) -> Vec<(String, String)> {

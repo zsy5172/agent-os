@@ -403,6 +403,10 @@ pub async fn run(config_path: &Path) -> Result<RuntimeConfig> {
     tracing::info!("正在停止服务");
     // 本机节点的 GPIO 输出先置为安全值（24）。
     crate::hardware::gpio::make_all_safe();
+    // 硬件流经过本进程：先写完 U 盘再断开（24）。
+    if let Some(l) = rt.ctl.hw_links() {
+        l.shutdown().await;
+    }
     if let Some(nh) = rt.ctl.node_hub() {
         nh.shutdown();
     }

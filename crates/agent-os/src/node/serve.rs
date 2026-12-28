@@ -630,11 +630,16 @@ impl Executor {
                 epoch,
                 runtime_id,
                 name,
+                release,
             } => {
-                if let Err(e) = self.check_running(&instance, epoch, &runtime_id).await {
-                    return invalid(&e);
-                }
-                match self.hw.eject(&instance, &runtime_id, &name).await {
+                let r = if release {
+                    self.hw.release(&instance, &runtime_id, &name).await
+                } else if let Err(e) = self.check_running(&instance, epoch, &runtime_id).await {
+                    Err(e)
+                } else {
+                    self.hw.eject(&instance, &runtime_id, &name).await
+                };
+                match r {
                     Ok(()) => ok(Value::Null),
                     Err(e) => invalid(&e),
                 }

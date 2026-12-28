@@ -267,13 +267,16 @@ where
         }
     };
     let links = dev_names(&req.name, &nodes);
-    // U 盘：实例一侧提高单次传输，出错后退回（24 第 4 批）。
+    // U 盘：实例一侧提高单次传输，出错后退回（24 第 4 批）。写这个参数要等盘上进行中的读写
+    // 做完，读写又要靠下面的 `copy` 搬运，所以放在别的线程里，不等它。
     for disk in crate::hardware::storage::disks(&nodes) {
-        crate::hardware::storage::raise_max_sectors(
-            Path::new("/sys"),
-            &disk,
-            std::time::Duration::from_secs(2),
-        );
+        tokio::task::spawn_blocking(move || {
+            crate::hardware::storage::raise_max_sectors(
+                Path::new("/sys"),
+                &disk,
+                std::time::Duration::from_secs(2),
+            )
+        });
     }
     let _ = std::fs::create_dir_all("/dev/aos");
     for (n, target) in &links {

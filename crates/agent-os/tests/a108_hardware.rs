@@ -603,6 +603,29 @@ async fn a114_usb_disk_mount_and_eject() {
         StatusCode::OK
     );
     common::eventually(|| async { count("umount ") == 1 }).await;
+    // 先写完并卸载，再拆除设备：断流以后才卸载会丢掉没落盘的内容。
+    let at = |prefix: &str| {
+        fake()
+            .events()
+            .iter()
+            .rposition(|e| e.starts_with(prefix) && e.contains(" stick"))
+    };
+    common::eventually(|| async { at("remove ") > at("umount ") }).await;
+
+    // 暂停只是不派发，沙箱和作业还在，U 盘也留着。
+    assert_eq!(grant(&c, "stick", &id).await.status, StatusCode::OK);
+    common::eventually(|| async { count("mount ") == 3 }).await;
+    let store = h.state.store.clone();
+    store.set_state(&id, "paused", Some("测试")).unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    assert_eq!(count("umount "), 1, "{:?}", fake().events());
+    // 停止途中也留着，沙箱退出后才断开。
+    store.set_state(&id, "stopping", None).unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    assert_eq!(count("umount "), 1, "{:?}", fake().events());
+    store.set_state(&id, "stopped", None).unwrap();
+    common::eventually(|| async { count("umount ") == 2 }).await;
+    assert_eq!(count("mount "), 3);
 }
 
 /// A118：USB/IP 来源的登记、启用、接通和移除（24 第 5 批）。

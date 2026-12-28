@@ -737,10 +737,17 @@ impl Launcher for RuncLauncher {
         self.network.teardown(runtime_id).await;
         self.unmount_all(runtime_id);
         let _ = std::fs::remove_dir_all(self.mount_dir(runtime_id));
-        for n in storage::mounted(runtime_id) {
-            storage::unmount_all(&storage::host_dir(runtime_id, &n));
-        }
-        let _ = std::fs::remove_dir(storage::host_dir(runtime_id, ""));
+        // 停止实例时硬件还接着：程序退出前写的内容先落盘。盘慢时要等一会儿。
+        let rid = runtime_id.to_string();
+        let _ = tokio::task::spawn_blocking(move || {
+            for n in storage::mounted(&rid) {
+                let dir = storage::host_dir(&rid, &n);
+                let _ = storage::flush(&dir);
+                storage::unmount_all(&dir);
+            }
+            let _ = std::fs::remove_dir(storage::host_dir(&rid, ""));
+        })
+        .await;
         self.cpu
             .lock()
             .unwrap_or_else(|e| e.into_inner())

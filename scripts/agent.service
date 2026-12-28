@@ -9,7 +9,8 @@ FailureAction=poweroff
 Type=exec
 PassEnvironment=AGENT_OS_INSTANCE AGENT_OS_EPOCH
 ExecStart=/opt/agent-os/bin/agent daemon --instance ${AGENT_OS_INSTANCE} --epoch ${AGENT_OS_EPOCH}
-TimeoutStopSec=8
+# 停止作业约 6 秒，虚拟机里另要等 U 盘写完。
+TimeoutStopSec=90
 KillMode=control-group
 
 [Install]

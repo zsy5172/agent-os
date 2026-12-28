@@ -87,10 +87,10 @@ status_reviewed: 2026-12-28
 | A105 | `src/admin/push/mock.rs`、`src/admin/push.rs` | |
 | A106 | `tests/a105_push_sources.rs`、`src/admin/push.rs`、`web/tests/e2e/pwa.spec.ts` | |
 | A107 | 不在 CI | 缺：全部 |
-| A108–A110、A112、A114、A118 | `tests/a108_hardware.rs`、`tests/a74_remote_execution.rs`、`src/hardware/emul/tests.rs`、`src/hardware/usbip.rs`、`src/hardware/storage.rs` | [硬件记录](hardware.md#真机验证记录)。缺：真实的 U 盘 |
-| A111 | `src/hardware/emul/tests.rs` | [硬件记录](hardware.md#真机验证记录)。缺：RS232 的接收 |
+| A108–A110、A112、A114、A118 | `tests/a108_hardware.rs`、`tests/a74_remote_execution.rs`、`src/hardware/emul/tests.rs`、`src/hardware/usbip.rs`、`src/hardware/storage.rs` | [硬件记录](hardware.md#真机验证记录) |
+| A111 | `src/hardware/emul/tests.rs` | [硬件记录](hardware.md#真机验证记录) |
 | A113 | 不在 CI | 声卡见[硬件记录](hardware.md#真机验证记录)。缺：摄像头 |
-| A115 | 不在 CI | [硬件记录](hardware.md#真机验证记录)。缺：摄像头和真实的 U 盘 |
+| A115 | 不在 CI | [硬件记录](hardware.md#真机验证记录)。缺：摄像头 |
 | A116 | `src/hardware/usbip.rs`、`src/hardware/host.rs`、`src/hardware/nic.rs` | [硬件记录](hardware.md#真机验证记录) |
 | A117 | `tests/a74_remote_execution.rs`、`src/hardware/gpio.rs` | [硬件记录](hardware.md#真机验证记录) |
 | A119、A123 | `tests/a119_isolation.rs`、`src/supervisor/isolation.rs`、`src/supervisor/rootfs.rs` | |
@@ -114,6 +114,6 @@ status_reviewed: 2026-12-28
 - **真实模型**（A97、A98、A127、A128）：接受音频的型号、Claude 官方接口、带 `reasoning_content` 的型号。
 - **GPT-Live**（A86–A90、A126）：语音质量、插话、委派时机和计费。
 - **Codex 账号**（A61、A68）：官方地址的 `api_key` 账号、真实限流、两个账号之间切换。
-- **硬件**（A111、A113–A115）：真实的 U 盘和摄像头、板载串口、RS232 的接收。
+- **硬件**（A113、A115）：USB 摄像头。手上没有，暂时不测。
 - **宿主**（A17、A120、A121）：运行虚拟机的宿主真实重启、ARM64 上的虚拟机、长时间运行。
 - **节点**（A74–A79）：跨公网的节点。

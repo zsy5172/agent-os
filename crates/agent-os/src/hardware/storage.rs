@@ -24,6 +24,26 @@ pub fn mounted(runtime_id: &str) -> Vec<String> {
         .collect()
 }
 
+/// 把没落盘的内容写进 U 盘。要在硬件流断开之前调用。会阻塞。
+pub fn flush(dir: &Path) -> io::Result<()> {
+    rustix::fs::syncfs(std::fs::File::open(dir)?).map_err(io::Error::from)
+}
+
+/// 服务退出前，把本机挂着的 U 盘都写完。会阻塞。
+pub fn flush_all() {
+    let dirs: Vec<PathBuf> = table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .filter_map(|m| m.host.clone())
+        .collect();
+    for d in dirs {
+        if let Err(e) = flush(&d) {
+            tracing::warn!("退出前没能写完 U 盘 {}：{e}", d.display());
+        }
+    }
+}
+
 /// 反复卸载 `dir`：上次运行留下的挂载可能有几层。
 pub fn unmount_all(dir: &Path) {
     use rustix::mount::UnmountFlags;
@@ -44,6 +64,16 @@ pub fn disks(nodes: &[String]) -> Vec<String> {
         })
         .cloned()
         .collect()
+}
+
+/// 有没有整盘（`sdX`）。虚拟机自己的系统盘是 `vd*`，有就是传进来的 U 盘。
+pub fn present(sys: &Path) -> bool {
+    let names: Vec<String> = std::fs::read_dir(sys.join("block"))
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .collect();
+    !disks(&names).is_empty()
 }
 
 /// 整盘的分区（`sdX1`、`sdX2`…），按编号排序。
@@ -252,6 +282,11 @@ mod tests {
             std::fs::create_dir_all(t.path().join("class/block/sda").join(n)).unwrap();
         }
         assert_eq!(partitions(t.path(), "sda"), vec!["sda1", "sda2", "sda10"]);
+        assert!(!present(t.path()));
+        std::fs::create_dir_all(t.path().join("block/vda")).unwrap();
+        assert!(!present(t.path()));
+        std::fs::create_dir_all(t.path().join("block/sda")).unwrap();
+        assert!(present(t.path()));
         assert_eq!(options("ext4", 5), "nosuid,nodev,noexec");
         assert_eq!(
             options("vfat", 1_073_807_360),

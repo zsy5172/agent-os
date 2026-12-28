@@ -22,6 +22,10 @@ const EVERY: Duration = Duration::from_secs(5);
 const BACKOFF: Duration = Duration::from_secs(10);
 /// 等节点答复的时间。
 const REPLY: Duration = Duration::from_secs(30);
+/// 断开前等 U 盘写完的时间。
+const RELEASE: Duration = Duration::from_secs(60);
+/// 服务退出时等 U 盘写完的时间。
+const RELEASE_ON_EXIT: Duration = Duration::from_secs(20);
 
 struct Link {
     /// 实例和沙箱：换代后要重新接通。
@@ -29,6 +33,19 @@ struct Link {
     task: JoinHandle<()>,
     /// GPIO：断开时让硬件所在节点立即置安全值（节点、硬件 ID）。
     stop: Option<(String, String)>,
+    /// 整台传递的 USB 设备：可能是 U 盘，断开前要先写完。
+    usb: Option<Usb>,
+    /// 正在收尾，写完就断开。
+    closing: bool,
+}
+
+#[derive(Clone)]
+struct Usb {
+    node: String,
+    instance: String,
+    epoch: i64,
+    runtime_id: String,
+    name: String,
 }
 
 pub struct HwLinks {
@@ -42,9 +59,19 @@ pub struct HwLinks {
     /// 已弹出的 U 盘：硬件 ID 对应实例和沙箱，换代后失效（第 4 批）。
     ejected: Mutex<HashMap<String, String>>,
     kick: tokio::sync::Notify,
+    quitting: std::sync::atomic::AtomicBool,
 }
 
 async fn open(hub: &Weak<NodeHub>, node: &str, req: &Req) -> Result<(Stream, Value), String> {
+    open_for(hub, node, req, REPLY).await
+}
+
+async fn open_for(
+    hub: &Weak<NodeHub>,
+    node: &str,
+    req: &Req,
+    limit: Duration,
+) -> Result<(Stream, Value), String> {
     let mux = hub
         .upgrade()
         .and_then(|h| h.mux(node))
@@ -53,7 +80,7 @@ async fn open(hub: &Weak<NodeHub>, node: &str, req: &Req) -> Result<(Stream, Val
     rpc::write_json(&mut s, req)
         .await
         .map_err(|e| e.to_string())?;
-    let reply: Reply = tokio::time::timeout(REPLY, rpc::read_json(&mut s))
+    let reply: Reply = tokio::time::timeout(limit, rpc::read_json(&mut s))
         .await
         .map_err(|_| "等待节点答复超时".to_string())?
         .map_err(|e| e.to_string())?;
@@ -90,6 +117,7 @@ impl HwLinks {
             ended: Arc::new(Mutex::new(HashMap::new())),
             ejected: Mutex::new(HashMap::new()),
             kick: tokio::sync::Notify::new(),
+            quitting: Default::default(),
         })
     }
 
@@ -119,14 +147,69 @@ impl HwLinks {
         self.kick.notify_one();
     }
 
+    /// 断开之前让实例所在的节点写完并卸载 U 盘。数据通道这时还接着。
+    async fn release(&self, u: &Usb, limit: Duration) {
+        let work = async {
+            if u.node == LOCAL {
+                let ep = self.local.as_ref().ok_or("本机执行已关闭")?;
+                return ep.release(&u.instance, &u.runtime_id, &u.name).await;
+            }
+            let req = Req::HwEject {
+                instance: u.instance.clone(),
+                epoch: u.epoch,
+                runtime_id: u.runtime_id.clone(),
+                name: u.name.clone(),
+                release: true,
+            };
+            open_for(&self.hub, &u.node, &req, limit).await.map(|_| ())
+        };
+        match tokio::time::timeout(limit, work).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::debug!(hardware = %u.name, "断开前没有收尾：{e}"),
+            Err(_) => {
+                tracing::warn!(hardware = %u.name, "断开前没有写完，最近的写入可能丢失")
+            }
+        }
+    }
+
+    /// 服务退出：写完各实例的 U 盘再断开，之后不再接通。
+    pub async fn shutdown(&self) {
+        self.quitting
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let all: Vec<(Usb, bool, tokio::task::AbortHandle)> = {
+            let mut g = self.links.lock().unwrap_or_else(|e| e.into_inner());
+            g.values_mut()
+                .filter(|l| !l.task.is_finished())
+                .filter_map(|l| {
+                    let u = l.usb.clone()?;
+                    let started = std::mem::replace(&mut l.closing, true);
+                    Some((u, started, l.task.abort_handle()))
+                })
+                .collect()
+        };
+        futures::future::join_all(all.iter().map(|(u, started, task)| async move {
+            if *started {
+                // 已经在收尾，等它自己断开。
+                let t = Instant::now();
+                while !task.is_finished() && t.elapsed() < RELEASE_ON_EXIT {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                return;
+            }
+            self.release(u, RELEASE_ON_EXIT).await;
+            task.abort();
+        }))
+        .await;
+    }
+
     /// 当前接通的硬件 ID（测试和页面用）。
     pub fn active(&self) -> Vec<String> {
         let mut g = self.links.lock().unwrap_or_else(|e| e.into_inner());
         g.retain(|_, l| !l.task.is_finished());
         let mut v: Vec<String> = g
-            .keys()
-            .filter(|k| !k.starts_with("stop:"))
-            .cloned()
+            .iter()
+            .filter(|(k, l)| !k.starts_with("stop:") && !l.closing)
+            .map(|(k, _)| k.clone())
             .collect();
         v.sort();
         v
@@ -190,7 +273,7 @@ impl HwLinks {
                 continue;
             };
             if inst.archived
-                || !inst.is_running()
+                || !inst.is_up()
                 || !self.online(&h.node_id)
                 || !self.online(&inst.node_id)
             {
@@ -268,12 +351,29 @@ impl HwLinks {
                     sig: key,
                     task,
                     stop: None,
+                    usb: None,
+                    closing: false,
                 },
             );
         }
     }
 
+    /// 实例正在停止或重建，授权没有变：等沙箱退出再断开，程序收到停止信号后最后写的内容
+    /// 也能写进 U 盘。
+    fn stopping(&self, hw: &str, u: &Usb) -> bool {
+        self.store.get_instance(&u.instance).is_ok_and(|i| {
+            matches!(i.state.as_str(), "stopping" | "resetting")
+                && i.runtime_id.as_deref() == Some(&u.runtime_id)
+        }) && self.store.get_hardware(hw).is_ok_and(|h| {
+            h.grant
+                .is_some_and(|g| g.instance_id == u.instance && !g.revoke_pending)
+        })
+    }
+
     fn reconcile(self: &Arc<Self>, catalog: &dyn Fn(&str) -> Option<crate::hardware::Catalog>) {
+        if self.quitting.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         self.finish_pending();
         let want = self.desired(catalog);
         let mut links = self.links.lock().unwrap_or_else(|e| e.into_inner());
@@ -281,17 +381,37 @@ impl HwLinks {
             if id.starts_with("stop:") {
                 return !l.task.is_finished();
             }
-            let keep = !l.task.is_finished()
-                && want
-                    .get(id)
-                    .is_some_and(|(_, i, rid)| l.sig == format!("{}:{rid}", i.id));
-            if !keep {
-                l.task.abort();
-                if let Some((node, key)) = l.stop.take() {
-                    self.send_stop(node, key);
-                }
+            let live = !l.task.is_finished();
+            if live
+                && (l.closing
+                    || want
+                        .get(id)
+                        .is_some_and(|(_, i, rid)| l.sig == format!("{}:{rid}", i.id)))
+            {
+                return true;
             }
-            keep
+            if let Some(u) = l.usb.clone().filter(|_| live) {
+                if self.stopping(id, &u) {
+                    return true;
+                }
+                // 留在表里，断开之前不为它接通新的流。
+                l.closing = true;
+                let (me, task) = (self.clone(), l.task.abort_handle());
+                tokio::spawn(async move {
+                    me.release(&u, RELEASE).await;
+                    task.abort();
+                    while !task.is_finished() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    me.kick();
+                });
+                return true;
+            }
+            l.task.abort();
+            if let Some((node, key)) = l.stop.take() {
+                self.send_stop(node, key);
+            }
+            false
         });
         let now = Instant::now();
         for (id, (h, inst, rid)) in want {
@@ -309,6 +429,13 @@ impl HwLinks {
                 continue;
             }
             let stop = (h.kind == "gpio").then(|| (h.node_id.clone(), h.hw_key.clone()));
+            let usb = (h.kind == "usb").then(|| Usb {
+                node: inst.node_id.clone(),
+                instance: inst.id.clone(),
+                epoch: inst.epoch,
+                runtime_id: rid.clone(),
+                name: h.name.clone(),
+            });
             let me = self.clone();
             let ended = self.ended.clone();
             let last = (id.clone(), sig.clone());
@@ -321,7 +448,16 @@ impl HwLinks {
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(last.0, (last.1, Instant::now()));
             });
-            links.insert(id, Link { sig, task, stop });
+            links.insert(
+                id,
+                Link {
+                    sig,
+                    task,
+                    stop,
+                    usb,
+                    closing: false,
+                },
+            );
         }
     }
 
