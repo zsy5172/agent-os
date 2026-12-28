@@ -66,16 +66,6 @@ pub fn disks(nodes: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// 有没有整盘（`sdX`）。虚拟机自己的系统盘是 `vd*`，有就是传进来的 U 盘。
-pub fn present(sys: &Path) -> bool {
-    let names: Vec<String> = std::fs::read_dir(sys.join("block"))
-        .into_iter()
-        .flatten()
-        .filter_map(|e| e.ok()?.file_name().into_string().ok())
-        .collect();
-    !disks(&names).is_empty()
-}
-
 /// 整盘的分区（`sdX1`、`sdX2`…），按编号排序。
 pub fn partitions(sys: &Path, disk: &str) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(sys.join("class/block").join(disk))
@@ -137,6 +127,14 @@ pub fn options(fs: &str, host_base: u64) -> String {
         _ => {}
     }
     o
+}
+
+/// 这个内核能不能放心地改 `max_sectors`。6.11 到 6.13 的 `usb-storage` 先冻结队列再取参数
+/// 锁，磁盘驱动初始化时反过来，拿着锁发命令。撞上时两边互相等，磁盘再也用不了，只能重启。
+/// 6.14 起修正。
+pub fn can_raise(release: &str) -> bool {
+    use super::host::kernel_at_least;
+    !kernel_at_least(release, (6, 11)) || kernel_at_least(release, (6, 14))
 }
 
 /// 提高单次传输的上限，失败时保持默认。之后每 2 秒读一次 `ioerr_cnt`，比提高时多了就
@@ -282,11 +280,6 @@ mod tests {
             std::fs::create_dir_all(t.path().join("class/block/sda").join(n)).unwrap();
         }
         assert_eq!(partitions(t.path(), "sda"), vec!["sda1", "sda2", "sda10"]);
-        assert!(!present(t.path()));
-        std::fs::create_dir_all(t.path().join("block/vda")).unwrap();
-        assert!(!present(t.path()));
-        std::fs::create_dir_all(t.path().join("block/sda")).unwrap();
-        assert!(present(t.path()));
         assert_eq!(options("ext4", 5), "nosuid,nodev,noexec");
         assert_eq!(
             options("vfat", 1_073_807_360),
@@ -304,5 +297,15 @@ mod tests {
         assert_eq!(find("r1", "disk").unwrap().instance, "inst-1");
         assert!(forget("r1", "disk").is_some());
         assert!(find("r1", "disk").is_none());
+    }
+
+    #[test]
+    fn raise_only_on_kernels_with_the_right_lock_order() {
+        for v in ["6.1.31-orangepi", "6.10.14", "6.14.0-rc1", "7.0.3-amd64"] {
+            assert!(can_raise(v), "{v}");
+        }
+        for v in ["6.11.0", "6.12.96+deb13-amd64", "6.13.12"] {
+            assert!(!can_raise(v), "{v}");
+        }
     }
 }

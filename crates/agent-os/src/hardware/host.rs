@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -106,7 +106,7 @@ fn modprobe(m: &str) -> io::Result<()> {
 // 容器和宿主共用内核：HID 接口一旦有驱动，按键会进宿主的控制台，电源键、Ctrl+Alt+Del 会
 // 关掉宿主。内核的 `inhibited`（5.11 起）让输入设备不再送出事件，`/dev/hidraw*` 不受影响。
 
-fn kernel_at_least(release: &str, want: (u32, u32)) -> bool {
+pub(super) fn kernel_at_least(release: &str, want: (u32, u32)) -> bool {
     let mut n = release
         .split(|c: char| !c.is_ascii_digit())
         .map(|x| x.parse().unwrap_or(0));
@@ -187,6 +187,41 @@ impl SysHost {
             .into_iter()
             .find(|d| d.id == key)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "硬件已不在"))
+    }
+
+    /// 把接着设备的流式套接字交给内核的一个空闲端口，返回端口。之后由内核自己在这条连接上
+    /// 收发，调用方可以关掉手里的描述符。对端关闭连接时内核拆掉设备、放回端口。
+    pub fn hand_over(&self, info: &DeviceInfo, sock: BorrowedFd<'_>) -> io::Result<u32> {
+        modprobe("vhci-hcd")?;
+        // 模拟的 I²C 适配器：实例要用 /dev/i2c-*（24 第 3 批）。
+        if info.vendor == "0403" && info.product == "c631" {
+            let _ = modprobe("i2c-dev");
+        }
+        // CP2112：节点模拟的 GPIO 用这个型号。先加载驱动，免得通用 HID 驱动先接上再换。
+        if is_cp2112(info) {
+            let _ = modprobe("hid-cp2112");
+            let _ = modprobe("i2c-dev");
+        }
+        // 设备先不授权，核对过厂商号和产品号再放行。虚拟机授权全部接口，由内核自行加载驱动。
+        let interfaces = if self.restrict { "0" } else { "1" };
+        for root in Self::vhci_roots() {
+            let _ = write_sys(&root.join("authorized_default"), "0");
+            let _ = write_sys(&root.join("interface_authorized_default"), interfaces);
+        }
+        // 找空闲端口和占用它之间不能插进另一次挂入。
+        static PORTS: Mutex<()> = Mutex::new(());
+        let _g = PORTS.lock().unwrap_or_else(|e| e.into_inner());
+        let port = Self::free_port(info.speed)?;
+        write_sys(
+            &Path::new(VHCI).join("attach"),
+            &format!(
+                "{port} {} {} {}",
+                sock.as_raw_fd(),
+                info.devid(),
+                info.speed
+            ),
+        )?;
+        Ok(port)
     }
 
     /// vhci 的根集线器（`usbN`）。
@@ -341,37 +376,8 @@ impl UsbHost for SysHost {
     }
 
     fn attach(&self, info: &DeviceInfo) -> io::Result<(u32, UnixStream)> {
-        modprobe("vhci-hcd")?;
-        // 模拟的 I²C 适配器：实例要用 /dev/i2c-*（24 第 3 批）。
-        if info.vendor == "0403" && info.product == "c631" {
-            let _ = modprobe("i2c-dev");
-        }
-        // CP2112：节点模拟的 GPIO 用这个型号。先加载驱动，免得通用 HID 驱动先接上再换。
-        if is_cp2112(info) {
-            let _ = modprobe("hid-cp2112");
-            let _ = modprobe("i2c-dev");
-        }
-        // 设备先不授权，核对过厂商号和产品号再放行。虚拟机授权全部接口，由内核自行加载驱动。
-        let interfaces = if self.restrict { "0" } else { "1" };
-        for root in Self::vhci_roots() {
-            let _ = write_sys(&root.join("authorized_default"), "0");
-            let _ = write_sys(&root.join("interface_authorized_default"), interfaces);
-        }
-        // 找空闲端口和占用它之间不能插进另一次挂入。
-        static PORTS: Mutex<()> = Mutex::new(());
-        let _g = PORTS.lock().unwrap_or_else(|e| e.into_inner());
-        let port = Self::free_port(info.speed)?;
         let (kernel, ours) = UnixStream::pair()?;
-        write_sys(
-            &Path::new(VHCI).join("attach"),
-            &format!(
-                "{port} {} {} {}",
-                kernel.as_raw_fd(),
-                info.devid(),
-                info.speed
-            ),
-        )?;
-        Ok((port, ours))
+        Ok((self.hand_over(info, kernel.as_fd())?, ours))
     }
 
     fn settle(&self, info: &DeviceInfo, port: u32, nic: Nic<'_>) -> io::Result<Vec<String>> {

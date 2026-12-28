@@ -9,6 +9,7 @@
 //! 帧的读写和执行端在这里实现，宿主侧（`supervisor::vm`）用同一套函数。
 
 use std::io;
+use std::os::fd::{AsFd, AsRawFd};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
@@ -210,74 +211,45 @@ where
 }
 
 /// 硬件通道（24）：宿主送来一台 USB/IP 设备。第一行为 JSON（名称和设备信息），之后
-/// 是数据阶段的字节。在虚拟机里挂入，建 `/dev/aos/` 下的符号链接，连接断开时拆除。
-pub async fn serve_hardware<S>(stream: S) -> io::Result<()>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
+/// 是数据阶段的字节。
+///
+/// 连接整条交给虚拟机的内核（`vhci-hcd`），由它自己收发，本进程只负责接上、建 `/dev/aos/`
+/// 下的符号链接和断开后清理。所以本进程卡住或先退出都不影响设备，关机时系统照常写完并卸载
+/// U 盘。连接断开时内核拆掉设备。
+pub async fn serve_hardware(mut stream: VsockStream) -> io::Result<()> {
     use crate::hardware::host::{SysHost, UsbHost};
     use crate::hardware::link::{GuestAttach, dev_names};
-    let mut rd = tokio::io::BufReader::new(stream);
-    let mut line = Vec::new();
-    (&mut rd)
-        .take(MAX_REQUEST as u64)
-        .read_until(b'\n', &mut line)
-        .await?;
-    if !line.ends_with(b"\n") {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "硬件请求过长或不完整",
-        ));
-    }
+    let line = first_line(&mut stream).await?;
     let req: GuestAttach = serde_json::from_slice(&line)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
     if !crate::manage::hardware::valid_name(&req.name) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "硬件名称无效"));
     }
-    let host = std::sync::Arc::new(SysHost {
-        cfg: Default::default(),
-        restrict: false,
-    });
-    let h = host.clone();
-    let dev = req.device.clone();
-    let (port, kernel) = tokio::task::spawn_blocking(move || h.attach(&dev))
-        .await
-        .map_err(io::Error::other)??;
-    kernel.set_nonblocking(true)?;
-    let k = tokio::net::UnixStream::from_std(kernel)?;
-    // 设备要靠这条流上的数据才能枚举，所以一边搬运一边等设备文件出现。
-    let copy = crate::hardware::link::relay(rd, k);
-    tokio::pin!(copy);
-    let h = host.clone();
-    let (dev, name) = (req.device.clone(), req.name.clone());
-    let nodes = tokio::select! {
-        r = &mut copy => {
-            host.detach(port);
-            return r;
-        }
-        r = tokio::task::spawn_blocking(move || {
-            h.settle(&dev, port, &|n| crate::hardware::nic::rename(n, &name))
-        }) => r.map_err(io::Error::other)?,
-    };
-    let nodes = match nodes {
-        Ok(n) => n,
-        Err(e) => {
-            host.detach(port);
-            return Err(e);
-        }
-    };
-    let links = dev_names(&req.name, &nodes);
-    // U 盘：实例一侧提高单次传输，出错后退回（24 第 4 批）。写这个参数要等盘上进行中的读写
-    // 做完，读写又要靠下面的 `copy` 搬运，所以放在别的线程里，不等它。
-    for disk in crate::hardware::storage::disks(&nodes) {
-        tokio::task::spawn_blocking(move || {
-            crate::hardware::storage::raise_max_sectors(
-                Path::new("/sys"),
-                &disk,
-                std::time::Duration::from_secs(2),
-            )
+    let conn = stream.into_socket();
+    raise_buffer(&conn)?;
+    // 都是阻塞操作，放在单独的线程里。
+    let r = tokio::task::spawn_blocking(move || {
+        let host = SysHost {
+            cfg: Default::default(),
+            restrict: false,
+        };
+        let r = host.hand_over(&req.device, conn.as_fd()).and_then(|port| {
+            host.settle(&req.device, port, &|n| {
+                crate::hardware::nic::rename(n, &req.name)
+            })
         });
-    }
+        match r {
+            Ok(nodes) => Ok((conn, dev_names(&req.name, &nodes))),
+            Err(e) => {
+                // 内核也拿着这条连接，要明确关闭它才会拆掉设备。
+                let _ = conn.shutdown(std::net::Shutdown::Both);
+                Err(e)
+            }
+        }
+    })
+    .await
+    .map_err(io::Error::other)?;
+    let (conn, links) = r?;
     let _ = std::fs::create_dir_all("/dev/aos");
     for (n, target) in &links {
         let p = Path::new("/dev/aos").join(n);
@@ -287,7 +259,9 @@ where
         let _ = std::fs::remove_file(&p);
         let _ = std::os::unix::fs::symlink(target, &p);
     }
-    let _ = copy.await;
+    tokio::task::spawn_blocking(move || wait_closed(&conn))
+        .await
+        .map_err(io::Error::other)??;
     for (n, _) in &links {
         let p = Path::new("/dev/aos").join(n);
         let _ = std::fs::remove_file(&p);
@@ -297,8 +271,65 @@ where
             let _ = std::fs::remove_dir(parent);
         }
     }
-    host.detach(port);
     Ok(())
+}
+
+/// 逐字节读到换行为止，不多读：后面的字节归内核。
+async fn first_line<S: AsyncRead + Unpin>(s: &mut S) -> io::Result<Vec<u8>> {
+    let mut line = Vec::new();
+    while line.len() < MAX_REQUEST {
+        match s.read_u8().await {
+            Ok(b'\n') => return Ok(line),
+            Ok(b) => line.push(b),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "硬件请求过长或不完整",
+    ))
+}
+
+/// 内核收一段数据时要求整段都放得进连接的缓冲区，放不下就报错断开。默认 256 KB，U 盘单次
+/// 传输可到 1 MB，所以调大（自定）。
+const HARDWARE_BUFFER: u64 = 4 << 20;
+
+fn raise_buffer(s: &Socket) -> io::Result<()> {
+    // 内核头文件 `linux/vm_sockets.h` 里的值，libc 没有给出。
+    const SO_VM_SOCKETS_BUFFER_SIZE: libc::c_int = 0;
+    const SO_VM_SOCKETS_BUFFER_MAX_SIZE: libc::c_int = 2;
+    let size = HARDWARE_BUFFER;
+    // 先改上限，再改大小。
+    for opt in [SO_VM_SOCKETS_BUFFER_MAX_SIZE, SO_VM_SOCKETS_BUFFER_SIZE] {
+        // SAFETY: 描述符有效，选项的值是一个 u64，长度与它一致。
+        let r = unsafe {
+            libc::setsockopt(
+                s.as_raw_fd(),
+                libc::AF_VSOCK,
+                opt,
+                (&raw const size).cast(),
+                size_of::<u64>() as libc::socklen_t,
+            )
+        };
+        if r != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// 等连接断开，不读数据。会阻塞。
+fn wait_closed(s: &Socket) -> io::Result<()> {
+    use rustix::event::{PollFd, PollFlags, poll};
+    loop {
+        let mut p = [PollFd::new(s, PollFlags::RDHUP)];
+        match poll(&mut p, None) {
+            Ok(n) if n > 0 => return Ok(()),
+            Ok(_) | Err(rustix::io::Errno::INTR) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 
 // ---- AF_VSOCK 套接字 ----
@@ -311,6 +342,11 @@ pub struct VsockStream {
 impl VsockStream {
     fn new(fd: Socket) -> io::Result<Self> {
         Ok(Self { fd: register(fd)? })
+    }
+
+    /// 取回套接字，不再由本进程的运行时收发。
+    fn into_socket(self) -> Socket {
+        self.fd.into_inner()
     }
 }
 
@@ -461,6 +497,35 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn hardware_request_leaves_the_rest_for_the_kernel() {
+        let (mut a, mut b) = tokio::io::duplex(1 << 16);
+        a.write_all(b"{\"name\":\"disk\"}\nUSBIP").await.unwrap();
+        assert_eq!(first_line(&mut b).await.unwrap(), b"{\"name\":\"disk\"}");
+        let mut rest = [0u8; 5];
+        b.read_exact(&mut rest).await.unwrap();
+        assert_eq!(&rest, b"USBIP");
+
+        a.write_all(b"half").await.unwrap();
+        drop(a);
+        assert!(first_line(&mut b).await.is_err());
+    }
+
+    #[test]
+    fn waits_for_close_without_reading() {
+        let (a, b) = Socket::pair(Domain::UNIX, Type::STREAM, None).unwrap();
+        a.send(b"data").unwrap();
+        let t = std::thread::spawn(move || {
+            wait_closed(&b).unwrap();
+            let mut buf = [std::mem::MaybeUninit::uninit(); 8];
+            b.recv(&mut buf).unwrap()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!t.is_finished());
+        drop(a);
+        assert_eq!(t.join().unwrap(), 4);
     }
 
     async fn run_exec(argv: &[&str], stdin: &[u8]) -> (Vec<u8>, Vec<u8>, Option<i32>) {
