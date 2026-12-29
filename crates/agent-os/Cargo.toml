@@ -1,6 +1,6 @@
 [package]
 name = "agent-os"
-version = "0.4.1-dev"
+version = "0.4.1"
 edition = "2024"
 license = "AGPL-3.0-only"
 publish = false

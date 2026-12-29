@@ -85,7 +85,7 @@ Agent OS 是一个装在你自己 Linux 机器上的 Rust 服务。云服务器�
 
 ## 目前的状态
 
-**早期、实验性，接口仍可能变化。** 上面说的功能都在 [v0.4.0](https://github.com/zsy5172/agent-os/releases/tag/v0.4.0) 里。
+**早期、实验性，接口仍可能变化。** 上面说的功能都在 [v0.4.1](https://github.com/zsy5172/agent-os/releases/tag/v0.4.1) 里。
 
 - **在真实环境里测过**：只给总管写信，由它选机器、启用设备、派活和汇报；x86_64 机器上的虚拟机和容器；用真实 Codex 账号运行的 Agent；在浏览器里打开两台机器上的 Agent 做的网页；从 ARM64 开发板把 USB 声卡、通信模块（含它的网卡）、USB 转串口、U 盘、I²C 和 GPIO 交给另一台机器上的 Agent。
 - **只在模拟设备上测过**：键盘、无线网卡。板载串口只接过芯片内部的回环，没有接外面的设备。
@@ -136,7 +136,7 @@ Agent OS 是一个装在你自己 Linux 机器上的 Rust 服务。云服务器�
 ### 安装
 
 ```sh
-v=v0.4.0; arch=$(uname -m)
+v=v0.4.1; arch=$(uname -m)
 for f in agent-os-$v-$arch.tar.gz rootfs-debian-13-$arch.tar.zst vm-$arch.tar.zst SHA256SUMS; do
   curl -fLO https://github.com/zsy5172/agent-os/releases/download/$v/$f
 done
@@ -193,9 +193,9 @@ sudo scripts/build-vm.sh /usr/lib/agent-os/vm   # 只有虚拟机需要；在 De
 ### 生成发行包
 
 ```sh
-scripts/package.sh v0.4.0          # dist/agent-os-v0.4.0-<架构>.tar.gz（需要 musl-tools、bash-static）
-scripts/check-package.sh dist/agent-os-v0.4.0-$(uname -m).tar.gz
-tar -xzf dist/agent-os-v0.4.0-$(uname -m).tar.gz && cd agent-os-v0.4.0-$(uname -m)
+scripts/package.sh v0.4.1          # dist/agent-os-v0.4.1-<架构>.tar.gz（需要 musl-tools、bash-static）
+scripts/check-package.sh dist/agent-os-v0.4.1-$(uname -m).tar.gz
+tar -xzf dist/agent-os-v0.4.1-$(uname -m).tar.gz && cd agent-os-v0.4.1-$(uname -m)
 sudo ./install.sh                  # 宿主服务、/opt/agent-os 工具目录、缺少时新建配置、systemd unit
 sudo systemctl enable --now agent-os
 ```

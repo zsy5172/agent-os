@@ -147,7 +147,7 @@ RestartSec=5
 
 ## 发布工作流
 
-`release.yml` 支持推送版本标签，也可用 `gh workflow run release.yml --ref main -f tag=v0.4.0` 指定新版本，手动运行只接受 `main`。手动发布在测试与构建通过后才为本次提交创建标签，不覆盖已有标签。
+`release.yml` 支持推送版本标签，也可用 `gh workflow run release.yml --ref main -f tag=v0.4.1` 指定新版本，手动运行只接受 `main`。手动发布在测试与构建通过后才为本次提交创建标签，不覆盖已有标签。
 
 | 任务 | 权限 | 内容 |
 | --- | --- | --- |
