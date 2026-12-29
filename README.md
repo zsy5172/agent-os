@@ -85,10 +85,11 @@ This doesn't use Agent OS's own voice calls, and there is no code for lamps. The
 
 ## Status
 
-**Early and experimental; interfaces may still change.** Everything above is in [v0.3.0](https://github.com/zsy5172/agent-os/releases/tag/v0.3.0).
+**Early and experimental; interfaces may still change.** Everything above is in [v0.4.0](https://github.com/zsy5172/agent-os/releases/tag/v0.4.0).
 
 - **Tested for real**: one message to the manager, which picks machines, enables a device, hands out the work and reports back; virtual machines and containers on an x86_64 host; agents running on a real Codex account; opening web pages made by agents on two machines in a browser; a USB sound card, a modem (with its network interface), a USB serial adapter, a USB stick, I²C and GPIO passed from an ARM64 board to an agent on another machine.
 - **Tested with simulated devices only**: keyboards, Wi-Fi adapters. Onboard serial ports have only been tested with the chip's internal loopback, not with an attached device.
+- **Built, but not yet tried against the real services**: Feishu and WeCom bots, GPT-Live voice calls (including the wake word), the official Claude API, push notifications on phones.
 - **Not tested yet**: passing devices across the internet, cameras, virtual machines on ARM64, long runs.
 
 The [implementation records](#documentation) list what was tested and what the limits are. Feedback and contributions are very welcome.
@@ -135,7 +136,7 @@ Hardware stays where it is plugged in. The node that holds it exports it over US
 ### Install
 
 ```sh
-v=v0.3.0; arch=$(uname -m)
+v=v0.4.0; arch=$(uname -m)
 for f in agent-os-$v-$arch.tar.gz rootfs-debian-13-$arch.tar.zst vm-$arch.tar.zst SHA256SUMS; do
   curl -fLO https://github.com/zsy5172/agent-os/releases/download/$v/$f
 done
@@ -192,9 +193,9 @@ Then add at least one `[[model_connections]]` entry. `[runtime] isolation = ["kv
 ### Build a package
 
 ```sh
-scripts/package.sh v0.3.0          # dist/agent-os-v0.3.0-<arch>.tar.gz (musl-tools, bash-static)
-scripts/check-package.sh dist/agent-os-v0.3.0-$(uname -m).tar.gz
-tar -xzf dist/agent-os-v0.3.0-$(uname -m).tar.gz && cd agent-os-v0.3.0-$(uname -m)
+scripts/package.sh v0.4.0          # dist/agent-os-v0.4.0-<arch>.tar.gz (musl-tools, bash-static)
+scripts/check-package.sh dist/agent-os-v0.4.0-$(uname -m).tar.gz
+tar -xzf dist/agent-os-v0.4.0-$(uname -m).tar.gz && cd agent-os-v0.4.0-$(uname -m)
 sudo ./install.sh                  # binary, /opt/agent-os tools, config if missing, systemd unit
 sudo systemctl enable --now agent-os
 ```
