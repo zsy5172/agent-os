@@ -87,6 +87,8 @@ pub struct StartRequest {
     pub runtime: RuntimeSettings,
     /// 重建系统目录（`admin_reset`、`first_start`）。
     pub reset_system: bool,
+    /// 就绪时限的倍数，至少为 1。自动重试时逐次加大（runtime.md 启动失败后重试）。
+    pub patience: u32,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]

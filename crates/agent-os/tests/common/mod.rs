@@ -314,9 +314,10 @@ impl Harness {
                 fakes.as_ref().map(|f| f.spawner()),
             )
             .expect("runtime");
-            // 与 service::run 一样先核对实例再启动循环（重启后接回实例）。
-            rt.life.reconcile().await.expect("reconcile");
+            // 与 service::run 一样：循环先启动，实例接回之后各自开始。
+            let plan = rt.life.begin_reconcile().expect("reconcile");
             rt.manager.spawn();
+            rt.life.finish_reconcile(plan).await.expect("reconcile");
             if let Some(s) = &rt.subs {
                 s.start_all();
             }

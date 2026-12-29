@@ -87,9 +87,9 @@ This doesn't use Agent OS's own voice calls, and there is no code for lamps. The
 
 **Early and experimental; interfaces may still change.** Everything above is in [v0.3.0](https://github.com/zsy5172/agent-os/releases/tag/v0.3.0).
 
-- **Tested for real**: one message to the manager, which picks machines, enables a device, hands out the work and reports back; virtual machines and containers on an x86_64 host; agents running on a real Codex account; opening web pages made by agents on two machines in a browser; a USB sound card, a modem (with its network interface), a USB serial adapter, I²C and GPIO passed from an ARM64 board to an agent on another machine.
-- **Tested with simulated devices only**: USB sticks, keyboards, Wi-Fi adapters.
-- **Not tested yet**: passing devices across the internet, cameras, onboard serial ports, virtual machines on ARM64, long runs.
+- **Tested for real**: one message to the manager, which picks machines, enables a device, hands out the work and reports back; virtual machines and containers on an x86_64 host; agents running on a real Codex account; opening web pages made by agents on two machines in a browser; a USB sound card, a modem (with its network interface), a USB serial adapter, a USB stick, I²C and GPIO passed from an ARM64 board to an agent on another machine.
+- **Tested with simulated devices only**: keyboards, Wi-Fi adapters. Onboard serial ports have only been tested with the chip's internal loopback, not with an attached device.
+- **Not tested yet**: passing devices across the internet, cameras, virtual machines on ARM64, long runs.
 
 The [implementation records](#documentation) list what was tested and what the limits are. Feedback and contributions are very welcome.
 
@@ -234,7 +234,7 @@ Agent OS is developed docs-first: designs are written as proposals, and what has
 ## Roadmap
 
 - Test device passthrough between machines on different networks.
-- Finish testing device passthrough with real USB sticks, cameras and onboard serial ports.
+- Finish testing device passthrough with real cameras and devices attached to onboard serial ports.
 - Boot virtual machines on ARM64 KVM hosts.
 - Exercise the official API-key flow and real rate limits for Codex. Evaluate Claude Code and other backends.
 - Test the Anthropic adapter against a live endpoint and expand routine dual-architecture sandbox coverage.

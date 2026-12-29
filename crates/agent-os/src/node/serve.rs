@@ -488,6 +488,7 @@ impl Executor {
                     address,
                     runtime,
                     reset_system,
+                    patience: 1,
                 };
                 match self.launcher.launch(&req).await {
                     Ok(l) => ok(json!({"lan_address": l.lan_address, "tools": l.tools})),

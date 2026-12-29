@@ -1,7 +1,7 @@
 ---
 doc_status: implemented
 doc_owner: agent-os
-status_reviewed: 2026-12-28
+status_reviewed: 2026-12-29
 ---
 
 # 验收用例与测试的对应
@@ -31,7 +31,7 @@ status_reviewed: 2026-12-28
 | A14 | `tests/a14_reset_recovery.rs`、`src/lifecycle.rs` | |
 | A15 | `tests/a122_container.rs`、`tests/a121_vm.rs`、`src/supervisor/network.rs`、`src/supervisor/oci.rs` | |
 | A16 | `tests/a10_reconnect.rs`、`tests/a122_container.rs`、`tests/a74_remote_execution.rs` | |
-| A17 | `scripts/check-package.sh` | [记录](release.md#a17-验证记录)、[宿主重启](release.md#宿主重启2026-12-28)。缺：PostgreSQL、ARM64 上的 Main |
+| A17 | `scripts/check-package.sh` | [记录](release.md#a17-验证记录)、[宿主重启](release.md#运行虚拟机的宿主2026-12-29)。缺：PostgreSQL、ARM64 上的 Main |
 | A18 | `tests/a18_backends.rs` | |
 | A19 | `tests/a122_container.rs`、`tests/a121_vm.rs` | |
 | A20 | `tests/a20_replay.rs` | |
@@ -44,7 +44,7 @@ status_reviewed: 2026-12-28
 | A28 | `tests/a122_container.rs`（固定地址与联网） | 同一节点上互相访问见 [Runtime 的放行规则记录](runtime.md#实例出网的放行规则) |
 | A29 | `tests/a02_daemon.rs`、`tests/a10_reconnect.rs` | |
 | A30 | `tests/a02_daemon.rs`、`src/supervisor/conn.rs` | |
-| A31 | `tests/a39_instances.rs`、`tests/a122_container.rs`、`tests/a10_reconnect.rs`、`src/supervisor/poweroff.rs` | [Main 所在宿主的重启](release.md#宿主重启2026-12-28)、[节点重启](nodes.md#不同版本一起工作2026-12-27) |
+| A31 | `tests/a39_instances.rs`、`tests/a122_container.rs`、`tests/a10_reconnect.rs`、`src/supervisor/poweroff.rs` | [Main 所在宿主的重启](release.md#运行虚拟机的宿主2026-12-29)、[节点重启](nodes.md#不同版本一起工作2026-12-27) |
 | A32 | `tests/a02_daemon.rs`、`src/guest/vsock.rs` | |
 | A33 | `tests/a122_container.rs`、`tests/a121_vm.rs`、`src/supervisor/network.rs`、`src/relay/rules.rs` | |
 | A34 | `tests/a122_container.rs`、`tests/a121_vm.rs` | |
@@ -115,5 +115,5 @@ status_reviewed: 2026-12-28
 - **GPT-Live**（A86–A90、A126）：语音质量、插话、委派时机和计费。
 - **Codex 账号**（A61、A68）：官方地址的 `api_key` 账号、真实限流、两个账号之间切换。
 - **硬件**（A113、A115）：USB 摄像头。手上没有，暂时不测。
-- **宿主**（A17、A120、A121）：运行虚拟机的宿主真实重启、ARM64 上的虚拟机、长时间运行。
+- **宿主**（A17、A120、A121）：ARM64 上的虚拟机、长时间运行。运行虚拟机的宿主重启只在嵌套 KVM 里验证过，没有用物理机。
 - **节点**（A74–A79）：跨公网的节点。

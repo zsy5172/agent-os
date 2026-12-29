@@ -321,14 +321,23 @@ pub async fn run(config_path: &Path) -> Result<RuntimeConfig> {
     let _db_lock = db::lock(&cfg.database.target(&cfg.runtime.data_dir)?)?;
     let _ = rustls::crypto::CryptoProvider::install_default((*tls::provider()).clone());
     let rt = open_runtime(&cfg)?;
-    rt.life.reconcile().await?;
+    // 管理端不等实例启动完：先处理数据库里中断的操作，实例在后台核对，一个起得慢不会让整个
+    // 管理页打不开。模型循环只在沙箱接回或启动之后才开始，各实例互不等待。
+    let plan = rt.life.begin_reconcile()?;
     rt.manager.spawn();
+    let (life, subs) = (rt.life.clone(), rt.subs.clone());
+    let mut recovery = tokio::spawn(async move {
+        life.finish_reconcile(plan).await?;
+        // 子会话按代次判断是否脱离，所以等本机实例都换代之后再启动。
+        if let Some(subs) = subs {
+            subs.start_all();
+        }
+        anyhow::Ok(())
+    });
+    let mut recovered = false;
     // 即时消息入口（22）。
     crate::im::register_builtin(&rt.ctl.im);
     let _im = crate::im::Gateway::spawn(rt.ctl.clone());
-    if let Some(subs) = &rt.subs {
-        subs.start_all();
-    }
     let state = AppState::new(rt.ctl.clone());
     crate::admin::push::start(&state);
     spawn_purge(rt.ctl.clone());
@@ -396,6 +405,10 @@ pub async fn run(config_path: &Path) -> Result<RuntimeConfig> {
         tokio::select! {
             _ = hup.recv() => reload(config_path, &state, rustls_cfg.as_ref(), &rt.manager),
             _ = renew.tick() => renew_self_signed(&state, rustls_cfg.as_ref()),
+            r = &mut recovery, if !recovered => {
+                r.context("核对实例时中断")??;
+                recovered = true;
+            }
             _ = term.recv() => break,
             _ = int.recv() => break,
         }

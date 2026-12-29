@@ -117,6 +117,39 @@ impl SandboxSupervisor {
             .remove(instance);
     }
 
+    /// 等新启动的沙箱就绪。时限按 `patience` 加大时，有人提交了操作就不再多等，让他先做。
+    async fn wait_ready(&self, req: &StartRequest, link: &Link) -> Result<(), DriverError> {
+        let begin = Instant::now();
+        let limit = self.ready_timeout * req.patience.max(1);
+        let busy = || matches!(self.store.current_operation(&req.instance), Ok(Some(_)));
+        let mut ready = link.connected(self.ready_timeout).await;
+        while !ready
+            && begin.elapsed() < limit
+            && link.is_alive()
+            && link.refused().is_none()
+            && !busy()
+        {
+            ready = link.connected(Duration::from_secs(1)).await;
+        }
+        if ready {
+            return Ok(());
+        }
+        // daemon 拒绝了握手：再试也一样，不重试。
+        if let Some(why) = link.refused() {
+            return Err(DriverError::Unavailable(why));
+        }
+        if !link.is_alive() {
+            return Err(DriverError::Failed(
+                "实例还没有就绪就退出了，原因见实例的 logs 目录".into(),
+            ));
+        }
+        Err(DriverError::Failed(format!(
+            "等了 {} 秒，实例里的 agent.service 还没有就绪。机器慢或同时启动的实例多时，\
+             调大 [runtime] ready_timeout_secs；每次都这样时，检查基础系统和工具版本",
+            begin.elapsed().as_secs()
+        )))
+    }
+
     async fn wait_stopped(&self, runtime_id: &str, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         loop {
@@ -146,12 +179,10 @@ impl Supervisor for SandboxSupervisor {
             .await?;
         let launched = self.launcher.launch(&req).await?;
         let link = self.attach(&req.instance, req.epoch, &req.runtime_id, launched.clone());
-        if !link.connected(self.ready_timeout).await {
+        if let Err(e) = self.wait_ready(&req, &link).await {
             self.stop(&req.instance, true, Duration::from_secs(10))
                 .await?;
-            return Err(DriverError::Failed(
-                "agent.service 未就绪，请检查 systemd 镜像和工具版本".into(),
-            ));
+            return Err(e);
         }
         if self.tracks_boot_id() {
             let _ = self.store.set_boot_id(

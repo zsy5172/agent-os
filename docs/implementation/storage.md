@@ -1,7 +1,7 @@
 ---
 doc_status: implemented
 doc_owner: agent-os
-status_reviewed: 2026-12-24
+status_reviewed: 2026-12-29
 ---
 
 # 存储层实现：默认 SQLite，可选远端 PostgreSQL
@@ -107,13 +107,15 @@ PostgreSQL 按语句推断每个参数的类型，`Value` 按推断出的类型�
 
 | SQLite 的做法 | PostgreSQL 的做法 |
 | --- | --- |
-| WAL、`synchronous=NORMAL` | 数据库自己的 WAL。默认 `synchronous_commit=on`，提交返回即已落盘，比 SQLite 的 `NORMAL` 更强 |
+| WAL、`synchronous=FULL`，提交返回即已落盘 | 数据库自己的 WAL，默认 `synchronous_commit=on`，相同 |
 | 进程内一条连接加互斥锁，写入串行化 | 相同：`Store` 持有一条连接，互斥锁不变。咨询锁保证同一 schema 只有一个进程，因此所有读写仍然全序 |
 | `BEGIN` / `COMMIT`，出错回滚 | 相同，`Transaction` 未提交即在析构时回滚。PostgreSQL 事务内任何语句出错后整个事务作废：此后提交会改为回滚并返回错误，不会把已作废的事务当作成功。存储层在出错后本就不再继续用同一事务（例如路由重复时立即返回冲突） |
 | `foreign_keys=ON` | 默认生效 |
 | `busy_timeout` 5 秒 | 不需要：没有其他写入者 |
 | 唯一约束冲突 | `DbError::is_unique_violation()` 同时识别 SQLite 的约束错误和 PostgreSQL 的 `23505` |
 | 数据库文件写满（A22） | 服务器返回错误，与 SQLite 写入失败同样处理：不确认、不推进游标 |
+
+2026-12-29 前 SQLite 用的是 `synchronous=NORMAL`，只在写检查点时落盘：进程崩溃不丢，宿主断电会丢掉最近的提交。实测断电一次丢了约 48 秒、一次约 5 秒，其中有已经向管理页确认的来信。改成 `FULL` 后一次提交在 SSD 上由 0.01 毫秒变成 0.5 毫秒，在开发板的 SD 卡上由 0.08 变成 4.6 毫秒，作业输出这样的大块写入速度几乎不变。复测结果见[宿主重启](release.md#运行虚拟机的宿主2026-12-29)。
 
 ### 断线与延迟
 

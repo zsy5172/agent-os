@@ -32,6 +32,27 @@ const CRASH_WINDOW_SECS: i64 = 30 * 60;
 /// 停止超时后，隔多久看一次沙箱是否已自己退出（自定）。
 const EXIT_POLL: Duration = Duration::from_secs(2);
 
+/// 没有人等结果的启动最多试几次（自定）。
+const BOOT_TRIES: u32 = 3;
+/// 两次之间隔多久（自定）。
+const BOOT_RETRY_DELAY: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(5)
+};
+
+/// 怎样启动新的一代。
+#[derive(Clone, Copy)]
+struct Boot {
+    /// 写进 `system.booted` 的原因（14）。
+    reason: &'static str,
+    /// 重建系统目录。
+    reset: bool,
+    /// 没有人在等结果（服务或宿主重启、沙箱意外退出、实例自己重置）：失败时自动再试。
+    /// 管理员自己点的启动马上报错，由他决定。
+    auto: bool,
+}
+
 pub const KINDS: &[&str] = &["start", "stop", "restart", "reset", "archive"];
 
 pub struct Lifecycle {
@@ -49,12 +70,21 @@ pub struct Lifecycle {
 /// 结束，再按最新的记录判断还要做什么。操作之间另由数据库保证同时只有一个。
 type Turn = Arc<tokio::sync::Mutex<()>>;
 
+/// 服务启动时还要核对的本机实例和要继续的重建，见 [`Lifecycle::begin_reconcile`]。
+pub struct Reconcile {
+    instances: Vec<String>,
+    resets: Vec<Operation>,
+}
+
 #[derive(Debug, thiserror::Error)]
 enum OpError {
     #[error("stop_timed_out")]
     StopTimedOut,
     #[error("{0}")]
     Failed(String),
+    /// 第 `epoch` 代没有启动成功，之后会自动再试。实例状态留在 `starting`。
+    #[error("{why}。稍后自动再试")]
+    BootRetry { epoch: i64, why: String },
     #[error(transparent)]
     Store(#[from] StoreError),
 }
@@ -145,7 +175,7 @@ impl Lifecycle {
     }
 
     /// 执行并记录结果。因停止超时而失败时返回真。
-    async fn run(&self, op: &Operation) -> bool {
+    async fn run(self: &Arc<Self>, op: &Operation) -> bool {
         let turn = self.turn(&op.instance_id);
         let _turn = turn.lock().await;
         let res = self.execute(op).await;
@@ -161,7 +191,7 @@ impl Lifecycle {
         timed_out
     }
 
-    async fn execute(&self, op: &Operation) -> Result<String, OpError> {
+    async fn execute(self: &Arc<Self>, op: &Operation) -> Result<String, OpError> {
         let inst = self.store.get_instance(&op.instance_id)?;
         if inst.archived {
             return Err(OpError::Failed("实例已归档".into()));
@@ -181,12 +211,17 @@ impl Lifecycle {
                     inst
                 };
                 self.store.set_operation_phase(op, "starting")?;
-                let reason = if inst.epoch == 0 {
-                    "first_start"
-                } else {
-                    "admin_restart"
+                let first = inst.epoch == 0;
+                let how = Boot {
+                    reason: if first {
+                        "first_start"
+                    } else {
+                        "admin_restart"
+                    },
+                    reset: first,
+                    auto: false,
                 };
-                self.boot(&inst, reason, inst.epoch == 0).await?;
+                self.boot(&inst, how).await?;
                 Ok("started".into())
             }
             "stop" => {
@@ -199,7 +234,12 @@ impl Lifecycle {
                 self.stop(&inst, flag("force")).await?;
                 self.store.set_operation_phase(op, "starting")?;
                 let inst = self.store.get_instance(&inst.id)?;
-                self.boot(&inst, "admin_restart", false).await?;
+                let how = Boot {
+                    reason: "admin_restart",
+                    reset: false,
+                    auto: false,
+                };
+                self.boot(&inst, how).await?;
                 Ok("restarted".into())
             }
             "reset" => {
@@ -210,11 +250,13 @@ impl Lifecycle {
                 self.store.set_operation_phase(op, "starting")?;
                 let inst = self.store.get_instance(&inst.id)?;
                 // 实例内 `agent reset` 记为 agent_reset，管理端重置记为 admin_reset（14）。
-                let reason = match op.params.get("reason").and_then(Value::as_str) {
-                    Some("agent_reset") => "agent_reset",
-                    _ => "admin_reset",
+                let auto = op.params.get("reason").and_then(Value::as_str) == Some("agent_reset");
+                let how = Boot {
+                    reason: if auto { "agent_reset" } else { "admin_reset" },
+                    reset: true,
+                    auto,
                 };
-                self.boot(&inst, reason, true).await?;
+                self.boot(&inst, how).await?;
                 Ok("reset".into())
             }
             "recover" => {
@@ -228,9 +270,7 @@ impl Lifecycle {
                 self.store.bump_decision(&inst.id)?;
                 self.store.settle_jobs(&inst.id)?;
                 // Main 持续运行时，远端 Linux 重启也会由旧 bridge 的退出触发恢复。
-                let rebooted = self.sup.tracks_boot_id()
-                    && matches!((self.store.boot_id(&inst.id)?, self.sup.boot_id(&inst.id)),
-                        (Some(old), Some(now)) if old != now);
+                let rebooted = self.host_rebooted(&inst)? == Some(true);
                 if !rebooted {
                     let n = self.store.record_crash(&inst.id, CRASH_WINDOW_SECS)?;
                     if n > CRASH_LIMIT {
@@ -241,12 +281,16 @@ impl Lifecycle {
                 }
                 self.store.set_operation_phase(op, "starting")?;
                 let inst = self.store.get_instance(&inst.id)?;
-                let reason = if rebooted {
-                    "host_reboot"
-                } else {
-                    "init_crash"
+                let how = Boot {
+                    reason: if rebooted {
+                        "host_reboot"
+                    } else {
+                        "init_crash"
+                    },
+                    reset: false,
+                    auto: true,
                 };
-                self.boot(&inst, reason, false).await?;
+                self.boot(&inst, how).await?;
                 Ok("recovered".into())
             }
             "archive" => {
@@ -336,8 +380,54 @@ impl Lifecycle {
     }
 
     /// 启动新一代：递增代次，驱动就绪后写入 `system.booted`。
-    async fn boot(&self, inst: &Instance, reason: &str, reset_system: bool) -> Result<(), OpError> {
-        self.boot_with(inst, reason, reset_system, None).await
+    async fn boot(self: &Arc<Self>, inst: &Instance, how: Boot) -> Result<(), OpError> {
+        self.boot_with(inst, how, None).await
+    }
+
+    /// 同 [`Self::boot`]；`reuse` 为已分配的目标代次时沿用它，不再递增（重建中断后继续）。
+    async fn boot_with(
+        self: &Arc<Self>,
+        inst: &Instance,
+        how: Boot,
+        reuse: Option<i64>,
+    ) -> Result<(), OpError> {
+        let r = self.boot_once(inst, how, reuse, 1).await;
+        if let Err(OpError::BootRetry { epoch, .. }) = &r {
+            let (this, id, epoch) = (self.clone(), inst.id.clone(), *epoch);
+            tokio::spawn(async move { this.retry_boot(id, epoch, how).await });
+        }
+        r
+    }
+
+    /// 自动再试没有启动成功的实例。两次之间放开这个实例，管理员可以停止或自己启动；代次、
+    /// 状态变了，或者有操作在等，就不再管它。
+    async fn retry_boot(self: Arc<Self>, id: String, mut epoch: i64, how: Boot) {
+        for n in 2..=BOOT_TRIES {
+            tokio::time::sleep(BOOT_RETRY_DELAY).await;
+            let turn = self.turn(&id);
+            let _turn = turn.lock().await;
+            let Ok(inst) = self.store.get_instance(&id) else {
+                return;
+            };
+            if inst.archived
+                || !inst.enabled
+                || inst.epoch != epoch
+                || inst.state != "starting"
+                || self.sup.is_alive(&id)
+                || !matches!(self.store.current_operation(&id), Ok(None))
+            {
+                return;
+            }
+            tracing::info!(instance = %id, "第 {n} 次启动");
+            match self.boot_once(&inst, how, None, n).await {
+                Err(OpError::BootRetry { epoch: e, why }) => {
+                    tracing::warn!(instance = %id, "启动失败，稍后再试：{why}");
+                    epoch = e;
+                }
+                Err(e) => return tracing::warn!(instance = %id, "启动失败：{e}"),
+                Ok(()) => return,
+            }
+        }
     }
 
     /// 本机实例目录里留下的最高代次（系统目录标识与现存 bundle，14、18）。远端实例由
@@ -351,16 +441,19 @@ impl Lifecycle {
         )
     }
 
-    /// 同 [`Self::boot`]；`reuse` 为已分配的目标代次时沿用它，不再递增（重建中断后继续）。
-    async fn boot_with(
+    /// 启动一次，`n` 是第几次。
+    async fn boot_once(
         &self,
         inst: &Instance,
-        reason: &str,
-        reset_system: bool,
+        how: Boot,
         reuse: Option<i64>,
+        n: u32,
     ) -> Result<(), OpError> {
         self.store.set_enabled(&inst.id, true)?;
-        self.store.clear_error(&inst.id)?;
+        // 重试期间留着上一次失败的原因，管理页显示它。
+        if n == 1 {
+            self.store.clear_error(&inst.id)?;
+        }
         // 新代次取数据库记录、节点上报和本机现场的较大值再加一，不重复使用代次（18）。
         let floor = self
             .store
@@ -406,12 +499,24 @@ impl Lifecycle {
             workspace_id: inst.workspace_id.clone(),
             workspace: self.store.workspace_path(&inst.workspace_id),
             runtime: inst.runtime_applied.clone(),
-            reset_system,
+            reset_system: how.reset,
+            // 没有人等结果时多等一会儿：机器刚开机、几台一起启动时常常只差几秒，停掉重来更慢。
+            patience: match (how.auto, n) {
+                (false, _) => 1,
+                (true, 1) => 2,
+                (true, _) => 4,
+            },
         };
         match self.sup.start(req).await {
             Ok(info) => {
-                self.finish_boot(&inst.id, epoch, reason, reset_system, info.lan_address)?;
+                self.finish_boot(&inst.id, epoch, how.reason, how.reset, info.lan_address)?;
                 Ok(())
+            }
+            // 本机或节点用不了（`Unavailable`）时再试也一样；节点回来后另有核对。
+            Err(DriverError::Failed(why)) if how.auto && n < BOOT_TRIES => {
+                let note = format!("第 {n} 次启动没有成功：{why}。稍后自动再试");
+                self.store.set_state(&inst.id, "starting", Some(&note))?;
+                Err(OpError::BootRetry { epoch, why })
             }
             Err(e) => {
                 self.store
@@ -460,6 +565,12 @@ impl Lifecycle {
     /// 记为 `init_crash`，否则记为 `host_reboot`。停用的实例若仍有沙箱在运行（停机
     /// 途中服务退出），强制停止并清理，结算作业，状态复位为 `stopped`。
     pub async fn reconcile(self: &Arc<Self>) -> anyhow::Result<()> {
+        let plan = self.begin_reconcile()?;
+        self.finish_reconcile(plan).await
+    }
+
+    /// 核对的第一步，只改数据库。要在接受新操作之前完成：之后提交的操作不能算作中断。
+    pub fn begin_reconcile(&self) -> anyhow::Result<Reconcile> {
         let n = self.store.fail_interrupted_operations()?;
         if n > 0 {
             tracing::warn!("{n} 个操作因服务重启中断");
@@ -482,23 +593,57 @@ impl Lifecycle {
                     .insert(op.instance_id.clone(), op);
             }
         }
+        // 远端实例等节点连上后核对（`reconcile_node`）。
+        let mut list = self.store.list_instances(false)?;
+        list.retain(|i| {
+            i.node_id == crate::supervisor::nodes::LOCAL
+                && !self.sup.is_alive(&i.id)
+                && !resetting.contains(&i.id)
+        });
+        // 宿主重启过，沙箱肯定不在了：先改成启动中，排队等启动时不显示成还在运行。
+        for i in &list {
+            if i.enabled && self.host_rebooted(i)? == Some(true) {
+                self.store.set_state(&i.id, "starting", None)?;
+            }
+        }
+        Ok(Reconcile {
+            instances: list.into_iter().map(|i| i.id).collect(),
+            resets: local_resets,
+        })
+    }
+
+    /// 上次启动成功之后，运行这个实例的机器是否重启过。驱动不记录 boot id，或者实例从来没有
+    /// 启动成功时为空。
+    fn host_rebooted(&self, inst: &Instance) -> Result<Option<bool>, StoreError> {
+        if !self.sup.tracks_boot_id() {
+            return Ok(None);
+        }
+        let old = self.store.boot_id(&inst.id)?;
+        Ok(match (old, self.sup.boot_id(&inst.id)) {
+            (Some(old), Some(now)) => Some(old != now),
+            _ => None,
+        })
+    }
+
+    /// 核对的第二步：接回、启动或清理每个实例。这时管理端已经可以使用，先提交的操作和核对
+    /// 轮流进行。
+    pub async fn finish_reconcile(self: &Arc<Self>, plan: Reconcile) -> anyhow::Result<()> {
         // 各实例互不拖累：并行核对，最多同时 8 个（自定）。一个实例握手超时不再
         // 推迟其他实例。
         use futures::StreamExt;
-        let list: Vec<_> = self
-            .store
-            .list_instances(false)?
-            .into_iter()
-            .filter(|i| !self.sup.is_alive(&i.id) && !resetting.contains(&i.id))
-            .collect();
-        let resets = local_resets;
+        let (list, resets) = (plan.instances, plan.resets);
         // Reserve slots for both kinds of work, so stalled resets cannot occupy
         // every slot and delay recovery of healthy instances. Total concurrency stays at 8.
         let (ordinary_slots, reset_slots) = recovery_slots(list.is_empty(), resets.is_empty());
         let ordinary = futures::stream::iter(list)
-            .map(|inst| async move {
-                let turn = self.turn(&inst.id);
+            .map(|id| async move {
+                let turn = self.turn(&id);
                 let _turn = turn.lock().await;
+                // 等待期间操作可能已经启动、停止或归档了它。
+                let inst = self.store.get_instance(&id)?;
+                if inst.archived || self.sup.is_alive(&id) {
+                    return Ok(());
+                }
                 self.reconcile_local(&inst).await
             })
             .buffer_unordered(ordinary_slots)
@@ -576,7 +721,12 @@ impl Lifecycle {
             self.store.set_operation_phase(op, "starting")?;
             let inst = self.store.get_instance(&inst.id)?;
             tracing::info!(instance = %inst.id, "继续服务重启前中断的重建");
-            self.boot_with(&inst, reason, true, target).await?;
+            let how = Boot {
+                reason,
+                reset: true,
+                auto: true,
+            };
+            self.boot_with(&inst, how, target).await?;
             Ok("reset".to_string())
         }
         .await;
@@ -586,6 +736,7 @@ impl Lifecycle {
                 tracing::warn!(op = %op.id, instance = %op.instance_id, "继续重建失败：{e}");
                 if let Ok(inst) = self.store.get_instance(&op.instance_id)
                     && !matches!(inst.state.as_str(), "error" | "paused")
+                    && !matches!(e, OpError::BootRetry { .. })
                 {
                     let _ = self
                         .store
@@ -659,13 +810,18 @@ impl Lifecycle {
                 }
             }
             self.store.settle_jobs(&inst.id)?;
-            let reason = match (self.sup.tracks_boot_id(), self.store.boot_id(&inst.id)?) {
-                (true, Some(old)) if Some(&old) == self.sup.boot_id(&inst.id).as_ref() => {
-                    "init_crash"
-                }
-                _ => "host_reboot",
+            // 从来没有启动成功过，就还是第一次启动。
+            let first = self.store.booted_epoch(&inst.id)?.is_none();
+            let how = Boot {
+                reason: match self.host_rebooted(inst)? {
+                    _ if first => "first_start",
+                    Some(false) => "init_crash",
+                    _ => "host_reboot",
+                },
+                reset: first,
+                auto: true,
             };
-            if let Err(e) = self.boot(inst, reason, false).await {
+            if let Err(e) = self.boot(inst, how).await {
                 tracing::warn!(instance = %inst.id, "恢复启动失败：{e}");
             }
         } else {
@@ -844,17 +1000,25 @@ mod tests {
         slow_exit: std::sync::atomic::AtomicBool,
         /// 正在启动的个数、同时启动的最大个数、总次数。启动耗时 100 毫秒，然后失败。
         launches: Mutex<(u32, u32, u32)>,
+        /// 设置时启动成功，过这么久才能连上。
+        ready_after: Mutex<Option<Duration>>,
+        up_since: Mutex<Option<std::time::Instant>>,
+        /// 设置时与真实启动器一样按 boot id 区分宿主重启。
+        real: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait]
     impl Launcher for FakeLauncher {
         fn name(&self) -> &'static str {
-            "fake"
+            match self.real.load(std::sync::atomic::Ordering::SeqCst) {
+                true => "real",
+                false => "fake",
+            }
         }
         fn problem(&self) -> Option<String> {
             None
         }
-        async fn launch(&self, _req: &StartRequest) -> Result<Launched, DriverError> {
+        async fn launch(&self, req: &StartRequest) -> Result<Launched, DriverError> {
             {
                 let mut n = self.launches.lock().unwrap();
                 n.0 += 1;
@@ -863,9 +1027,34 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
             self.launches.lock().unwrap().0 -= 1;
+            if self.ready_after.lock().unwrap().is_some() {
+                *self.up_since.lock().unwrap() = Some(std::time::Instant::now());
+                let mut g = self.sandboxes.lock().unwrap();
+                g.insert(req.runtime_id.clone(), SandboxState::Running);
+                return Ok(Launched::default());
+            }
             Err(DriverError::Failed("not in this test".into()))
         }
-        async fn bridge(&self, _i: &str, _r: &str) -> Result<BridgeIo, DriverError> {
+        async fn bridge(&self, _i: &str, rid: &str) -> Result<BridgeIo, DriverError> {
+            let wait = *self.ready_after.lock().unwrap();
+            let up = self.up_since.lock().unwrap().map(|t| t.elapsed());
+            if let (Some(wait), Some(up)) = (wait, up) {
+                if up < wait {
+                    return Err(DriverError::Unavailable("still booting".into()));
+                }
+                let hello = crate::protocol::Msg::HelloOk {
+                    version: crate::protocol::VERSION_MAX,
+                    epoch: rid.rsplit_once("-e").unwrap().1.parse().unwrap(),
+                };
+                let mut cmd = tokio::process::Command::new("sh");
+                let path = std::env::temp_dir().join(format!("hello-{rid}"));
+                let frame = crate::protocol::Frame::new(hello).encode().unwrap();
+                std::fs::write(&path, frame).unwrap();
+                cmd.arg("-c")
+                    .arg("cat \"$0\"; rm \"$0\"; exec sleep 60")
+                    .arg(path);
+                return BridgeIo::spawn(cmd);
+            }
             let Some(path) = self.frames.lock().unwrap().clone() else {
                 return Err(DriverError::Unavailable("no bridge".into()));
             };
@@ -942,6 +1131,144 @@ mod tests {
         );
         let lc = Lifecycle::new(fx.store.clone(), sup, Duration::from_secs(5));
         (launcher, lc, rid)
+    }
+
+    fn lifecycle(
+        fx: &crate::testutil::Fixture,
+        ready_timeout: Duration,
+    ) -> (Arc<FakeLauncher>, Arc<Lifecycle>) {
+        let launcher = Arc::new(FakeLauncher::default());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let sup = SandboxSupervisor::new(
+            fx.store.clone(),
+            launcher.clone(),
+            Arc::new(NoApi),
+            tx,
+            ready_timeout,
+        );
+        let lc = Lifecycle::new(fx.store.clone(), sup, Duration::from_secs(5));
+        (launcher, lc)
+    }
+
+    async fn until(fx: &crate::testutil::Fixture, what: &str, f: impl Fn(&Instance) -> bool) {
+        for _ in 0..600 {
+            if f(&fx.store.get_instance(&fx.id).unwrap()) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let i = fx.store.get_instance(&fx.id).unwrap();
+        panic!("没有等到 {what}：{} {:?}", i.state, i.last_error);
+    }
+
+    /// 没有人等结果的启动失败后自动再试，一共三次。之间状态是启动中，不提醒管理员；都失败后
+    /// 才进入 `error` 并提醒一次。
+    #[tokio::test]
+    async fn unattended_boot_is_retried_before_giving_up() {
+        let fx = fixture();
+        let mgr = fx.manager();
+        let (launcher, lc) = lifecycle(&fx, Duration::from_secs(1));
+        lc.reconcile().await.unwrap();
+        let inst = fx.store.get_instance(&fx.id).unwrap();
+        assert_eq!(inst.state, "starting");
+        let why = inst.last_error.unwrap();
+        assert!(why.starts_with("第 1 次启动没有成功：not in this test"));
+        assert!(fx.notices(&mgr).is_empty());
+        until(&fx, "放弃", |i| i.state == "error").await;
+        let inst = fx.store.get_instance(&fx.id).unwrap();
+        assert_eq!(inst.last_error.as_deref(), Some("not in this test"));
+        assert_eq!(launcher.launches.lock().unwrap().2, BOOT_TRIES);
+        assert_eq!(fx.notices(&mgr).len(), 1);
+        tokio::time::sleep(BOOT_RETRY_DELAY * 3).await;
+        assert_eq!(launcher.launches.lock().unwrap().2, BOOT_TRIES);
+    }
+
+    /// 管理员点的启动只试一次。等着重试时管理员停止了实例，就不再启动它。
+    #[tokio::test]
+    async fn operator_starts_once_and_stops_the_retries() {
+        let fx = fixture();
+        let (launcher, lc) = lifecycle(&fx, Duration::from_secs(1));
+        assert_eq!(finished(&lc, &fx.id, "start", "s1").await.phase, "failed");
+        assert_eq!(fx.store.get_instance(&fx.id).unwrap().state, "error");
+        tokio::time::sleep(BOOT_RETRY_DELAY * 3).await;
+        assert_eq!(launcher.launches.lock().unwrap().2, 1);
+
+        lc.reconcile().await.unwrap();
+        assert_eq!(launcher.launches.lock().unwrap().2, 2);
+        assert_eq!(finished(&lc, &fx.id, "stop", "s2").await.phase, "succeeded");
+        tokio::time::sleep(BOOT_RETRY_DELAY * 3).await;
+        assert_eq!(launcher.launches.lock().unwrap().2, 2);
+        assert_eq!(fx.store.get_instance(&fx.id).unwrap().state, "stopped");
+    }
+
+    /// 机器慢：第一次等两倍时限没有就绪，第二次等四倍，就等到了。
+    #[tokio::test]
+    async fn slow_host_is_ready_on_the_second_try() {
+        let fx = fixture();
+        let (launcher, lc) = lifecycle(&fx, Duration::from_secs(1));
+        *launcher.ready_after.lock().unwrap() = Some(Duration::from_millis(2500));
+        lc.reconcile().await.unwrap();
+        let inst = fx.store.get_instance(&fx.id).unwrap();
+        assert_eq!(inst.state, "starting");
+        let why = inst.last_error.unwrap();
+        assert!(why.contains("等了 2 秒"), "{why}");
+        assert!(why.contains("ready_timeout_secs"), "{why}");
+        until(&fx, "就绪", |i| i.state == "waiting").await;
+        let inst = fx.store.get_instance(&fx.id).unwrap();
+        assert_eq!((inst.last_error, inst.epoch), (None, fx.epoch + 2));
+        assert_eq!(launcher.launches.lock().unwrap().2, 2);
+    }
+
+    fn boot_reason(fx: &crate::testutil::Fixture, id: &str) -> Value {
+        let body: String = fx
+            .store
+            .conn()
+            .query_row(
+                "SELECT body FROM events WHERE instance_id=?1 AND source='system.booted'
+                 ORDER BY seq DESC LIMIT 1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&body).unwrap()
+    }
+
+    /// 宿主重启后先把实例标为启动中，再在后台启动；这时已经可以提交操作，两边不会各启动一次。
+    /// 从来没有启动成功过的实例仍按第一次启动。
+    #[tokio::test]
+    async fn operations_are_accepted_while_reconciling() {
+        let fx = fixture();
+        let (launcher, lc) = lifecycle(&fx, Duration::from_secs(5));
+        launcher
+            .real
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        *launcher.ready_after.lock().unwrap() = Some(Duration::ZERO);
+        fx.store.set_boot_id(&fx.id, Some("another boot")).unwrap();
+        let fresh = fx.manager();
+        fx.store.set_enabled(&fresh, true).unwrap();
+
+        let plan = lc.begin_reconcile().unwrap();
+        assert_eq!(fx.store.get_instance(&fx.id).unwrap().state, "starting");
+        let (op, _) = lc
+            .submit(&fx.id, "start", "admin", "s1", json!({}))
+            .unwrap();
+        lc.finish_reconcile(plan).await.unwrap();
+        for _ in 0..200 {
+            if fx.store.get_operation(&op.id).unwrap().phase == "succeeded" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(fx.store.get_operation(&op.id).unwrap().phase, "succeeded");
+        assert_eq!(
+            fx.store.get_instance(&fx.id).unwrap().epoch,
+            fx.epoch + 1,
+            "started twice"
+        );
+        let boot = boot_reason(&fx, &fresh);
+        assert_eq!(boot["reason"], "first_start", "{boot}");
+        assert_eq!(boot["system_kept"], false);
+        assert_eq!(launcher.launches.lock().unwrap().2, 2);
     }
 
     async fn finished(lc: &Arc<Lifecycle>, id: &str, kind: &str, key: &str) -> Operation {

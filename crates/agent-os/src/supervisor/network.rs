@@ -272,7 +272,14 @@ impl Network {
                 "dataDir": self.ipam_dir,
             })
         });
-        if let Err(e) = self.cni("DEL", runtime_id, &path, ipam).await {
+        // 宿主重启后只剩一个普通文件，命名空间和网卡都没了。按 CNI 规范用空的命名空间，
+        // 插件只归还地址。
+        let netns = if is_netns(&path) {
+            path.as_path()
+        } else {
+            Path::new("")
+        };
+        if let Err(e) = self.cni("DEL", runtime_id, netns, ipam).await {
             tracing::warn!("{e:#}");
         }
         remove_netns(&path);
@@ -412,6 +419,11 @@ fn create_netns(path: &Path, userns: Option<BorrowedFd<'_>>) -> Result<()> {
     Ok(())
 }
 
+/// 文件上是否挂着命名空间。
+fn is_netns(path: &Path) -> bool {
+    rustix::fs::statfs(path).is_ok_and(|s| s.f_type as u64 == libc::NSFS_MAGIC as u64)
+}
+
 fn remove_netns(path: &Path) {
     let _ = rustix::mount::unmount(path, rustix::mount::UnmountFlags::DETACH);
     let _ = std::fs::remove_file(path);
@@ -420,6 +432,17 @@ fn remove_netns(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 宿主重启后命名空间文件还在，但只是普通文件。
+    #[test]
+    fn tells_a_mounted_netns_from_a_leftover_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("aos-x-e1");
+        std::fs::write(&left, "").unwrap();
+        assert!(!is_netns(&left));
+        assert!(!is_netns(&dir.path().join("missing")));
+        assert!(is_netns(Path::new("/proc/self/ns/net")));
+    }
 
     /// 宿主边界的两张表能被 iptables-restore 接受，反复应用不重复（需要 root、unshare
     /// 和 iptables，否则跳过）。

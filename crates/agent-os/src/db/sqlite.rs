@@ -1,4 +1,4 @@
-//! SQLite 后端：WAL、外键、`synchronous=NORMAL`、5 秒忙等待。
+//! SQLite 后端：WAL、外键、`synchronous=FULL`、5 秒忙等待。
 
 use std::path::Path;
 
@@ -48,7 +48,9 @@ impl Sqlite {
     fn init(conn: Connection) -> anyhow::Result<Self> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        // 提交返回即已落盘：`NORMAL` 只在 checkpoint 时落盘，宿主掉电会丢掉最近几十秒里
+        // 已经答复“收到”的消息。
+        conn.pragma_update(None, "synchronous", "FULL")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.set_prepared_statement_cache_capacity(256);
         Ok(Self { conn })
@@ -112,5 +114,23 @@ impl Sqlite {
         }
         self.conn.pragma_update(None, "foreign_keys", "ON")?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// 提交返回即已落盘（`FULL` 为 2）。
+    #[test]
+    fn commits_are_durable() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = super::Sqlite::open(&dir.path().join("t.db")).unwrap();
+        let get = |p: &str| -> String {
+            c.conn
+                .pragma_query_value(None, p, |r| r.get::<_, rusqlite::types::Value>(0))
+                .map(|v| format!("{v:?}"))
+                .unwrap()
+        };
+        assert_eq!(get("synchronous"), "Integer(2)");
+        assert_eq!(get("journal_mode"), "Text(\"wal\")");
     }
 }

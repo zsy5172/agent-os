@@ -109,6 +109,9 @@ pub async fn ensure_chain(table: &str, name: &str) -> Result<()> {
 
 /// 确保 `parent` 的开头跳转到 `name`。
 pub async fn ensure_jump(table: &str, parent: &str, name: &str) -> Result<()> {
+    // 虚拟机和容器的启动器各建一次规则，开机时同时进行。先查再插要连在一起，否则会插两遍。
+    static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = ONE_AT_A_TIME.lock().await;
     ensure_chain(table, name).await?;
     if !iptables(&["-t", table, "-C", parent, "-j", name]).await?
         && !iptables(&["-t", table, "-I", parent, "1", "-j", name]).await?
@@ -216,5 +219,37 @@ iptables-save"
         assert_eq!(second.matches("REDIRECT").count(), 0, "{second}");
         assert_eq!(second.matches("-j ACCEPT").count(), 0, "{second}");
         assert_eq!(second.matches("-j DROP").count(), 2, "{second}");
+    }
+
+    /// 几处同时建立同一条跳转，只插入一次（需要 root 和 iptables，否则跳过）。
+    #[test]
+    fn jump_is_inserted_once_when_ensured_concurrently() {
+        let t = std::thread::spawn(|| {
+            // SAFETY: 不涉及指针；只影响这个线程和它启动的命令。
+            if unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {
+                return eprintln!("跳过：不能新建网络命名空间");
+            }
+            let list = || {
+                std::process::Command::new("iptables")
+                    .args(["-S", "FORWARD"])
+                    .output()
+            };
+            if !list().is_ok_and(|o| o.status.success()) {
+                return eprintln!("跳过：没有 iptables 权限");
+            }
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let all = (0..6).map(|_| ensure_jump("filter", "FORWARD", "AOS-FORWARD"));
+                    for r in futures::future::join_all(all).await {
+                        r.unwrap();
+                    }
+                });
+            let text = String::from_utf8(list().unwrap().stdout).unwrap();
+            assert_eq!(text.matches("-j AOS-FORWARD").count(), 1, "{text}");
+        });
+        t.join().unwrap();
     }
 }

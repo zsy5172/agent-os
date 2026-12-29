@@ -139,6 +139,10 @@ impl Manager {
             {
                 continue;
             }
+            // 服务重启后接回沙箱时，连接还没建立。等连上再启动，否则会当成执行环境有故障。
+            if !self.sup.is_connected(&inst.id) {
+                continue;
+            }
             // 保留尚在收尾的 Codex 循环，直到其任务真正退出。丢弃 JoinHandle 只会
             // 脱离任务而不停止它，立即启动新循环会让两者并行操作主会话。
             if loops

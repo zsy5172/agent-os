@@ -475,6 +475,7 @@ async fn a78_newer_generation_on_node_pauses_and_forged_requests_rejected() {
         address: None,
         runtime: h.state.store.get_instance(&id).unwrap().runtime_applied,
         reset_system: false,
+        patience: 1,
     };
     let e = rl.launch(&req).await.unwrap_err();
     assert!(e.to_string().contains("invalid_request"), "{e}");

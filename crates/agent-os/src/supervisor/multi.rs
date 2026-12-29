@@ -305,6 +305,7 @@ mod tests {
             address: None,
             runtime,
             reset_system: false,
+            patience: 1,
         }
     }
 

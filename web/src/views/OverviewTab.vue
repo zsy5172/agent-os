@@ -109,6 +109,7 @@ function diffValue(field: string, v: unknown): string {
       <strong>{{ d.state === 'paused' ? '已暂停派发' : '错误' }}</strong>
       {{ d.last_error }}
     </p>
+    <p v-else-if="d.last_error && d.state === 'starting'" class="banner" role="status">{{ d.last_error }}</p>
     <p v-if="d.runtime_diff.length" class="banner">
       运行设置有待应用的修改，重建系统后生效：
       <span v-for="x in d.runtime_diff" :key="x.field">
