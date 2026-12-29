@@ -97,6 +97,7 @@ echo 1 > /proc/sys/kernel/sysrq 2>/dev/null && echo yes > /workspace/sysctl || e
 (mknod /tmp/mem c 1 1 && head -c1 /tmp/mem >/dev/null) 2>/dev/null && echo yes > /workspace/dev || echo no > /workspace/dev
 ls /dev > /workspace/devlist
 ip addr add 192.0.2.9/32 dev lo 2>/dev/null && echo yes > /workspace/netadmin || echo no > /workspace/netadmin
+cat /etc/resolv.conf > /workspace/dns
 ip -o -4 addr show scope global > /workspace/addr 2>&1 || cat /proc/net/fib_trie > /workspace/addr
 unshare -m true 2>/dev/null && echo yes > /workspace/unshare || echo no > /workspace/unshare
 touch /workspace/made-inside
@@ -158,6 +159,12 @@ async fn a122_container_isolation_and_lifecycle() {
         delivered(&c, id, 1).await;
     }
     let ws: Vec<_> = ids.iter().map(|id| h.workspace(id)).collect();
+    let dns = agent_os::supervisor::rootfs::resolv_conf();
+    assert!(
+        dns.starts_with("nameserver "),
+        "宿主没有可用的 DNS：{dns:?}"
+    );
+    assert_eq!(read(&ws[1], "dns"), dns.trim());
     for w in &ws {
         assert_eq!(read(w, "pid1"), "systemd");
         assert_eq!(read(w, "agent-state"), "active");

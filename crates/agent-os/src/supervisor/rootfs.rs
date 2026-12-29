@@ -313,27 +313,45 @@ fn write_etc(system: &Path, name: &str, content: &str) -> Result<()> {
     Ok(())
 }
 
-/// 宿主 `resolv.conf` 中非回环的名称服务器。
-pub fn host_nameservers() -> Vec<String> {
-    let text = fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+/// 宿主的名称服务器在哪里找。用 systemd-resolved 或 NetworkManager 自带缓存的机器，
+/// `/etc/resolv.conf` 里只有本机的回环地址，真正的服务器写在后面两个文件里。
+const RESOLV: [&str; 3] = [
+    "/etc/resolv.conf",
+    "/run/systemd/resolve/resolv.conf",
+    "/run/NetworkManager/no-stub-resolv.conf",
+];
+
+/// 实例的 `/etc/resolv.conf`：宿主使用的名称服务器。实例连不上宿主的回环地址，实例网络也
+/// 只有 IPv4，所以只取第一个有其他 IPv4 地址的文件。都没有时为空。
+pub fn resolv_conf() -> String {
+    let text = RESOLV
+        .iter()
+        .map(|p| nameservers(&fs::read_to_string(p).unwrap_or_default()))
+        .find(|s| !s.is_empty())
+        .unwrap_or_default();
+    if text.is_empty() {
+        tracing::warn!(
+            "宿主没有实例能用的 DNS 服务器（{} 里只有回环地址或没有内容），实例解析不了域名",
+            RESOLV[0]
+        );
+    }
+    text
+}
+
+/// glibc 只用前三个。
+fn nameservers(text: &str) -> String {
     text.lines()
         .filter_map(|l| l.trim().strip_prefix("nameserver"))
-        .map(str::trim)
-        .filter(|a| {
-            a.parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| !ip.is_loopback())
-        })
-        .map(str::to_string)
+        .filter_map(|a| a.trim().parse::<std::net::Ipv4Addr>().ok())
+        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
+        .take(3)
+        .map(|ip| format!("nameserver {ip}\n"))
         .collect()
 }
 
-/// 每次启动前写 DNS 与主机名。
+/// 每次启动前写 DNS 与主机名。虚拟机只在建系统盘时写，之后见 `vm::cmdline`。
 pub fn prepare_etc(system: &Path) -> Result<()> {
-    let mut resolv = String::new();
-    for ns in host_nameservers() {
-        resolv.push_str(&format!("nameserver {ns}\n"));
-    }
-    write_etc(system, "resolv.conf", &resolv)?;
+    write_etc(system, "resolv.conf", &resolv_conf())?;
     write_etc(system, "hostname", "device\n")?;
     Ok(())
 }
@@ -341,6 +359,18 @@ pub fn prepare_etc(system: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_nameservers_reachable_from_instances_are_used() {
+        let stub = "# comment\nnameserver 127.0.0.53\noptions edns0 trust-ad\nsearch .\n";
+        assert_eq!(nameservers(stub), "");
+        assert_eq!(
+            nameservers("nameserver fe80::1%eth0\nnameserver\t10.0.0.1\n nameserver 10.0.0.2 \n"),
+            "nameserver 10.0.0.1\nnameserver 10.0.0.2\n"
+        );
+        let many = "nameserver 10.0.0.1\n".repeat(5);
+        assert_eq!(nameservers(&many).lines().count(), 3);
+    }
 
     #[test]
     fn etc_symlink_is_replaced_not_followed() {

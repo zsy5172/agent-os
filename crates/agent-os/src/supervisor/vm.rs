@@ -57,9 +57,9 @@ pub fn vmm_uid(host_base: u64) -> u32 {
     (host_base + idmap::SIZE - 1) as u32
 }
 
-/// 内核命令行（isolation.md 的“内核命令行”）。联网实例另加 `ip=`。`panic=1` 让内核崩溃
-/// 后重启，配合 `--guest-reset-action exit-vmm` 结束本代，不会原地空转。模块目录由初始
-/// 内存盘挂载，不在这里。
+/// 内核命令行（isolation.md 的“内核命令行”）。联网实例另加 `ip=` 和名称服务器。`panic=1`
+/// 让内核崩溃后重启，配合 `--guest-reset-action exit-vmm` 结束本代，不会原地空转。模块目录
+/// 由初始内存盘挂载，不在这里。
 pub fn cmdline(instance: &str, epoch: i64, ip: Option<&IpConf>) -> String {
     let mut s = format!(
         "console=hvc0 root=/dev/vda rw panic=1 net.ifnames=0 agent_os.instance={instance} agent_os.epoch={epoch} \
@@ -71,6 +71,18 @@ pub fn cmdline(instance: &str, epoch: i64, ip: Option<&IpConf>) -> String {
             " ip={}::{}:{}::eth0:off",
             ip.address, ip.gateway, ip.netmask
         ));
+        // 宿主不碰实例的系统盘，让实例的 systemd-tmpfiles 每次开机写一遍。
+        if !ip.resolv.is_empty() {
+            use base64::Engine as _;
+            let rule = format!(
+                "f+ /etc/resolv.conf 0644 root root - {}\n",
+                ip.resolv.replace('\n', "\\n")
+            );
+            let b64 = base64::engine::general_purpose::STANDARD.encode(rule);
+            s.push_str(&format!(
+                " systemd.set_credential_binary=tmpfiles.extra:{b64}"
+            ));
+        }
     }
     s
 }
@@ -81,6 +93,8 @@ pub struct IpConf {
     pub gateway: String,
     pub netmask: String,
     pub mac: String,
+    /// 实例的 `/etc/resolv.conf`，为空时不改实例里的。
+    pub resolv: String,
 }
 
 /// 一次启动的参数，便于测试命令行。
@@ -1332,6 +1346,7 @@ impl VmLauncher {
                         .unwrap_or_default(),
                     netmask: netmask(subnet.prefix_len()),
                     mac: mac.clone(),
+                    resolv: rootfs::resolv_conf(),
                 })
             }
             _ => None,
@@ -1392,20 +1407,28 @@ mod tests {
     #[test]
     fn command_line_has_required_devices() {
         let vm = VmConfig::default();
-        let line = cmdline(
-            "inst-a",
-            4,
-            Some(&IpConf {
-                address: "10.89.0.5".into(),
-                gateway: "10.89.0.1".into(),
-                netmask: "255.255.255.0".into(),
-                mac: "aa:bb:cc:dd:ee:ff".into(),
-            }),
-        );
+        let mut ip = IpConf {
+            address: "10.89.0.5".into(),
+            gateway: "10.89.0.1".into(),
+            netmask: "255.255.255.0".into(),
+            mac: "aa:bb:cc:dd:ee:ff".into(),
+            resolv: String::new(),
+        };
+        let line = cmdline("inst-a", 4, Some(&ip));
         assert!(line.contains("agent_os.instance=inst-a agent_os.epoch=4"));
         assert!(line.contains(" panic=1 "));
         assert!(line.contains("systemd.mount-extra=tools:/opt/agent-os:virtiofs:ro"));
         assert!(line.ends_with("ip=10.89.0.5::10.89.0.1:255.255.255.0::eth0:off"));
+        ip.resolv = "nameserver 10.0.0.1\nnameserver 10.0.0.2\n".into();
+        let with_dns = cmdline("inst-a", 4, Some(&ip));
+        let (_, b64) = with_dns.rsplit_once(":").unwrap();
+        use base64::Engine as _;
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .unwrap(),
+            b"f+ /etc/resolv.conf 0644 root root - nameserver 10.0.0.1\\nnameserver 10.0.0.2\\n\n"
+        );
         let args = ch_args(&VmArgs {
             vm: &vm,
             sock_dir: Path::new("/run/agent-os/vm/r"),

@@ -245,6 +245,23 @@ async fn a121_vm_boot_privileges_and_lifecycle() {
             }
         })
         .await;
+        // 名称服务器取自宿主，每次开机都写：宿主换了网络后，旧的系统盘也跟着变。
+        let dns = agent_os::supervisor::rootfs::resolv_conf();
+        assert!(
+            dns.starts_with("nameserver "),
+            "宿主没有可用的 DNS：{dns:?}"
+        );
+        let cat = "cat /etc/resolv.conf";
+        assert_eq!(exec(&ids[1], 1, cat).await.1, dns);
+        let stale = "echo nameserver 192.0.2.1 > /etc/resolv.conf; sync";
+        exec(&ids[1], 1, stale).await;
+        exec(&ids[1], 1, "systemctl --no-block reboot").await;
+        eventually_for(Duration::from_secs(60), || async {
+            let inst = c.get(&format!("/api/instances/{}", ids[1])).await.body;
+            inst["last_boot"]["boot"]["epoch"] == 2
+        })
+        .await;
+        assert_eq!(exec(&ids[1], 2, cat).await.1, dns);
     }
 
     // 用量来自宿主的 cgroup。
